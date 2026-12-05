@@ -20,8 +20,12 @@ Penmail brings Gmail, Google Workspace, Microsoft 365, Outlook, Resend Inboxes, 
 - **One stream for every account.** A quiet colour rule tells you where each message landed.
 - **Reply as the right you.** The From address locks to the account that received the thread.
 - **Keyboard first.** Every action is one key or ⌘K away.
-- **Local and private.** Mail, the search index and OAuth tokens stay on your Mac. Credentials live in the macOS Keychain. No Penmail servers in the middle.
+- **Your mail stays between you and your provider.** Mail, the search index and mailbox sign-ins stay on your Mac, with credentials in the macOS Keychain. Mail never passes through Pentelic servers.
+
+## Accounts and pricing
+
+Penmail is free. You sign in with a free Pentelic account, which syncs your setup (identities, signatures, rules, settings) across your devices with end-to-end encryption; Pentelic holds no keys. **Penmail Plus** ($4.99/month) adds unlimited devices, mailboxes and rules, plus send later, follow-up reminders and templates. See [pricing](https://pentelic.ai/pricing) and the [privacy policy](https://pentelic.ai/privacy).
 
 ## Licence
 
-[MIT](LICENSE). Penmail is made by [Pentelic](https://pentelic.ai), an independent open source company.
+[MIT](LICENSE). You're free to build, modify and self-host Penmail. Penmail is made by [Pentelic](https://pentelic.ai), and Penmail Plus subscriptions fund its development.
