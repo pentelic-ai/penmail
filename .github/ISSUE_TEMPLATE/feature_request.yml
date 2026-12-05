@@ -1,0 +1,46 @@
+name: Feature request
+description: Suggest something Penmail should do.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For open-ended ideas you'd like to talk through first, [Ideas in Discussions](https://github.com/pentelic-ai/penmail/discussions/categories/ideas) is a good place to start.
+
+        Please don't paste email content or email addresses here; issues are public.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Describe the problem or workflow, not just the solution.
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: What would you like Penmail to do?
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: How do you handle this today?
+      description: Another app, a workaround, or not at all.
+    validations:
+      required: false
+  - type: dropdown
+    id: provider
+    attributes:
+      label: Provider type (if relevant)
+      multiple: true
+      options:
+        - Gmail
+        - Google Workspace
+        - Microsoft 365
+        - Outlook.com
+        - Resend Inboxes
+        - iCloud
+        - Fastmail
+        - Other IMAP/SMTP
+    validations:
+      required: false

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions and help
+    url: https://github.com/pentelic-ai/penmail/discussions/categories/q-a
+    about: Ask how something works or get help with your setup in Discussions.
+  - name: Report a security vulnerability
+    url: https://github.com/pentelic-ai/penmail/security/advisories/new
+    about: Report privately here or email security@pentelic.ai. Please don't open a public issue.

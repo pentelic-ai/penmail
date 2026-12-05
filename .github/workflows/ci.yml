@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ci:
+    name: ci
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check for a Rust workspace
+        id: detect
+        run: |
+          if [ -f Cargo.toml ]; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "rust=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=CI skipped::No Cargo.toml at the repository root yet, so there is nothing to build or test."
+          fi
+
+      # Reads rust-toolchain.toml when present, otherwise installs stable.
+      # Also caches ~/.cargo and target/ (via Swatinem/rust-cache).
+      - name: Install Rust toolchain and cache cargo
+        if: steps.detect.outputs.rust == 'true'
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          components: rustfmt, clippy
+
+      - name: cargo fmt
+        if: steps.detect.outputs.rust == 'true'
+        run: cargo fmt --all --check
+
+      - name: cargo clippy
+        if: steps.detect.outputs.rust == 'true'
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: cargo test
+        if: steps.detect.outputs.rust == 'true'
+        run: cargo test
