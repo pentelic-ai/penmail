@@ -1,0 +1,71 @@
+name: Bug report
+description: Something in Penmail isn't working as it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report this.
+
+        > [!WARNING]
+        > **Never paste email content or email addresses** into this issue, including in screenshots and logs. Issues are public. Describe the message instead (for example "a plain-text reply with two attachments") and blur or crop anything personal.
+
+        Security problems go to security@pentelic.ai or [private vulnerability reporting](https://github.com/pentelic-ai/penmail/security/advisories/new), not here.
+  - type: input
+    id: app-version
+    attributes:
+      label: Penmail version
+      description: Penmail → About Penmail.
+      placeholder: e.g. 0.3.1 (42)
+    validations:
+      required: true
+  - type: input
+    id: macos-version
+    attributes:
+      label: macOS version
+      description: Apple menu → About This Mac.
+      placeholder: e.g. macOS 15.2
+    validations:
+      required: true
+  - type: dropdown
+    id: provider
+    attributes:
+      label: Provider type
+      description: Which kind of account is affected? Pick all that apply.
+      multiple: true
+      options:
+        - Gmail
+        - Google Workspace
+        - Microsoft 365
+        - Outlook.com
+        - Resend Inboxes
+        - iCloud
+        - Fastmail
+        - Other IMAP/SMTP
+        - Not account-specific
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you see, and what did you expect instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open …
+        2. Press …
+        3. See …
+    validations:
+      required: false
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else?
+      description: Screenshots or logs help, as long as they contain no email content or addresses.
+    validations:
+      required: false
