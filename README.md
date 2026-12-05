@@ -28,4 +28,4 @@ Penmail is free. You sign in with a free Pentelic account, which syncs your setu
 
 ## Licence
 
-[MIT](LICENSE). You're free to build, modify and self-host Penmail. Penmail is made by [Pentelic](https://pentelic.ai), and Penmail Plus subscriptions fund its development.
+[MIT](LICENSE). The source code is public so anyone can read and audit it; Penmail runs with a free Pentelic account. Penmail is made by [Pentelic](https://pentelic.ai), and Penmail Plus subscriptions fund its development.
