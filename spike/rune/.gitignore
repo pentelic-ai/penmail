@@ -1,0 +1,5 @@
+target/
+shots/_*
+*.app
+*.zip
+build/

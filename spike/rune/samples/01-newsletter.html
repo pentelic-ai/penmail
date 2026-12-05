@@ -1,0 +1,72 @@
+<!doctype html>
+<!-- Sample 1: a typical table-based marketing newsletter. Fictional sender on a .example domain.
+     Images are inline data: URIs (allowed) plus one remote image (must be blocked). -->
+<html>
+<head>
+<meta charset="utf-8">
+<title>Field Notes, December</title>
+</head>
+<body style="margin:0;padding:0;background:#f2f2f2;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#f2f2f2;">
+  <tr>
+    <td align="center" style="padding:24px 12px;">
+      <table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" style="background:#ffffff;font-family:Helvetica,Arial,sans-serif;color:#222;">
+        <tr>
+          <td style="background:#1d3b2a;padding:20px 28px;color:#ffffff;">
+            <table role="presentation" width="100%"><tr>
+              <td style="font-size:20px;font-weight:bold;letter-spacing:1px;">FIELD NOTES</td>
+              <td align="right" style="font-size:12px;color:#b9d3c2;">Issue 48 &middot; December</td>
+            </tr></table>
+          </td>
+        </tr>
+        <tr>
+          <td>
+            <!-- Inline SVG hero as a data: URI: renders with no network. -->
+            <img alt="Hills at dawn" width="600" height="200" style="display:block;width:100%;height:auto;"
+              src="data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='600' height='200'%3E%3Crect width='600' height='200' fill='%23e9b872'/%3E%3Cpath d='M0 150 Q150 80 300 140 T600 120 V200 H0Z' fill='%23517d5c'/%3E%3Cpath d='M0 180 Q200 120 400 170 T600 160 V200 H0Z' fill='%231d3b2a'/%3E%3Ccircle cx='470' cy='70' r='34' fill='%23fff3d6'/%3E%3C/svg%3E">
+          </td>
+        </tr>
+        <tr>
+          <td style="padding:28px;">
+            <h1 style="margin:0 0 12px;font-size:24px;line-height:1.25;">Winter walks worth the cold</h1>
+            <p style="margin:0 0 16px;font-size:15px;line-height:1.6;color:#444;">Hi Sam, short days are no excuse. Here are three routes our readers sent in this month, each under two hours and each with somewhere warm at the end.</p>
+            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;font-size:14px;">
+              <tr style="background:#f6f6f4;">
+                <th align="left" style="padding:10px;border-bottom:1px solid #ddd;">Route</th>
+                <th align="left" style="padding:10px;border-bottom:1px solid #ddd;">Distance</th>
+                <th align="left" style="padding:10px;border-bottom:1px solid #ddd;">Climb</th>
+              </tr>
+              <tr><td style="padding:10px;border-bottom:1px solid #eee;">Ridge loop</td><td style="padding:10px;border-bottom:1px solid #eee;">7.2 km</td><td style="padding:10px;border-bottom:1px solid #eee;">310 m</td></tr>
+              <tr><td style="padding:10px;border-bottom:1px solid #eee;">Mill race path</td><td style="padding:10px;border-bottom:1px solid #eee;">5.0 km</td><td style="padding:10px;border-bottom:1px solid #eee;">40 m</td></tr>
+              <tr><td style="padding:10px;">Lighthouse and back</td><td style="padding:10px;">9.8 km</td><td style="padding:10px;">120 m</td></tr>
+            </table>
+            <table role="presentation" width="100%" style="margin-top:20px;"><tr>
+              <td width="50%" valign="top" style="padding-right:8px;">
+                <img alt="Thermos" width="270" height="120" style="display:block;width:100%;"
+                  src="data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='270' height='120'%3E%3Crect width='270' height='120' fill='%23d9e4dc'/%3E%3Crect x='115' y='20' width='40' height='80' rx='6' fill='%231d3b2a'/%3E%3C/svg%3E">
+                <p style="font-size:13px;line-height:1.5;color:#555;">Gear: the flask that kept tea hot for nine hours in our test.</p>
+              </td>
+              <td width="50%" valign="top" style="padding-left:8px;">
+                <!-- Remote image: must NOT load (no network). Shows as a broken/blank box. -->
+                <img alt="[remote image blocked]" width="270" height="120" style="display:block;width:100%;background:#eee;"
+                  src="https://images.fieldnotes.example/winter/boots.jpg">
+                <p style="font-size:13px;line-height:1.5;color:#555;">Reader photo (remote, blocked by Penmail).</p>
+              </td>
+            </tr></table>
+            <p style="margin:24px 0 0;">
+              <a href="https://fieldnotes.example/routes/winter" style="display:inline-block;background:#1d3b2a;color:#fff;text-decoration:none;padding:12px 20px;font-size:14px;">See all routes</a>
+            </p>
+          </td>
+        </tr>
+        <tr>
+          <td style="padding:18px 28px;background:#f6f6f4;font-size:11px;color:#888;line-height:1.5;">
+            Field Notes &middot; 12 Example Lane, Exampleton.<br>
+            You get this because you subscribed at fieldnotes.example. <a href="https://fieldnotes.example/unsubscribe?u=abc123" style="color:#888;">Unsubscribe</a>
+          </td>
+        </tr>
+      </table>
+    </td>
+  </tr>
+</table>
+</body>
+</html>

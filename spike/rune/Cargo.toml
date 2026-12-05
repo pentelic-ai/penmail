@@ -1,0 +1,52 @@
+[workspace]
+resolver = "3"
+members = ["."]
+
+[package]
+name = "penmail-spike"
+version = "0.0.1"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Feasibility spike: can Rune carry a macOS mail client?"
+
+[[bin]]
+name = "penmail-spike"
+path = "src/main.rs"
+
+# Rune is pre-release: pinned to one `dev` rev. Every Rune line, and every patch below, uses the
+# same URL and rev (see Rune's crates/rune/README.md, "Depending on Rune").
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "a4221e7e3eada1a06d8eae755a554f3cb21d9329", features = ["tooling"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "a4221e7e3eada1a06d8eae755a554f3cb21d9329", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSString", "NSURL", "NSURLRequest", "NSArray", "NSError", "NSGeometry", "NSObject", "NSData", "NSDictionary", "NSValue", "block2"] }
+objc2-app-kit = { version = "0.3", features = ["NSView", "NSWindow", "NSResponder", "NSWorkspace", "NSAccessibility", "NSAccessibilityConstants", "NSAccessibilityProtocols", "NSColor", "objc2-core-foundation"] }
+objc2-web-kit = { version = "0.3", features = ["WKWebView", "WKWebViewConfiguration", "WKPreferences", "WKWebpagePreferences", "WKWebsiteDataStore", "WKNavigationDelegate", "WKNavigationAction", "WKNavigation", "WKContentRuleList", "WKContentRuleListStore", "WKUserContentController", "WKFrameInfo", "WKUIDelegate", "WKWindowFeatures", "objc2-app-kit", "block2"] }
+objc2-core-foundation = { version = "0.3", features = ["CFCGTypes"] }
+
+# Copied from Rune's root Cargo.toml at the same rev: Cargo doesn't inherit a dependency's patches.
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "a4221e7e3eada1a06d8eae755a554f3cb21d9329" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "a4221e7e3eada1a06d8eae755a554f3cb21d9329" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "a4221e7e3eada1a06d8eae755a554f3cb21d9329" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "a4221e7e3eada1a06d8eae755a554f3cb21d9329" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "a4221e7e3eada1a06d8eae755a554f3cb21d9329" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "a4221e7e3eada1a06d8eae755a554f3cb21d9329" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "a4221e7e3eada1a06d8eae755a554f3cb21d9329" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "a4221e7e3eada1a06d8eae755a554f3cb21d9329" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "a4221e7e3eada1a06d8eae755a554f3cb21d9329" }
+
+# Same split as Rune's own workspace: line tables only in dev, full opt in release.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 2
+
+[profile.release]
+codegen-units = 16
