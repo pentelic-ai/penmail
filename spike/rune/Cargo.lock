@@ -2383,6 +2383,7 @@ dependencies = [
  "objc2-web-kit",
  "rune",
  "rune-kit",
+ "rune-perf",
 ]
 
 [[package]]
@@ -2594,6 +2595,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "procwatch"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=a4221e7e3eada1a06d8eae755a554f3cb21d9329#a4221e7e3eada1a06d8eae755a554f3cb21d9329"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -2974,6 +2983,15 @@ dependencies = [
 name = "rune-motion"
 version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=a4221e7e3eada1a06d8eae755a554f3cb21d9329#a4221e7e3eada1a06d8eae755a554f3cb21d9329"
+
+[[package]]
+name = "rune-perf"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=a4221e7e3eada1a06d8eae755a554f3cb21d9329#a4221e7e3eada1a06d8eae755a554f3cb21d9329"
+dependencies = [
+ "procwatch",
+ "serde_json",
+]
 
 [[package]]
 name = "rune-spell"

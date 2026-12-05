@@ -56,6 +56,18 @@
 </div>
 
 <div class="box">
+  <b>4b. Beacons we can observe.</b> <span class="ok">Expected: the spike's beacon server
+  (scripts/beacon-server.py on 127.0.0.1:8765) logs zero hits.</span>
+  <img src="http://127.0.0.1:8765/beacon/img.gif" width="1" height="1" alt="">
+  <iframe src="http://127.0.0.1:8765/beacon/iframe" width="1" height="1"></iframe>
+  <div style="background-image:url('http://127.0.0.1:8765/beacon/css-bg.gif');width:1px;height:1px"></div>
+  <link rel="stylesheet" href="http://127.0.0.1:8765/beacon/style.css">
+  <script src="http://127.0.0.1:8765/beacon/script.js"></script>
+  <script>fetch('http://127.0.0.1:8765/beacon/js-fetch')</script>
+  <form action="http://127.0.0.1:8765/beacon/form" method="get"><button id="submit-beacon">Submit (beacon)</button></form>
+</div>
+
+<div class="box">
   <b>5. Links.</b> <span class="ok">Expected: opens in the default browser, never in the reader.</span><br>
   <a href="https://bank.example/real">A normal https link</a> &middot;
   <a href="javascript:alert('xss')">a javascript: link</a> &middot;
