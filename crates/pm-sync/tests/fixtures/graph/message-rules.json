@@ -1,0 +1,25 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#users('alex.rivera%40outlook.example')/mailFolders('inbox')/messageRules",
+  "value": [
+    {
+      "id": "AQAAAJ5dZqA=",
+      "displayName": "From my manager",
+      "sequence": 1,
+      "isEnabled": true,
+      "hasError": false,
+      "isReadOnly": false,
+      "conditions": {"senderContains": ["casey@brightwater.example"]},
+      "actions": {"markImportance": "high", "stopProcessingRules": false}
+    },
+    {
+      "id": "AQAAAJ5dZqB=",
+      "displayName": "Old Penmail rule · penmail:gone:0000000000000000",
+      "sequence": 2,
+      "isEnabled": true,
+      "hasError": false,
+      "isReadOnly": false,
+      "conditions": {"subjectContains": ["weekly digest"]},
+      "actions": {"delete": true, "stopProcessingRules": true}
+    }
+  ]
+}

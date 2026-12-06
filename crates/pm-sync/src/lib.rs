@@ -370,6 +370,19 @@ fn shared_secrets(s: &pm_crypto::keychain::Shared) -> pm_crypto::keychain::Share
 }
 
 /// Builds the provider for an account, reading its secret from `secrets`.
+/// The Graph client for a Microsoft account (inbox rules and anything else beyond `Provider`).
+pub fn graph_for(account: &Account, secrets: &pm_crypto::keychain::Shared) -> Result<graph::GraphProvider> {
+    let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).build().map_err(|e| Error::Other(e.to_string()))?;
+    let tokens = graph::oauth::TokenSource::new(
+        http.clone(),
+        graph::oauth::token_url(),
+        shared_secrets(secrets),
+        account.credential_service(),
+        account.email.clone(),
+    );
+    Ok(graph::GraphProvider::new(account.id.clone(), tokens, http))
+}
+
 pub fn provider_for(account: &Account, secrets: &pm_crypto::keychain::Shared) -> Result<Box<dyn Provider>> {
     use pm_core::ProviderKind as K;
     match account.provider {

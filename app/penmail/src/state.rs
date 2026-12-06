@@ -315,6 +315,12 @@ pub struct AppState {
     pub approval: Option<crate::encryption::Approval>,
     /// When the setup last synced.
     pub vault_synced_at: Option<SystemTime>,
+    /// Settings, when open (over the inbox).
+    pub settings: Option<crate::settings::Settings>,
+    /// Settings → Privacy: opt-in crash reports (device preference).
+    pub crash_reports: bool,
+    /// Settings → Devices: approve new devices from this Mac (device preference).
+    pub approve_devices: bool,
     /// "Sign out of Penmail?" is showing.
     pub confirm_sign_out: bool,
     /// The offline banner was dismissed for this launch.
@@ -365,6 +371,9 @@ impl AppState {
             offline_dismissed: false,
             confirm_sign_out: false,
             vault: crate::encryption::Vault::Unknown,
+            settings: None,
+            crash_reports: false,
+            approve_devices: true,
             approval: None,
             vault_synced_at: None,
         }
@@ -373,6 +382,14 @@ impl AppState {
     pub fn set_me(&mut self, me: Me) {
         self.me = Some(me);
         self.offline = None;
+    }
+
+    /// Opens Settings at `section` and loads what it shows.
+    pub fn open_settings(&mut self, section: crate::settings::Section) {
+        self.settings = Some(crate::settings::Settings::new(section));
+        if !self.sample {
+            crate::worker::settings_opened(section);
+        }
     }
 
     /// The sample account for headless scenes.

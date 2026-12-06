@@ -446,7 +446,62 @@ impl Provider for GraphProvider {
     }
 }
 
+/// Inbox rules (`MailboxSettings.ReadWrite`): Penmail's rules as Outlook's own.
 impl GraphProvider {
+    /// Every inbox rule, Penmail's and the person's.
+    pub async fn message_rules(&self) -> Result<Vec<Value>> {
+        let p: Page<Value> = self.get_json("/me/mailFolders/inbox/messageRules").await?;
+        Ok(p.value)
+    }
+
+    /// Folder path (as Penmail shows it, e.g. `Archive/2026`) → Graph folder id.
+    pub async fn folder_ids(&self) -> Result<Vec<(String, String)>> {
+        let mut out: Vec<(String, String)> = self.folders().await?.into_iter().map(|f| (f.display_name, f.id)).collect();
+        for (id, role) in self.well_known().await {
+            if role == MailboxRole::Archive {
+                out.push(("Archive".into(), id));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Makes Penmail's rules at Outlook match `rules`: creates or replaces each tagged rule,
+    /// removes tagged rules the vault no longer has, and leaves the person's own rules alone.
+    /// Returns the ids of rules that couldn't be installed (a folder that doesn't exist).
+    pub async fn install_rules(&self, rules: &[pm_rules::Rule]) -> Result<Vec<String>> {
+        let existing = pm_rules::graph::parse(&self.message_rules().await?);
+        let folders = self.folder_ids().await?;
+        let resolve = |p: &str| folders.iter().find(|(n, _)| n.eq_ignore_ascii_case(p)).map(|(_, id)| id.clone());
+        let mut skipped = Vec::new();
+        for (n, r) in rules.iter().enumerate() {
+            let Some(body) = pm_rules::graph::compile(r, n as u32 + 1, &resolve) else {
+                skipped.push(r.id.clone());
+                continue;
+            };
+            let current = existing.iter().find(|e| e.id == r.id);
+            // Unchanged: leave it. Changed in Penmail or at Outlook: replace it.
+            if let Some(e) = current {
+                let wanted = body["displayName"].as_str().unwrap_or_default().rsplit(':').next().unwrap_or_default().to_owned();
+                if !e.edited() && e.recorded == wanted {
+                    continue;
+                }
+                let res =
+                    self.call(reqwest::Method::PATCH, &format!("/me/mailFolders/inbox/messageRules/{}", e.graph_id), Some(&body)).await?;
+                check(res).await?;
+            } else {
+                let res = self.call(reqwest::Method::POST, "/me/mailFolders/inbox/messageRules", Some(&body)).await?;
+                check(res).await?;
+            }
+        }
+        for e in existing.iter().filter(|e| !rules.iter().any(|r| r.id == e.id)) {
+            let res = self.call(reqwest::Method::DELETE, &format!("/me/mailFolders/inbox/messageRules/{}", e.graph_id), None).await?;
+            if res.status().as_u16() != 404 {
+                check(res).await?;
+            }
+        }
+        Ok(skipped)
+    }
+
     async fn apply_one(&self, op: &pm_store::Op) -> Result<Applied> {
         use pm_core::MailAction as A;
         let Some(id) = op.remote_id.as_deref() else { return Ok(Applied::Gone) };

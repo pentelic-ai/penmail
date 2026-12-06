@@ -492,3 +492,57 @@ fn approving_another_mac_shows_its_code() {
     click(&mut rt, "deny-device");
     assert!(rt.state.approval.is_none());
 }
+
+#[test]
+fn settings_open_from_the_sidebar_and_switch_sections() {
+    let mut rt = rt(crate::sample::inbox);
+    click(&mut rt, "open-settings");
+    assert_eq!(rt.state.settings.as_ref().map(|s| s.section), Some(crate::settings::Section::Account));
+    assert!(rt.find("settings-sign-out").is_some());
+    click(&mut rt, "set-devices");
+    assert_eq!(rt.state.settings.as_ref().map(|s| s.section), Some(crate::settings::Section::Devices));
+    click(&mut rt, "set-plan");
+    assert!(rt.find("plan-upgrade").is_some());
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.settings.is_none());
+    rt.key(cmd(','));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.settings.is_some());
+}
+
+#[test]
+fn signing_out_another_device_asks_first() {
+    let mut rt = rt(|s| crate::sample::settings(s, crate::settings::Section::Devices));
+    assert!(rt.find("this-mac-sign-out").is_some(), "this Mac signs out the usual way");
+    click(&mut rt, "remove-d2");
+    assert_eq!(rt.state.settings.as_ref().and_then(|s| s.confirm_remove.clone()).as_deref(), Some("d2"));
+    click(&mut rt, "keep-d2");
+    assert!(rt.state.settings.as_ref().unwrap().confirm_remove.is_none());
+}
+
+#[test]
+fn rules_list_filters_repairs_and_adds() {
+    let mut rt = rt(|s| crate::sample::settings(s, crate::settings::Section::Rules));
+    assert!(rt.find("rule-r7").is_some());
+    click(&mut rt, "rf-attention");
+    assert!(rt.find("rule-r5").is_some() && rt.find("rule-r1").is_none());
+    click(&mut rt, "repair-r5");
+    assert!(rt.state.settings.as_ref().unwrap().loaded.rules.iter().all(|r| !r.needs_attention()));
+    click(&mut rt, "rf-devices");
+    assert!(rt.find("rule-r7").is_some() && rt.find("rule-r4").is_none());
+    click(&mut rt, "rf-all");
+    click(&mut rt, "new-rule");
+    assert!(rt.find("rule-form").is_some());
+    click(&mut rt, "rule-save");
+    assert_eq!(rt.state.settings.as_ref().unwrap().form.as_ref().and_then(|f| f.error.clone()).as_deref(), Some("Say what to look for."));
+    click(&mut rt, "rule-cancel");
+    assert!(rt.find("rule-form").is_none());
+}
+
+#[test]
+fn privacy_crash_reports_are_off_by_default() {
+    let mut rt = rt(|s| crate::sample::settings(s, crate::settings::Section::Privacy));
+    assert!(!rt.state.crash_reports);
+    click(&mut rt, "crash-toggle");
+    assert!(rt.state.crash_reports);
+}
