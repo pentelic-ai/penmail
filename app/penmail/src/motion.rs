@@ -240,6 +240,117 @@ pub fn play_haptics(fx: &mut Fx, tx: &mut rune::Tx) -> bool {
     false
 }
 
+// ───────────────────────────── paths (motion-06) ─────────────────────────────
+
+/// A cubic bezier sampled into a polyline of `n + 1` points.
+pub fn bezier(p0: [f32; 2], c1: [f32; 2], c2: [f32; 2], p3: [f32; 2], n: usize) -> Vec<[f32; 2]> {
+    (0..=n)
+        .map(|k| {
+            let t = k as f32 / n as f32;
+            let u = 1.0 - t;
+            let w = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+            [w[0] * p0[0] + w[1] * c1[0] + w[2] * c2[0] + w[3] * p3[0], w[0] * p0[1] + w[1] * c1[1] + w[2] * c2[1] + w[3] * p3[1]]
+        })
+        .collect()
+}
+
+/// Cumulative arc length at each point of `pts`.
+pub fn arc_lengths(pts: &[[f32; 2]]) -> Vec<f32> {
+    let mut acc = 0.0;
+    let mut out = Vec::with_capacity(pts.len());
+    out.push(0.0);
+    for w in pts.windows(2) {
+        acc += ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2)).sqrt();
+        out.push(acc);
+    }
+    out
+}
+
+/// The point `d` points along `pts` (with `len` from [`arc_lengths`]).
+pub fn point_at(pts: &[[f32; 2]], len: &[f32], d: f32) -> [f32; 2] {
+    let d = d.clamp(0.0, *len.last().unwrap_or(&0.0));
+    let k = len.partition_point(|&l| l < d).clamp(1, pts.len() - 1);
+    let (a, b) = (pts[k - 1], pts[k]);
+    let span = (len[k] - len[k - 1]).max(1e-4);
+    let t = (d - len[k - 1]) / span;
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+}
+
+/// The stretch of `pts` from `from` to `to` points along it.
+pub fn slice_path(pts: &[[f32; 2]], len: &[f32], from: f32, to: f32) -> Vec<[f32; 2]> {
+    let mut out = vec![point_at(pts, len, from)];
+    for (k, p) in pts.iter().enumerate() {
+        if len[k] > from && len[k] < to {
+            out.push(*p);
+        }
+    }
+    out.push(point_at(pts, len, to));
+    out
+}
+
+/// `flow-dash` (motion-06): a dashed wire whose dashes march along it (`dash` on, `gap` off, at
+/// `speed` points a second), drawn as `PHASES` copies of the dash pattern a fraction of a period
+/// apart, cross-faded on the shared wall clock so the dashes glide. Under Reduce Motion the first
+/// copy holds still.
+pub fn marching_dashes(pts: &[[f32; 2]], size: [f32; 2], dash: f32, gap: f32, speed: f32, width: f32, color: rune::Color) -> El {
+    const PHASES: usize = 8;
+    // A triangle window per copy: copy k is fully shown at k / PHASES of the period and hands
+    // over to its neighbours linearly, so the copies always sum to one.
+    const STOPS: &[(f32, f32)] = &[(0.0, 1.0), (0.125, 0.0), (0.875, 0.0), (1.0, 1.0)];
+    let len = arc_lengths(pts);
+    let total = *len.last().unwrap_or(&0.0);
+    let period = dash + gap;
+    let mut layer = rune::el().size(size[0], size[1]);
+    for k in 0..PHASES {
+        let shift = period * k as f32 / PHASES as f32;
+        let mut shape = rune::Shape::new();
+        let mut s = shift - period;
+        while s < total {
+            let (a, b) = (s.max(0.0), (s + dash).min(total));
+            if b > a {
+                shape = shape.stroke(slice_path(pts, &len, a, b), width, color);
+            }
+            s += period;
+        }
+        let cycle = rune::Cycle {
+            period: period / speed,
+            phase: k as f32 / PHASES as f32,
+            stops: STOPS,
+            still: if k == 0 { 1.0 } else { 0.0 },
+            fps: rune::Cycle::DISPLAY_RATE,
+        };
+        layer = layer.child(rune::el().size(size[0], size[1]).pin(Some(0.0), Some(0.0), None, None).shape(shape).cycle(cycle));
+    }
+    layer
+}
+
+/// `pkt-travel`: beats that carry an element along `pts` once every `period` seconds, at a
+/// constant speed, fading in over the first 8 % and out over the last 10 %. `at` is where the
+/// element's own origin sits; built once and kept for the life of the app (the loop engine
+/// takes `'static` beats).
+pub fn travel_beats(pts: &[[f32; 2]], at: [f32; 2], period: f64) -> &'static [Beat] {
+    let len = arc_lengths(pts);
+    let total = *len.last().unwrap_or(&1.0);
+    let n = 24;
+    let mut beats = Vec::with_capacity(n + 3);
+    for k in 0..=n {
+        let f = k as f32 / n as f32;
+        // The CSS runs 6 % → 94 % of the path; the fades sit at its ends.
+        let d = total * (0.06 + 0.88 * f);
+        let p = point_at(pts, &len, d);
+        let opacity = if f < 0.09 {
+            f / 0.09
+        } else if f > 0.89 {
+            ((1.0 - f) / 0.11).max(0.0)
+        } else {
+            1.0
+        };
+        let b = Beat::new(period * f as f64).translate(p[0] - at[0], p[1] - at[1]).opacity(opacity).easing(Easing::LINEAR);
+        beats.push(b);
+    }
+    Box::leak(beats.into_boxed_slice())
+}
+
 // ───────────────────────────── loops ─────────────────────────────
 
 /// `st-spin-cell`: `0%,100% .2 · 25% 1 · 55% .2` on `--ease-in-out`, sampled at 40 points so the
@@ -321,6 +432,19 @@ pub const NIB_GLOW: &[Beat] = &[
     Beat::new(1.4).opacity(0.35).scale(0.85).easing(EASE_IN_OUT),
     Beat::new(2.8).opacity(1.0).scale(1.0).easing(EASE_IN_OUT),
 ];
+
+/// `inbox-pulse` (motion-06): a 1 pt ring of `c` round `e` that brightens and fades every 3 s, in
+/// step with the envelopes landing (a box-shadow loop, so the border itself stays put).
+pub fn looped_shadow(e: El, c: rune::Color) -> El {
+    const PULSE: &[rune::ShadowBeat] = &[
+        rune::ShadowBeat::new(0.0).spread(1.0).alpha(0.0),
+        rune::ShadowBeat::new(1.8).spread(1.0).alpha(0.0),
+        rune::ShadowBeat::new(2.16).spread(1.0).alpha(1.0).easing(EASE_IN_OUT),
+        rune::ShadowBeat::new(3.0).spread(1.0).alpha(0.0).easing(EASE_OUT),
+    ];
+    e.box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.0, color: c, inset: true })
+        .shadow_sequence(rune::ShadowSequence::new(PULSE).repeating())
+}
 
 /// Runs a repeating keyframe loop on `e`.
 pub fn looped(e: El, beats: &'static [Beat]) -> El {
@@ -467,8 +591,26 @@ pub const CONNECTED_BADGE: &[Beat] = &[
 pub const CONNECTED_DOT: &[Beat] =
     &[Beat::new(0.0), Beat::new(0.16).scale(0.0).easing(EASE_OUT), Beat::new(1.76).scale(0.0), Beat::new(2.0).scale(1.0).easing(EASE_POP)];
 
+/// `prov-check-pop` held: the tick pops 1.12× and stays.
+const VERIFIED_POP: &[Beat] = &[
+    Beat::new(0.0).scale(0.92).opacity(0.0),
+    Beat::new(0.10).scale(0.92).opacity(1.0).easing(EASE_OUT),
+    Beat::new(0.42).scale(1.12).easing(EASE_POP),
+    Beat::new(0.56).scale(1.0).easing(EASE_OUT),
+];
+
+/// A verified mark that stays (the onboarding accounts step): the ring draws on from 12 o'clock
+/// and the tick pops 1.12× on `--ease-pop` (`prov-ring-draw`, `prov-check-pop`).
+pub fn verified_badge(d: f32, c: rune::Color, n: u64) -> El {
+    badge(d, c, c, n).sequence(Sequence::new(VERIFIED_POP))
+}
+
 /// The connected badge: a ring that draws on and a tick that pops (`prov-*`), over the dot.
 pub fn connected_badge(d: f32, ring: rune::Color, tick: rune::Color, n: u64) -> El {
+    badge(d, ring, tick, n).sequence(Sequence::new(CONNECTED_BADGE))
+}
+
+fn badge(d: f32, ring: rune::Color, tick: rune::Color, n: u64) -> El {
     let r = d / 2.0 - 1.0;
     let ring_shape = move |frac: f32| {
         let pts: Vec<[f32; 2]> = (0..=40)
@@ -492,7 +634,34 @@ pub fn connected_badge(d: f32, ring: rune::Color, tick: rune::Color, n: u64) -> 
                 .transition_motion(out(0.46), out(FAST)),
         )
         .child(rune::icon(&crate::icons::CHECK, d * 0.62).color(tick).pin(Some(d * 0.19), Some(d * 0.19), None, None))
-        .sequence(Sequence::new(CONNECTED_BADGE))
+}
+
+/// The convergence moment (`conv-*`, motion-06): each mailbox's dot starts on its own rail
+/// `from` points off the shared axis (alternating above and below, further out for later ones),
+/// then settles onto it over `--dur-hero` with a 35 ms wave, all hues on one line.
+pub fn converge(n: usize, k: usize) -> rune::Sequence {
+    // Three tiers of start height, as the frame's settled / mid / high pairs.
+    const SETTLED_UP: &[Beat] =
+        &[Beat::new(0.0).translate(0.0, -26.0).opacity(0.0), Beat::new(0.12).translate(0.0, -26.0), Beat::new(0.72).easing(EASE_OUT)];
+    const SETTLED_DN: &[Beat] =
+        &[Beat::new(0.0).translate(0.0, 26.0).opacity(0.0), Beat::new(0.12).translate(0.0, 26.0), Beat::new(0.72).easing(EASE_OUT)];
+    const MID_UP: &[Beat] =
+        &[Beat::new(0.0).translate(0.0, -14.0).opacity(0.0), Beat::new(0.12).translate(0.0, -14.0), Beat::new(0.72).easing(EASE_OUT)];
+    const MID_DN: &[Beat] =
+        &[Beat::new(0.0).translate(0.0, 16.0).opacity(0.0), Beat::new(0.12).translate(0.0, 16.0), Beat::new(0.72).easing(EASE_OUT)];
+    const HIGH_UP: &[Beat] =
+        &[Beat::new(0.0).translate(0.0, -22.0).opacity(0.0), Beat::new(0.12).translate(0.0, -22.0), Beat::new(0.72).easing(EASE_OUT)];
+    const HIGH_DN: &[Beat] =
+        &[Beat::new(0.0).translate(0.0, 24.0).opacity(0.0), Beat::new(0.12).translate(0.0, 24.0), Beat::new(0.72).easing(EASE_OUT)];
+    let beats = match (k % 8, n) {
+        (0 | 2, _) => SETTLED_UP,
+        (1 | 3, _) => SETTLED_DN,
+        (4, _) => MID_UP,
+        (5, _) => MID_DN,
+        (6, _) => HIGH_UP,
+        _ => HIGH_DN,
+    };
+    rune::Sequence::new(beats).delay(k as f64 * 0.035)
 }
 
 /// `star-pop`: a 0.84 press, a 1.15 fill peak on `--ease-pop`, then rest.

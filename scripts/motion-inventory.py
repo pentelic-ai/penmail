@@ -96,12 +96,14 @@ s("check-icon copy-icon", "done", "copy", "`parts::copy_button` (sign-in link, r
 s("tick-1 tick-2", "done", "counts change", "`parts::rolling_number`: each digit rolls in its own clipped slot (up when the count grows, down when it shrinks); the list header and Unread chip counts use it. Package A/F can use it on the backfill counts")
 
 # ── Onboarding moments (motion-06) ───────────────────────────────────
-s("prov-ring-draw prov-logo-out prov-check-pop", "done", "mailbox connected", "the new mailbox's sidebar row: its dot shrinks out as a ring draws on from 12 o'clock and a tick pops 1.12× on `--ease-pop`, then the dot returns (`motion::connected_badge`). Package Onboarding's provider screens reuse the badge at their own size")
+s("prov-ring-draw prov-logo-out prov-check-pop", "done", "mailbox connected", "the new mailbox's sidebar row: its dot shrinks out as a ring draws on from 12 o'clock and a tick pops 1.12× on `--ease-pop`, then the dot returns (`motion::connected_badge`); the onboarding accounts step's synced mark draws and pops the same way and stays (`motion::verified_badge`)")
 s("sync-bar-1 sync-bar-2 sync-bar-3", "done", "backfill", "the coverage bar under the list header springs to each new fraction on `spring(PAGE)`; an indeterminate sweep shows before the server count is known")
 s("stepup stepdown archivego composelift cmdpop", "done", "shortcuts tour", "`ui/onboarding/tour.rs`: pressing a key replays its card's demo once (`motion::once` keyed by the press count): highlight steps ±34 pt, archived row slides out, compose and palette lift in")
-s("pkt-travel wireflow", "done", "welcome hero", "`ui/onboarding/welcome.rs`: a packet in each mailbox's hue slides along its wire (`LoopSpec::slide`, 2.8 s, staggered 420 ms); rows stagger in 140 ms apart")
-s("flow-dash inbox-pulse conv-settled-up conv-settled-dn conv-mid-up conv-mid-dn conv-high-up conv-high-dn", "later", "welcome hero", "the curved dashed wires and the 8-dot convergence finale need path drawing Rune elements don't do yet; the welcome uses straight hairline lanes")
-s("oauthslide dashflow", "later", "Google OAuth", "Gmail sign-in is waiting on Google's review")
+s("flow-dash wireflow", "done", "welcome hero", "`ui/onboarding/welcome.rs`: a curved hairline bezier from each mailbox to the list's middle, and over it the account hue in 5/5 pt dashes marching inward at 6.25 pt/s (`motion::marching_dashes`: eight phase copies cross-faded on the wall clock); rows stagger in 140 ms apart")
+s("pkt-travel", "done", "welcome hero", "envelopes ride four of the wires to the hub every 3.6 s, staggered a quarter apart, fading in and out at the ends (`motion::travel_beats` along the sampled bezier)")
+s("inbox-pulse", "done", "welcome hero", "the unified list's edge brightens with an accent ring each time an envelope lands (`motion::looped_shadow`, 3 s)")
+s("conv-settled-up conv-settled-dn conv-mid-up conv-mid-dn conv-high-up conv-high-dn", "done", "onboarding accounts", "every mailbox's dot starts on its own rail off the y = 0 hairline and settles onto it over 600 ms with a 35 ms wave (`motion::converge`), above the accounts list")
+s("oauthslide dashflow", "later", "Google OAuth", "skipped: Gmail is coming soon (waiting on Google's review)")
 s("routehop", "done", "accounts added", "`ui/onboarding/setup.rs`: the routing arrow hops 3 pt (`motion::looped`, 2.4 s)")
 s("recpulse", "later", "shortcut recorder", "settings · keyboard isn't built yet")
 
@@ -130,6 +132,7 @@ tgl-track tgl-knob-move lbl-on lbl-off chk-box chk-draw check-icon copy-icon tic
 kbd-depress kbd-tap kbd-hit j-tap k-tap arrive-row arrive-flash fadein fin fadeup
 prov-ring-draw prov-logo-out prov-check-pop sync-bar-1 sync-bar-2 sync-bar-3
 stepup stepdown archivego composelift cmdpop pkt-travel wireflow routehop coachin panelin
+flow-dash inbox-pulse conv-settled-up conv-settled-dn conv-mid-up conv-mid-dn conv-high-up conv-high-dn
 """.split())
 
 
