@@ -103,7 +103,7 @@ async fn read_reply(io: &mut BufReader<Box<dyn Io>>) -> Result<Reply> {
                 let mut rest = String::new();
                 let _ = io.read_line(&mut rest).await;
                 let reason = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
-                return Ok(Reply { lines, literals, status: format!("{} {reason}", &t[..open].trim_end()) });
+                return Ok(Reply { lines, literals, status: format!("{} {reason}", t[..open].trim_end()) });
             }
             literals.push(text);
             lines.push(t);
