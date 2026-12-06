@@ -55,6 +55,14 @@ app/penmail     Rune UI shell: screens, sheets, the background worker
 
 No hosted CI. `scripts/check.sh` is the gate on this Mac (Rune pins, fmt, clippy `-D warnings`, tests), with a JSON summary in `.local-ci/`; `scripts/install-hooks.sh` runs it before every push. `scripts/check.sh --release` adds `scripts/bundle.sh`: universal build, Developer ID signature, hardened runtime, notarization and stapling.
 
+### Signing and the Keychain access group
+
+The vault key is a synchronizable (iCloud Keychain) item in the access group `P3299KUW6U.ai.pentelic.penmail`. macOS only honours `keychain-access-groups` when a matching provisioning profile is embedded.
+
+- **Production** (`ai.pentelic.penmail`): `scripts/bundle.sh` embeds the "Penmail Developer ID" profile (`~/.config/pentelic/keys/Penmail_Developer_ID.provisionprofile`, expires 2044; override with `PROVISIONING_PROFILE`) as `Contents/embedded.provisionprofile` and signs with `keychain-access-groups = [P3299KUW6U.ai.pentelic.penmail]`. The script refuses a missing, expired or mismatched profile.
+- **Dev** (`ai.pentelic.penmail.dev`): the profile doesn't cover this app id, so the dev bundle is signed without the access group. It keeps device secrets in the login keychain and can't use the synced vault key. Registering `ai.pentelic.penmail.dev` with its own Developer ID profile would lift that; until then, test vault-key sync with a production bundle.
+- `penmail --keychain-selftest` writes, reads back and deletes one synced and one device item, and exits non-zero on failure. On a notarized production bundle both pass; an unsigned `cargo run` build reports that the synced item needs a signed build.
+
 ## Flavours
 
 | | Production | Dev (staging) |

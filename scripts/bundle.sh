@@ -9,10 +9,16 @@
 #
 # Keychain access group: the vault key is an iCloud Keychain item in the team access group
 # P3299KUW6U.ai.pentelic.penmail, which needs the `keychain-access-groups` entitlement. macOS only
-# honours that entitlement with a matching Developer ID provisioning profile embedded in the app.
-# Pass one with PROVISIONING_PROFILE=/path/to/profile.provisionprofile; without it the app is
-# signed without the access group and Penmail keeps device secrets in the login keychain (the
-# synced vault key is unavailable until a profile is used).
+# honours that entitlement with a matching Developer ID provisioning profile embedded in the app
+# (Contents/embedded.provisionprofile).
+#
+# - Production: the "Penmail Developer ID" profile (app id P3299KUW6U.ai.pentelic.penmail,
+#   keychain-access-groups P3299KUW6U.*) is embedded from PROVISIONING_PROFILE, by default
+#   ~/.config/pentelic/keys/Penmail_Developer_ID.provisionprofile. The build stops if the profile
+#   is missing, expired, or for another app id.
+# - Dev flavour (ai.pentelic.penmail.dev): no profile covers that app id yet, so it is signed
+#   without the access group and keeps device secrets in the login keychain; the synced vault
+#   key is unavailable there. Register ai.pentelic.penmail.dev with its own profile to change that.
 #
 # Environment: IDENTITY (signing identity), NOTARY_PROFILE, PROVISIONING_PROFILE, BUILD_NUMBER.
 set -euo pipefail
@@ -69,11 +75,30 @@ rm -rf "$ICONSET"
 cp app/penmail/assets/fonts/*-OFL.txt app/penmail/assets/fonts/Inter-LICENSE.txt "$APP/Contents/Resources/"
 
 ENTITLEMENTS=build/entitlements.plist
-if [[ -n "${PROVISIONING_PROFILE:-}" ]]; then
-  cp "$PROVISIONING_PROFILE" "$APP/Contents/embedded.provisionprofile"
-  sed -e "s/@TEAM@/$TEAM/g" -e "s/@BUNDLE_ID@/$BUNDLE_ID/g" bundle/entitlements-keychain.plist.in > "$ENTITLEMENTS"
+if [[ $DEV == 1 ]]; then
+  PROFILE="${PROVISIONING_PROFILE:-}"
 else
-  echo "note: no PROVISIONING_PROFILE, signing without the keychain access group" >&2
+  PROFILE="${PROVISIONING_PROFILE:-$HOME/.config/pentelic/keys/Penmail_Developer_ID.provisionprofile}"
+fi
+if [[ -n "$PROFILE" ]]; then
+  [[ -f "$PROFILE" ]] || { echo "error: provisioning profile $PROFILE not found" >&2; exit 1; }
+  # The profile must be for this app id and still valid.
+  PROFILE_PLIST=build/profile.plist
+  security cms -D -i "$PROFILE" > "$PROFILE_PLIST"
+  APPID=$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.application-identifier' "$PROFILE_PLIST")
+  EXPIRES=$(/usr/libexec/PlistBuddy -c 'Print :ExpirationDate' "$PROFILE_PLIST")
+  rm -f "$PROFILE_PLIST"
+  if [[ "$APPID" != "$TEAM.$BUNDLE_ID" ]]; then
+    echo "error: $PROFILE is for $APPID, not $TEAM.$BUNDLE_ID" >&2; exit 1
+  fi
+  if (( $(date -j -f '%a %b %d %T %Z %Y' "$EXPIRES" +%s 2>/dev/null || echo 0) < $(date +%s) )); then
+    echo "error: $PROFILE expired ($EXPIRES)" >&2; exit 1
+  fi
+  cp "$PROFILE" "$APP/Contents/embedded.provisionprofile"
+  sed -e "s/@TEAM@/$TEAM/g" -e "s/@BUNDLE_ID@/$BUNDLE_ID/g" bundle/entitlements-keychain.plist.in > "$ENTITLEMENTS"
+  echo "== embedded provisioning profile for $APPID (expires $EXPIRES)"
+else
+  echo "note: dev flavour, no provisioning profile: signing without the keychain access group (login keychain)" >&2
   cp bundle/entitlements.plist "$ENTITLEMENTS"
 fi
 
