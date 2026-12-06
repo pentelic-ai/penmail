@@ -43,16 +43,17 @@ s("dotpulse", "done", "loading", "covered by the spinner (the dot wave is a load
 # ── Inbox triage (motion-02) ─────────────────────────────────────────
 s("arch-slide", "done", "e / # / v", "list `child_exit(Transition::offset(-24, 0))` over `--dur-row` on `--ease-out`: the row slides 24 pt left and fades")
 s("arch-collapse snz-collapse", "done", "e / h / # / v", "the growth stack closes the gap on its spring as the row leaves flow (`pop_layout`)")
-s("arch-toast toastin", "done", "any triage action", "`ui::toast`: rises 8 pt and fades in over `--dur-pane` at t+140 ms, out 75 %")
+s("arch-toast", "done", "archive / delete / move / snooze", "`ui::toast`: \"Archived · Stripe  Undo ⌘Z  5s\" rises 8 pt and fades in over `--dur-pane` at t+140 ms, drops on exit; Undo takes it back")
+s("toastin", "done", "toasts", "`motion::rise(8)` over 240 ms on the triage toast; the send toasts follow in the compose PR")
 s("snz-fold", "done", "snooze", "row exits toward the toolbar clock: `Transition::offset(48,-42)` + scale .9 (Rune floors exit scale at .9; the canvas folds to .16)")
 s("snz-clock snz-ring", "done", "snooze", "toolbar clock pops 1.12× (`ease-pop` `Sequence`), accent ring scales .88→1.4 and fades")
-s("dot-shrink udot-pop pop", "done", "u / open unread", "unread dot: read scales 1→0 on `--ease-out`; unread pops 0→1.18→1 on `--ease-pop` (`Sequence`, keyed by state)")
+s("dot-shrink udot-pop pop", "done", "u", "unread dot: read scales 1→0 on `--ease-out`; unread pops 0→1.18→1 on `--ease-pop` (`Sequence`, keyed by the action)")
 s("sender-dim subject-dim", "done", "u", "sender weight/colour and subject colour cross-fade over `--dur-row` (colour springs)")
 s("star-pop star-rays", "done", "s", "star: 0.84 press → 1.15 fill peak → 1 (`Sequence`); four rays scale .65→1.32 and fade; unstar 120 ms flat")
-s("kbd-tap kbd-hit j-tap k-tap", "done", "key shortcuts", "keycaps sink 1 pt while pressed (`press_offset`), shortcut overlay")
-s("rowin", "done", "rows arrive", "virtual list rows new in a commit rise 4 pt and fade over 240 ms (`motion::rise`); never on scroll remounts")
-s("jk-slide", "done", "j / k", "selection fill and 2 pt rule glide between rows: one `matched` highlight plane per list, `--dur-row` spring")
-s("arrive-row arrive-flash", "done", "new mail", "new rows enter from −10 pt (`rise(-10)`) with a 2 pt accent hairline that fades over 600 ms")
+s("kbd-tap kbd-hit j-tap k-tap", "todo", "key shortcuts", "keycaps sink 1 pt while pressed (`press_offset`), shortcut overlay")
+s("rowin", "done", "rows arrive", "virtual list rows new in a commit (undo, new mail) rise 4 pt and fade over 240 ms (`motion::rise`) as the stack opens; never on scroll remounts or the first frame")
+s("jk-slide", "done", "j / k / click", "one selection plane glides between rows: a `matched` element in the selected row, `matched_in_place`, `--dur-row` spring")
+s("arrive-row arrive-flash", "todo", "new mail", "new rows enter from −10 pt (`rise(-10)`) with a 2 pt accent hairline that fades over 600 ms")
 s("drag-lift dragfloat dropglow", "later", "drag to folder", "drag-and-drop of rows isn't built yet")
 
 # ── Reply and send (motion-03) ───────────────────────────────────────
@@ -114,6 +115,8 @@ IMPLEMENTED = set("""
 st-spin-cell spin pl blink livepulse pulseDot pulsedot livep okpulse apipulse cmpupulse recdot
 stbp sync-glow qpulse progpulse mshpulse onb-arow-shimmer sk-sweep st-shimmer st-prog-sweep
 nib-glow zero-in dotpulse btn-press hov-1 hov-2 hov-3
+arch-slide arch-collapse snz-collapse arch-toast toastin snz-fold snz-clock snz-ring dot-shrink udot-pop pop
+sender-dim subject-dim star-pop star-rays rowin jk-slide
 """.split())
 
 

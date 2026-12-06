@@ -99,26 +99,32 @@ pub(super) fn list(s: &AppState, i: &Ink) -> El {
             .role("list")
             .label("Messages")
             .w_full()
-            .growth(GrowthSpec::default())
+            .growth(GrowthSpec { spring: motion::SPRING_PANE, ..GrowthSpec::default() })
             .virtual_rows(
                 vis.len(),
                 ROW_H,
-                |s: &AppState, n| Cow::Owned(s.visible().get(n).map(|&k| s.items[k].meta.id.to_string()).unwrap_or_default()),
-                |s: &AppState, n| match s.visible().get(n) {
-                    Some(&k) => msg_row(s, k),
+                |s: &AppState, n| s.visible_at(n).map_or(Cow::Borrowed(""), |k| Cow::Borrowed(s.items[k].meta.id.as_str())),
+                |s: &AppState, n| match s.visible_at(n) {
+                    Some(k) => msg_row(s, k),
                     None => el(),
                 },
             )
             .virtual_row_heights(|s: &AppState, n| {
-                let v = s.visible();
                 let now = now(s);
-                let k = v.get(n).copied()?;
-                let first = n == 0 || day_bucket(s.items[v[n - 1]].meta.date, now) != day_bucket(s.items[k].meta.date, now);
+                let k = s.visible_at(n)?;
+                let first = n == 0
+                    || s.visible_at(n - 1).is_none_or(|p| day_bucket(s.items[p].meta.date, now) != day_bucket(s.items[k].meta.date, now));
                 Some(if first { ROW_H + HEADER_H } else { ROW_H })
             })
             .reveal_selected(true)
-            .virtual_selected_row(s.selected_item().map(|it| it.meta.id.as_str()))
-            .on_key(list_key);
+            .virtual_selected_row(s.selected_item().map(|it| it.meta.id.as_str()));
+        // `arch-slide` / `snz-fold`: a row the action removed leaves its way while the stack
+        // closes the gap on its growth spring (`arch-collapse`).
+        let rows = match motion::row_exit(s.fx.exit) {
+            Some((t, curve)) => rows.child_exit(t).child_exit_motion(curve),
+            None => rows,
+        }
+        .on_key(list_key);
         col().key("list-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(rows)
     };
     col()
@@ -140,21 +146,21 @@ fn result_rows(s: &AppState) -> El {
         .role("list")
         .label("Results")
         .w_full()
-        .growth(GrowthSpec::default())
+        .growth(GrowthSpec { spring: motion::SPRING_PANE, ..GrowthSpec::default() })
         .virtual_rows(
             vis.len(),
             ROW_H,
-            |s: &AppState, n| Cow::Owned(s.visible().get(n).map(|&k| s.items[k].meta.id.to_string()).unwrap_or_default()),
-            |s: &AppState, n| match s.visible().get(n) {
-                Some(&k) => msg_row(s, k),
+            |s: &AppState, n| s.visible_at(n).map_or(Cow::Borrowed(""), |k| Cow::Borrowed(s.items[k].meta.id.as_str())),
+            |s: &AppState, n| match s.visible_at(n) {
+                Some(k) => msg_row(s, k),
                 None => el(),
             },
         )
         .virtual_row_heights(|s: &AppState, n| {
-            let v = s.visible();
             let now = now(s);
-            let k = v.get(n).copied()?;
-            let first = n == 0 || day_bucket(s.items[v[n - 1]].meta.date, now) != day_bucket(s.items[k].meta.date, now);
+            let k = s.visible_at(n)?;
+            let first = n == 0
+                || s.visible_at(n - 1).is_none_or(|p| day_bucket(s.items[p].meta.date, now) != day_bucket(s.items[k].meta.date, now));
             Some(if first { ROW_H + HEADER_H } else { ROW_H })
         })
         .reveal_selected(true)

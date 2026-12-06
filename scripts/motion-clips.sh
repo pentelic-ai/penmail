@@ -30,4 +30,11 @@ clip() {
 ONLY=${1:-}
 clip loader waiting 2.0 400,236,640,250 '[]'
 clip loader-reduced waiting 1.0 400,236,640,250 '[]' PENMAIL_REDUCE_MOTION=1
+clip archive inbox 1.6 240,38,560,520 '[{"t":0.4,"type":"key","name":"e"}]'
+clip archive-undo inbox 2.2 240,38,560,862 '[{"t":0.4,"type":"key","name":"e"},{"t":1.3,"type":"key","name":"z"}]'
+clip star inbox 1.4 1100,0,340,180 '[{"t":0.4,"type":"key","name":"s"},{"t":1.1,"type":"key","name":"s"}]'
+clip read-unread inbox 1.6 240,130,400,120 '[{"t":0.4,"type":"key","name":"u"},{"t":1.0,"type":"key","name":"u"}]'
+clip snooze inbox 2.0 240,0,1100,400 '[{"t":0.3,"type":"key","name":"h"},{"t":0.9,"type":"key","name":"1"}]'
+clip jk inbox 1.8 240,130,400,420 '[{"t":0.3,"type":"key","name":"j"},{"t":0.7,"type":"key","name":"j"},{"t":1.1,"type":"key","name":"k"}]'
+clip archive-reduced inbox 1.6 240,38,560,520 '[{"t":0.4,"type":"key","name":"e"}]' PENMAIL_REDUCE_MOTION=1
 rm -rf "$TMP"

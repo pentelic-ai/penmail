@@ -219,6 +219,27 @@ pub fn inbox(s: &mut AppState) {
     s.last_sync = Some(std::time::SystemTime::now());
 }
 
+/// The sample inbox repeated to `n` messages (perf checks on a long list).
+pub fn big_inbox(s: &mut AppState, n: usize) {
+    inbox(s);
+    let base = s.items.clone();
+    s.items = (0..n)
+        .map(|k| {
+            let mut it = base[k % base.len()].clone();
+            let mb = it.meta.mailbox.clone();
+            it.meta.id = MessageId::imap(&mb, 2, (n - k) as u32);
+            it.meta.thread = ThreadId::new(it.meta.id.as_str());
+            it.meta.uid = (n - k) as u32;
+            it.meta.date -= (k / base.len()) as i64 * 3600;
+            it
+        })
+        .collect();
+    s.sample_items = s.items.clone();
+    s.unread = s.items.iter().filter(|i| i.meta.unread()).count() as u32;
+    s.selected = Some(0);
+    s.body = body(&s.items[0]);
+}
+
 /// Settings sample data: devices and rules after the canvas frames.
 pub fn settings(s: &mut AppState, section: crate::settings::Section) {
     use pm_rules::{Action as A, Condition as C, Drift, Placement, Rule};

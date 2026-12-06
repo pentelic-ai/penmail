@@ -12,6 +12,7 @@ pub mod parts;
 pub mod settings;
 pub mod shortcuts;
 pub mod snooze_sheet;
+pub mod toast;
 pub mod welcome;
 
 use rune::{Cx, El, col};
@@ -54,6 +55,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             root = root.child(compose::window(s, &i));
         }
         if let Some(t) = compose::toast(s, &i) {
+            root = root.child(t);
+        }
+        if let Some(t) = toast::toast(s, &i) {
             root = root.child(t);
         }
         if s.palette.is_some() {

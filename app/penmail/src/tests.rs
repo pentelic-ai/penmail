@@ -223,6 +223,36 @@ fn triage_keys_act_on_the_selection_and_z_undoes() {
 }
 
 #[test]
+fn triage_leaves_motion_cues_and_an_undo_toast() {
+    use crate::motion::RowExit;
+    let mut rt = rt(crate::sample::inbox);
+    let first = rt.state.items[0].meta.id.clone();
+    key(&mut rt, "s");
+    assert_eq!(rt.state.fx.star_for(&first).map(|(on, _)| on), Some(true));
+    assert_eq!(rt.state.fx.exit, RowExit::Fade);
+    key(&mut rt, "u");
+    assert_eq!(rt.state.fx.read_for(&first).map(|(unread, _)| unread), Some(false));
+    // Archiving slides the row out and shows the toast with its sender.
+    let n = rt.state.items.len();
+    key(&mut rt, "e");
+    assert_eq!(rt.state.fx.exit, RowExit::Slide);
+    let toast = rt.state.fx.toast.clone().expect("toast");
+    assert!(toast.text.starts_with("Archived · "), "{}", toast.text);
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    // The toast's Undo takes it back and the toast goes.
+    click(&mut rt, "toast-undo");
+    assert_eq!(rt.state.items.len(), n);
+    assert!(rt.state.fx.toast.is_none());
+    // Snooze folds the row toward the clock.
+    key(&mut rt, "h");
+    key(&mut rt, "1");
+    assert_eq!(rt.state.fx.exit, RowExit::Fold);
+    assert!(rt.state.fx.snooze > 0);
+}
+
+#[test]
 fn move_picker_moves_with_a_number_key() {
     let mut rt = rt(crate::sample::inbox);
     let n = rt.state.items.len();
