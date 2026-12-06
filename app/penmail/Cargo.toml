@@ -1,0 +1,33 @@
+[package]
+name = "penmail"
+description = "Penmail, the Mac mail client for people with too many inboxes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+default-run = "penmail"
+
+[features]
+# The staging flavour: bundle id ai.pentelic.penmail.dev, penmail-dev://, api-staging.pentelic.ai.
+dev = ["pm-cloud/staging"]
+
+[dependencies]
+pm-core.workspace = true
+pm-store.workspace = true
+pm-sync.workspace = true
+pm-cloud.workspace = true
+pm-crypto.workspace = true
+pm-render.workspace = true
+rune.workspace = true
+tokio.workspace = true
+time.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-app-kit.workspace = true
+
+[lints]
+workspace = true

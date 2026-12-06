@@ -1,0 +1,9 @@
+/target/
+/build/
+/spike/
+*.app
+*.zip
+*.dmg
+.DS_Store
+/docs/shots/_*
+/.local-ci/

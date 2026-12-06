@@ -1,0 +1,225 @@
+//! Penmail's mail providers, behind one trait.
+//!
+//! - [`imap::ImapProvider`]: any IMAP/SMTP server with an app password (iCloud, Fastmail,
+//!   Proton Bridge, Yahoo, Zoho, self-hosted). Lists folders, fetches recent headers into the
+//!   store, IDLEs on the inbox, sends with SMTP.
+//! - [`graph::GraphProvider`] and [`resend::ResendProvider`]: stubs until milestone M2.
+//!
+//! Every provider talks to the mail service directly from this Mac. Nothing here sends mail
+//! data, addresses or credentials anywhere else.
+//!
+//! Credentials are read from the Keychain ([`pm_crypto::keychain`]) by the account's
+//! [`pm_core::Account::credential_service`]; they are never stored in the database.
+
+pub mod graph;
+pub mod imap;
+pub mod parse;
+pub mod resend;
+
+use async_trait::async_trait;
+use pm_core::{Account, Mailbox, MessageMeta};
+
+/// Errors from a provider.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("couldn't connect to {host}: {source}")]
+    Connect { host: String, source: std::io::Error },
+    #[error("TLS with {host} failed: {detail}")]
+    Tls { host: String, detail: String },
+    #[error("the server refused the password for {0}")]
+    Login(String),
+    #[error("no password saved for this mailbox")]
+    NoCredentials,
+    #[error("IMAP: {0}")]
+    Imap(String),
+    #[error("sending failed: {0}")]
+    Smtp(String),
+    #[error("timed out talking to {0}")]
+    Timeout(String),
+    #[error("{0} isn't available yet")]
+    Unsupported(&'static str),
+    #[error("this account has no server settings")]
+    NoSettings,
+    #[error(transparent)]
+    Store(#[from] pm_store::Error),
+    #[error(transparent)]
+    Keychain(#[from] pm_crypto::Error),
+    #[error("{0}")]
+    Other(String),
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+impl From<Error> for pm_core::Error {
+    fn from(e: Error) -> Self {
+        match e {
+            Error::Login(s) => pm_core::Error::Auth(s),
+            Error::NoCredentials => pm_core::Error::Auth(e.to_string()),
+            Error::Unsupported(s) => pm_core::Error::Unsupported(s),
+            Error::Connect { .. } | Error::Tls { .. } | Error::Timeout(_) => pm_core::Error::Network(e.to_string()),
+            other => pm_core::Error::Other(other.to_string()),
+        }
+    }
+}
+
+/// A message to send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outgoing {
+    pub from: pm_core::Address,
+    pub to: Vec<pm_core::Address>,
+    pub cc: Vec<pm_core::Address>,
+    pub bcc: Vec<pm_core::Address>,
+    pub subject: String,
+    pub text: String,
+    /// The Message-ID being replied to, without angle brackets.
+    pub in_reply_to: Option<String>,
+    pub references: Vec<String>,
+}
+
+/// What a sync pass did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncReport {
+    pub mailboxes: usize,
+    pub new_messages: usize,
+    pub removed_messages: usize,
+}
+
+/// What IDLE (or a push channel) saw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    /// Something changed in the watched mailbox: sync it again.
+    MailboxChanged,
+    /// No news before the keep-alive timeout; re-enter IDLE.
+    Timeout,
+    /// Stopped from outside.
+    Stopped,
+}
+
+/// One mail service. A provider is bound to one account and its secret.
+#[async_trait]
+pub trait Provider: Send + Sync {
+    /// Checks that the settings and secret work (connect + log in), without storing anything.
+    async fn verify(&self) -> Result<()>;
+
+    /// The account's folders.
+    async fn list_mailboxes(&self) -> Result<Vec<Mailbox>>;
+
+    /// Headers of the newest `limit` messages in `mailbox`.
+    async fn fetch_recent(&self, mailbox: &Mailbox, limit: u32) -> Result<FetchBatch>;
+
+    /// The raw RFC 5322 source of one message.
+    async fn fetch_raw(&self, msg: &MessageMeta) -> Result<Vec<u8>>;
+
+    /// Sends a message, returning its Message-ID.
+    async fn send(&self, msg: &Outgoing) -> Result<String>;
+}
+
+/// The result of [`Provider::fetch_recent`].
+#[derive(Debug, Clone, Default)]
+pub struct FetchBatch {
+    pub messages: Vec<MessageMeta>,
+    pub uid_validity: Option<u32>,
+    pub uid_next: Option<u32>,
+    /// Every UID the server has in the fetched range (to drop expunged ones).
+    pub present_uids: Vec<u32>,
+    /// Whole sources fetched along the way: (message, raw RFC 5322, plain text for search).
+    pub bodies: Vec<(pm_core::MessageId, Vec<u8>, String)>,
+}
+
+/// Lists folders and stores the newest `limit` headers of each inbox-like folder into `store`.
+pub async fn sync_account(provider: &dyn Provider, account: &Account, store: &mut pm_store::Store, limit: u32) -> Result<SyncReport> {
+    let boxes = provider.list_mailboxes().await?;
+    let ids: Vec<_> = boxes.iter().map(|m| m.id.clone()).collect();
+    for m in &boxes {
+        store.upsert_mailbox(m)?;
+    }
+    store.retain_mailboxes(&account.id, &ids)?;
+    let mut report = SyncReport { mailboxes: boxes.len(), ..SyncReport::default() };
+    use pm_core::MailboxRole as R;
+    for m in boxes.iter().filter(|m| matches!(m.role, R::Inbox | R::Sent | R::Drafts)) {
+        report_add(&mut report, sync_mailbox(provider, store, m, limit).await?);
+    }
+    Ok(report)
+}
+
+fn report_add(r: &mut SyncReport, (new, removed): (usize, usize)) {
+    r.new_messages += new;
+    r.removed_messages += removed;
+}
+
+/// Fetches the newest `limit` headers of one mailbox into `store`. Returns (new, removed).
+pub async fn sync_mailbox(provider: &dyn Provider, store: &mut pm_store::Store, mailbox: &Mailbox, limit: u32) -> Result<(usize, usize)> {
+    let batch = provider.fetch_recent(mailbox, limit).await?;
+    store_batch(store, mailbox, batch)
+}
+
+/// Writes what a sync fetched: the folder list (dropping folders that are gone) and each
+/// mailbox's batch. For callers that fetch on an async task and write on a blocking one.
+pub fn store_batches(
+    store: &mut pm_store::Store,
+    account: &Account,
+    boxes: &[Mailbox],
+    batches: Vec<(Mailbox, FetchBatch)>,
+) -> Result<SyncReport> {
+    for m in boxes {
+        store.upsert_mailbox(m)?;
+    }
+    let ids: Vec<_> = boxes.iter().map(|m| m.id.clone()).collect();
+    store.retain_mailboxes(&account.id, &ids)?;
+    let mut report = SyncReport { mailboxes: boxes.len(), ..SyncReport::default() };
+    for (m, batch) in batches {
+        report_add(&mut report, store_batch(store, &m, batch)?);
+    }
+    Ok(report)
+}
+
+/// Writes one mailbox's batch. Returns (new, removed).
+pub fn store_batch(store: &mut pm_store::Store, mailbox: &Mailbox, mut batch: FetchBatch) -> Result<(usize, usize)> {
+    let before = store.sync_state(&mailbox.id)?;
+    store.set_sync_state(
+        &mailbox.id,
+        pm_store::SyncState { uid_validity: batch.uid_validity, uid_next: batch.uid_next, highest_modseq: None },
+    )?;
+    let new = batch.messages.iter().filter(|m| before.uid_next.is_none_or(|n| m.uid >= n)).count();
+    store.upsert_messages(&mut batch.messages)?;
+    for (id, raw, text) in &batch.bodies {
+        store.put_body(id, raw, text)?;
+    }
+    let removed = if batch.present_uids.is_empty() && batch.messages.is_empty() {
+        store.retain_uids(&mailbox.id, &[])?
+    } else {
+        let min = batch.present_uids.iter().copied().min().unwrap_or(0);
+        let keep: Vec<u32> = store_uids_below(store, &mailbox.id, min)?.into_iter().chain(batch.present_uids.iter().copied()).collect();
+        store.retain_uids(&mailbox.id, &keep)?
+    };
+    store.recount(&mailbox.id)?;
+    Ok((new, removed))
+}
+
+/// UIDs older than the fetched window: kept, since this pass didn't look at them.
+fn store_uids_below(store: &pm_store::Store, mailbox: &pm_core::MailboxId, min: u32) -> Result<Vec<u32>> {
+    Ok(store
+        .list(&pm_store::ListFilter::Mailbox(mailbox.clone()), usize::MAX >> 1)?
+        .into_iter()
+        .map(|i| i.meta.uid)
+        .filter(|u| *u < min)
+        .collect())
+}
+
+/// Builds the provider for an account, reading its secret from `secrets`.
+pub fn provider_for(account: &Account, secrets: &dyn pm_crypto::keychain::SecretStore) -> Result<Box<dyn Provider>> {
+    use pm_core::ProviderKind as K;
+    match account.provider {
+        K::Imap => {
+            let settings = account.imap.clone().ok_or(Error::NoSettings)?;
+            let secret = secrets
+                .get(&account.credential_service(), &settings.username, pm_crypto::keychain::Scope::Device)?
+                .ok_or(Error::NoCredentials)?;
+            let password = String::from_utf8(secret.to_vec()).map_err(|_| Error::NoCredentials)?;
+            Ok(Box::new(imap::ImapProvider::new(account.id.clone(), settings, password)))
+        }
+        K::Graph => Ok(Box::new(graph::GraphProvider)),
+        K::Resend => Ok(Box::new(resend::ResendProvider)),
+        K::Gmail => Err(Error::Unsupported("Gmail")),
+    }
+}

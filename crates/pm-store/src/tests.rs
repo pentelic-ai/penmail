@@ -1,0 +1,269 @@
+#![allow(clippy::unwrap_used)]
+
+use super::*;
+use pm_core::{Endpoint, Security};
+
+fn account(id: &str, email: &str) -> Account {
+    Account {
+        id: AccountId::new(id),
+        provider: ProviderKind::Imap,
+        email: email.into(),
+        display_name: None,
+        color: 0,
+        imap: Some(ImapSettings {
+            imap: Endpoint::new("imap.lakeside.example", 993, Security::Tls),
+            smtp: Endpoint::new("smtp.lakeside.example", 465, Security::Tls),
+            username: email.into(),
+        }),
+    }
+}
+
+fn inbox(a: &str) -> Mailbox {
+    let account = AccountId::new(a);
+    Mailbox {
+        id: MailboxId::for_remote(&account, "INBOX"),
+        account,
+        remote_name: "INBOX".into(),
+        name: "Inbox".into(),
+        role: MailboxRole::Inbox,
+        uid_validity: Some(7),
+        unread: 0,
+        total: 0,
+    }
+}
+
+fn msg(a: &str, uid: u32, subject: &str, mid: &str, refs: &[&str], date: i64) -> MessageMeta {
+    let mb = inbox(a);
+    MessageMeta {
+        id: MessageId::imap(&mb.id, 7, uid),
+        account: mb.account.clone(),
+        mailbox: mb.id,
+        uid,
+        remote_id: None,
+        message_id: Some(mid.into()),
+        in_reply_to: refs.last().map(|s| s.to_string()),
+        references: refs.iter().map(|s| s.to_string()).collect(),
+        thread: ThreadId::new(""),
+        from: Some(Address::new(Some("Mira Santos"), "mira@lakeside.example")),
+        to: vec![Address::new(None, "support@fernhill.example")],
+        cc: vec![],
+        subject: subject.into(),
+        snippet: format!("{subject} snippet"),
+        date,
+        flags: Flags::default(),
+        size: 1200,
+        has_attachments: false,
+    }
+}
+
+fn seeded() -> Store {
+    let mut s = Store::open_in_memory().unwrap();
+    s.upsert_account(&account("a1", "support@fernhill.example")).unwrap();
+    s.upsert_mailbox(&inbox("a1")).unwrap();
+    let mut msgs = vec![
+        msg("a1", 1, "Can't export case to PDF", "m1@lakeside.example", &[], 100),
+        msg("a1", 2, "Re: Can't export case to PDF", "m2@fernhill.example", &["m1@lakeside.example"], 200),
+        msg("a1", 3, "Quarterly invoice", "m3@harbor.example", &[], 300),
+    ];
+    s.upsert_messages(&mut msgs).unwrap();
+    s
+}
+
+#[test]
+fn migrates_to_latest_and_is_idempotent() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = StoreKey::from_bytes([3; 32]);
+    {
+        let s = Store::open(dir.path(), key.clone()).unwrap();
+        assert_eq!(s.schema_version().unwrap(), MIGRATIONS.len());
+    }
+    let s = Store::open(dir.path(), key).unwrap();
+    assert_eq!(s.schema_version().unwrap(), MIGRATIONS.len());
+}
+
+#[test]
+fn refuses_a_newer_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = StoreKey::from_bytes([3; 32]);
+    {
+        let s = Store::open(dir.path(), key.clone()).unwrap();
+        s.conn.execute_batch("PRAGMA user_version = 99").unwrap();
+    }
+    assert!(matches!(Store::open(dir.path(), key), Err(Error::TooNew { found: 99, .. })));
+}
+
+#[test]
+fn database_is_encrypted_at_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let s = Store::open(dir.path(), StoreKey::from_bytes([5; 32])).unwrap();
+        s.upsert_account(&account("a1", "needle-address@fernhill.example")).unwrap();
+        s.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    }
+    let raw = std::fs::read(dir.path().join("penmail.db")).unwrap();
+    assert!(!raw.windows(6).any(|w| w == b"needle"));
+    assert!(!raw.starts_with(b"SQLite format 3"));
+    // The wrong key can't read it.
+    assert!(Store::open(dir.path(), StoreKey::from_bytes([6; 32])).is_err());
+    // The right one can.
+    let s = Store::open(dir.path(), StoreKey::from_bytes([5; 32])).unwrap();
+    assert_eq!(s.accounts().unwrap()[0].email, "needle-address@fernhill.example");
+}
+
+#[test]
+fn accounts_round_trip_without_credentials() {
+    let s = Store::open_in_memory().unwrap();
+    let mut a = account("a1", "support@fernhill.example");
+    a.display_name = Some("Fernhill support".into());
+    s.upsert_account(&a).unwrap();
+    assert_eq!(s.accounts().unwrap(), vec![a.clone()]);
+    assert_eq!(s.next_account_color().unwrap(), 1);
+    let cols: Vec<String> = s
+        .conn
+        .prepare("SELECT name FROM pragma_table_info('accounts')")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(!cols.iter().any(|c| c.contains("pass") || c.contains("token") || c.contains("secret")));
+}
+
+#[test]
+fn threads_join_by_references() {
+    let s = seeded();
+    let list = s.list(&ListFilter::AllInboxes, 50).unwrap();
+    assert_eq!(list.len(), 3);
+    assert_eq!(list[0].meta.subject, "Quarterly invoice");
+    let reply = list.iter().find(|i| i.meta.uid == 2).unwrap();
+    let orig = list.iter().find(|i| i.meta.uid == 1).unwrap();
+    assert_eq!(reply.meta.thread, orig.meta.thread);
+    assert_eq!(reply.thread_count, 2);
+    assert_eq!(s.thread(&orig.meta.thread).unwrap().len(), 2);
+}
+
+#[test]
+fn a_parent_arriving_after_its_reply_joins_the_thread() {
+    let mut s = Store::open_in_memory().unwrap();
+    s.upsert_account(&account("a1", "x@fernhill.example")).unwrap();
+    s.upsert_mailbox(&inbox("a1")).unwrap();
+    s.upsert_messages(&mut [msg("a1", 2, "Re: hi", "r@x.example", &["p@x.example"], 2)]).unwrap();
+    s.upsert_messages(&mut [msg("a1", 1, "hi", "p@x.example", &[], 1)]).unwrap();
+    let all = s.list(&ListFilter::AllInboxes, 10).unwrap();
+    assert_eq!(all[0].meta.thread, all[1].meta.thread);
+}
+
+#[test]
+fn flags_counts_and_upsert_keeps_rows() {
+    let mut s = seeded();
+    let mb = inbox("a1").id;
+    s.recount(&mb).unwrap();
+    assert_eq!(s.unread_inbox_count().unwrap(), 3);
+    let first = s.list(&ListFilter::Mailbox(mb.clone()), 1).unwrap().remove(0).meta;
+    s.set_flags(&first.id, Flags { seen: true, ..Flags::default() }).unwrap();
+    assert_eq!(s.unread_inbox_count().unwrap(), 2);
+    // Re-syncing the same message updates flags in place (the server's flags win).
+    let mut again = vec![s.message(&first.id).unwrap()];
+    again[0].flags.flagged = true;
+    s.upsert_messages(&mut again).unwrap();
+    assert!(s.message(&first.id).unwrap().flags.flagged);
+    assert_eq!(s.list(&ListFilter::AllInboxes, 50).unwrap().len(), 3);
+    s.recount(&mb).unwrap();
+    let boxes = s.mailboxes(&AccountId::new("a1")).unwrap();
+    assert_eq!((boxes[0].unread, boxes[0].total), (2, 3));
+}
+
+#[test]
+fn expunged_uids_and_uidvalidity_reset() {
+    let s = seeded();
+    let mb = inbox("a1").id;
+    assert_eq!(s.retain_uids(&mb, &[1, 3]).unwrap(), 1);
+    assert_eq!(s.list(&ListFilter::AllInboxes, 50).unwrap().len(), 2);
+    s.set_sync_state(&mb, SyncState { uid_validity: Some(7), uid_next: Some(4), highest_modseq: None }).unwrap();
+    assert_eq!(s.sync_state(&mb).unwrap().uid_next, Some(4));
+    s.set_sync_state(&mb, SyncState { uid_validity: Some(8), uid_next: Some(1), highest_modseq: None }).unwrap();
+    assert!(s.list(&ListFilter::AllInboxes, 50).unwrap().is_empty());
+}
+
+#[test]
+fn search_headers_and_bodies() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Store::open(dir.path(), StoreKey::from_bytes([1; 32])).unwrap();
+    s.upsert_account(&account("a1", "support@fernhill.example")).unwrap();
+    s.upsert_mailbox(&inbox("a1")).unwrap();
+    s.upsert_messages(&mut [msg("a1", 1, "Can't export case to PDF", "m1@x", &[], 1), msg("a1", 2, "Lunch", "m2@x", &[], 2)]).unwrap();
+    assert_eq!(s.search("expo", 10).unwrap().len(), 1);
+    assert_eq!(s.search("mira", 10).unwrap().len(), 2);
+    assert!(s.search("\"unbalanced OR", 10).unwrap().is_empty());
+    let lunch = s.search("lunch", 10).unwrap().remove(0);
+    s.put_body(&lunch.id, b"Subject: Lunch\r\n\r\nThe ramen place on Fifth", "The ramen place on Fifth").unwrap();
+    assert_eq!(s.search("ramen", 10).unwrap()[0].id, lunch.id);
+    // Bodies are on disk, sealed, and come back intact.
+    assert_eq!(s.body(&lunch.id).unwrap().unwrap(), b"Subject: Lunch\r\n\r\nThe ramen place on Fifth");
+    let files: Vec<_> = walk(&dir.path().join("bodies"));
+    assert_eq!(files.len(), 1);
+    assert!(!std::fs::read(&files[0]).unwrap().windows(5).any(|w| w == b"ramen"));
+    // Deleting the message drops its body index.
+    s.conn.execute("DELETE FROM messages WHERE id = ?1", [lunch.id.as_str()]).unwrap();
+    assert!(s.search("ramen", 10).unwrap().is_empty());
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() { out.extend(walk(&p)) } else { out.push(p) }
+    }
+    out
+}
+
+#[test]
+fn identities_and_reply_from_the_right_address() {
+    let s = seeded();
+    let a = AccountId::new("a1");
+    s.upsert_identity(&Identity {
+        id: 0,
+        account: a.clone(),
+        email: "alex@fernhill.example".into(),
+        name: Some("Alex".into()),
+        signature: None,
+        is_default: true,
+    })
+    .unwrap();
+    s.upsert_identity(&Identity {
+        id: 0,
+        account: a.clone(),
+        email: "support@fernhill.example".into(),
+        name: Some("Fernhill".into()),
+        signature: None,
+        is_default: false,
+    })
+    .unwrap();
+    assert_eq!(s.identities(&a).unwrap().len(), 2);
+    let m = s.list(&ListFilter::AllInboxes, 1).unwrap().remove(0).meta;
+    assert_eq!(s.reply_identity(&m).unwrap().unwrap().email, "support@fernhill.example");
+}
+
+#[test]
+fn deleting_an_account_cascades() {
+    let s = seeded();
+    s.delete_account(&AccountId::new("a1")).unwrap();
+    assert!(s.accounts().unwrap().is_empty());
+    assert!(s.list(&ListFilter::AllInboxes, 50).unwrap().is_empty());
+    assert!(s.mailboxes(&AccountId::new("a1")).unwrap().is_empty());
+}
+
+#[test]
+fn store_key_is_made_once_and_kept_in_the_keychain() {
+    let secrets = pm_crypto::keychain::Memory::new();
+    let a = StoreKey::load_or_create(&secrets, "default").unwrap();
+    let b = StoreKey::load_or_create(&secrets, "default").unwrap();
+    assert_eq!(a.0, b.0);
+}
+
+#[test]
+fn fts_query_escapes() {
+    assert_eq!(fts_query("  export   pdf "), "\"export\"* \"pdf\"*");
+    assert_eq!(fts_query("a\"b OR"), "\"ab\"* \"OR\"*");
+    assert_eq!(fts_query(""), "");
+}

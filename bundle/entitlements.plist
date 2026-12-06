@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Hardened runtime, no exceptions: no JIT, no unsigned executable memory, no library validation
+     opt-out, no DYLD variables. WKWebView runs JavaScriptCore in WebKit's own XPC processes.
+     The app isn't sandboxed (direct download), so outgoing connections need no entitlement;
+     network.client is declared for clarity and for a future sandboxed build. -->
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.network.client</key>
+	<true/>
+</dict>
+</plist>

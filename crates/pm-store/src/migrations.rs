@@ -1,0 +1,101 @@
+//! Schema migrations, applied in order. `PRAGMA user_version` records how many have run.
+//! Never edit a shipped migration; add a new one.
+
+pub const MIGRATIONS: &[&str] = &[
+    // 1: the M1 schema.
+    r#"
+CREATE TABLE accounts (
+    id            TEXT PRIMARY KEY,
+    provider      TEXT NOT NULL,
+    email         TEXT NOT NULL,
+    display_name  TEXT,
+    color         INTEGER NOT NULL DEFAULT 0,
+    -- Server settings as JSON (pm_core::ImapSettings). Never credentials: those are in the Keychain.
+    settings      TEXT,
+    position      INTEGER NOT NULL DEFAULT 0,
+    created_at    INTEGER NOT NULL
+);
+
+CREATE TABLE mailboxes (
+    id              TEXT PRIMARY KEY,
+    account_id      TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    remote_name     TEXT NOT NULL,
+    name            TEXT NOT NULL,
+    role            TEXT NOT NULL DEFAULT 'other',
+    uid_validity    INTEGER,
+    uid_next        INTEGER,
+    highest_modseq  INTEGER,
+    unread          INTEGER NOT NULL DEFAULT 0,
+    total           INTEGER NOT NULL DEFAULT 0,
+    synced_at       INTEGER,
+    UNIQUE (account_id, remote_name)
+);
+
+CREATE TABLE messages (
+    id               TEXT PRIMARY KEY,
+    account_id       TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    mailbox_id       TEXT NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
+    uid              INTEGER NOT NULL DEFAULT 0,
+    remote_id        TEXT,
+    message_id       TEXT,
+    in_reply_to      TEXT,
+    refs             TEXT NOT NULL DEFAULT '[]',
+    thread_id        TEXT NOT NULL,
+    from_name        TEXT,
+    from_email       TEXT,
+    to_json          TEXT NOT NULL DEFAULT '[]',
+    cc_json          TEXT NOT NULL DEFAULT '[]',
+    subject          TEXT NOT NULL DEFAULT '',
+    snippet          TEXT NOT NULL DEFAULT '',
+    date             INTEGER NOT NULL,
+    flags            INTEGER NOT NULL DEFAULT 0,
+    size             INTEGER NOT NULL DEFAULT 0,
+    has_attachments  INTEGER NOT NULL DEFAULT 0,
+    -- Relative path of the encrypted raw message under the body cache, once fetched.
+    body_path        TEXT
+);
+CREATE INDEX messages_by_date ON messages (date DESC);
+CREATE INDEX messages_by_mailbox ON messages (mailbox_id, date DESC);
+CREATE INDEX messages_by_thread ON messages (thread_id);
+CREATE INDEX messages_by_message_id ON messages (message_id);
+CREATE UNIQUE INDEX messages_by_uid ON messages (mailbox_id, uid) WHERE uid > 0;
+
+CREATE TABLE identities (
+    id          INTEGER PRIMARY KEY,
+    account_id  TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    email       TEXT NOT NULL,
+    name        TEXT,
+    signature   TEXT,
+    is_default  INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (account_id, email)
+);
+
+-- Header search, kept in step with `messages` by triggers.
+CREATE VIRTUAL TABLE messages_fts USING fts5 (
+    subject, from_name, from_email, snippet,
+    content = 'messages', content_rowid = 'rowid',
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN
+    INSERT INTO messages_fts (rowid, subject, from_name, from_email, snippet)
+    VALUES (new.rowid, new.subject, new.from_name, new.from_email, new.snippet);
+END;
+CREATE TRIGGER messages_ad AFTER DELETE ON messages BEGIN
+    INSERT INTO messages_fts (messages_fts, rowid, subject, from_name, from_email, snippet)
+    VALUES ('delete', old.rowid, old.subject, old.from_name, old.from_email, old.snippet);
+    DELETE FROM bodies_fts WHERE rowid = old.rowid;
+END;
+CREATE TRIGGER messages_au AFTER UPDATE OF subject, from_name, from_email, snippet ON messages BEGIN
+    INSERT INTO messages_fts (messages_fts, rowid, subject, from_name, from_email, snippet)
+    VALUES ('delete', old.rowid, old.subject, old.from_name, old.from_email, old.snippet);
+    INSERT INTO messages_fts (rowid, subject, from_name, from_email, snippet)
+    VALUES (new.rowid, new.subject, new.from_name, new.from_email, new.snippet);
+END;
+
+-- Body text search: contentless (the text itself is only in the encrypted body cache).
+CREATE VIRTUAL TABLE bodies_fts USING fts5 (
+    body, content = '', contentless_delete = 1,
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+"#,
+];

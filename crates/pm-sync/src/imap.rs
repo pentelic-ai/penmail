@@ -1,0 +1,480 @@
+//! IMAP + SMTP with an app password.
+//!
+//! - IMAP: `async-imap` over tokio, TLS through the system's own stack (`native-tls`, which is
+//!   Security.framework on macOS, so the system trust store and policies apply).
+//! - SMTP: `lettre`'s async transport, implicit TLS (465) or STARTTLS (587).
+//! - [`ImapProvider::idle`] holds an IDLE on INBOX and reports changes.
+//!
+//! [`Security::Plain`] exists for local test servers only; the app never offers it.
+
+use std::time::Duration;
+
+use async_imap::types::{Fetch, NameAttribute};
+use async_imap::{Client, Session};
+use async_trait::async_trait;
+use futures::TryStreamExt;
+use pm_core::{AccountId, Flags, ImapSettings, Mailbox, MailboxId, MailboxRole, MessageMeta, Security};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+use tokio_native_tls::TlsStream;
+
+use crate::{Change, Error, FetchBatch, Outgoing, Provider, Result, parse};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+/// RFC 2177 asks clients to re-issue IDLE at least every 29 minutes.
+const IDLE_KEEPALIVE: Duration = Duration::from_secs(25 * 60);
+/// Messages up to this size are fetched whole during sync.
+const PREFETCH_MAX: u32 = 64 * 1024;
+
+/// Either side of the TLS choice, as one stream type.
+#[derive(Debug)]
+pub enum Stream {
+    Tls(Box<TlsStream<TcpStream>>),
+    Plain(TcpStream),
+}
+
+impl AsyncRead for Stream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Stream::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_read(cx, buf),
+            Stream::Plain(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for Stream {
+    fn poll_write(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Stream::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_write(cx, buf),
+            Stream::Plain(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+        }
+    }
+    fn poll_flush(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Stream::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_flush(cx),
+            Stream::Plain(s) => std::pin::Pin::new(s).poll_flush(cx),
+        }
+    }
+    fn poll_shutdown(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Stream::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_shutdown(cx),
+            Stream::Plain(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+pub type ImapSession = Session<Stream>;
+
+/// An IMAP/SMTP account.
+pub struct ImapProvider {
+    account: AccountId,
+    settings: ImapSettings,
+    password: zeroize::Zeroizing<String>,
+}
+
+impl std::fmt::Debug for ImapProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImapProvider").field("account", &self.account).field("settings", &self.settings).finish_non_exhaustive()
+    }
+}
+
+fn imap_err(e: async_imap::error::Error) -> Error {
+    Error::Imap(e.to_string())
+}
+
+async fn timed<T>(what: &str, fut: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(COMMAND_TIMEOUT, fut).await.map_err(|_| Error::Timeout(what.to_owned()))?
+}
+
+impl ImapProvider {
+    pub fn new(account: AccountId, settings: ImapSettings, password: String) -> Self {
+        Self { account, settings, password: zeroize::Zeroizing::new(password) }
+    }
+
+    pub fn settings(&self) -> &ImapSettings {
+        &self.settings
+    }
+
+    async fn open_stream(&self) -> Result<Stream> {
+        let ep = &self.settings.imap;
+        let host = ep.host.clone();
+        let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((ep.host.as_str(), ep.port)))
+            .await
+            .map_err(|_| Error::Timeout(host.clone()))?
+            .map_err(|source| Error::Connect { host: host.clone(), source })?;
+        match ep.security {
+            Security::Plain => Ok(Stream::Plain(tcp)),
+            Security::Tls => Ok(Stream::Tls(Box::new(tls_wrap(&host, tcp).await?))),
+            Security::StartTls => {
+                // Read the greeting, ask for STARTTLS, then hand the socket to TLS.
+                let mut client = Client::new(tcp);
+                client.read_response().await.map_err(|e| Error::Imap(e.to_string()))?;
+                client.run_command_and_check_ok("STARTTLS", None).await.map_err(imap_err)?;
+                let tcp = client.into_inner();
+                Ok(Stream::Tls(Box::new(tls_wrap(&host, tcp).await?)))
+            }
+        }
+    }
+
+    /// Connects and logs in.
+    pub async fn session(&self) -> Result<ImapSession> {
+        timed(&self.settings.imap.host, async {
+            let stream = self.open_stream().await?;
+            let mut client = Client::new(stream);
+            if self.settings.imap.security != Security::StartTls {
+                // The greeting; STARTTLS already consumed it on the plain socket.
+                client.read_response().await.map_err(|e| Error::Imap(e.to_string()))?;
+            }
+            client.login(&self.settings.username, self.password.as_str()).await.map_err(|(e, _)| match e {
+                async_imap::error::Error::No(_) | async_imap::error::Error::Bad(_) => Error::Login(self.settings.username.clone()),
+                other => imap_err(other),
+            })
+        })
+        .await
+    }
+
+    fn mailbox_id(&self, remote: &str) -> MailboxId {
+        MailboxId::for_remote(&self.account, remote)
+    }
+
+    /// Waits on INBOX with IDLE until the server reports a change, the keep-alive passes, or
+    /// `stop` resolves. Re-call it in a loop (after syncing on `MailboxChanged`).
+    pub async fn idle(&self, stop: impl std::future::Future<Output = ()> + Send) -> Result<Change> {
+        let mut session = self.session().await?;
+        timed("SELECT INBOX", async { session.select("INBOX").await.map_err(imap_err) }).await?;
+        let mut handle = session.idle();
+        handle.init().await.map_err(imap_err)?;
+        let (wait, interrupt) = handle.wait_with_timeout(IDLE_KEEPALIVE);
+        tokio::pin!(stop);
+        let res = tokio::select! {
+            r = wait => r.map_err(imap_err)?,
+            () = &mut stop => {
+                drop(interrupt);
+                async_imap::extensions::idle::IdleResponse::ManualInterrupt
+            }
+        };
+        let change = match res {
+            async_imap::extensions::idle::IdleResponse::NewData(_) => Change::MailboxChanged,
+            async_imap::extensions::idle::IdleResponse::Timeout => Change::Timeout,
+            async_imap::extensions::idle::IdleResponse::ManualInterrupt => Change::Stopped,
+        };
+        if let Ok(Ok(mut s)) = tokio::time::timeout(Duration::from_secs(5), handle.done()).await {
+            let _ = tokio::time::timeout(Duration::from_secs(5), s.logout()).await;
+        }
+        Ok(change)
+    }
+
+    /// Appends a raw message to a mailbox (used for Sent copies and by tests to seed mail).
+    pub async fn append(&self, mailbox: &str, raw: &[u8], seen: bool) -> Result<()> {
+        let mut s = self.session().await?;
+        timed("APPEND", async { s.append(mailbox, if seen { Some("(\\Seen)") } else { None }, None, raw).await.map_err(imap_err) }).await?;
+        let _ = s.logout().await;
+        Ok(())
+    }
+
+    /// Sets or clears `\Seen` on the server.
+    pub async fn set_seen(&self, msg: &MessageMeta, seen: bool) -> Result<()> {
+        let mut s = self.session().await?;
+        let remote = remote_name(&msg.mailbox, &self.account);
+        timed("STORE", async {
+            s.select(&remote).await.map_err(imap_err)?;
+            let q = if seen { "+FLAGS.SILENT (\\Seen)" } else { "-FLAGS.SILENT (\\Seen)" };
+            let st = s.uid_store(msg.uid.to_string(), q).await.map_err(imap_err)?;
+            let _: Vec<_> = st.try_collect().await.map_err(imap_err)?;
+            Ok(())
+        })
+        .await?;
+        let _ = s.logout().await;
+        Ok(())
+    }
+}
+
+/// The remote name back from a mailbox id (`<account>/<remote>`).
+fn remote_name(id: &MailboxId, account: &AccountId) -> String {
+    id.as_str().strip_prefix(account.as_str()).and_then(|s| s.strip_prefix('/')).unwrap_or(id.as_str()).to_owned()
+}
+
+async fn tls_wrap(host: &str, tcp: TcpStream) -> Result<TlsStream<TcpStream>> {
+    let connector = native_tls::TlsConnector::builder()
+        .min_protocol_version(Some(native_tls::Protocol::Tlsv12))
+        .build()
+        .map_err(|e| Error::Tls { host: host.to_owned(), detail: e.to_string() })?;
+    tokio_native_tls::TlsConnector::from(connector)
+        .connect(host, tcp)
+        .await
+        .map_err(|e| Error::Tls { host: host.to_owned(), detail: e.to_string() })
+}
+
+/// Maps LIST attributes (RFC 6154 SPECIAL-USE) and common names to a role.
+pub fn role_of(name: &str, attrs: &[NameAttribute<'_>]) -> MailboxRole {
+    if name.eq_ignore_ascii_case("INBOX") {
+        return MailboxRole::Inbox;
+    }
+    for a in attrs {
+        match a {
+            NameAttribute::Sent => return MailboxRole::Sent,
+            NameAttribute::Drafts => return MailboxRole::Drafts,
+            NameAttribute::Archive => return MailboxRole::Archive,
+            NameAttribute::Junk => return MailboxRole::Junk,
+            NameAttribute::Trash => return MailboxRole::Trash,
+            NameAttribute::All => return MailboxRole::All,
+            NameAttribute::Flagged => return MailboxRole::Flagged,
+            _ => {}
+        }
+    }
+    let leaf = name.rsplit(['/', '.']).next().unwrap_or(name).to_ascii_lowercase();
+    match leaf.as_str() {
+        "sent" | "sent messages" | "sent items" | "sent mail" => MailboxRole::Sent,
+        "drafts" | "draft" => MailboxRole::Drafts,
+        "archive" | "archives" => MailboxRole::Archive,
+        "junk" | "spam" | "junk e-mail" | "bulk mail" => MailboxRole::Junk,
+        "trash" | "deleted messages" | "deleted items" | "bin" => MailboxRole::Trash,
+        _ => MailboxRole::Other,
+    }
+}
+
+fn flags_of(f: &Fetch) -> Flags {
+    use async_imap::types::Flag;
+    let mut out = Flags::default();
+    for flag in f.flags() {
+        match flag {
+            Flag::Seen => out.seen = true,
+            Flag::Flagged => out.flagged = true,
+            Flag::Answered => out.answered = true,
+            Flag::Draft => out.draft = true,
+            Flag::Deleted => out.deleted = true,
+            _ => {}
+        }
+    }
+    out
+}
+
+#[async_trait]
+impl Provider for ImapProvider {
+    async fn verify(&self) -> Result<()> {
+        let mut s = self.session().await?;
+        let _ = s.logout().await;
+        Ok(())
+    }
+
+    async fn list_mailboxes(&self) -> Result<Vec<Mailbox>> {
+        let mut s = self.session().await?;
+        let names = timed("LIST", async {
+            let stream = s.list(Some(""), Some("*")).await.map_err(imap_err)?;
+            stream.try_collect::<Vec<_>>().await.map_err(imap_err)
+        })
+        .await?;
+        let mut out = Vec::new();
+        for n in &names {
+            if n.attributes().iter().any(|a| matches!(a, NameAttribute::NoSelect)) {
+                continue;
+            }
+            let remote = n.name().to_owned();
+            let leaf = n.delimiter().and_then(|d| remote.rsplit(d).next()).unwrap_or(&remote).to_owned();
+            let role = role_of(&remote, n.attributes());
+            out.push(Mailbox {
+                id: self.mailbox_id(&remote),
+                account: self.account.clone(),
+                name: if role == MailboxRole::Inbox { "Inbox".into() } else { leaf },
+                remote_name: remote,
+                role,
+                uid_validity: None,
+                unread: 0,
+                total: 0,
+            });
+        }
+        let _ = s.logout().await;
+        Ok(out)
+    }
+
+    async fn fetch_recent(&self, mailbox: &Mailbox, limit: u32) -> Result<FetchBatch> {
+        let mut s = self.session().await?;
+        let batch = timed("FETCH", async {
+            let info = s.examine(&mailbox.remote_name).await.map_err(imap_err)?;
+            let uid_validity = info.uid_validity.unwrap_or(0);
+            let mut batch = FetchBatch { uid_validity: info.uid_validity, uid_next: info.uid_next, ..FetchBatch::default() };
+            if info.exists == 0 || limit == 0 {
+                return Ok(batch);
+            }
+            let first = info.exists.saturating_sub(limit.saturating_sub(1)).max(1);
+            let range = format!("{first}:*");
+            let fetches: Vec<Fetch> = s
+                .fetch(&range, "(UID FLAGS RFC822.SIZE INTERNALDATE BODY.PEEK[HEADER])")
+                .await
+                .map_err(imap_err)?
+                .try_collect()
+                .await
+                .map_err(imap_err)?;
+            for f in &fetches {
+                let Some(uid) = f.uid else { continue };
+                batch.present_uids.push(uid);
+                let Some(head) = f.header() else { continue };
+                batch.messages.push(parse::imap_meta(
+                    &self.account,
+                    &mailbox.id,
+                    uid_validity,
+                    uid,
+                    head,
+                    None,
+                    flags_of(f),
+                    f.size.unwrap_or(0),
+                    f.internal_date().map(|d| d.timestamp()),
+                ));
+            }
+            // Whole sources of the small ones: snippets, an instant reader and body search,
+            // without partial fetches (which some servers format incorrectly).
+            let small: Vec<String> =
+                batch.messages.iter().filter(|m| m.size > 0 && m.size <= PREFETCH_MAX).map(|m| m.uid.to_string()).collect();
+            if !small.is_empty() {
+                let bodies: Vec<Fetch> =
+                    s.uid_fetch(small.join(","), "(UID BODY.PEEK[])").await.map_err(imap_err)?.try_collect().await.map_err(imap_err)?;
+                for f in &bodies {
+                    let (Some(uid), Some(raw)) = (f.uid, f.body()) else {
+                        continue;
+                    };
+                    if let Some(m) = batch.messages.iter_mut().find(|m| m.uid == uid) {
+                        let text = parse::body(raw).text;
+                        m.snippet = pm_core::snippet_of(&text, parse::SNIPPET);
+                        batch.bodies.push((m.id.clone(), raw.to_vec(), text));
+                    }
+                }
+            }
+            Ok(batch)
+        })
+        .await?;
+        let _ = s.logout().await;
+        Ok(batch)
+    }
+
+    async fn fetch_raw(&self, msg: &MessageMeta) -> Result<Vec<u8>> {
+        let mut s = self.session().await?;
+        let remote = remote_name(&msg.mailbox, &self.account);
+        let raw = timed("FETCH BODY", async {
+            s.examine(&remote).await.map_err(imap_err)?;
+            let fetches: Vec<Fetch> =
+                s.uid_fetch(msg.uid.to_string(), "(UID BODY.PEEK[])").await.map_err(imap_err)?.try_collect().await.map_err(imap_err)?;
+            fetches.iter().find_map(|f| f.body().map(<[u8]>::to_vec)).ok_or_else(|| Error::Imap(format!("message {} is gone", msg.uid)))
+        })
+        .await?;
+        let _ = s.logout().await;
+        Ok(raw)
+    }
+
+    async fn send(&self, msg: &Outgoing) -> Result<String> {
+        smtp::send(&self.settings, &self.password, msg).await
+    }
+}
+
+/// SMTP submission with lettre.
+pub mod smtp {
+    use lettre::message::{Mailbox as LMailbox, header::ContentType};
+    use lettre::transport::smtp::authentication::Credentials;
+    use lettre::transport::smtp::client::{Tls, TlsParameters};
+    use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+    use pm_core::{Address, ImapSettings, Security};
+
+    use crate::{Error, Outgoing, Result};
+
+    fn mailbox(a: &Address) -> Result<LMailbox> {
+        let email = a.email.parse().map_err(|e| Error::Smtp(format!("bad address {}: {e}", a.email)))?;
+        Ok(LMailbox::new(a.name.clone(), email))
+    }
+
+    /// Builds the RFC 5322 message: returns (Message-ID without brackets, message).
+    pub fn build(msg: &Outgoing) -> Result<(String, Message)> {
+        let domain = msg.from.email.rsplit_once('@').map(|(_, d)| d).unwrap_or("penmail.invalid");
+        let id = format!("{}@{domain}", pm_crypto::random_token(18)?);
+        let mut b =
+            Message::builder().from(mailbox(&msg.from)?).subject(msg.subject.clone()).message_id(Some(format!("<{id}>"))).date_now();
+        for a in &msg.to {
+            b = b.to(mailbox(a)?);
+        }
+        for a in &msg.cc {
+            b = b.cc(mailbox(a)?);
+        }
+        for a in &msg.bcc {
+            b = b.bcc(mailbox(a)?);
+        }
+        if let Some(irt) = &msg.in_reply_to {
+            b = b.in_reply_to(format!("<{irt}>"));
+        }
+        if !msg.references.is_empty() {
+            b = b.references(msg.references.iter().map(|r| format!("<{r}>")).collect::<Vec<_>>().join(" "));
+        }
+        let m = b.header(ContentType::TEXT_PLAIN).body(msg.text.clone()).map_err(|e| Error::Smtp(e.to_string()))?;
+        Ok((id, m))
+    }
+
+    pub async fn send(settings: &ImapSettings, password: &str, msg: &Outgoing) -> Result<String> {
+        let (id, message) = build(msg)?;
+        let ep = &settings.smtp;
+        let tls = |host: &str| TlsParameters::new(host.to_owned()).map_err(|e| Error::Tls { host: host.to_owned(), detail: e.to_string() });
+        let tls = match ep.security {
+            Security::Tls => Tls::Wrapper(tls(&ep.host)?),
+            Security::StartTls => Tls::Required(tls(&ep.host)?),
+            Security::Plain => Tls::None,
+        };
+        let transport: AsyncSmtpTransport<Tokio1Executor> = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(ep.host.clone())
+            .port(ep.port)
+            .tls(tls)
+            .credentials(Credentials::new(settings.username.clone(), password.to_owned()))
+            .timeout(Some(std::time::Duration::from_secs(60)))
+            .build();
+        transport.send(message).await.map_err(|e| Error::Smtp(e.to_string()))?;
+        Ok(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use pm_core::Address;
+
+    #[test]
+    fn roles_from_attributes_and_names() {
+        assert_eq!(role_of("INBOX", &[]), MailboxRole::Inbox);
+        assert_eq!(role_of("Whatever", &[NameAttribute::Sent]), MailboxRole::Sent);
+        assert_eq!(role_of("[Gmail]/Spam", &[]), MailboxRole::Junk);
+        assert_eq!(role_of("INBOX.Deleted Messages", &[]), MailboxRole::Trash);
+        assert_eq!(role_of("Projects/Fernhill", &[]), MailboxRole::Other);
+    }
+
+    #[test]
+    fn remote_names_round_trip() {
+        let a = AccountId::new("acc");
+        assert_eq!(remote_name(&MailboxId::for_remote(&a, "Archive/2026"), &a), "Archive/2026");
+    }
+
+    #[test]
+    fn builds_a_reply() {
+        let out = Outgoing {
+            from: Address::new(Some("Fernhill Support"), "support@fernhill.example"),
+            to: vec![Address::new(Some("Mira Santos"), "mira@lakeside.example")],
+            cc: vec![],
+            bcc: vec![Address::new(None, "audit@fernhill.example")],
+            subject: "Re: Can't export case to PDF".into(),
+            text: "Restarted the job.".into(),
+            in_reply_to: Some("m2@lakeside.example".into()),
+            references: vec!["m1@lakeside.example".into(), "m2@lakeside.example".into()],
+        };
+        let (id, m) = smtp::build(&out).unwrap();
+        assert!(id.ends_with("@fernhill.example"));
+        let raw = String::from_utf8(m.formatted()).unwrap();
+        assert!(raw.contains("In-Reply-To: <m2@lakeside.example>"));
+        assert!(raw.contains("References: <m1@lakeside.example> <m2@lakeside.example>"));
+        assert!(!raw.contains("audit@"), "Bcc must not appear in the headers");
+        assert_eq!(m.envelope().to().len(), 2);
+    }
+
+    #[test]
+    fn debug_hides_the_password() {
+        let p = ImapProvider::new(AccountId::new("a"), ImapSettings::guess("a@b.example").unwrap(), "hunter2".into());
+        assert!(!format!("{p:?}").contains("hunter2"));
+    }
+}
