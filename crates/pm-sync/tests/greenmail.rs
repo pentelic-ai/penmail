@@ -157,3 +157,42 @@ async fn wrong_password_is_a_login_error() {
     let err = ImapProvider::new(AccountId::new("a"), settings(&user), "wrong".into()).verify().await.unwrap_err();
     assert!(matches!(err, pm_sync::Error::Login(_)), "{err:?}");
 }
+
+#[tokio::test]
+#[ignore = "needs a local GreenMail (scripts/test-mail-server.sh start)"]
+async fn send_saves_a_copy_to_sent() {
+    let user = unique_user("app-password-1").await;
+    let p = ImapProvider::new(AccountId::new("acc"), settings(&user), "app-password-1".into());
+    let draft = pm_core::Draft {
+        id: "d1".into(),
+        account: AccountId::new("acc"),
+        kind: pm_core::DraftKind::New,
+        from: Address::new(Some("Fernhill Support"), user.clone()),
+        to: format!("Fernhill Support <{user}>"),
+        cc: String::new(),
+        bcc: String::new(),
+        subject: "Portal access ready".into(),
+        body: "Hi Jordan,\n\nBoth accounts are set up.\n\n-- \nFernhill Support".into(),
+        in_reply_to: None,
+        references: vec![],
+        source: None,
+        state: pm_core::DraftState::Queued,
+        send_at: None,
+        error: None,
+        updated_at: 0,
+    };
+    let id = p.send(&Outgoing::from_draft(&draft).unwrap()).await.unwrap();
+    // GreenMail starts with INBOX only: the send created Sent and appended a \Seen copy.
+    let boxes = p.list_mailboxes().await.unwrap();
+    let sent = boxes.iter().find(|m| m.role == MailboxRole::Sent).expect("a Sent folder");
+    let batch = p.fetch_recent(sent, 10).await.unwrap();
+    assert_eq!(batch.messages.len(), 1);
+    let m = &batch.messages[0];
+    assert_eq!(m.message_id.as_deref(), Some(id.as_str()));
+    assert_eq!(m.subject, "Portal access ready");
+    assert!(m.flags.seen);
+    // A second send reuses the folder.
+    p.send(&Outgoing::from_draft(&draft).unwrap()).await.unwrap();
+    assert_eq!(p.list_mailboxes().await.unwrap().iter().filter(|m| m.role == MailboxRole::Sent).count(), 1);
+    assert_eq!(p.fetch_recent(sent, 10).await.unwrap().messages.len(), 2);
+}

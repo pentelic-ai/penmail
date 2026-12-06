@@ -267,3 +267,78 @@ fn fts_query_escapes() {
     assert_eq!(fts_query("a\"b OR"), "\"ab\"* \"OR\"*");
     assert_eq!(fts_query(""), "");
 }
+
+fn draft(id: &str) -> Draft {
+    Draft {
+        id: id.into(),
+        account: AccountId::new("a1"),
+        kind: DraftKind::Reply,
+        from: Address::new(Some("Fernhill Support"), "support@fernhill.example"),
+        to: "Mira Santos <mira@lakeside.example>".into(),
+        cc: String::new(),
+        bcc: String::new(),
+        subject: "Re: Can't export report to PDF".into(),
+        body: "Restarted the export job.".into(),
+        in_reply_to: Some("m1@lakeside.example".into()),
+        references: vec!["m1@lakeside.example".into()],
+        source: Some(MessageId::new("a1/INBOX/7/1")),
+        state: DraftState::Draft,
+        send_at: None,
+        error: None,
+        updated_at: 10,
+    }
+}
+
+#[test]
+fn drafts_round_trip_and_survive_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = StoreKey::from_bytes([4; 32]);
+    {
+        let s = Store::open(dir.path(), key.clone()).unwrap();
+        s.upsert_account(&account("a1", "support@fernhill.example")).unwrap();
+        s.save_draft(&draft("d1")).unwrap();
+        let mut d = draft("d1");
+        d.body = "Restarted it and bumped it to the front.".into();
+        d.updated_at = 11;
+        s.save_draft(&d).unwrap();
+    }
+    let s = Store::open(dir.path(), key).unwrap();
+    let all = s.drafts().unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].body, "Restarted it and bumped it to the front.");
+    assert_eq!(all[0], Draft { body: all[0].body.clone(), updated_at: 11, ..draft("d1") });
+    s.delete_draft("d1").unwrap();
+    assert!(s.draft("d1").unwrap().is_none());
+}
+
+#[test]
+fn outbox_undo_window_and_claim() {
+    let mut s = Store::open_in_memory().unwrap();
+    s.upsert_account(&account("a1", "support@fernhill.example")).unwrap();
+    s.save_draft(&draft("d1")).unwrap();
+    s.save_draft(&draft("d2")).unwrap();
+    s.queue_draft("d1", 110).unwrap();
+    s.queue_draft("d2", 120).unwrap();
+    assert_eq!(s.next_due().unwrap(), Some(110));
+    // Inside the undo window nothing is claimed.
+    assert!(s.claim_due(105).unwrap().is_empty());
+    // Undo d2 before it is due.
+    assert!(s.unqueue_draft("d2").unwrap());
+    assert_eq!(s.draft("d2").unwrap().unwrap().state, DraftState::Draft);
+    let claimed = s.claim_due(130).unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].id, "d1");
+    assert_eq!(claimed[0].state, DraftState::Sending);
+    // Too late to undo once claimed, and it isn't claimed twice.
+    assert!(!s.unqueue_draft("d1").unwrap());
+    assert!(s.claim_due(200).unwrap().is_empty());
+    s.fail_draft("d1", "535 authentication failed").unwrap();
+    let d1 = s.draft("d1").unwrap().unwrap();
+    assert_eq!((d1.state, d1.error.as_deref()), (DraftState::Failed, Some("535 authentication failed")));
+    // A send cut short by a quit is never retried by itself.
+    s.queue_draft("d2", 1).unwrap();
+    s.claim_due(2).unwrap();
+    assert_eq!(s.fail_interrupted().unwrap(), 1);
+    assert_eq!(s.draft("d2").unwrap().unwrap().state, DraftState::Failed);
+    assert_eq!(s.next_due().unwrap(), None);
+}

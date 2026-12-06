@@ -18,8 +18,8 @@ mod migrations;
 use std::path::{Path, PathBuf};
 
 use pm_core::{
-    Account, AccountId, Address, Flags, Identity, ImapSettings, Mailbox, MailboxId, MailboxRole, MessageId, MessageMeta, ProviderKind,
-    ThreadId,
+    Account, AccountId, Address, Draft, DraftKind, DraftState, Flags, Identity, ImapSettings, Mailbox, MailboxId, MailboxRole, MessageId,
+    MessageMeta, ProviderKind, ThreadId,
 };
 use pm_crypto::VaultKey;
 use pm_crypto::keychain::{Scope, SecretStore};
@@ -486,6 +486,105 @@ impl Store {
         }
     }
 
+    // ───────────────────────────── drafts and the outbox ─────────────────────────────
+
+    /// Saves a draft (insert or replace). Drafts never leave this Mac until sent.
+    pub fn save_draft(&self, d: &Draft) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO drafts (id, account_id, kind, from_name, from_email, to_list, cc_list, bcc_list, subject, body,
+                                 in_reply_to, refs, source_id, state, send_at, error, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+             ON CONFLICT(id) DO UPDATE SET account_id = ?2, kind = ?3, from_name = ?4, from_email = ?5, to_list = ?6,
+                 cc_list = ?7, bcc_list = ?8, subject = ?9, body = ?10, in_reply_to = ?11, refs = ?12, source_id = ?13,
+                 state = ?14, send_at = ?15, error = ?16, updated_at = ?17",
+            params![
+                d.id,
+                d.account.as_str(),
+                d.kind.as_str(),
+                d.from.name,
+                d.from.email,
+                d.to,
+                d.cc,
+                d.bcc,
+                d.subject,
+                d.body,
+                d.in_reply_to,
+                serde_json::to_string(&d.references)?,
+                d.source.as_ref().map(|s| s.as_str().to_owned()),
+                d.state.as_str(),
+                d.send_at,
+                d.error,
+                d.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn draft(&self, id: &str) -> Result<Option<Draft>> {
+        Ok(self.conn.query_row(&format!("SELECT {DRAFT_COLS} FROM drafts WHERE id = ?1"), [id], draft_row).optional()?)
+    }
+
+    /// Every draft, newest first.
+    pub fn drafts(&self) -> Result<Vec<Draft>> {
+        let mut st = self.conn.prepare(&format!("SELECT {DRAFT_COLS} FROM drafts ORDER BY updated_at DESC"))?;
+        Ok(st.query_map([], draft_row)?.collect::<Result<_, _>>()?)
+    }
+
+    pub fn delete_draft(&self, id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM drafts WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Queues a draft to go out at `send_at` (the end of the undo window).
+    pub fn queue_draft(&self, id: &str, send_at: i64) -> Result<()> {
+        self.conn.execute("UPDATE drafts SET state = 'queued', send_at = ?2, error = NULL WHERE id = ?1", params![id, send_at])?;
+        Ok(())
+    }
+
+    /// Undo send: takes a queued draft back while the outbox hasn't claimed it. Returns whether it
+    /// was still queued (false: it is already being sent or is gone).
+    pub fn unqueue_draft(&self, id: &str) -> Result<bool> {
+        Ok(self.conn.execute("UPDATE drafts SET state = 'draft', send_at = NULL WHERE id = ?1 AND state = 'queued'", [id])? == 1)
+    }
+
+    /// Claims every queued draft whose undo window has passed at `now`, marking it `sending`.
+    /// The claim is atomic, so an undo racing the outbox either wins or finds it gone.
+    pub fn claim_due(&mut self, now: i64) -> Result<Vec<Draft>> {
+        let tx = self.conn.transaction()?;
+        let due: Vec<Draft> = {
+            let mut st =
+                tx.prepare(&format!("SELECT {DRAFT_COLS} FROM drafts WHERE state = 'queued' AND send_at <= ?1 ORDER BY send_at"))?;
+            st.query_map([now], draft_row)?.collect::<Result<_, _>>()?
+        };
+        for d in &due {
+            tx.execute("UPDATE drafts SET state = 'sending' WHERE id = ?1", [&d.id])?;
+        }
+        tx.commit()?;
+        Ok(due.into_iter().map(|d| Draft { state: DraftState::Sending, ..d }).collect())
+    }
+
+    /// The earliest `send_at` of a queued draft, for the outbox's next wake.
+    pub fn next_due(&self) -> Result<Option<i64>> {
+        Ok(self.conn.query_row("SELECT MIN(send_at) FROM drafts WHERE state = 'queued'", [], |r| r.get(0))?)
+    }
+
+    /// A send failed: back to a draft the person can fix, with the reason.
+    pub fn fail_draft(&self, id: &str, error: &str) -> Result<()> {
+        self.conn.execute("UPDATE drafts SET state = 'failed', send_at = NULL, error = ?2 WHERE id = ?1", params![id, error])?;
+        Ok(())
+    }
+
+    /// After a crash mid-send, a `sending` draft may or may not have gone out. It becomes a failed
+    /// draft (never resent on its own) so the person checks Sent before sending it again.
+    pub fn fail_interrupted(&self) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE drafts SET state = 'failed', send_at = NULL,
+                 error = 'Penmail quit while sending this. Check Sent before sending it again.'
+             WHERE state = 'sending'",
+            [],
+        )?)
+    }
+
     // ───────────────────────────── identities ─────────────────────────────
 
     pub fn upsert_identity(&self, i: &Identity) -> Result<i64> {
@@ -530,6 +629,30 @@ impl Store {
             .or(ids.first())
             .cloned())
     }
+}
+
+const DRAFT_COLS: &str = "id, account_id, kind, from_name, from_email, to_list, cc_list, bcc_list, subject, body,
+     in_reply_to, refs, source_id, state, send_at, error, updated_at";
+
+fn draft_row(r: &Row<'_>) -> rusqlite::Result<Draft> {
+    Ok(Draft {
+        id: r.get(0)?,
+        account: AccountId::new(r.get::<_, String>(1)?),
+        kind: DraftKind::parse(&r.get::<_, String>(2)?),
+        from: Address { name: r.get(3)?, email: r.get(4)? },
+        to: r.get(5)?,
+        cc: r.get(6)?,
+        bcc: r.get(7)?,
+        subject: r.get(8)?,
+        body: r.get(9)?,
+        in_reply_to: r.get(10)?,
+        references: json_col(r, 11)?,
+        source: r.get::<_, Option<String>>(12)?.map(MessageId::new),
+        state: DraftState::parse(&r.get::<_, String>(13)?),
+        send_at: r.get(14)?,
+        error: r.get(15)?,
+        updated_at: r.get(16)?,
+    })
 }
 
 const MSG_COLS: &str = "m.id, m.account_id, m.mailbox_id, m.uid, m.remote_id, m.message_id, m.in_reply_to, m.refs, m.thread_id,

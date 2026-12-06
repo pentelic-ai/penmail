@@ -2,6 +2,7 @@
 //! drawn after a frame on the Doop canvas `AuTr-Z_6FV`.
 
 pub mod add_account;
+pub mod compose;
 pub mod inbox;
 pub mod parts;
 pub mod welcome;
@@ -22,6 +23,14 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let mut root = col().key("root").w_full().h_full().fill(i.bg).child(screen);
     if s.phase == Phase::Inbox && s.sheet == Some(Sheet::AddAccount) {
         root = root.child(add_account::sheet(s, &i));
+    }
+    if s.phase == Phase::Inbox {
+        if s.compose.is_some() {
+            root = root.child(compose::window(s, &i));
+        }
+        if let Some(t) = compose::toast(s, &i) {
+            root = root.child(t);
+        }
     }
     root
 }

@@ -40,6 +40,8 @@ pub enum Error {
     Unsupported(&'static str),
     #[error("this account has no server settings")]
     NoSettings,
+    #[error("{0}")]
+    Invalid(String),
     #[error(transparent)]
     Store(#[from] pm_store::Error),
     #[error(transparent)]
@@ -74,6 +76,29 @@ pub struct Outgoing {
     /// The Message-ID being replied to, without angle brackets.
     pub in_reply_to: Option<String>,
     pub references: Vec<String>,
+}
+
+impl Outgoing {
+    /// Turns a draft into a message to send: parses its recipient lists, which must name at
+    /// least one recipient.
+    pub fn from_draft(d: &pm_core::Draft) -> Result<Self> {
+        use pm_core::compose::parse_addresses;
+        let parse = |field: &str, s: &str| parse_addresses(s).map_err(|bad| Error::Invalid(format!("{field}: “{bad}” isn't an address")));
+        let out = Self {
+            from: d.from.clone(),
+            to: parse("To", &d.to)?,
+            cc: parse("Cc", &d.cc)?,
+            bcc: parse("Bcc", &d.bcc)?,
+            subject: d.subject.trim().to_owned(),
+            text: d.body.clone(),
+            in_reply_to: d.in_reply_to.clone(),
+            references: d.references.clone(),
+        };
+        if out.to.is_empty() && out.cc.is_empty() && out.bcc.is_empty() {
+            return Err(Error::Invalid("add at least one recipient".into()));
+        }
+        Ok(out)
+    }
 }
 
 /// What a sync pass did.
@@ -221,5 +246,46 @@ pub fn provider_for(account: &Account, secrets: &dyn pm_crypto::keychain::Secret
         K::Graph => Ok(Box::new(graph::GraphProvider)),
         K::Resend => Ok(Box::new(resend::ResendProvider)),
         K::Gmail => Err(Error::Unsupported("Gmail")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use pm_core::{AccountId, Address, Draft, DraftKind, DraftState};
+
+    fn draft(to: &str) -> Draft {
+        Draft {
+            id: "d".into(),
+            account: AccountId::new("a"),
+            kind: DraftKind::New,
+            from: Address::new(None, "support@fernhill.example"),
+            to: to.into(),
+            cc: String::new(),
+            bcc: "audit@fernhill.example".into(),
+            subject: "  Portal access  ".into(),
+            body: "Done.".into(),
+            in_reply_to: None,
+            references: vec![],
+            source: None,
+            state: DraftState::Draft,
+            send_at: None,
+            error: None,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn drafts_become_outgoing_messages() {
+        let o = Outgoing::from_draft(&draft("Jordan Lee <jordan@brightwater.example>")).unwrap();
+        assert_eq!(o.to[0].email, "jordan@brightwater.example");
+        assert_eq!(o.bcc.len(), 1);
+        assert_eq!(o.subject, "Portal access");
+        let err = Outgoing::from_draft(&draft("jordan@brightwater")).unwrap_err().to_string();
+        assert!(err.contains("jordan@brightwater"), "{err}");
+        let mut none = draft("");
+        none.bcc.clear();
+        assert!(Outgoing::from_draft(&none).is_err());
     }
 }

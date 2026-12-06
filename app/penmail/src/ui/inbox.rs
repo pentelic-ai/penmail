@@ -76,7 +76,7 @@ fn toolbar(s: &AppState, i: &Ink) -> El {
                 .center_y()
                 .border_sides([0.0, 0.0, 0.0, 1.0], i.border)
                 .child(search)
-                .child(icon_button(i, "compose", "New message", &icons::PEN)),
+                .child(icon_button(i, "compose", "New message", &icons::PEN).on_press(AppState::open_new_message)),
         )
         .child(
             row()
@@ -89,6 +89,18 @@ fn toolbar(s: &AppState, i: &Ink) -> El {
                 .center_y()
                 .border_sides([0.0, 0.0, 0.0, 1.0], i.border)
                 .child(label(thread_label, i.muted).grow(1.0))
+                .child(
+                    icon_button(i, "reply", "Reply", &icons::REPLY).on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::Reply)),
+                )
+                .child(
+                    icon_button(i, "reply-all", "Reply all", &icons::REPLY_ALL)
+                        .on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::ReplyAll)),
+                )
+                .child(
+                    icon_button(i, "forward", "Forward", &icons::FORWARD)
+                        .on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::Forward)),
+                )
+                .child(el().w(1.0).h(16.0).mx(6.0).fill(i.border))
                 .child(icon_button(i, "archive", "Archive", &icons::ARCHIVE))
                 .child(icon_button(i, "snooze", "Snooze", &icons::CLOCK))
                 .child(icon_button(i, "star", "Star", &icons::STAR))
@@ -148,6 +160,7 @@ fn sidebar(s: &AppState, i: &Ink) -> El {
         .gap(8.0)
         .center_y()
         .fill(i.ink)
+        .on_press(AppState::open_new_message)
         .child(icon(&icons::PLUS, 16.0).color(i.on_ink))
         .child(text("New message").font(sans(size::SM, 500.0)).color(i.on_ink).grow(1.0))
         .child(text("C").font(mono(size::XS)).color(i.on_ink.alpha(0.6)));
@@ -631,6 +644,13 @@ fn plain_body(i: &Ink, t: &str) -> El {
         c = c.child(if quoted { row().pl(12.0).border_sides([0.0, 0.0, 0.0, 2.0], i.border_strong).child(t) } else { t });
     }
     col().w_full().key("reader-text-scroll").grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(c)
+}
+
+/// "Fri, 4 Dec 2026 at 9:41", for reply attributions and forwarded headers.
+pub fn long_time(ts: i64) -> String {
+    let Ok(t) = time::OffsetDateTime::from_unix_timestamp(ts) else { return String::new() };
+    let t = t.to_offset(time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC));
+    format!("{}, {} {} {} at {}:{:02}", &t.weekday().to_string()[..3], t.day(), &t.month().to_string()[..3], t.year(), t.hour(), t.minute())
 }
 
 fn full_time(ts: i64, now: i64) -> String {

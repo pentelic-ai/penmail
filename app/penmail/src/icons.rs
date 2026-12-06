@@ -66,6 +66,14 @@ lucide!(
     "pm-server",
     r#"<rect width="20" height="8" x="2" y="2"/><rect width="20" height="8" x="2" y="14"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/>"#
 );
+lucide!(CLOSE, "pm-close", r#"<path d="M18 6 6 18"/><path d="m6 6 12 12"/>"#);
+lucide!(REPLY, "pm-reply", r#"<polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/>"#);
+lucide!(
+    REPLY_ALL,
+    "pm-reply-all",
+    r#"<polyline points="7 17 2 12 7 7"/><polyline points="12 17 7 12 12 7"/><path d="M22 18v-2a4 4 0 0 0-4-4H7"/>"#
+);
+lucide!(FORWARD, "pm-forward", r#"<polyline points="15 17 20 12 15 7"/><path d="M4 18v-2a4 4 0 0 1 4-4h12"/>"#);
 lucide!(CHECK, "pm-check", r#"<path d="M20 6 9 17l-5-5"/>"#);
 lucide!(CHEVRON_RIGHT, "pm-chevron-right", r#"<path d="m9 18 6-6-6-6"/>"#);
 lucide!(CHEVRON_DOWN, "pm-chevron-down", r#"<path d="m6 9 6 6 6-6"/>"#);
