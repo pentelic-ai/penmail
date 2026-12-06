@@ -368,3 +368,118 @@ async fn backfill_pages_below_the_oldest_date() {
     assert_eq!(d.backfill_done, Some(true));
     assert!(d.token.is_none());
 }
+
+fn penmail_rules() -> Vec<pm_rules::Rule> {
+    use pm_rules::{Action, Condition, Rule};
+    vec![
+        Rule {
+            id: "receipts".into(),
+            name: "Receipts to Archive".into(),
+            enabled: true,
+            mailbox: "graph:alex.rivera@outlook.example".into(),
+            conditions: vec![Condition::From("@receipts.example".into())],
+            actions: vec![Action::Move("Archive/2026".into())],
+        },
+        Rule {
+            id: "nowhere".into(),
+            name: "Into a folder that doesn't exist".into(),
+            enabled: true,
+            mailbox: "graph:alex.rivera@outlook.example".into(),
+            conditions: vec![Condition::SubjectContains("x".into())],
+            actions: vec![Action::Move("Missing".into())],
+        },
+    ]
+}
+
+/// Records request bodies so the test can check what was sent.
+#[derive(Clone)]
+struct Capture(Arc<std::sync::Mutex<Vec<Value>>>, ResponseTemplate);
+
+impl Capture {
+    fn new(r: ResponseTemplate) -> Self {
+        Self(Default::default(), r)
+    }
+}
+
+impl Respond for Capture {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        if let Ok(v) = serde_json::from_slice(&req.body) {
+            self.0.lock().unwrap().push(v);
+        }
+        self.1.clone()
+    }
+}
+
+#[tokio::test]
+async fn installs_penmail_rules_beside_the_persons_own() {
+    let (server, p, _) = setup().await;
+    mount_folders(&server).await;
+    let base = server.uri();
+    Mock::given(method("GET"))
+        .and(path("/me/mailFolders/inbox/messageRules"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(fixture("message-rules.json", &base)))
+        .mount(&server)
+        .await;
+    let created = Capture::new(ResponseTemplate::new(201).set_body_json(json!({"id": "new"})));
+    Mock::given(method("POST"))
+        .and(path("/me/mailFolders/inbox/messageRules"))
+        .respond_with(created.clone())
+        .expect(1)
+        .mount(&server)
+        .await;
+    // The orphan (deleted on another Mac) goes; the person's own rule is never touched.
+    Mock::given(method("DELETE"))
+        .and(path("/me/mailFolders/inbox/messageRules/AQAAAJ5dZqB="))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/me/mailFolders/inbox/messageRules/AQAAAJ5dZqA="))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let skipped = p.install_rules(&penmail_rules()).await.unwrap();
+    assert_eq!(skipped, ["nowhere"], "a missing folder is reported, not guessed");
+    let bodies = created.0.lock().unwrap().clone();
+    assert_eq!(bodies[0]["actions"]["moveToFolder"], "AQMkAArchive2026", "the nested folder resolves to its id");
+    assert!(bodies[0]["displayName"].as_str().unwrap().starts_with("Receipts to Archive · penmail:receipts:"));
+}
+
+#[tokio::test]
+async fn leaves_an_unchanged_rule_alone_and_repairs_an_edited_one() {
+    let (server, p, _) = setup().await;
+    mount_folders(&server).await;
+    let folders = |f: &str| if f == "Archive/2026" { Some("AQMkAArchive2026".to_owned()) } else { None };
+    let mine = pm_rules::graph::compile(&penmail_rules()[0], 1, &folders).unwrap();
+    let mut installed = mine.clone();
+    installed["id"] = json!("AQAAAJ5dZqC=");
+    // As Graph returns it: with nulls.
+    installed["conditions"]["bodyContains"] = Value::Null;
+    let list = Arc::new(std::sync::Mutex::new(json!({"value": [installed.clone()]})));
+    struct List(Arc<std::sync::Mutex<Value>>);
+    impl Respond for List {
+        fn respond(&self, _: &Request) -> ResponseTemplate {
+            ResponseTemplate::new(200).set_body_json(self.0.lock().unwrap().clone())
+        }
+    }
+    Mock::given(method("GET")).and(path("/me/mailFolders/inbox/messageRules")).respond_with(List(list.clone())).mount(&server).await;
+    let patched = Capture::new(ResponseTemplate::new(200).set_body_json(json!({})));
+    Mock::given(method("PATCH"))
+        .and(path("/me/mailFolders/inbox/messageRules/AQAAAJ5dZqC="))
+        .respond_with(patched.clone())
+        .mount(&server)
+        .await;
+
+    // In sync: nothing is written.
+    p.install_rules(&penmail_rules()[..1]).await.unwrap();
+    assert!(patched.0.lock().unwrap().is_empty());
+    // Someone changed the folder in Outlook: drift, and Repair writes Penmail's version back.
+    installed["actions"]["moveToFolder"] = json!("AQMkAInbox");
+    *list.lock().unwrap() = json!({"value": [installed]});
+    let found = pm_rules::graph::parse(&p.message_rules().await.unwrap());
+    assert!(found[0].edited());
+    p.install_rules(&penmail_rules()[..1]).await.unwrap();
+    assert_eq!(patched.0.lock().unwrap()[0]["actions"]["moveToFolder"], "AQMkAArchive2026");
+}

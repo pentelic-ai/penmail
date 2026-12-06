@@ -21,6 +21,7 @@ pm-cloud.workspace = true
 pm-crypto.workspace = true
 pm-render.workspace = true
 pm-vault.workspace = true
+pm-rules.workspace = true
 serde.workspace = true
 base64.workspace = true
 rune.workspace = true

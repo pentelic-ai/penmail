@@ -9,10 +9,13 @@
 
 mod account;
 mod compose;
+mod crash;
 mod encryption;
 mod icons;
 mod palette;
+mod rules;
 mod sample;
+mod settings;
 mod snooze;
 mod state;
 mod sync;
@@ -187,6 +190,24 @@ fn scenes() -> &'static [Scene] {
             s.approval =
                 Some(encryption::Approval { id: "p1".into(), device: "Studio Mac mini".into(), code: Some("482917".into()), busy: false });
         }),
+        ("settings-account", |s| sample::settings(s, settings::Section::Account)),
+        ("settings-devices", |s| sample::settings(s, settings::Section::Devices)),
+        ("settings-plan", |s| sample::settings(s, settings::Section::Plan)),
+        ("settings-rules", |s| sample::settings(s, settings::Section::Rules)),
+        ("settings-privacy", |s| sample::settings(s, settings::Section::Privacy)),
+        ("rules-new", |s| {
+            sample::settings(s, settings::Section::Rules);
+            if let Some(st) = &mut s.settings {
+                let mut f = settings::RuleForm::default();
+                f.value = rune::TextEdit::new("@harbor.example");
+                f.target = rune::TextEdit::new("Billing");
+                st.form = Some(f);
+            }
+        }),
+        ("limit-rules", |s| {
+            sample::settings(s, settings::Section::Rules);
+            s.limit = Some(account::Limit::Rules { used: 10, limit: 10 });
+        }),
         ("empty", |s| {
             s.sample = true;
             s.phase = Phase::Inbox;
@@ -210,6 +231,13 @@ fn on_key(s: &mut AppState, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     if s.limit.is_some() || s.confirm_sign_out || s.vault.needs_screen() || s.approval.is_some() {
+        return false;
+    }
+    if s.phase == Phase::Inbox && ev.is_command(',') {
+        s.open_settings(settings::Section::Account);
+        return true;
+    }
+    if s.settings.is_some() {
         return false;
     }
     if s.phase != Phase::Inbox || s.sheet.is_some() || s.compose.is_some() || s.palette.is_some() {

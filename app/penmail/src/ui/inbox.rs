@@ -338,6 +338,17 @@ fn sidebar(s: &AppState, i: &Ink) -> El {
             .child(text(plan).font(LABEL).text_case(TextCase::Uppercase).color(i.icon))
             .child(
                 row()
+                    .key("open-settings")
+                    .role("button")
+                    .label("Settings")
+                    .focusable(true)
+                    .size(20.0, 20.0)
+                    .center()
+                    .child(icon(&icons::GEAR, 14.0).color(i.icon))
+                    .on_press(|s: &mut AppState| s.open_settings(crate::settings::Section::Account)),
+            )
+            .child(
+                row()
                     .key("sign-out")
                     .role("button")
                     .label("Sign out")

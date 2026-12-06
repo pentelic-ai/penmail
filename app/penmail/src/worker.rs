@@ -86,6 +86,15 @@ pub fn start(handle: AppHandle<AppState>) {
     if CTX.set(ctx.clone()).is_err() {
         return;
     }
+    let info = device_info();
+    crate::crash::install(ctx.data_dir.clone(), info.os, info.model);
+    // Debug builds: `PENMAIL_TEST_CRASH=1` panics the worker once, to test the reporter.
+    if cfg!(debug_assertions) && std::env::var("PENMAIL_TEST_CRASH").is_ok_and(|v| v == "1") {
+        ctx.rt.spawn(async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            panic!("test crash for the reporter (sending as support@fernhill.example)");
+        });
+    }
     let c = ctx.clone();
     ctx.rt.spawn(async move { launch(c).await });
     let c = ctx.clone();
@@ -249,6 +258,33 @@ async fn launch(ctx: Arc<Ctx>) {
             spawn_account(&ctx, a);
         }
         return;
+    }
+    // Device preferences.
+    let c = ctx.clone();
+    let prefs = tokio::task::spawn_blocking(move || {
+        let s = open_store(&c)?;
+        Some((
+            s.kv(crate::account::keys::CRASH_REPORTS).ok().flatten().as_deref() == Some("true"),
+            s.kv(crate::account::keys::APPROVE_DEVICES).ok().flatten().as_deref() != Some("false"),
+        ))
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some((crash, approve)) = prefs {
+        ctx.handle.update(move |s, _| {
+            s.crash_reports = crash;
+            s.approve_devices = approve;
+        });
+    }
+    // A crash report from the last run goes out only when the person opted in; it's deleted
+    // either way.
+    let crashed = crate::crash::take(&ctx.data_dir);
+    if let Some(report) = crashed
+        && prefs.is_some_and(|(crash, _)| crash)
+        && let Ok(body) = serde_json::to_value(&report)
+    {
+        let _ = ctx.cloud.crash(&body).await;
     }
     // Local data first: the inbox shows from the store before any network.
     let store_ctx = ctx.clone();
@@ -414,6 +450,77 @@ pub fn open_checkout(signed_in: bool) {
         let url = if signed_in { c.cloud.checkout_url().await.ok() } else { None };
         let url = url.unwrap_or_else(|| "https://pentelic.ai/pricing".into());
         c.handle.update(move |_, tx| crate::ui::parts::open(tx, &url));
+    });
+}
+
+/// Opens the Polar customer portal (manage or cancel Plus); before the first checkout, the
+/// account page.
+pub fn open_portal() {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let url = c.cloud.portal_url().await.unwrap_or_else(|_| "https://pentelic.ai/account".into());
+        c.handle.update(move |_, tx| crate::ui::parts::open(tx, &url));
+    });
+}
+
+/// Loads what a Settings section shows: devices from the cloud, rules from the store (and a
+/// provider check for Rules).
+pub fn settings_opened(section: crate::settings::Section) {
+    use crate::settings::Section as S;
+    let Some(ctx) = ctx() else { return };
+    match section {
+        S::Rules => crate::rules::refresh(true, false),
+        S::Account => crate::rules::refresh(false, false),
+        S::Devices => {
+            let c = ctx.clone();
+            ctx.rt.spawn(async move {
+                let res = c.cloud.devices().await;
+                if let Ok(me) = c.cloud.me().await {
+                    remember_me(&c, &me).await;
+                    c.handle.update(move |s, _| s.set_me(me));
+                }
+                c.handle.update(move |s, _| {
+                    if let Some(st) = &mut s.settings {
+                        match res {
+                            Ok(d) => {
+                                st.loaded.devices = Some(d);
+                                st.loaded.devices_error = None;
+                            }
+                            Err(e) => st.loaded.devices_error = Some(format!("Couldn't load your devices: {e}")),
+                        }
+                    }
+                });
+            });
+        }
+        _ => {}
+    }
+}
+
+/// Signs another device out of the account (its slot frees at once).
+pub fn remove_device(id: String) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let res = c.cloud.remove_device(&id).await;
+        c.handle.update(move |s, _| {
+            s.notice = Some(match res {
+                Ok(()) => ("Signed that device out · its slot is free".into(), false),
+                Err(e) => (format!("Couldn't sign it out: {e}"), true),
+            });
+        });
+        settings_opened(crate::settings::Section::Devices);
+    });
+}
+
+/// Saves a device-only preference (`pref.*`; never synced).
+pub fn set_pref(key: &'static str, value: &'static str) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn_blocking(move || {
+        if let Some(s) = open_store(&c) {
+            let _ = s.set_kv(key, value);
+        }
     });
 }
 
@@ -799,15 +906,31 @@ async fn sync_once(c: &Arc<Ctx>, account: &Account) -> Result<(), pm_sync::Error
     .map_err(|e| pm_sync::Error::Other(e.to_string()))??;
     let deltas = provider.sync_deltas(&reqs, SYNC_LIMIT).await?;
     let c2 = c.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), pm_sync::Error> {
+    let a2 = account.clone();
+    let ruled = tokio::task::spawn_blocking(move || -> Result<usize, pm_sync::Error> {
         let mut store = open_store(&c2).ok_or_else(|| pm_sync::Error::Other("couldn't open the local store".into()))?;
+        let mut ruled = 0;
         for (m, d) in wanted.iter().zip(deltas) {
+            // New inbox mail goes through the rules that run on this Mac (iCloud, Resend, IMAP
+            // without Sieve). Only mail that arrived since the last pass, never the first sync.
+            let fresh: Vec<pm_core::MessageMeta> = if m.role == MailboxRole::Inbox && store.sync_state(&m.id)?.uid_next.is_some() {
+                let known = store.uids(&m.id)?;
+                d.messages.iter().filter(|x| x.uid == 0 || !known.contains(&x.uid)).cloned().collect()
+            } else {
+                Vec::new()
+            };
             pm_sync::store_delta(&mut store, m, d)?;
+            if !fresh.is_empty() {
+                ruled += crate::rules::run_local(&mut store, &a2, &fresh, crate::compose::now());
+            }
         }
-        Ok(())
+        Ok(ruled)
     })
     .await
     .map_err(|e| pm_sync::Error::Other(e.to_string()))??;
+    if ruled > 0 {
+        kick_ops();
+    }
     c.handle.update(|s, _| {
         s.last_sync = Some(std::time::SystemTime::now());
         s.syncing_accounts.clear();

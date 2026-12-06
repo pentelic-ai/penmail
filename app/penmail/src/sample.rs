@@ -218,3 +218,106 @@ pub fn inbox(s: &mut AppState) {
     s.body = body(&s.items[0]);
     s.last_sync = Some(std::time::SystemTime::now());
 }
+
+/// Settings sample data: devices and rules after the canvas frames.
+pub fn settings(s: &mut AppState, section: crate::settings::Section) {
+    use pm_rules::{Action as A, Condition as C, Drift, Placement, Rule};
+    inbox(s);
+    s.sample_me();
+    s.vault = crate::encryption::Vault::Ready;
+    s.vault_synced_at = Some(std::time::SystemTime::now());
+    let mut st = crate::settings::Settings::new(section);
+    let dev = |id: &str, name: &str, model: &str, os: &str, v: &str, seen: &str, current: bool| pm_cloud::Device {
+        id: id.into(),
+        name: name.into(),
+        created_at: None,
+        model: Some(model.into()),
+        os: Some(os.into()),
+        app_version: Some(v.into()),
+        last_seen_at: Some(seen.into()),
+        current,
+    };
+    st.loaded.devices = Some(vec![
+        dev("d1", "Alex's MacBook Pro", "MacBook Pro 14\"", "macOS 15.2", "1.0.0", "2026-12-04T14:40:00Z", true),
+        dev("d2", "Studio Mac mini", "Mac mini", "macOS 15.1", "1.0.0", "2026-12-01T10:00:00Z", false),
+    ]);
+    let rule = |id: &str, name: &str, mb: &str, c: C, a: A| Rule {
+        id: id.into(),
+        name: name.into(),
+        enabled: true,
+        mailbox: mb.into(),
+        conditions: vec![c],
+        actions: vec![a],
+    };
+    let row = |r: Rule, addr: &str, hue: u8, p: Placement, host: &str, d: Option<Drift>| crate::settings::RuleRow {
+        rule: r,
+        address: addr.into(),
+        hue,
+        placement: p,
+        host: host.into(),
+        drift: d,
+    };
+    let ol = "graph:alex.rivera@outlook.example";
+    let fm = "imap:me@alexrivera.example";
+    st.loaded.rules = vec![
+        row(
+            rule("r1", "Receipts to Receipts", ol, C::From("*@receipts.example".into()), A::Move("Receipts".into())),
+            "alex.rivera@outlook.example",
+            2,
+            Placement::Graph,
+            "Outlook",
+            Some(Drift::InSync),
+        ),
+        row(
+            rule("r2", "Newsletters skip the inbox", ol, C::ListId(String::new()), A::Move("Reading".into())),
+            "alex.rivera@outlook.example",
+            2,
+            Placement::Graph,
+            "Outlook",
+            Some(Drift::InSync),
+        ),
+        row(
+            rule("r3", "Flag Jordan Lee", ol, C::From("jordan@brightwater.example".into()), A::Star),
+            "alex.rivera@outlook.example",
+            2,
+            Placement::Graph,
+            "Outlook",
+            Some(Drift::InSync),
+        ),
+        row(
+            rule("r4", "GitHub notifications", fm, C::From("*@github.example".into()), A::Move("Dev".into())),
+            "me@alexrivera.example",
+            6,
+            Placement::Sieve,
+            "Fastmail",
+            Some(Drift::InSync),
+        ),
+        row(
+            rule("r5", "Invoices to Finance", fm, C::SubjectContains("invoice".into()), A::Move("Finance".into())),
+            "me@alexrivera.example",
+            6,
+            Placement::Sieve,
+            "Fastmail",
+            Some(Drift::Edited),
+        ),
+        row(
+            rule("r6", "Mute calendar replies", fm, C::SubjectContains("Accepted".into()), A::Archive),
+            "me@alexrivera.example",
+            6,
+            Placement::Sieve,
+            "Fastmail",
+            Some(Drift::InSync),
+        ),
+        row(
+            rule("r7", "Apple receipts", "imap:alex@icloud.example", C::From("*@apple.example".into()), A::Move("Receipts".into())),
+            "alex@icloud.example",
+            7,
+            Placement::Device,
+            "iCloud",
+            None,
+        ),
+    ];
+    st.loaded.rules_checked = Some(now() - 120);
+    s.clock_now = Some(now());
+    s.settings = Some(st);
+}

@@ -9,6 +9,7 @@ pub mod limit_sheet;
 pub mod move_sheet;
 pub mod palette;
 pub mod parts;
+pub mod settings;
 pub mod shortcuts;
 pub mod snooze_sheet;
 pub mod welcome;
@@ -26,11 +27,12 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         Phase::Waiting => welcome::waiting(s, &i),
         Phase::Inbox if matches!(s.vault, crate::encryption::Vault::Setup(_)) => encryption::setup(s, &i),
         Phase::Inbox if matches!(s.vault, crate::encryption::Vault::Unlock(_)) => encryption::unlock(s, &i),
+        Phase::Inbox if s.settings.is_some() => settings::view(s, &i),
         Phase::Inbox => inbox::inbox(s, cx, &i),
     };
     let mut root = col().key("root").w_full().h_full().fill(i.bg).child(screen);
     // The recovery key and unlock screens come first; sheets wait behind them.
-    let inbox = s.phase == Phase::Inbox && !s.vault.needs_screen();
+    let inbox = s.phase == Phase::Inbox && !s.vault.needs_screen() && s.settings.is_none();
     if inbox && s.sheet == Some(Sheet::AddAccount) {
         root = root.child(add_account::sheet(s, &i));
     }
@@ -54,7 +56,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             root = root.child(shortcuts::sheet(s, &i));
         }
     }
-    if inbox && s.approval.is_some() {
+    if s.phase == Phase::Inbox && !s.vault.needs_screen() && s.approval.is_some() {
         root = root.child(encryption::approval_sheet(s, &i));
     }
     if s.limit.is_some() {

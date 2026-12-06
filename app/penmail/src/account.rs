@@ -11,6 +11,8 @@ pub const OFFLINE_GRACE_SECS: i64 = 30 * 86_400;
 pub mod keys {
     pub const ME: &str = "account.me";
     pub const LAST_PING_DAY: &str = "account.last_ping_day";
+    /// Opt-in crash reports (Settings → Privacy). Off unless set to "true".
+    pub const CRASH_REPORTS: &str = "pref.crash_reports";
     /// "Approve new devices from this Mac" (Settings → Devices). On unless set to "false".
     pub const APPROVE_DEVICES: &str = "pref.approve_devices";
 }
@@ -46,6 +48,11 @@ pub enum Limit {
     Mailboxes { used: u32, limit: u32, adding: Option<String> },
     /// Signing in on one device too many (`403 device_limit`).
     Devices { limit: u32 },
+    /// Installing a provider rule past the plan's count.
+    Rules { used: u32, limit: u32 },
+    /// A Plus feature (send later, follow-ups, templates, smart folders, cross-account rules).
+    #[allow(dead_code)] // Raised by the send-later gate (next PR).
+    Feature { name: &'static str, blurb: &'static str },
 }
 
 impl Limit {
@@ -53,6 +60,8 @@ impl Limit {
         match self {
             Self::Mailboxes { .. } => "Add mailbox",
             Self::Devices { .. } => "Sign in",
+            Self::Rules { .. } => "New rule",
+            Self::Feature { .. } => "Penmail Plus",
         }
     }
 
@@ -60,6 +69,8 @@ impl Limit {
         match self {
             Self::Mailboxes { limit, .. } => format!("Free includes {limit} mailboxes"),
             Self::Devices { limit } => format!("Free includes {limit} devices"),
+            Self::Rules { limit, .. } => format!("Free includes {limit} provider rules"),
+            Self::Feature { name, .. } => format!("{name} is part of Plus"),
         }
     }
 
@@ -70,6 +81,12 @@ impl Limit {
             Self::Devices { limit } => format!(
                 "Your account is signed in on {limit} devices already. Sign one out at pentelic.ai/account, or move to Plus, then sign in again."
             ),
+            Self::Rules { used, .. } => {
+                format!(
+                    "You have {used} rules running at your providers. To add another, turn one off or move to Plus. Rules that run on your Macs don't count."
+                )
+            }
+            Self::Feature { blurb, .. } => (*blurb).to_owned(),
         }
     }
 
@@ -78,6 +95,8 @@ impl Limit {
         match self {
             Self::Mailboxes { used, limit, .. } => Some(("Mailboxes", format!("{used} of {limit}"), frac(*used, *limit))),
             Self::Devices { limit } => Some(("Devices", format!("{limit} of {limit}"), 1.0)),
+            Self::Rules { used, limit } => Some(("Provider rules", format!("{used} of {limit}"), frac(*used, *limit))),
+            Self::Feature { .. } => None,
         }
     }
 }

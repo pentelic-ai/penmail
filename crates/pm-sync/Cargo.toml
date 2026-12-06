@@ -12,6 +12,7 @@ publish.workspace = true
 pm-core.workspace = true
 pm-crypto.workspace = true
 pm-store.workspace = true
+pm-rules.workspace = true
 async-imap.workspace = true
 async-trait.workspace = true
 base64.workspace = true
