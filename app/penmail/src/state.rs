@@ -50,7 +50,8 @@ pub enum Undo {
 }
 
 /// The provider tiles on the add-account sheet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ProviderChoice {
     ICloud,
     Fastmail,
@@ -1468,7 +1469,7 @@ impl AppState {
             pm_core::MailAction::Seen { on } => self.fx.read = Some((id.clone(), !*on, n)),
             _ => {}
         }
-        if action.moves() {
+        if action.moves() && (self.sample || !matches!(action, pm_core::MailAction::CopyThenArchive { .. })) {
             let who = self.selected_item().and_then(|it| it.meta.from.as_ref()).map(|f| f.display().to_owned()).unwrap_or_default();
             let what = action.describe();
             self.toast(&if who.is_empty() { what.to_owned() } else { format!("{what} · {who}") });
@@ -1658,16 +1659,80 @@ impl AppState {
         true
     }
 
+    /// Receives live progress and completion events from [`pm_sync::cross_account_copy`] and
+    /// swaps the progress pill for the undo toast once the copy lands.
+    pub fn on_copy_event(&mut self, ev: pm_sync::CopyEvent) {
+        use crate::macos::drag::CopyStage;
+        use pm_sync::CopyEvent;
+        let matches_active = |op: i64, p: &crate::macos::drag::CopyProgress| p.op_id.is_none() || p.op_id == Some(op);
+        match ev {
+            CopyEvent::Fetching { op } => {
+                if let Some(p) = self.macos.copy_progress.as_mut().filter(|p| matches_active(op, p)) {
+                    p.op_id = Some(op);
+                    p.stage = CopyStage::Fetching;
+                }
+            }
+            CopyEvent::Appending { op, bytes } => {
+                if let Some(p) = self.macos.copy_progress.as_mut().filter(|p| matches_active(op, p)) {
+                    p.op_id = Some(op);
+                    p.stage = CopyStage::Appending { bytes };
+                }
+            }
+            CopyEvent::Archiving { op } => {
+                if let Some(p) = self.macos.copy_progress.as_mut().filter(|p| matches_active(op, p)) {
+                    p.op_id = Some(op);
+                    p.stage = CopyStage::Archiving;
+                }
+            }
+            CopyEvent::Completed { op, .. } => {
+                if self.macos.copy_progress.as_ref().is_some_and(|p| matches_active(op, p))
+                    && let Some(p) = self.macos.copy_progress.take()
+                {
+                    self.toast(&p.done_text);
+                    self.notice = Some((format!("{} · z to undo", p.done_text), false));
+                }
+            }
+            CopyEvent::Failed { op, error, retrying } => {
+                if self.macos.copy_progress.as_ref().is_some_and(|p| matches_active(op, p)) {
+                    if retrying {
+                        if let Some(p) = self.macos.copy_progress.as_mut() {
+                            p.stage = CopyStage::Queued;
+                        }
+                    } else {
+                        self.macos.copy_progress = None;
+                        self.notice = Some((format!("Couldn't copy message: {error}"), true));
+                    }
+                }
+            }
+        }
+    }
+
     /// The op runner finished some ops: refresh, and say so when the server refused one.
     pub fn ops_finished(&mut self, outcomes: Vec<pm_sync::OpOutcome>) {
-        let refused = outcomes.iter().any(|o| o.result.is_err() && !o.retrying);
-        let retrying = outcomes.iter().any(|o| o.retrying);
-        if !retrying
-            && let Some(p) = self.macos.copy_progress.take()
-            && !refused
-        {
-            self.toast(&p.done_text);
-            self.notice = Some((format!("{} · z to undo", p.done_text), false));
+        if let Some(active_op) = self.macos.copy_progress.as_ref().map(|p| p.op_id) {
+            match active_op {
+                Some(id) => {
+                    if let Some(o) = outcomes.iter().find(|o| o.op == id)
+                        && !o.retrying
+                        && let Some(p) = self.macos.copy_progress.take()
+                        && o.result.is_ok()
+                    {
+                        self.toast(&p.done_text);
+                        self.notice = Some((format!("{} · z to undo", p.done_text), false));
+                    }
+                }
+                None => {
+                    let refused = outcomes.iter().any(|o| o.result.is_err() && !o.retrying);
+                    let retrying = outcomes.iter().any(|o| o.retrying);
+                    if !retrying
+                        && let Some(p) = self.macos.copy_progress.take()
+                        && !refused
+                    {
+                        self.toast(&p.done_text);
+                        self.notice = Some((format!("{} · z to undo", p.done_text), false));
+                    }
+                }
+            }
         }
         if let Some(e) = outcomes.iter().find_map(|o| o.result.as_ref().err().filter(|_| !o.retrying)) {
             self.notice = Some((format!("The server refused a change, so it was undone: {e}"), true));
@@ -1706,13 +1771,33 @@ impl AppState {
         self.clock_now.unwrap_or_else(crate::compose::now)
     }
 
+    /// The [`ProviderChoice`] saved when `a` was set up, if known.
+    pub fn account_provider_choice(&self, a: &Account) -> Option<ProviderChoice> {
+        let key = crate::rules::mailbox_key(a);
+        self.prefs.account_prefs.get(&key).and_then(|p| p.provider_choice)
+    }
+
+    /// Product name for `a` ("Google Workspace", "Fastmail", "iCloud", "Microsoft 365", "Resend", or "IMAP").
+    pub fn provider_name(&self, a: &Account) -> &'static str {
+        crate::provider::product_name(a, self.account_provider_choice(a))
+    }
+
+    /// Resolved [`ProviderChoice`] for `a` (for provider badges and reconnect forms).
+    pub fn provider_choice(&self, a: &Account) -> ProviderChoice {
+        crate::provider::choice_for(a, self.account_provider_choice(a))
+    }
+
     /// Every address the person can send from.
     pub fn sender_choices(&self) -> Vec<FromChoice> {
         if self.sample {
-            return crate::compose::from_choices(&self.accounts, |_| Vec::new());
+            return crate::compose::from_choices_with(&self.accounts, |_| Vec::new(), |a| self.account_provider_choice(a));
         }
         let store = crate::worker::ctx().and_then(|c| crate::worker::open_store(&c));
-        crate::compose::from_choices(&self.accounts, |a| store.as_ref().and_then(|s| s.identities(a).ok()).unwrap_or_default())
+        crate::compose::from_choices_with(
+            &self.accounts,
+            |a| store.as_ref().and_then(|s| s.identities(a).ok()).unwrap_or_default(),
+            |a| self.account_provider_choice(a),
+        )
     }
 
     pub fn open_new_message(&mut self) {
@@ -3015,12 +3100,18 @@ impl AppState {
                 self.toast(&done);
                 self.notice = Some((format!("{done} · z to undo"), false));
             } else {
-                // The copy runs through the op log; the pill shows until it reports back.
+                // The copy runs through the op log; the pill shows until pm-sync reports back.
+                let op_id = match self.undo.last() {
+                    Some(Undo::Op { op, .. }) => Some(*op),
+                    _ => None,
+                };
                 self.macos.copy_progress = Some(crate::macos::drag::CopyProgress {
+                    op_id,
                     source_email: item.account_email.clone(),
                     source_color: item.account_color,
                     dest_label: dst_label,
                     dest_color: dst_color,
+                    stage: crate::macos::drag::CopyStage::Queued,
                     done_text: done,
                 });
             }

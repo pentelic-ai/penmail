@@ -20,6 +20,7 @@ mod macos;
 mod motion;
 mod onboarding;
 mod palette;
+mod provider;
 mod reader_state;
 mod rules;
 mod sample;
@@ -475,10 +476,12 @@ fn scenes() -> &'static [Scene] {
             scrub_sample_brands(s);
             let (src, dst) = (s.items[2].clone(), s.accounts[1].clone());
             s.macos.copy_progress = Some(macos::drag::CopyProgress {
+                op_id: None,
                 source_email: src.account_email.clone(),
                 source_color: src.account_color,
                 dest_label: format!("{} / Invoices", dst.label()),
                 dest_color: Some(dst.color),
+                stage: macos::drag::CopyStage::Queued,
                 done_text: format!("Copied to {} / Invoices & archived", dst.label()),
             });
         }),
@@ -638,28 +641,28 @@ fn scrub_sample_brands(s: &mut AppState) {
 /// Eight fictional `.example` accounts matching `settings-04` and `states-09` sample scenes.
 fn sample_eight_accounts() -> Vec<pm_core::Account> {
     use pm_core::{Account, AccountId, Endpoint, ImapSettings, ProviderKind, Security};
-    let specs: &[(&str, &str, ProviderKind, u8)] = &[
-        ("northwind.example", "alex@northwind.example", ProviderKind::Imap, 0),
-        ("billing@northwind", "billing@northwind.example", ProviderKind::Imap, 1),
-        ("Outlook · personal", "alex.rivera@outlook.example", ProviderKind::Graph, 2),
-        ("Fernhill support", "support@fernhill.example", ProviderKind::Imap, 3),
-        ("hello@harbor.example", "hello@harbor.example", ProviderKind::Resend, 4),
-        ("alerts@harbor.example", "alerts@harbor.example", ProviderKind::Resend, 5),
-        ("me@alexrivera.example", "me@alexrivera.example", ProviderKind::Imap, 6),
-        ("iCloud", "alex@icloud.example", ProviderKind::Imap, 7),
+    let specs: &[(&str, &str, ProviderKind, Option<&str>, u8)] = &[
+        ("northwind.example", "alex@northwind.example", ProviderKind::Imap, Some("imap.gmail.com"), 0),
+        ("billing@northwind", "billing@northwind.example", ProviderKind::Imap, Some("imap.gmail.com"), 1),
+        ("Outlook · personal", "alex.rivera@outlook.example", ProviderKind::Graph, None, 2),
+        ("Fernhill support", "support@fernhill.example", ProviderKind::Graph, None, 3),
+        ("hello@harbor.example", "hello@harbor.example", ProviderKind::Resend, None, 4),
+        ("alerts@harbor.example", "alerts@harbor.example", ProviderKind::Resend, None, 5),
+        ("me@alexrivera.example", "me@alexrivera.example", ProviderKind::Imap, Some("imap.fastmail.com"), 6),
+        ("iCloud", "alex@icloud.example", ProviderKind::Imap, Some("imap.mail.me.com"), 7),
     ];
     specs
         .iter()
         .enumerate()
-        .map(|(idx, (name, email, provider, color))| Account {
+        .map(|(idx, (name, email, provider, host, color))| Account {
             id: AccountId::new(format!("sample-notif-{idx}")),
             provider: *provider,
             email: (*email).into(),
             display_name: Some((*name).into()),
             color: *color,
-            imap: (*provider == ProviderKind::Imap).then(|| ImapSettings {
-                imap: Endpoint::new("imap.example", 993, Security::Tls),
-                smtp: Endpoint::new("smtp.example", 465, Security::Tls),
+            imap: host.map(|h| ImapSettings {
+                imap: Endpoint::new(h, 993, Security::Tls),
+                smtp: Endpoint::new(h.replace("imap.", "smtp."), 465, Security::Tls),
                 username: (*email).into(),
             }),
             aliases: vec![],

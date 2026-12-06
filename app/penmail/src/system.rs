@@ -286,24 +286,17 @@ pub fn ago_short(secs: i64) -> String {
 
 /// Human-friendly provider short name for banners and error cards.
 pub fn provider_short_name(account: &Account) -> String {
-    match account.provider {
-        ProviderKind::Graph => "Outlook".into(),
-        ProviderKind::Resend => "Resend".into(),
-        ProviderKind::Gmail => "Gmail".into(),
-        ProviderKind::Imap => {
-            let host = account.imap.as_ref().map(|im| im.imap.host.to_ascii_lowercase()).unwrap_or_default();
-            if host.contains("fastmail") {
-                "Fastmail".into()
-            } else if host.contains("mail.me.com") || host.contains("icloud") {
-                "iCloud".into()
-            } else if host.contains("yahoo") {
-                "Yahoo".into()
-            } else if host.contains("zoho") {
-                "Zoho".into()
-            } else {
-                "IMAP".into()
-            }
-        }
+    let name = crate::provider::product_name(account, None);
+    if name != "IMAP" {
+        return name.to_owned();
+    }
+    let host = account.imap.as_ref().map(|im| im.imap.host.to_ascii_lowercase()).unwrap_or_default();
+    if host.contains("yahoo") {
+        "Yahoo".into()
+    } else if host.contains("zoho") {
+        "Zoho".into()
+    } else {
+        "IMAP".into()
     }
 }
 

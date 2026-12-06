@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use pm_cloud::Device;
-use pm_core::{Account, AccountId, Identity, ProviderKind};
+use pm_core::{Account, AccountId, Identity};
 use serde::{Deserialize, Serialize};
 
 use crate::keys::{Command, Keymap, SavedKeymap};
@@ -187,56 +187,7 @@ pub fn hue_name(i: u8) -> &'static str {
 
 /// Infers the UI provider choice (for logos and labels) from a stored [`Account`].
 pub fn provider_choice_for_account(a: &Account) -> ProviderChoice {
-    match a.provider {
-        ProviderKind::Graph => ProviderChoice::Microsoft,
-        ProviderKind::Resend => ProviderChoice::Resend,
-        ProviderKind::Gmail => ProviderChoice::Gmail,
-        ProviderKind::Imap => {
-            let host = a.imap.as_ref().map(|s| s.imap.host.as_str()).unwrap_or("");
-            if host.ends_with("mail.me.com") || a.email.ends_with("@icloud.example") || a.email.ends_with("@icloud.com") {
-                ProviderChoice::ICloud
-            } else if host.ends_with("fastmail.com") || host.ends_with("fastmail.example") {
-                ProviderChoice::Fastmail
-            } else {
-                ProviderChoice::OtherImap
-            }
-        }
-    }
-}
-
-pub fn provider_display_name(a: &Account) -> &'static str {
-    match provider_choice_for_account(a) {
-        ProviderChoice::Microsoft => "Microsoft 365",
-        ProviderChoice::ICloud => "iCloud Mail",
-        ProviderChoice::Fastmail => "Fastmail",
-        ProviderChoice::Resend => "Resend Inboxes",
-        ProviderChoice::OtherImap => "IMAP / SMTP",
-        ProviderChoice::Gmail => "Gmail",
-    }
-}
-
-pub fn provider_protocol_label(a: &Account, shared: bool) -> String {
-    let base = match provider_choice_for_account(a) {
-        ProviderChoice::Microsoft => {
-            if shared {
-                "Microsoft 365 · Shared · OAuth 2.0"
-            } else {
-                "Microsoft 365 · OAuth 2.0"
-            }
-        }
-        ProviderChoice::ICloud => "iCloud Mail · IMAP / SMTP",
-        ProviderChoice::Fastmail => "Fastmail · IMAP / SMTP",
-        ProviderChoice::Resend => "Resend Inboxes · API",
-        ProviderChoice::OtherImap => {
-            if shared {
-                "Shared · IMAP / SMTP"
-            } else {
-                "IMAP / SMTP"
-            }
-        }
-        ProviderChoice::Gmail => "Gmail · Coming soon",
-    };
-    base.to_owned()
+    crate::provider::choice_for(a, None)
 }
 
 /// Formats a byte count cleanly ("412 MB", "1.5 GB", "24 KB").
@@ -328,6 +279,8 @@ pub struct AccountPrefs {
     pub notifications: bool,
     #[serde(default)]
     pub shared_mailbox: bool,
+    #[serde(default)]
+    pub provider_choice: Option<ProviderChoice>,
 }
 
 impl Default for AccountPrefs {
@@ -338,6 +291,7 @@ impl Default for AccountPrefs {
             default_signature: None,
             notifications: true,
             shared_mailbox: false,
+            provider_choice: None,
         }
     }
 }

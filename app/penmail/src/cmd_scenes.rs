@@ -26,13 +26,13 @@ fn imap_settings(host: &str, email: &str) -> ImapSettings {
 fn eight_accounts() -> (Vec<Account>, Vec<(AccountId, u32)>) {
     type AccountSpec<'a> = (&'a str, &'a str, &'a str, ProviderKind, Option<&'a str>, u8, u32);
     let specs: [AccountSpec<'_>; 8] = [
-        ("d-northwind", "northwind.example", "alex@northwind.example", ProviderKind::Imap, Some("imap.fastmail.example"), 0, 9),
-        ("d-billing", "billing@northwind", "billing@northwind.example", ProviderKind::Imap, Some("imap.northwind.example"), 1, 4),
+        ("d-northwind", "northwind.example", "alex@northwind.example", ProviderKind::Imap, Some("imap.gmail.com"), 0, 9),
+        ("d-billing", "billing@northwind", "billing@northwind.example", ProviderKind::Imap, Some("imap.gmail.com"), 1, 4),
         ("d-outlook", "Outlook · personal", "alex.rivera@outlook.example", ProviderKind::Graph, None, 2, 0),
         ("d-fernhill", "Fernhill support", "support@fernhill.example", ProviderKind::Graph, None, 3, 6),
         ("d-harbor", "hello@harbor.example", "hello@harbor.example", ProviderKind::Resend, None, 4, 3),
         ("d-alerts", "alerts@harbor.example", "alerts@harbor.example", ProviderKind::Resend, None, 5, 2),
-        ("d-personal", "me@alexrivera.example", "me@alexrivera.example", ProviderKind::Imap, Some("imap.fastmail.example"), 6, 0),
+        ("d-personal", "me@alexrivera.example", "me@alexrivera.example", ProviderKind::Imap, Some("imap.fastmail.com"), 6, 0),
         ("d-icloud", "iCloud", "alex@icloud.example", ProviderKind::Imap, Some("imap.mail.me.com"), 7, 0),
     ];
     let mut accounts = Vec::with_capacity(8);

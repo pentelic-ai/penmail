@@ -5,10 +5,10 @@
 use rune::{Color, Drag, El, Phase as DragPhase, Tx, col, el, icon, row, text};
 
 use crate::icons;
-use crate::settings::{HUE_NAMES, format_count, hue_name, provider_choice_for_account, provider_protocol_label, setting_keys};
+use crate::settings::{HUE_NAMES, format_count, hue_name, setting_keys};
 use crate::state::AppState;
 use crate::theme::{Ink, account_hue, mono, sans, size};
-use crate::ui::parts::{ProviderBadgeSize, Size, Tone, account_badge, account_dot, button, kbd, toggle};
+use crate::ui::parts::{ProviderBadgeSize, Size, Tone, account_dot, button, kbd, provider_badge, toggle};
 
 use super::{open_account_detail, page_header, sec_head, set_row_dense};
 
@@ -52,7 +52,7 @@ fn reconnect_account(s: &mut AppState, id: &pm_core::AccountId) {
     }
     let Some(a) = s.account(id).cloned() else { return };
     s.open_add_account();
-    s.add.choice = provider_choice_for_account(&a);
+    s.add.choice = s.provider_choice(&a);
     s.add.form = true;
     s.add.email = rune::TextEdit::new(a.email);
     s.add.prefill_servers();
@@ -171,7 +171,7 @@ pub(super) fn accounts(s: &AppState, i: &Ink) -> El {
             })
             .child(account_dot(a.color, 8.0));
 
-        let lead = row().w(64.0).gap(10.0).center_y().child(swatch).child(account_badge(i, a, ProviderBadgeSize::Md));
+        let lead = row().w(64.0).gap(10.0).center_y().child(swatch).child(provider_badge(i, s.provider_choice(a), ProviderBadgeSize::Md));
 
         let display_name = a.display_name.as_deref().unwrap_or("");
         let mut top_id = row().gap(8.0).center_y().min_w(0.0).child(text(a.email.clone()).font(mono(size::SM)).color(i.ink).truncate());
@@ -179,12 +179,12 @@ pub(super) fn accounts(s: &AppState, i: &Ink) -> El {
             top_id = top_id.child(text(display_name).font(sans(size::SM, 400.0)).color(i.muted).truncate());
         }
 
-        let ident_col = col()
-            .grow(1.0)
-            .min_w(0.0)
-            .gap(2.0)
-            .child(top_id)
-            .child(text(provider_protocol_label(a, ap.shared_mailbox)).font(mono(size::XS)).color(i.muted).truncate());
+        let ident_col = col().grow(1.0).min_w(0.0).gap(2.0).child(top_id).child(
+            text(crate::provider::protocol_label(a, s.account_provider_choice(a), ap.shared_mailbox))
+                .font(mono(size::XS))
+                .color(i.muted)
+                .truncate(),
+        );
 
         let (sdot, stext, scolor) = if warning {
             (i.warning, "Re-authentication required".to_owned(), i.warning)

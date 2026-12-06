@@ -546,7 +546,7 @@ fn filter_banner(s: &AppState, i: &Ink) -> El {
 fn confirm_remove_account_sheet(s: &AppState, i: &Ink, id: &pm_core::AccountId) -> [El; 2] {
     let Some(a) = s.account(id) else { return [el(), el()] };
     let email = a.email.clone();
-    let provider = crate::settings::provider_display_name(a);
+    let provider = s.provider_name(a);
     let cache = s
         .settings
         .as_ref()
@@ -772,8 +772,7 @@ fn status_copy(s: &AppState, i: &Ink) -> (Color, String, String, &'static str) {
             }
         }
         Section::AccountDetail => {
-            let prov =
-                st.detail_account.as_ref().and_then(|id| s.account(id)).map(crate::settings::provider_display_name).unwrap_or("Mailbox");
+            let prov = st.detail_account.as_ref().and_then(|id| s.account(id)).map(|a| s.provider_name(a)).unwrap_or("Mailbox");
             (i.success, format!("synced · {prov}"), center, "Esc back · ⌘F filter")
         }
         Section::Appearance => {

@@ -16,6 +16,8 @@
 
 pub mod disk;
 pub mod dsn;
+#[doc(hidden)]
+pub mod fake_imap;
 pub mod graph;
 pub mod imap;
 pub mod parse;
@@ -725,6 +727,88 @@ pub fn record_results(store: &pm_store::Store, ops: &[pm_store::Op], results: Ve
     Ok(out)
 }
 
+/// Progress and completion events emitted by [`cross_account_copy`] as a message copies across
+/// accounts (fetch raw -> append to destination -> archive in source).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CopyEvent {
+    /// Reading or fetching the raw RFC 5322 message from the source account.
+    Fetching { op: i64 },
+    /// Appending the raw message (`bytes` total) to the destination mailbox.
+    Appending { op: i64, bytes: usize },
+    /// Archiving the original message in the source account after the append succeeded.
+    Archiving { op: i64 },
+    /// The destination append and source archive both succeeded.
+    Completed { op: i64, applied: Applied },
+    /// The copy failed (`retrying` is true for transient errors that will back off).
+    Failed { op: i64, error: String, retrying: bool },
+}
+
+/// Runs one cross-account [`pm_core::MailAction::CopyThenArchive`] op across `source` and `target`
+/// providers, emitting [`CopyEvent`] progress and completion callbacks at each step.
+pub async fn cross_account_copy<F>(
+    op: &pm_store::Op,
+    cached_raw: Option<Vec<u8>>,
+    source: &dyn Provider,
+    target: &dyn Provider,
+    target_remote_name: &str,
+    mut on_event: F,
+) -> Result<Applied>
+where
+    F: FnMut(CopyEvent) + Send,
+{
+    let fail = |e: Error, on_event: &mut F| -> Result<Applied> {
+        let retrying = e.is_transient() && op.attempts < MAX_ATTEMPTS;
+        on_event(CopyEvent::Failed { op: op.id, error: e.to_string(), retrying });
+        Err(e)
+    };
+
+    on_event(CopyEvent::Fetching { op: op.id });
+    let raw = match cached_raw {
+        Some(bytes) => bytes,
+        None => {
+            let stub = pm_core::MessageMeta {
+                id: op.message.clone(),
+                account: op.account.clone(),
+                mailbox: op.mailbox.clone(),
+                uid: op.uid,
+                remote_id: op.remote_id.clone(),
+                message_id: op.header_id.clone(),
+                in_reply_to: None,
+                references: Vec::new(),
+                thread: pm_core::ThreadId::new(op.message.as_str()),
+                from: None,
+                to: Vec::new(),
+                cc: Vec::new(),
+                subject: String::new(),
+                snippet: String::new(),
+                date: op.created_at,
+                flags: op.flags_before,
+                size: 0,
+                has_attachments: false,
+            };
+            match source.fetch_raw(&stub).await {
+                Ok(b) => b,
+                Err(e) => return fail(e, &mut on_event),
+            }
+        }
+    };
+
+    on_event(CopyEvent::Appending { op: op.id, bytes: raw.len() });
+    if let Err(e) = target.append_raw(target_remote_name, &raw, true).await {
+        return fail(e, &mut on_event);
+    }
+
+    on_event(CopyEvent::Archiving { op: op.id });
+    let mut single = source.apply(std::slice::from_ref(op)).await;
+    match single.pop().unwrap_or(Ok(Applied::Done(None))) {
+        Ok(applied) => {
+            on_event(CopyEvent::Completed { op: op.id, applied: applied.clone() });
+            Ok(applied)
+        }
+        Err(e) => fail(e, &mut on_event),
+    }
+}
+
 #[cfg(test)]
 mod op_tests {
     #![allow(clippy::unwrap_used)]
@@ -773,5 +857,185 @@ mod op_tests {
             Error::DiskFull { available_bytes: 1_400_000_000, total_bytes: 500_000_000_000, percent_used: 94 }.classify(),
             ErrorKind::DiskSpace { percent_used: 94, .. }
         ));
+    }
+
+    fn seed_cross_account_store() -> (pm_store::Store, pm_core::MessageId, i64) {
+        use pm_core::{
+            Account, AccountId, Address, Endpoint, Flags, ImapSettings, Mailbox, MailboxId, MailboxRole, MessageMeta, ProviderKind,
+            Security, ThreadId,
+        };
+        let mut store = pm_store::Store::open_in_memory().unwrap();
+        let mk_acct = |id: &str, email: &str, host: &str| Account {
+            id: AccountId::new(id),
+            provider: ProviderKind::Imap,
+            email: email.into(),
+            display_name: Some(email.into()),
+            color: 0,
+            imap: Some(ImapSettings {
+                imap: Endpoint::new(host, 993, Security::Plain),
+                smtp: Endpoint::new(host, 465, Security::Plain),
+                username: email.into(),
+            }),
+            aliases: Vec::new(),
+        };
+        let src = mk_acct("src-acct", "support@fernhill.example", "imap.fernhill.example");
+        let dst = mk_acct("dst-acct", "billing@northwind.example", "imap.gmail.com");
+        store.upsert_account(&src).unwrap();
+        store.upsert_account(&dst).unwrap();
+
+        let src_inbox = Mailbox {
+            id: MailboxId::for_remote(&src.id, "INBOX"),
+            account: src.id.clone(),
+            remote_name: "INBOX".into(),
+            name: "Inbox".into(),
+            role: MailboxRole::Inbox,
+            uid_validity: Some(1),
+            unread: 1,
+            total: 1,
+        };
+        let src_archive = Mailbox {
+            id: MailboxId::for_remote(&src.id, "Archive"),
+            account: src.id.clone(),
+            remote_name: "Archive".into(),
+            name: "Archive".into(),
+            role: MailboxRole::Archive,
+            uid_validity: Some(1),
+            unread: 0,
+            total: 0,
+        };
+        let dst_invoices = Mailbox {
+            id: MailboxId::for_remote(&dst.id, "Invoices"),
+            account: dst.id.clone(),
+            remote_name: "Invoices".into(),
+            name: "Invoices".into(),
+            role: MailboxRole::Other,
+            uid_validity: Some(1),
+            unread: 0,
+            total: 0,
+        };
+        store.upsert_mailbox(&src_inbox).unwrap();
+        store.upsert_mailbox(&src_archive).unwrap();
+        store.upsert_mailbox(&dst_invoices).unwrap();
+
+        let msg_id = pm_core::MessageId::imap(&src_inbox.id, 1, 42);
+        let meta = MessageMeta {
+            id: msg_id.clone(),
+            account: src.id.clone(),
+            mailbox: src_inbox.id.clone(),
+            uid: 42,
+            remote_id: None,
+            message_id: Some("<inv-42@oakline.example>".into()),
+            in_reply_to: None,
+            references: Vec::new(),
+            thread: ThreadId::new("t-42"),
+            from: Some(Address::new(Some("Sam Okafor"), "sam@oakline.example")),
+            to: vec![Address::new(None, "support@fernhill.example")],
+            cc: Vec::new(),
+            subject: "Invoice INV-2291".into(),
+            snippet: "Attached invoice.".into(),
+            date: 1_764_800_000,
+            flags: Flags::default(),
+            size: 128,
+            has_attachments: false,
+        };
+        store.upsert_messages(&mut [meta]).unwrap();
+        let op_id = store
+            .apply_action(
+                &msg_id,
+                &pm_core::MailAction::CopyThenArchive {
+                    target_account: dst.id.clone(),
+                    target_mailbox: dst_invoices.id.clone(),
+                    target_remote_name: "Invoices".into(),
+                },
+                1_764_800_100,
+            )
+            .unwrap();
+        (store, msg_id, op_id)
+    }
+
+    #[tokio::test]
+    async fn cross_account_copy_over_fake_imap_emits_progress_and_completion() {
+        let (mut store, _msg_id, op_id) = seed_cross_account_store();
+        let raw = b"From: Sam Okafor <sam@oakline.example>\r\nTo: support@fernhill.example\r\nSubject: Invoice INV-2291\r\nMessage-ID: <inv-42@oakline.example>\r\n\r\nPlease pay INV-2291.\r\n".to_vec();
+
+        let src_server = fake_imap::FakeImap::new();
+        src_server.insert_message("INBOX", 42, raw.clone());
+        let dst_server = fake_imap::FakeImap::new();
+        dst_server.ensure_mailbox("Invoices");
+
+        let src_provider = src_server.provider(pm_core::AccountId::new("src-acct"), "support@fernhill.example");
+        let dst_provider = dst_server.provider(pm_core::AccountId::new("dst-acct"), "billing@northwind.example");
+
+        let ops = store.claim_ops(1_764_800_100, 10).unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].id, op_id);
+
+        let mut events = Vec::new();
+        let res = cross_account_copy(&ops[0], None, &src_provider, &dst_provider, "Invoices", |ev| events.push(ev)).await;
+        assert_eq!(res.as_ref().unwrap(), &Applied::Done(Some("Archive".into())));
+
+        assert_eq!(
+            events,
+            vec![
+                CopyEvent::Fetching { op: op_id },
+                CopyEvent::Appending { op: op_id, bytes: raw.len() },
+                CopyEvent::Archiving { op: op_id },
+                CopyEvent::Completed { op: op_id, applied: Applied::Done(Some("Archive".into())) },
+            ]
+        );
+
+        let appended = dst_server.appended();
+        assert_eq!(appended.len(), 1);
+        assert_eq!(appended[0].mailbox, "Invoices");
+        assert!(appended[0].flags.contains("\\Seen"));
+        assert_eq!(appended[0].raw, raw);
+
+        assert!(!src_server.has_uid("INBOX", 42));
+        assert_eq!(src_server.moved(), vec![("INBOX".into(), 42, "Archive".into())]);
+
+        let outcomes = record_results(&store, &ops, vec![res], 1_764_800_105).unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert!(outcomes[0].result.is_ok());
+        assert!(!outcomes[0].retrying);
+        assert!(store.open_ops().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cross_account_copy_fake_imap_handles_transient_and_permanent_append_errors() {
+        let (mut store, _msg_id, op_id) = seed_cross_account_store();
+        let raw = b"From: Sam <sam@oakline.example>\r\nSubject: Retry test\r\n\r\nHello\r\n".to_vec();
+
+        let src_server = fake_imap::FakeImap::new();
+        src_server.insert_message("INBOX", 42, raw.clone());
+        let dst_server = fake_imap::FakeImap::new();
+        dst_server.ensure_mailbox("Invoices");
+        dst_server.set_append_fault(fake_imap::AppendFault::DropOnce);
+
+        let src_provider = src_server.provider(pm_core::AccountId::new("src-acct"), "support@fernhill.example");
+        let dst_provider = dst_server.provider(pm_core::AccountId::new("dst-acct"), "billing@northwind.example");
+
+        // First attempt: transient disconnect during APPEND -> retrying=true, source stays in INBOX.
+        let ops = store.claim_ops(1_764_800_100, 10).unwrap();
+        let mut ev1 = Vec::new();
+        let res1 = cross_account_copy(&ops[0], None, &src_provider, &dst_provider, "Invoices", |ev| ev1.push(ev)).await;
+        assert!(res1.is_err());
+        assert!(matches!(ev1.last(), Some(CopyEvent::Failed { op, retrying: true, .. }) if *op == op_id), "ev1 = {ev1:?}");
+        assert!(src_server.has_uid("INBOX", 42), "source must not archive when APPEND failed");
+        let out1 = record_results(&store, &ops, vec![res1], 1_764_800_100).unwrap();
+        assert!(out1[0].retrying);
+
+        // Second attempt: permanent server refusal -> retrying=false, op rolls back, source untouched.
+        dst_server.set_append_fault(fake_imap::AppendFault::Reject("Quota exceeded".into()));
+        let ops2 = store.claim_ops(1_764_800_200, 10).unwrap();
+        assert_eq!(ops2.len(), 1);
+        let mut ev2 = Vec::new();
+        let res2 = cross_account_copy(&ops2[0], None, &src_provider, &dst_provider, "Invoices", |ev| ev2.push(ev)).await;
+        assert!(res2.is_err());
+        assert!(matches!(ev2.last(), Some(CopyEvent::Failed { op, retrying: false, .. }) if *op == op_id));
+        assert!(src_server.has_uid("INBOX", 42));
+        let out2 = record_results(&store, &ops2, vec![res2], 1_764_800_200).unwrap();
+        assert!(!out2[0].retrying);
+        assert!(out2[0].result.is_err());
+        assert!(store.open_ops().unwrap().is_empty());
     }
 }

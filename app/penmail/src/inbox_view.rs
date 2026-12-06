@@ -86,6 +86,7 @@ impl RowTag {
 pub struct RailHover {
     pub key: String,
     pub label: String,
+    pub provider: Option<String>,
     pub unread: Option<u32>,
     pub dot_hue: Option<u8>,
     pub shortcut: Option<String>,

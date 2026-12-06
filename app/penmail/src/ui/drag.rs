@@ -146,10 +146,15 @@ pub fn copy_progress(s: &AppState, i: &Ink) -> Option<El> {
         route = route.child(account_dot(c, 6.0));
     }
     route = route.child(text(p.dest_label.clone()).font(mono(size::XS)).color(i.ink).truncate());
+    let label_text = format!("{} to {}", p.status_label(), p.dest_label);
+    let bar = match p.fraction() {
+        Some(frac) => crate::ui::parts::progress(i, "copy-progress-bar", &label_text, frac, i.accent, crate::ui::parts::ProgressSize::Xs),
+        None => crate::ui::parts::progress_indeterminate(i, "copy-progress-bar", 0.0, i.accent, crate::ui::parts::ProgressSize::Xs),
+    };
     let body = col()
         .key("copy-progress")
         .role("status")
-        .label(format!("Copying to {}", p.dest_label))
+        .label(label_text)
         .w(440.0)
         .fill(i.surface)
         .border(1.0, i.border)
@@ -162,10 +167,10 @@ pub fn copy_progress(s: &AppState, i: &Ink) -> Option<El> {
                 .gap(10.0)
                 .center_y()
                 .child(crate::ui::parts::spinner("copy-progress-spin", crate::ui::parts::Spin::Sm, i.accent))
-                .child(text("Copying").font(sans(size::SM, 400.0)).color(i.emphasis))
+                .child(text(p.status_label()).font(sans(size::SM, 400.0)).color(i.emphasis))
                 .child(route.grow(1.0).min_w(0.0)),
         )
-        .child(crate::ui::parts::progress_indeterminate(i, "copy-progress-bar", 0.0, i.accent, crate::ui::parts::ProgressSize::Xs))
+        .child(bar)
         .enter(motion::rise(8.0), motion::PANE);
     Some(el().key("copy-progress-layer").pin(Some(0.0), None, Some(0.0), Some(40.0)).child(row().w_full().justify_center().child(body)))
 }

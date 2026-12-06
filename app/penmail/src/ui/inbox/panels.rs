@@ -13,7 +13,7 @@ use crate::icons;
 use crate::inbox_view::{RowTag, RowTagTone, follow_up_pill, snooze_banner_when};
 use crate::state::AppState;
 use crate::theme::{Ink, account_hue, mono, sans, size};
-use crate::ui::parts::{self, ProviderBadgeSize, Size, TagTone, Tone, account_dot, avatar, button, kbd, label, provider_kind_badge};
+use crate::ui::parts::{self, ProviderBadgeSize, Size, TagTone, Tone, account_dot, avatar, button, kbd, label, provider_badge};
 
 use super::row::{now, short_time};
 
@@ -68,7 +68,7 @@ pub(super) fn bulk_summary(s: &AppState, i: &Ink) -> El {
             .px(14.0)
             .gap(10.0)
             .center_y()
-            .child(provider_kind_badge(i, acct.provider, ProviderBadgeSize::Sm))
+            .child(provider_badge(i, s.provider_choice(acct), ProviderBadgeSize::Sm))
             .child(
                 row()
                     .gap(6.0)
@@ -223,12 +223,12 @@ pub(super) fn merged_route_bar(s: &AppState, i: &Ink, conv: &MergedConversation)
         if idx > 0 {
             r = r.child(el().w(1.0).h(14.0).mx(4.0).fill(i.border_strong));
         }
-        let kind = s.account(&ma.account).map(|a| a.provider).unwrap_or(pm_core::ProviderKind::Imap);
+        let choice = s.account(&ma.account).map(|a| s.provider_choice(a)).unwrap_or(crate::state::ProviderChoice::OtherImap);
         r = r.child(
             row()
                 .gap(6.0)
                 .center_y()
-                .child(provider_kind_badge(i, kind, ProviderBadgeSize::Sm))
+                .child(provider_badge(i, choice, ProviderBadgeSize::Sm))
                 .child(account_dot(ma.color, 6.0))
                 .child(text(ma.email.clone()).font(mono(size::XS)).color(i.emphasis))
                 .child(text(format!("({})", ma.count)).font(mono(size::XS)).color(i.muted)),

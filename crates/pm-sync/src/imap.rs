@@ -28,11 +28,12 @@ const IDLE_KEEPALIVE: Duration = Duration::from_secs(25 * 60);
 /// Messages up to this size are fetched whole during sync.
 const PREFETCH_MAX: u32 = 64 * 1024;
 
-/// Either side of the TLS choice, as one stream type.
+/// Either side of the TLS choice, plus an in-memory duplex stream for offline fake-IMAP tests.
 #[derive(Debug)]
 pub enum Stream {
     Tls(Box<TlsStream<TcpStream>>),
     Plain(TcpStream),
+    Duplex(tokio::io::DuplexStream),
 }
 
 impl AsyncRead for Stream {
@@ -44,6 +45,7 @@ impl AsyncRead for Stream {
         match self.get_mut() {
             Stream::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_read(cx, buf),
             Stream::Plain(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            Stream::Duplex(s) => std::pin::Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -53,23 +55,28 @@ impl AsyncWrite for Stream {
         match self.get_mut() {
             Stream::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_write(cx, buf),
             Stream::Plain(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            Stream::Duplex(s) => std::pin::Pin::new(s).poll_write(cx, buf),
         }
     }
     fn poll_flush(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
         match self.get_mut() {
             Stream::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_flush(cx),
             Stream::Plain(s) => std::pin::Pin::new(s).poll_flush(cx),
+            Stream::Duplex(s) => std::pin::Pin::new(s).poll_flush(cx),
         }
     }
     fn poll_shutdown(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
         match self.get_mut() {
             Stream::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_shutdown(cx),
             Stream::Plain(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            Stream::Duplex(s) => std::pin::Pin::new(s).poll_shutdown(cx),
         }
     }
 }
 
 pub type ImapSession = Session<Stream>;
+
+type StreamFactory = std::sync::Arc<dyn Fn() -> Result<Stream> + Send + Sync>;
 
 /// An IMAP/SMTP account.
 pub struct ImapProvider {
@@ -80,6 +87,8 @@ pub struct ImapProvider {
     without: Caps,
     /// Optional Keychain-pinned SHA-256 certificate fingerprint for the IMAP host.
     pinned_sha256: Option<String>,
+    /// Optional custom stream factory (in-memory fake IMAP sessions for offline tests).
+    connector: Option<StreamFactory>,
 }
 
 impl std::fmt::Debug for ImapProvider {
@@ -89,7 +98,11 @@ impl std::fmt::Debug for ImapProvider {
 }
 
 fn imap_err(e: async_imap::error::Error) -> Error {
-    Error::Imap(e.to_string())
+    match e {
+        async_imap::error::Error::Io(io) => Error::Imap(format!("io error: {io}")),
+        async_imap::error::Error::ConnectionLost => Error::Imap("connection lost".into()),
+        other => Error::Imap(other.to_string()),
+    }
 }
 
 async fn timed<T>(what: &str, fut: impl std::future::Future<Output = Result<T>>) -> Result<T> {
@@ -98,7 +111,23 @@ async fn timed<T>(what: &str, fut: impl std::future::Future<Output = Result<T>>)
 
 impl ImapProvider {
     pub fn new(account: AccountId, settings: ImapSettings, password: String) -> Self {
-        Self { account, settings, password: zeroize::Zeroizing::new(password), without: Caps::default(), pinned_sha256: None }
+        Self {
+            account,
+            settings,
+            password: zeroize::Zeroizing::new(password),
+            without: Caps::default(),
+            pinned_sha256: None,
+            connector: None,
+        }
+    }
+
+    /// Uses a custom stream factory instead of TCP (for offline in-memory fake IMAP tests).
+    pub fn with_stream_factory<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> Result<Stream> + Send + Sync + 'static,
+    {
+        self.connector = Some(std::sync::Arc::new(f));
+        self
     }
 
     /// Sets an optional Keychain-pinned SHA-256 fingerprint for this IMAP host.
@@ -119,6 +148,9 @@ impl ImapProvider {
     }
 
     async fn open_stream(&self) -> Result<Stream> {
+        if let Some(factory) = &self.connector {
+            return factory();
+        }
         let ep = &self.settings.imap;
         let host = ep.host.clone();
         let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((ep.host.as_str(), ep.port)))

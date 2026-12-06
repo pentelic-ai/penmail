@@ -3,7 +3,6 @@
 
 use std::ops::Range;
 
-use pm_core::{Account, ProviderKind};
 use rune::{Color, El, Icon, Span, TextHighlight, TextStyle, col, el, icon, rich, row, text};
 
 use crate::icons;
@@ -61,32 +60,6 @@ cmd_lucide!(
     "pm-cmd-search-x",
     r#"<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/><path d="m13.5 8.5-5 5"/><path d="m8.5 8.5 5 5"/>"#
 );
-
-/// Human-readable provider label for an account (used in HUD, Search groups, Triage route bar).
-pub fn provider_name(a: &Account) -> &'static str {
-    match a.provider {
-        ProviderKind::Graph => {
-            if a.email.to_ascii_lowercase().contains("outlook") {
-                "Outlook"
-            } else {
-                "Microsoft 365"
-            }
-        }
-        ProviderKind::Resend => "Resend Inboxes",
-        ProviderKind::Gmail => "Gmail (coming soon)",
-        ProviderKind::Imap => {
-            let host = a.imap.as_ref().map(|im| im.imap.host.to_ascii_lowercase()).unwrap_or_default();
-            let mail = a.email.to_ascii_lowercase();
-            if host.contains("icloud") || host.contains("me.com") || mail.contains("icloud") {
-                "iCloud"
-            } else if host.contains("fastmail") || mail.contains("alexrivera") {
-                "Fastmail"
-            } else {
-                "IMAP"
-            }
-        }
-    }
-}
 
 /// Keycap styled for selected vs unselected rows (`cmdrow.css`, `cmdaccountrow.css`, `command-05`).
 pub fn kbd_cap(i: &Ink, k: &str, selected: bool, min_w: f32) -> El {

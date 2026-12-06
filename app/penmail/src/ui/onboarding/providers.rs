@@ -96,7 +96,7 @@ fn reconnect(s: &AppState, i: &Ink) -> El {
     let mut list = col().key("reconnect-list").mt(28.0).w_full().fill(i.surface).border(1.0, i.border);
     for (n, a) in waiting.iter().enumerate() {
         let id = a.id.clone();
-        let choice = onboarding::choice_for(a);
+        let choice = s.provider_choice(a);
         let go = button(i, &format!("reconnect-{n}"), onboarding::reconnect_label(a), None, Tone::Ghost, Size::Sm);
         let go = if choice.available() { go.on_press(move |s: &mut AppState| onboarding::reconnect(s, &id)) } else { parts::disabled(go) };
         list = list.child(stagger(
@@ -116,7 +116,7 @@ fn reconnect(s: &AppState, i: &Ink) -> El {
                         .min_w(0.0)
                         .gap(2.0)
                         .child(text(a.email.clone()).font(mono(size::SM)).color(i.ink).truncate())
-                        .child(text(onboarding::provider_name(a)).font(sans(size::XS, 400.0)).color(i.muted)),
+                        .child(text(s.provider_name(a)).font(sans(size::XS, 400.0)).color(i.muted)),
                 )
                 .child(text("needs approval on this Mac").font(mono(size::XS)).color(i.warning))
                 .child(go),

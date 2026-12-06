@@ -23,13 +23,16 @@ use super::parts::{CHEVRON_LEFT, INFO};
 /// inline reply header; `false` opens downwards under the Compose window From row.
 pub(super) fn from_menu(i: &Ink, c: &Compose, anchor_up: bool) -> El {
     let n = c.choices.len();
+    let menu_bg = if i.is_dark() { i.subtle } else { i.surface };
+    let chrome_bg = if i.is_dark() { i.bg } else { i.subtle };
+
     let header = row()
         .w_full()
         .py(7.0)
         .px(12.0)
         .justify_between()
         .center_y()
-        .fill(i.bg)
+        .fill(chrome_bg)
         .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
         .child(
             text(format!("Send from · {n} identit{}", if n == 1 { "y" } else { "ies" }))
@@ -56,7 +59,7 @@ pub(super) fn from_menu(i: &Ink, c: &Compose, anchor_up: bool) -> El {
                     .px(6.0)
                     .center_y()
                     .fill(i.accent_soft)
-                    .border(1.0, i.accent)
+                    .border(1.0, i.accent.alpha(if i.is_dark() { 0.55 } else { 0.35 }))
                     .child(text("Received here").font(mono(size::XS)).color(i.accent)),
             );
         }
@@ -76,7 +79,7 @@ pub(super) fn from_menu(i: &Ink, c: &Compose, anchor_up: bool) -> El {
             .on_press(move |s: &mut AppState| s.pick_compose_from(idx))
             .child(row().w(10.0).center().child(account_dot(ch.color, 8.0)))
             .child(info_top)
-            .child(text(ch.provider_label.clone()).font(sans(size::XS, 400.0)).color(i.muted))
+            .child(text(ch.provider_label.clone()).font(sans(size::XS, 400.0)).color(i.muted).w(116.0).truncate())
             .child(row().w(16.0).center().child(if on { icon(&icons::CHECK, 14.0).color(i.accent) } else { el() }));
         if idx < 9 {
             r = r.child(kbd(i, &(idx + 1).to_string()));
@@ -86,11 +89,13 @@ pub(super) fn from_menu(i: &Ink, c: &Compose, anchor_up: bool) -> El {
 
     let mut box_col = col()
         .key("compose-from-menu")
-        .w(if anchor_up { 468.0 } else { 520.0 })
-        .fill(i.subtle)
+        .role("menu")
+        .label("Send from identity")
+        .w(if anchor_up { 548.0 } else { 520.0 })
+        .padding(1.0)
+        .fill(menu_bg)
         .border(1.0, i.border_strong)
         .shadow(16.0, 36.0, i.shadow)
-        .enter(motion::lift(if anchor_up { 6.0 } else { -4.0 }, 0.985), 0.160)
         .child(header)
         .child(rows);
 
@@ -101,20 +106,22 @@ pub(super) fn from_menu(i: &Ink, c: &Compose, anchor_up: bool) -> El {
                 .py(8.0)
                 .px(12.0)
                 .gap(8.0)
-                .fill(i.bg)
+                .center_y()
+                .fill(chrome_bg)
                 .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
-                .child(icon(&INFO, 14.0).color(i.accent).mt(2.0))
+                .child(icon(&INFO, 14.0).color(i.accent))
                 .child(
                     col()
                         .grow(1.0)
                         .min_w(0.0)
                         .gap(4.0)
+                        .items_start()
                         .child(text("Penmail picked this because the message was sent to").font(sans(size::XS, 400.0)).color(i.text).wrap())
                         .child(
                             row()
                                 .px(5.0)
                                 .py(1.0)
-                                .fill(i.subtle)
+                                .fill(menu_bg)
                                 .border(1.0, i.border)
                                 .child(text(rec.clone()).font(mono(size::XS)).color(i.ink)),
                         ),
@@ -122,7 +129,9 @@ pub(super) fn from_menu(i: &Ink, c: &Compose, anchor_up: bool) -> El {
         );
     }
 
-    if anchor_up { box_col.pin(Some(56.0), None, None, Some(44.0)) } else { box_col.pin(Some(88.0), Some(84.0), None, None) }
+    let side = if anchor_up { rune::Side::Top } else { rune::Side::Bottom };
+    let gap = if anchor_up { 10.0 } else { 6.0 };
+    motion::menu_in(box_col.anchored("compose-from", side, rune::Align::Start, gap))
 }
 
 /// Recipient autocomplete popover (`compose-02`): grouped by last-used account with `CmpGroupHeader`,

@@ -15,7 +15,7 @@ use super::parts::{
     MINUS, TYPE_ICO, acct_rule_color, attachment_chip, format_bar, from_pill, open_attach_dialog, recipient_row, signature_preview_lines,
     status_chip,
 };
-use super::popovers::{from_menu, schedule_popover};
+use super::popovers::schedule_popover;
 
 /// Mounted at the bottom of `ui/inbox/reader.rs`.
 pub fn inline_reply_slot(s: &AppState, i: &Ink) -> El {
@@ -149,9 +149,6 @@ fn expanded_inline(s: &AppState, i: &Ink, c: &Compose) -> El {
                 .on_press(AppState::minimize_compose)
                 .child(icon(&MINUS, 13.0).color(i.muted)),
         );
-    if c.from_open {
-        hdr = hdr.child(from_menu(i, c, true));
-    }
 
     let mut card = col()
         .key("inline-composer")

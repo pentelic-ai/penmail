@@ -78,8 +78,8 @@ pub(super) fn from_pill(i: &Ink, c: &Compose, show_provider: bool) -> El {
         .px(8.0)
         .gap(8.0)
         .center_y()
-        .fill(if c.from_open { i.hover } else { i.subtle })
-        .hover_fill(i.hover)
+        .fill(if c.from_open { i.accent_soft } else { i.subtle })
+        .hover_fill(if c.from_open { i.accent_soft } else { i.hover })
         .border(1.0, if c.from_open { i.accent } else { i.border })
         .on_press(|s: &mut AppState| {
             if let Some(c) = s.compose.as_mut() {

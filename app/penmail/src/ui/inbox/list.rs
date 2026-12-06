@@ -758,7 +758,7 @@ fn mailbox_folder_header(s: &AppState, i: &Ink, account: &pm_core::AccountId, na
 fn account_header(s: &AppState, i: &Ink, acct_id: &pm_core::AccountId) -> El {
     let Some((slot_idx, acct)) = s.accounts.iter().enumerate().find(|(_, a)| &a.id == acct_id) else { return el() };
     let acct_unread = s.account_unread(&acct.id);
-    let provider = crate::ui::cmd_parts::provider_name(acct);
+    let provider = s.provider_name(acct);
     let slot = slot_idx + 1;
     col()
         .w_full()

@@ -25,23 +25,23 @@ fn local_ts(day: u8, hour: u8, min: u8, offset: UtcOffset) -> i64 {
 }
 
 fn accounts_8() -> Vec<Account> {
-    let specs: [(&str, &str, &str, ProviderKind, u8); 8] = [
-        ("acct-1", "northwind.example", "alex@northwind.example", ProviderKind::Imap, 0),
-        ("acct-2", "billing@northwind", "billing@northwind.example", ProviderKind::Imap, 1),
-        ("acct-3", "Outlook · personal", "alex@outlook.example", ProviderKind::Graph, 2),
-        ("acct-4", "Fernhill support", "support@fernhill.example", ProviderKind::Graph, 3),
-        ("acct-5", "hello@harbor.example", "hello@harbor.example", ProviderKind::Resend, 4),
-        ("acct-6", "alerts@harbor.example", "alerts@harbor.example", ProviderKind::Resend, 5),
-        ("acct-7", "me@alexrivera.example", "me@alexrivera.example", ProviderKind::Imap, 6),
-        ("acct-8", "iCloud", "alex@icloud.example", ProviderKind::Imap, 7),
+    type AccountSpec<'a> = (&'a str, &'a str, &'a str, ProviderKind, Option<&'a str>, u8);
+    let specs: [AccountSpec<'_>; 8] = [
+        ("acct-1", "northwind.example", "alex@northwind.example", ProviderKind::Imap, Some("imap.gmail.com"), 0),
+        ("acct-2", "billing@northwind", "billing@northwind.example", ProviderKind::Imap, Some("imap.gmail.com"), 1),
+        ("acct-3", "Outlook · personal", "alex.rivera@outlook.example", ProviderKind::Graph, None, 2),
+        ("acct-4", "Fernhill support", "support@fernhill.example", ProviderKind::Graph, None, 3),
+        ("acct-5", "hello@harbor.example", "hello@harbor.example", ProviderKind::Resend, None, 4),
+        ("acct-6", "alerts@harbor.example", "alerts@harbor.example", ProviderKind::Resend, None, 5),
+        ("acct-7", "me@alexrivera.example", "me@alexrivera.example", ProviderKind::Imap, Some("imap.fastmail.com"), 6),
+        ("acct-8", "iCloud", "alex@icloud.example", ProviderKind::Imap, Some("imap.mail.me.com"), 7),
     ];
     specs
         .into_iter()
-        .map(|(id, name, email, provider, color)| {
-            let host = email.split_once('@').map(|(_, d)| format!("imap.{d}")).unwrap_or_else(|| "imap.mail.example".into());
-            let imap = matches!(provider, ProviderKind::Imap).then(|| ImapSettings {
-                imap: Endpoint::new(host.clone(), 993, Security::Tls),
-                smtp: Endpoint::new(host.replace("imap.", "smtp."), 465, Security::Tls),
+        .map(|(id, name, email, provider, host, color)| {
+            let imap = host.map(|h| ImapSettings {
+                imap: Endpoint::new(h, 993, Security::Tls),
+                smtp: Endpoint::new(h.replace("imap.", "smtp."), 465, Security::Tls),
                 username: email.into(),
             });
             Account { id: AccountId::new(id), provider, email: email.into(), display_name: Some(name.into()), color, imap, aliases: vec![] }
@@ -988,7 +988,7 @@ pub fn inbox_sidebar_tree(s: &mut AppState) {
         account: acct0.clone(),
         mailbox: clients_mb.clone(),
         name: "Clients".into(),
-        breadcrumb: "alex@northwind.example / IMAP folder".into(),
+        breadcrumb: "alex@northwind.example / Google Workspace folder".into(),
     };
 
     let mut items = vec![
@@ -1097,6 +1097,7 @@ pub fn inbox_collapsed_rail(s: &mut AppState) {
     s.inbox.rail_hover = Some(RailHover {
         key: format!("f-acct-{}", s.accounts[3].id),
         label: "Fernhill support".into(),
+        provider: Some(s.provider_name(&s.accounts[3]).to_owned()),
         unread: Some(6),
         dot_hue: Some(3),
         shortcut: Some("⌘4".into()),
@@ -1380,6 +1381,22 @@ pub fn reading_02(s: &mut AppState) {
             .into(),
     );
     s.body = body;
+    s.reader.reset_for_message();
+    s.reader.auth = Some(pm_core::AuthResults::from_verdicts(Some("pass"), Some("pass"), Some("pass")));
+    s.reader.tags = vec![
+        crate::reader_state::ReaderTag { label: "Needs reply".into(), dot: true },
+        crate::reader_state::ReaderTag { label: "Billing".into(), dot: false },
+    ];
+    s.reader.attachments = vec![pm_core::Attachment {
+        id: "att-inv-2291".into(),
+        message: s.items[1].meta.id.clone(),
+        filename: "INV-2291-northstar.pdf".into(),
+        content_type: "application/pdf".into(),
+        size: 151_552,
+        content_id: None,
+        inline: false,
+        part_id: Some("2".into()),
+    }];
     s.open_answer(pm_core::DraftKind::Reply);
     if let Some(c) = s.compose.as_mut() {
         c.body = rune::TextEdit::new(

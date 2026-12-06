@@ -379,20 +379,20 @@ fn rich_settings_accounts() -> Vec<Account> {
     vec![
         Account {
             id: AccountId::new("set-1"),
-            provider: ProviderKind::Graph,
+            provider: ProviderKind::Imap,
             email: "alex@northwind.example".into(),
             display_name: Some("Northwind · Work".into()),
             color: 0,
-            imap: None,
+            imap: imap("imap.gmail.com", "alex@northwind.example"),
             aliases: vec![],
         },
         Account {
             id: AccountId::new("set-2"),
-            provider: ProviderKind::Graph,
+            provider: ProviderKind::Imap,
             email: "billing@northwind.example".into(),
             display_name: Some("Billing".into()),
             color: 1,
-            imap: None,
+            imap: imap("imap.gmail.com", "billing@northwind.example"),
             aliases: vec!["invoices@northwind.example".into(), "receipts@northwind.example".into()],
         },
         Account {
@@ -406,11 +406,11 @@ fn rich_settings_accounts() -> Vec<Account> {
         },
         Account {
             id: AccountId::new("set-4"),
-            provider: ProviderKind::Imap,
+            provider: ProviderKind::Graph,
             email: "support@fernhill.example".into(),
             display_name: Some("Fernhill support".into()),
             color: 3,
-            imap: imap("imap.fernhill.example", "support@fernhill.example"),
+            imap: None,
             aliases: vec![],
         },
         Account {
@@ -540,13 +540,14 @@ pub fn settings(s: &mut AppState, section: crate::settings::Section) {
         ],
     );
     s.prefs.account_prefs.insert(
-        "graph:billing@northwind.example".into(),
+        "imap:billing@northwind.example".into(),
         AccountPrefs {
             sync_window: SyncWindow::Days30,
             notifications: true,
             default_signature: Some("Northwind billing".into()),
             reply_rule: ReplyRule::MatchReceiving,
             shared_mailbox: true,
+            provider_choice: None,
         },
     );
     s.prefs.routing_rules = vec![

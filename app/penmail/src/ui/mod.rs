@@ -97,6 +97,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             root = root.child(compose::docked_pills(s, &i));
         }
         root = root.children(compose::window(s, &i));
+        if let Some(menu) = compose::inline_from_menu(s, &i) {
+            root = root.child(menu);
+        }
         if let Some(t) = compose::toast(s, &i) {
             root = root.child(t);
         }
