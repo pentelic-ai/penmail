@@ -1,0 +1,5 @@
+reader: content rule list installed (all remote loads blocked)
+rune: first frame took 734 ms (setup 389 ms, init 7 ms, first view 4 ms, window and GPU 333 ms); the slowest is setup in `main` before `run`: start slow work from `on_ready`. (debug builds only; RUNE_PERF_WARN=0 silences)
+reader: blocked navigation WKNavigationType(-1) to https://login.attacker.example/frame
+reader: blocked navigation WKNavigationType(-1) to http://127.0.0.1:8765/beacon/iframe
+reader: blocked navigation WKNavigationType(-1) to https://phish.attacker.example/refresh

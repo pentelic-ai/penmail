@@ -1,2 +1,0 @@
-reader: content rule list installed (all remote loads blocked)
-rune: first frame took 711 ms (setup 387 ms, init 4 ms, first view 4 ms, window and GPU 314 ms); the slowest is setup in `main` before `run`: start slow work from `on_ready`. (debug builds only; RUNE_PERF_WARN=0 silences)
