@@ -102,7 +102,7 @@ pub fn welcome(_s: &AppState, i: &Ink) -> El {
                 )),
         )
         .child(
-            text("A Pentelic account is free. It signs you in and keeps your setup in sync. Sign in with Apple, Google, Microsoft, GitHub, a passkey or your email.")
+            text("A Pentelic account is free. It signs you in and keeps your setup in sync. Sign in with Apple, Google, Microsoft, GitHub, or your email (a one-time code or a password).")
                 .font(sans(size::SM, 400.0).lh(20.0))
                 .color(i.muted)
                 .max_w(560.0)
