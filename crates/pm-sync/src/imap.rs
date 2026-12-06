@@ -458,7 +458,7 @@ mod tests {
             to: vec![Address::new(Some("Mira Santos"), "mira@lakeside.example")],
             cc: vec![],
             bcc: vec![Address::new(None, "audit@fernhill.example")],
-            subject: "Re: Can't export case to PDF".into(),
+            subject: "Re: Can't export report to PDF".into(),
             text: "Restarted the job.".into(),
             in_reply_to: Some("m2@lakeside.example".into()),
             references: vec!["m1@lakeside.example".into(), "m2@lakeside.example".into()],
