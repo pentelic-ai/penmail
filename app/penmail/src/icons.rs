@@ -1,6 +1,9 @@
 //! Lucide icons (ISC licence) as Rune icons: 24-unit viewBox, 1.5 stroke, drawn in the
 //! element's colour. And the Penmail mark from the brand kit.
 
+// All 40 canonical Lucide glyphs from brand-07 live here, whether or not every screen uses them yet.
+#![allow(dead_code)]
+
 use rune::Icon;
 
 macro_rules! lucide {
@@ -124,6 +127,70 @@ lucide!(
     r#"<circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/>"#
 );
 
+// Additional canonical brand-07 Lucide glyphs (13 missing + 5 canonical swaps).
+lucide!(
+    IMAGE,
+    "pm-image",
+    r#"<rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15l-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/>"#
+);
+lucide!(LINK_2, "pm-link-2", r#"<path d="M9 17H7A5 5 0 0 1 7 7h2m6 0h2a5 5 0 1 1 0 10h-2m-7-5h8"/>"#);
+lucide!(BOLD, "pm-bold", r#"<path d="M6 12h9a4 4 0 0 1 0 8H7a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h7a4 4 0 0 1 0 8"/>"#);
+lucide!(ITALIC, "pm-italic", r#"<path d="M19 4h-9m4 16H5M15 4L9 20"/>"#);
+lucide!(CODE, "pm-code", r#"<path d="m16 18l6-6l-6-6M8 6l-6 6l6 6"/>"#);
+lucide!(
+    QUOTE,
+    "pm-quote",
+    r#"<path d="M16 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2a1 1 0 0 1 1 1v1a2 2 0 0 1-2 2a1 1 0 0 0-1 1v2a1 1 0 0 0 1 1a6 6 0 0 0 6-6V5a2 2 0 0 0-2-2zM5 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2a1 1 0 0 1 1 1v1a2 2 0 0 1-2 2a1 1 0 0 0-1 1v2a1 1 0 0 0 1 1a6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/>"#
+);
+lucide!(
+    SPARKLES,
+    "pm-sparkles",
+    r#"<path d="M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594zM20 2v4m2-2h-4"/><circle cx="4" cy="20" r="2"/>"#
+);
+lucide!(COMMAND, "pm-command", r#"<path d="M15 6v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3"/>"#);
+lucide!(
+    TAG,
+    "pm-tag",
+    r#"<path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z"/><circle cx="7.5" cy="7.5" r=".5"/>"#
+);
+lucide!(
+    USERS,
+    "pm-users",
+    r#"<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M16 3.128a4 4 0 0 1 0 7.744M22 21v-2a4 4 0 0 0-3-3.87"/><circle cx="9" cy="7" r="4"/>"#
+);
+lucide!(
+    BELL,
+    "pm-bell",
+    r#"<path d="M10.268 21a2 2 0 0 0 3.464 0m-10.47-5.674A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/>"#
+);
+lucide!(GLOBE, "pm-globe", r#"<circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20a14.5 14.5 0 0 0 0-20M2 12h20"/>"#);
+lucide!(ELLIPSIS, "pm-ellipsis", r#"<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>"#);
+lucide!(
+    SHIELD_CHECK,
+    "pm-shield-check",
+    r#"<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12l2 2l4-4"/>"#
+);
+lucide!(
+    FILE_TEXT,
+    "pm-file-text",
+    r#"<path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M14 2v5a1 1 0 0 0 1 1h5M10 9H8m8 4H8m8 4H8"/>"#
+);
+lucide!(
+    SQUARE_PEN,
+    "pm-square-pen",
+    r#"<path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z"/>"#
+);
+lucide!(
+    ALERT_TRIANGLE,
+    "pm-alert-triangle",
+    r#"<path d="m21.73 18l-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3M12 9v4m0 4h.01"/>"#
+);
+lucide!(
+    TRASH_2,
+    "pm-trash-2",
+    r#"<path d="M10 11v6m4-6v6m5-11v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>"#
+);
+
 /// The Penmail mark (brand kit `mark.svg`): pocket at full ink, flap at 70%, lip at 20%.
 pub static MARK: Icon = Icon {
     name: "pm-mark",
@@ -158,3 +225,44 @@ pub static ICLOUD: Icon = Icon {
     view: 24.0,
     body: r#"<path fill="currentColor" d="M13.762 4.29a6.5 6.5 0 0 0-5.669 3.332a3.6 3.6 0 0 0-1.523-.336a3.62 3.62 0 0 0-3.564 3.05A4.47 4.47 0 0 0 0 14.598a4.48 4.48 0 0 0 4.465 4.48h15.383A4.16 4.16 0 0 0 24 14.93a4.15 4.15 0 0 0-3.775-4.13a6.51 6.51 0 0 0-6.463-6.51"/>"#,
 };
+
+#[cfg(test)]
+pub(crate) const BRAND_07_ADDED: &[&Icon] = &[
+    &IMAGE,
+    &LINK_2,
+    &BOLD,
+    &ITALIC,
+    &CODE,
+    &QUOTE,
+    &SPARKLES,
+    &COMMAND,
+    &TAG,
+    &USERS,
+    &BELL,
+    &GLOBE,
+    &ELLIPSIS,
+    &SHIELD_CHECK,
+    &FILE_TEXT,
+    &SQUARE_PEN,
+    &ALERT_TRIANGLE,
+    &TRASH_2,
+];
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn added_brand_07_icons_are_unique_lucide_glyphs() {
+        let mut names = HashSet::new();
+        assert_eq!(BRAND_07_ADDED.len(), 18);
+        for ic in BRAND_07_ADDED {
+            assert_eq!(ic.view, 24.0, "{}", ic.name);
+            assert!(ic.name.starts_with("pm-"), "{}", ic.name);
+            assert!(names.insert(ic.name), "duplicate icon name {}", ic.name);
+            assert!(ic.body.contains(r#"stroke-width="1.5""#), "{}", ic.name);
+        }
+    }
+}

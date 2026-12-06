@@ -1,0 +1,675 @@
+//! Keyboard commands, bindings and presets.
+//!
+//! Packages register new shortcuts by appending to [`Command`] and the preset tables here.
+//! Settings > Keyboard (remapping and presets) swaps the active [`Keymap`] without touching
+//! command execution.
+
+// Presets and remapping helpers live here ready for Settings > Keyboard and downstream packages.
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+
+use pm_core::{DraftKind, MailboxRole};
+use rune::{Key, KeyEvent, TextEdit, Tx};
+
+use crate::palette;
+use crate::settings;
+use crate::state::{AppState, Folder, Phase};
+
+/// Where a binding is active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Scope {
+    /// Active across the inbox window (even when Settings is open).
+    Global,
+    /// Active in the inbox workspace when no sheet, composer or palette is open.
+    Inbox,
+}
+
+/// Grouping for the shortcuts sheet and Settings > Keyboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Category {
+    Navigation,
+    Triage,
+    Compose,
+    Penmail,
+}
+
+/// Built-in keymap presets (lead decision #4: Penmail default, Superhuman-style, Gmail-style).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Preset {
+    #[default]
+    Penmail,
+    Superhuman,
+    Gmail,
+}
+
+impl Preset {
+    pub const ALL: [Preset; 3] = [Preset::Penmail, Preset::Superhuman, Preset::Gmail];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Preset::Penmail => "Penmail",
+            Preset::Superhuman => "Superhuman",
+            Preset::Gmail => "Gmail",
+        }
+    }
+}
+
+/// Every named command handled by the top-level key dispatcher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Command {
+    OpenSettings,
+    AddMailbox,
+    OpenPalette,
+    FocusSearch,
+    CloseSearch,
+    Compose,
+    Reply,
+    ReplyAll,
+    Forward,
+    Undo,
+    NextMessage,
+    PrevMessage,
+    Archive,
+    Delete,
+    ToggleStar,
+    ToggleRead,
+    Move,
+    Snooze,
+    ToggleShortcuts,
+    GoInbox,
+    GoSnoozed,
+    GoSent,
+    GoDrafts,
+    GoArchive,
+}
+
+impl Command {
+    pub const fn id(self) -> &'static str {
+        match self {
+            Command::OpenSettings => "open-settings",
+            Command::AddMailbox => "add-mailbox",
+            Command::OpenPalette => "open-palette",
+            Command::FocusSearch => "focus-search",
+            Command::CloseSearch => "close-search",
+            Command::Compose => "compose",
+            Command::Reply => "reply",
+            Command::ReplyAll => "reply-all",
+            Command::Forward => "forward",
+            Command::Undo => "undo",
+            Command::NextMessage => "next-message",
+            Command::PrevMessage => "prev-message",
+            Command::Archive => "archive",
+            Command::Delete => "delete",
+            Command::ToggleStar => "toggle-star",
+            Command::ToggleRead => "toggle-read",
+            Command::Move => "move",
+            Command::Snooze => "snooze",
+            Command::ToggleShortcuts => "toggle-shortcuts",
+            Command::GoInbox => "go-inbox",
+            Command::GoSnoozed => "go-snoozed",
+            Command::GoSent => "go-sent",
+            Command::GoDrafts => "go-drafts",
+            Command::GoArchive => "go-archive",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Command::OpenSettings => "Open settings",
+            Command::AddMailbox => "Add mailbox",
+            Command::OpenPalette => "Command palette",
+            Command::FocusSearch => "Search all mailboxes",
+            Command::CloseSearch => "Close search",
+            Command::Compose => "New message",
+            Command::Reply => "Reply",
+            Command::ReplyAll => "Reply all",
+            Command::Forward => "Forward",
+            Command::Undo => "Undo",
+            Command::NextMessage => "Next message",
+            Command::PrevMessage => "Previous message",
+            Command::Archive => "Archive",
+            Command::Delete => "Move to Trash",
+            Command::ToggleStar => "Star or unstar",
+            Command::ToggleRead => "Read or unread",
+            Command::Move => "Move to folder",
+            Command::Snooze => "Snooze",
+            Command::ToggleShortcuts => "Keyboard shortcuts",
+            Command::GoInbox => "Go to All Inboxes",
+            Command::GoSnoozed => "Go to Snoozed",
+            Command::GoSent => "Go to Sent",
+            Command::GoDrafts => "Go to Drafts",
+            Command::GoArchive => "Go to Archive",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Command::OpenSettings => "Open the Settings window",
+            Command::AddMailbox => "Connect another mailbox",
+            Command::OpenPalette => "Jump to any mailbox, rule, or command",
+            Command::FocusSearch => "Search messages across all accounts",
+            Command::CloseSearch => "Clear search and return to the folder",
+            Command::Compose => "Open composer with your default identity",
+            Command::Reply => "Reply automatically from the receiving address",
+            Command::ReplyAll => "Include all recipients on the active thread",
+            Command::Forward => "Forward the active message",
+            Command::Undo => "Undo the last triage or send action",
+            Command::NextMessage => "Move selection down the message list",
+            Command::PrevMessage => "Move selection up the message list",
+            Command::Archive => "Archive thread while keeping it searchable",
+            Command::Delete => "Move selected thread to Trash",
+            Command::ToggleStar => "Flag message for quick access in Starred",
+            Command::ToggleRead => "Toggle read status on the selected message",
+            Command::Move => "Move selected message to another folder",
+            Command::Snooze => "Defer thread until later today or next week",
+            Command::ToggleShortcuts => "Show all keyboard shortcuts",
+            Command::GoInbox => "Switch to All Inboxes",
+            Command::GoSnoozed => "Switch to Snoozed",
+            Command::GoSent => "Switch to Sent",
+            Command::GoDrafts => "Switch to Drafts",
+            Command::GoArchive => "Switch to Archive",
+        }
+    }
+
+    pub const fn category(self) -> Category {
+        match self {
+            Command::OpenPalette
+            | Command::FocusSearch
+            | Command::CloseSearch
+            | Command::NextMessage
+            | Command::PrevMessage
+            | Command::GoInbox
+            | Command::GoSnoozed
+            | Command::GoSent
+            | Command::GoDrafts
+            | Command::GoArchive => Category::Navigation,
+            Command::Archive
+            | Command::Delete
+            | Command::ToggleStar
+            | Command::ToggleRead
+            | Command::Move
+            | Command::Snooze
+            | Command::Undo => Category::Triage,
+            Command::Compose | Command::Reply | Command::ReplyAll | Command::Forward => Category::Compose,
+            Command::OpenSettings | Command::AddMailbox | Command::ToggleShortcuts => Category::Penmail,
+        }
+    }
+
+    pub const fn scope(self) -> Scope {
+        match self {
+            Command::OpenSettings => Scope::Global,
+            _ => Scope::Inbox,
+        }
+    }
+}
+
+/// A single key press pattern.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum KeyMatch {
+    /// Printable character with no Cmd, Ctrl or Alt held (Shift is allowed so `#` and `?` match).
+    Plain(char),
+    /// Command-modified character (`ev.is_command(ch)`), with exact Shift state.
+    Cmd { ch: char, shift: bool },
+    /// Escape key.
+    Escape,
+}
+
+impl KeyMatch {
+    pub fn matches(self, ev: &KeyEvent) -> bool {
+        match self {
+            KeyMatch::Plain(ch) => {
+                if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
+                    return false;
+                }
+                matches!(&ev.key, Key::Text(t) if t.len() == ch.len_utf8() && t.starts_with(ch))
+            }
+            KeyMatch::Cmd { ch, shift } => ev.is_command(ch) && ev.mods.shift == shift,
+            KeyMatch::Escape => ev.key == Key::Escape,
+        }
+    }
+}
+
+/// Either a single key press or a two-key plain chord (e.g. `g` then `i`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Binding {
+    Single(KeyMatch),
+    Chord(char, char),
+}
+
+impl Binding {
+    pub const fn plain(ch: char) -> Self {
+        Self::Single(KeyMatch::Plain(ch))
+    }
+
+    pub const fn cmd(ch: char) -> Self {
+        Self::Single(KeyMatch::Cmd { ch, shift: false })
+    }
+
+    pub const fn cmd_shift(ch: char) -> Self {
+        Self::Single(KeyMatch::Cmd { ch, shift: true })
+    }
+
+    pub const fn escape() -> Self {
+        Self::Single(KeyMatch::Escape)
+    }
+
+    pub const fn chord(first: char, second: char) -> Self {
+        Self::Chord(first, second)
+    }
+
+    /// Formats the binding as keycap tokens for `parts::kbd` (e.g. `["⌘", "⇧", "N"]` or `["G", "I"]`).
+    pub fn caps(self) -> Vec<String> {
+        let cap = |ch: char| ch.to_ascii_uppercase().to_string();
+        match self {
+            Binding::Single(KeyMatch::Plain(ch)) => vec![cap(ch)],
+            Binding::Single(KeyMatch::Cmd { ch, shift: false }) => vec!["⌘".into(), cap(ch)],
+            Binding::Single(KeyMatch::Cmd { ch, shift: true }) => vec!["⌘".into(), "⇧".into(), cap(ch)],
+            Binding::Single(KeyMatch::Escape) => vec!["Esc".into()],
+            Binding::Chord(a, b) => vec![cap(a), cap(b)],
+        }
+    }
+}
+
+/// One row in a keymap table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub command: Command,
+    pub binding: Binding,
+    pub scope: Scope,
+}
+
+impl Entry {
+    pub const fn new(command: Command, binding: Binding) -> Self {
+        Self { command, binding, scope: command.scope() }
+    }
+}
+
+/// The default Penmail keybindings. Matches the historical `main.rs::on_key` table one-for-one.
+pub const DEFAULT_BINDINGS: &[Entry] = &[
+    Entry::new(Command::OpenSettings, Binding::cmd(',')),
+    Entry::new(Command::AddMailbox, Binding::cmd_shift('n')),
+    Entry::new(Command::OpenPalette, Binding::cmd('k')),
+    Entry::new(Command::FocusSearch, Binding::cmd('f')),
+    Entry::new(Command::FocusSearch, Binding::plain('/')),
+    Entry::new(Command::CloseSearch, Binding::escape()),
+    Entry::new(Command::Compose, Binding::cmd('n')),
+    Entry::new(Command::Compose, Binding::plain('c')),
+    Entry::new(Command::Reply, Binding::plain('r')),
+    Entry::new(Command::ReplyAll, Binding::plain('a')),
+    Entry::new(Command::Forward, Binding::plain('f')),
+    Entry::new(Command::Undo, Binding::cmd('z')),
+    Entry::new(Command::Undo, Binding::plain('z')),
+    Entry::new(Command::NextMessage, Binding::plain('j')),
+    Entry::new(Command::PrevMessage, Binding::plain('k')),
+    Entry::new(Command::Archive, Binding::plain('e')),
+    Entry::new(Command::Delete, Binding::plain('#')),
+    Entry::new(Command::ToggleStar, Binding::plain('s')),
+    Entry::new(Command::ToggleRead, Binding::plain('u')),
+    Entry::new(Command::Move, Binding::plain('v')),
+    Entry::new(Command::Snooze, Binding::plain('h')),
+    Entry::new(Command::ToggleShortcuts, Binding::plain('?')),
+    Entry::new(Command::GoInbox, Binding::chord('g', 'i')),
+    Entry::new(Command::GoSnoozed, Binding::chord('g', 's')),
+    Entry::new(Command::GoSent, Binding::chord('g', 't')),
+    Entry::new(Command::GoDrafts, Binding::chord('g', 'd')),
+    Entry::new(Command::GoArchive, Binding::chord('g', 'a')),
+];
+
+/// Superhuman-style preset: identical core triage with `h` snooze, `s` star, `g e` archive.
+pub const SUPERHUMAN_BINDINGS: &[Entry] = &[
+    Entry::new(Command::OpenSettings, Binding::cmd(',')),
+    Entry::new(Command::AddMailbox, Binding::cmd_shift('n')),
+    Entry::new(Command::OpenPalette, Binding::cmd('k')),
+    Entry::new(Command::FocusSearch, Binding::cmd('f')),
+    Entry::new(Command::FocusSearch, Binding::plain('/')),
+    Entry::new(Command::CloseSearch, Binding::escape()),
+    Entry::new(Command::Compose, Binding::cmd('n')),
+    Entry::new(Command::Compose, Binding::plain('c')),
+    Entry::new(Command::Reply, Binding::plain('r')),
+    Entry::new(Command::ReplyAll, Binding::plain('a')),
+    Entry::new(Command::Forward, Binding::plain('f')),
+    Entry::new(Command::Undo, Binding::cmd('z')),
+    Entry::new(Command::Undo, Binding::plain('z')),
+    Entry::new(Command::NextMessage, Binding::plain('j')),
+    Entry::new(Command::PrevMessage, Binding::plain('k')),
+    Entry::new(Command::Archive, Binding::plain('e')),
+    Entry::new(Command::Delete, Binding::plain('#')),
+    Entry::new(Command::ToggleStar, Binding::plain('s')),
+    Entry::new(Command::ToggleRead, Binding::plain('u')),
+    Entry::new(Command::Move, Binding::plain('v')),
+    Entry::new(Command::Snooze, Binding::plain('h')),
+    Entry::new(Command::ToggleShortcuts, Binding::plain('?')),
+    Entry::new(Command::GoInbox, Binding::chord('g', 'i')),
+    Entry::new(Command::GoSnoozed, Binding::chord('g', 'h')),
+    Entry::new(Command::GoSent, Binding::chord('g', 't')),
+    Entry::new(Command::GoDrafts, Binding::chord('g', 'd')),
+    Entry::new(Command::GoArchive, Binding::chord('g', 'e')),
+];
+
+/// Gmail-style preset: `b` snoozes, `g b` goes to Snoozed, `g a` goes to Archive.
+pub const GMAIL_BINDINGS: &[Entry] = &[
+    Entry::new(Command::OpenSettings, Binding::cmd(',')),
+    Entry::new(Command::AddMailbox, Binding::cmd_shift('n')),
+    Entry::new(Command::OpenPalette, Binding::cmd('k')),
+    Entry::new(Command::FocusSearch, Binding::cmd('f')),
+    Entry::new(Command::FocusSearch, Binding::plain('/')),
+    Entry::new(Command::CloseSearch, Binding::escape()),
+    Entry::new(Command::Compose, Binding::cmd('n')),
+    Entry::new(Command::Compose, Binding::plain('c')),
+    Entry::new(Command::Reply, Binding::plain('r')),
+    Entry::new(Command::ReplyAll, Binding::plain('a')),
+    Entry::new(Command::Forward, Binding::plain('f')),
+    Entry::new(Command::Undo, Binding::cmd('z')),
+    Entry::new(Command::Undo, Binding::plain('z')),
+    Entry::new(Command::NextMessage, Binding::plain('j')),
+    Entry::new(Command::PrevMessage, Binding::plain('k')),
+    Entry::new(Command::Archive, Binding::plain('e')),
+    Entry::new(Command::Delete, Binding::plain('#')),
+    Entry::new(Command::ToggleStar, Binding::plain('s')),
+    Entry::new(Command::ToggleRead, Binding::plain('u')),
+    Entry::new(Command::Move, Binding::plain('v')),
+    Entry::new(Command::Snooze, Binding::plain('b')),
+    Entry::new(Command::ToggleShortcuts, Binding::plain('?')),
+    Entry::new(Command::GoInbox, Binding::chord('g', 'i')),
+    Entry::new(Command::GoSnoozed, Binding::chord('g', 'b')),
+    Entry::new(Command::GoSent, Binding::chord('g', 't')),
+    Entry::new(Command::GoDrafts, Binding::chord('g', 'd')),
+    Entry::new(Command::GoArchive, Binding::chord('g', 'a')),
+];
+
+pub fn preset_entries(preset: Preset) -> &'static [Entry] {
+    match preset {
+        Preset::Penmail => DEFAULT_BINDINGS,
+        Preset::Superhuman => SUPERHUMAN_BINDINGS,
+        Preset::Gmail => GMAIL_BINDINGS,
+    }
+}
+
+/// Active keymap built from a preset plus optional per-command overrides.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Keymap {
+    preset: Preset,
+    entries: Vec<Entry>,
+}
+
+impl Default for Keymap {
+    fn default() -> Self {
+        Self::for_preset(Preset::Penmail)
+    }
+}
+
+impl Keymap {
+    pub fn for_preset(preset: Preset) -> Self {
+        Self { preset, entries: preset_entries(preset).to_vec() }
+    }
+
+    pub fn preset(&self) -> Preset {
+        self.preset
+    }
+
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    /// Replaces the bindings for `command` with a single custom binding.
+    pub fn rebind(&mut self, command: Command, binding: Binding) {
+        self.entries.retain(|e| e.command != command);
+        self.entries.push(Entry::new(command, binding));
+    }
+
+    /// Restores a single command to its preset defaults.
+    pub fn reset_command(&mut self, command: Command) {
+        self.entries.retain(|e| e.command != command);
+        for &e in preset_entries(self.preset) {
+            if e.command == command {
+                self.entries.push(e);
+            }
+        }
+    }
+
+    /// Restores all commands to the active preset.
+    pub fn reset_all(&mut self) {
+        self.entries = preset_entries(self.preset).to_vec();
+    }
+
+    pub fn bindings_for(&self, command: Command) -> Vec<Binding> {
+        self.entries.iter().filter(|e| e.command == command).map(|e| e.binding).collect()
+    }
+
+    /// Finds the single-key command matching `ev` in `scope`.
+    pub fn lookup(&self, ev: &KeyEvent, scope: Scope) -> Option<Command> {
+        self.entries.iter().find_map(|e| {
+            if e.scope != scope {
+                return None;
+            }
+            match e.binding {
+                Binding::Single(km) if km.matches(ev) => Some(e.command),
+                _ => None,
+            }
+        })
+    }
+
+    /// Finds the two-key chord command for `(prefix, ev)` in `scope`.
+    pub fn lookup_chord(&self, prefix: char, ev: &KeyEvent, scope: Scope) -> Option<Command> {
+        let Key::Text(t) = &ev.key else { return None };
+        let mut chars = t.chars();
+        let ch = chars.next()?;
+        if chars.next().is_some() {
+            return None;
+        }
+        self.entries.iter().find_map(|e| {
+            if e.scope != scope {
+                return None;
+            }
+            match e.binding {
+                Binding::Chord(a, b) if a == prefix && b == ch => Some(e.command),
+                _ => None,
+            }
+        })
+    }
+
+    /// Returns the prefix character if `ev` starts any chord binding in `scope`.
+    pub fn chord_prefix(&self, ev: &KeyEvent, scope: Scope) -> Option<char> {
+        if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
+            return None;
+        }
+        let Key::Text(t) = &ev.key else { return None };
+        let mut chars = t.chars();
+        let ch = chars.next()?;
+        if chars.next().is_some() {
+            return None;
+        }
+        self.entries.iter().any(|e| e.scope == scope && matches!(e.binding, Binding::Chord(a, _) if a == ch)).then_some(ch)
+    }
+
+    /// Returns every `(scope, binding)` bound to more than one distinct command.
+    pub fn conflicts(&self) -> Vec<(Scope, Binding, Vec<Command>)> {
+        let mut seen: HashMap<(Scope, Binding), Vec<Command>> = HashMap::new();
+        for e in &self.entries {
+            let list = seen.entry((e.scope, e.binding)).or_default();
+            if !list.contains(&e.command) {
+                list.push(e.command);
+            }
+        }
+        seen.into_iter().filter(|(_, cmds)| cmds.len() > 1).map(|((scope, binding), cmds)| (scope, binding, cmds)).collect()
+    }
+}
+
+/// Runs a resolved command against `AppState`. Returns `true` if the key event was handled.
+pub fn execute(cmd: Command, s: &mut AppState, tx: &mut Tx) -> bool {
+    let go = |s: &mut AppState, f: Folder| {
+        s.search = TextEdit::new("");
+        s.before_search = None;
+        s.set_folder(f);
+    };
+    match cmd {
+        Command::OpenSettings => s.open_settings(settings::Section::Account),
+        Command::AddMailbox => s.open_add_account(),
+        Command::OpenPalette => {
+            s.palette = Some(palette::Palette::new());
+            tx.focus("palette-input", false);
+        }
+        Command::FocusSearch => tx.focus("search", true),
+        Command::CloseSearch => {
+            if !s.searching() {
+                return false;
+            }
+            s.close_search();
+        }
+        Command::Compose => s.open_new_message(),
+        Command::Reply => s.open_answer(DraftKind::Reply),
+        Command::ReplyAll => s.open_answer(DraftKind::ReplyAll),
+        Command::Forward => s.open_answer(DraftKind::Forward),
+        Command::Undo => return s.undo_last(),
+        Command::NextMessage | Command::PrevMessage => {
+            let vis = s.visible();
+            let pos = s.selected.and_then(|sel| vis.iter().position(|&v| v == sel));
+            let next = match (cmd, pos) {
+                (Command::NextMessage, Some(p)) => vis.get(p + 1).or(vis.last()),
+                (Command::PrevMessage, Some(p)) => vis.get(p.saturating_sub(1)),
+                _ => vis.first(),
+            };
+            if let Some(&n) = next {
+                s.select(n);
+            }
+        }
+        Command::Archive => s.archive(),
+        Command::Delete => s.delete(),
+        Command::ToggleStar => s.toggle_star(),
+        Command::ToggleRead => s.toggle_read(),
+        Command::Move => s.open_move(),
+        Command::Snooze => s.open_snooze(),
+        Command::ToggleShortcuts => s.shortcuts = true,
+        Command::GoInbox => go(s, Folder::AllInboxes),
+        Command::GoSnoozed => go(s, Folder::Snoozed),
+        Command::GoSent => go(s, Folder::Role(MailboxRole::Sent)),
+        Command::GoDrafts => go(s, Folder::Role(MailboxRole::Drafts)),
+        Command::GoArchive => go(s, Folder::Role(MailboxRole::Archive)),
+    }
+    true
+}
+
+/// Top-level key handler using the default Penmail keymap.
+pub fn handle(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    handle_with(&Keymap::default(), s, ev, tx)
+}
+
+/// Top-level key handler parameterized by a [`Keymap`] so presets and custom overrides can swap
+/// bindings without changing dispatch logic.
+pub fn handle_with(keymap: &Keymap, s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.phase == Phase::Welcome && ev.key == Key::Enter && !ev.mods.cmd {
+        return false;
+    }
+    if s.limit.is_some() || s.confirm_sign_out || s.vault.needs_screen() || s.approval.is_some() {
+        return false;
+    }
+    if s.phase == Phase::Inbox
+        && let Some(cmd) = keymap.lookup(ev, Scope::Global)
+    {
+        return execute(cmd, s, tx);
+    }
+    if s.settings.is_some() {
+        return false;
+    }
+    if s.phase != Phase::Inbox || s.sheet.is_some() || s.compose.is_some() || s.palette.is_some() {
+        return false;
+    }
+    if s.shortcuts {
+        if matches!(ev.key, Key::Escape) || ev.key == Key::Text("?".into()) {
+            s.shortcuts = false;
+            return true;
+        }
+        return false;
+    }
+    if s.go_chord {
+        s.go_chord = false;
+        if let Some(cmd) = keymap.lookup_chord('g', ev, Scope::Inbox) {
+            return execute(cmd, s, tx);
+        }
+    }
+    if let Some(cmd) = keymap.lookup(ev, Scope::Inbox) {
+        return execute(cmd, s, tx);
+    }
+    if keymap.chord_prefix(ev, Scope::Inbox) == Some('g') {
+        s.go_chord = true;
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::Mods;
+
+    use super::*;
+
+    fn plain_ev(s: &str) -> KeyEvent {
+        KeyEvent { key: Key::Text(s.into()), mods: Mods::default() }
+    }
+
+    fn cmd_ev(c: char, shift: bool) -> KeyEvent {
+        KeyEvent { key: Key::Command(c), mods: Mods { cmd: true, shift, ..Mods::default() } }
+    }
+
+    #[test]
+    fn default_keymap_has_no_conflicts_and_matches_core_bindings() {
+        let km = Keymap::default();
+        assert!(km.conflicts().is_empty());
+        assert_eq!(km.lookup(&cmd_ev(',', false), Scope::Global), Some(Command::OpenSettings));
+        assert_eq!(km.lookup(&cmd_ev('n', true), Scope::Inbox), Some(Command::AddMailbox));
+        assert_eq!(km.lookup(&cmd_ev('n', false), Scope::Inbox), Some(Command::Compose));
+        assert_eq!(km.lookup(&cmd_ev('k', false), Scope::Inbox), Some(Command::OpenPalette));
+        assert_eq!(km.lookup(&cmd_ev('f', false), Scope::Inbox), Some(Command::FocusSearch));
+        assert_eq!(km.lookup(&plain_ev("/"), Scope::Inbox), Some(Command::FocusSearch));
+        assert_eq!(km.lookup(&plain_ev("e"), Scope::Inbox), Some(Command::Archive));
+        assert_eq!(km.lookup(&plain_ev("#"), Scope::Inbox), Some(Command::Delete));
+        assert_eq!(km.lookup(&plain_ev("h"), Scope::Inbox), Some(Command::Snooze));
+        assert_eq!(km.lookup_chord('g', &plain_ev("i"), Scope::Inbox), Some(Command::GoInbox));
+        assert_eq!(km.lookup_chord('g', &plain_ev("s"), Scope::Inbox), Some(Command::GoSnoozed));
+        assert_eq!(km.lookup_chord('g', &plain_ev("t"), Scope::Inbox), Some(Command::GoSent));
+        assert_eq!(km.lookup_chord('g', &plain_ev("d"), Scope::Inbox), Some(Command::GoDrafts));
+        assert_eq!(km.lookup_chord('g', &plain_ev("a"), Scope::Inbox), Some(Command::GoArchive));
+        assert_eq!(km.chord_prefix(&plain_ev("g"), Scope::Inbox), Some('g'));
+    }
+
+    #[test]
+    fn presets_swap_bindings_cleanly_without_conflicts() {
+        for preset in Preset::ALL {
+            let km = Keymap::for_preset(preset);
+            assert!(km.conflicts().is_empty(), "{preset:?} has conflicts");
+        }
+        let gmail = Keymap::for_preset(Preset::Gmail);
+        assert_eq!(gmail.lookup(&plain_ev("b"), Scope::Inbox), Some(Command::Snooze));
+        assert_eq!(gmail.lookup(&plain_ev("h"), Scope::Inbox), None);
+        assert_eq!(gmail.lookup_chord('g', &plain_ev("b"), Scope::Inbox), Some(Command::GoSnoozed));
+
+        let sh = Keymap::for_preset(Preset::Superhuman);
+        assert_eq!(sh.lookup_chord('g', &plain_ev("h"), Scope::Inbox), Some(Command::GoSnoozed));
+        assert_eq!(sh.lookup_chord('g', &plain_ev("e"), Scope::Inbox), Some(Command::GoArchive));
+    }
+
+    #[test]
+    fn rebind_detects_conflicts_and_resets() {
+        let mut km = Keymap::default();
+        km.rebind(Command::Snooze, Binding::plain('s'));
+        let conflicts = km.conflicts();
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].0, Scope::Inbox);
+        assert_eq!(conflicts[0].1, Binding::plain('s'));
+        assert!(conflicts[0].2.contains(&Command::ToggleStar));
+        assert!(conflicts[0].2.contains(&Command::Snooze));
+
+        km.reset_command(Command::Snooze);
+        assert!(km.conflicts().is_empty());
+        assert_eq!(km.bindings_for(Command::Snooze), vec![Binding::plain('h')]);
+    }
+
+    #[test]
+    fn caps_format_bindings() {
+        assert_eq!(Binding::cmd_shift('n').caps(), vec!["⌘", "⇧", "N"]);
+        assert_eq!(Binding::cmd('k').caps(), vec!["⌘", "K"]);
+        assert_eq!(Binding::chord('g', 'i').caps(), vec!["G", "I"]);
+        assert_eq!(Binding::escape().caps(), vec!["Esc"]);
+    }
+}

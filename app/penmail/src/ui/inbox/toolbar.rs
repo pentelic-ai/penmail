@@ -1,0 +1,134 @@
+//! The 38 pt inbox toolbar: sidebar toggle, search field, compose button and message actions.
+
+use rune::{El, Key, KeyEvent, Tx, el, icon, row};
+
+use crate::icons;
+use crate::state::AppState;
+use crate::theme::{Ink, sans, size};
+use crate::ui::parts::{icon_button, kbd, label};
+
+use super::{LIST_W, SIDEBAR_W};
+
+pub(super) fn toolbar(s: &AppState, i: &Ink) -> El {
+    let n = s.accounts.len();
+    let field = rune::text_input(&s.search, sans(size::SM, 400.0))
+        .single_line()
+        .key("search")
+        .label("Search mail")
+        .placeholder(format!("Search all {n} mailbox{}", if n == 1 { "" } else { "es" }), i.icon)
+        .caret_color(i.accent)
+        .color(i.ink)
+        .grow(1.0)
+        .min_w(0.0)
+        .on_edit(|s: &mut AppState| &mut s.search)
+        .on_input_key(search_key);
+    let search = row()
+        .grow(1.0)
+        .h(26.0)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .fill(i.subtle)
+        .border(1.0, if s.searching() { i.accent } else { i.border })
+        .child(icon(&icons::SEARCH, 14.0).color(if s.searching() { i.accent } else { i.icon }))
+        .child(field)
+        .child(if s.searching() { kbd(i, "esc") } else { kbd(i, "/") });
+    let thread = s.selected_item().map(|it| it.thread_count).unwrap_or(0);
+    let thread_label = match thread {
+        0 => String::new(),
+        1 => "Message".into(),
+        n => format!("Thread · {n} messages"),
+    };
+    row()
+        .key("toolbar")
+        .h(38.0)
+        .w_full()
+        .fill(i.bg)
+        .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+        .window_drag()
+        .child(row().w(SIDEBAR_W).h_full().center_y().justify_end().pr(8.0).child(icon_button(
+            i,
+            "toggle-sidebar",
+            "Toggle sidebar",
+            &icons::SIDEBAR,
+        )))
+        .child(
+            row()
+                .w(LIST_W)
+                .h_full()
+                .pl(16.0)
+                .pr(12.0)
+                .gap(8.0)
+                .center_y()
+                .border_sides([0.0, 0.0, 0.0, 1.0], i.border)
+                .child(search)
+                .child(icon_button(i, "compose", "New message", &icons::PEN).on_press(AppState::open_new_message)),
+        )
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .pl(16.0)
+                .pr(12.0)
+                .gap(2.0)
+                .center_y()
+                .border_sides([0.0, 0.0, 0.0, 1.0], i.border)
+                .child(label(thread_label, i.muted).grow(1.0))
+                .child(
+                    icon_button(i, "reply", "Reply", &icons::REPLY).on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::Reply)),
+                )
+                .child(
+                    icon_button(i, "reply-all", "Reply all", &icons::REPLY_ALL)
+                        .on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::ReplyAll)),
+                )
+                .child(
+                    icon_button(i, "forward", "Forward", &icons::FORWARD)
+                        .on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::Forward)),
+                )
+                .child(el().w(1.0).h(16.0).mx(6.0).fill(i.border))
+                .child(icon_button(i, "archive", "Archive", &icons::ARCHIVE).on_press(AppState::archive))
+                .child(icon_button(i, "snooze", "Snooze", &icons::CLOCK).on_press(AppState::open_snooze))
+                .child(star_button(s, i))
+                .child(icon_button(i, "unread", "Mark unread", &icons::MAIL).on_press(AppState::toggle_read))
+                .child(icon_button(i, "move", "Move to", &icons::FOLDER).on_press(AppState::open_move))
+                .child(icon_button(i, "trash", "Delete", &icons::TRASH).on_press(AppState::delete)),
+        )
+}
+
+fn star_button(s: &AppState, i: &Ink) -> El {
+    let on = s.selected_item().is_some_and(|it| it.meta.flags.flagged);
+    row()
+        .key("star")
+        .role("button")
+        .label(if on { "Unstar" } else { "Star" })
+        .focusable(true)
+        .size(28.0, 28.0)
+        .center()
+        .hover_fill(i.hover)
+        .on_press(AppState::toggle_star)
+        .child(icon(&icons::STAR, 16.0).color(if on { i.warning } else { i.muted }))
+}
+
+/// Keys in the search field: every edit searches (live); Escape clears and goes back; Return or
+/// Down moves into the results.
+fn search_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    match ev.key {
+        Key::Escape => {
+            s.close_search();
+            tx.blur();
+            true
+        }
+        Key::Enter | Key::Down => {
+            if let Some(it) = s.selected_item().or(s.items.first()) {
+                let id = it.meta.id.to_string();
+                if s.selected.is_none() {
+                    s.select(0);
+                }
+                tx.focus(id, true);
+            }
+            true
+        }
+        _ => false,
+    }
+}
