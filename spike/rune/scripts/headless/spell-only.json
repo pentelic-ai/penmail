@@ -1,0 +1,7 @@
+{"events": [
+  {"t": 0.10, "type": "tap", "key": "body"},
+  {"t": 0.20, "type": "key", "name": "Down", "cmd": true},
+  {"t": 0.27, "type": "key", "name": "Enter"},
+  {"t": 0.30, "type": "type", "text": "Plase recieve teh atached file. "},
+  {"t": 2.50, "type": "key", "name": "Up"}
+]}

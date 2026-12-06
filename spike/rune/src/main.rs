@@ -81,7 +81,7 @@ fn init() -> State {
         to: TextEdit::new("priya@northwind.example"),
         subject: TextEdit::new("Re: Quarterly review"),
         body,
-        compose_open: false,
+        compose_open: true,
         fling: None,
         perf_line: None,
     }
@@ -348,6 +348,18 @@ fn compose_view(s: &State, _: &mut Cx<State>) -> El {
         .width(None)
         .rows(14)
         .on_edit(|s: &mut State| &mut s.body)
+        // Workaround: rune-edit's multi-line editor is a chat composer: plain Return in a
+        // paragraph *submits* and only Shift/Option+Return breaks the line. A mail body needs
+        // the opposite. Intercept plain Return and hand the editor Shift+Return instead (⌘Return
+        // passes through, for "send").
+        .on_key_preview(|s: &mut State, ev: &KeyEvent, _: &mut Tx| {
+            if ev.key == Key::Enter && !ev.mods.cmd && !ev.mods.shift && !ev.mods.alt && s.body.preedit().is_none() {
+                let soft = KeyEvent { key: Key::Enter, mods: rune::Mods { alt: true, ..rune::Mods::default() } };
+                s.body.key(&soft, None);
+                return true;
+            }
+            false
+        })
         .build(&k)
         .key("body");
     let ime = match s.body.preedit().or_else(|| s.subject.preedit()) {
@@ -475,6 +487,18 @@ fn main() {
     #[cfg(target_os = "macos")]
     rune::prewarm_gpu();
     let fling_on_launch = std::env::args().any(|a| a == "--fling");
+    // Workaround: with `--window compose`, Rune's headless `--script` resolves element keys in
+    // the *primary* window, not the selected shared window. `PENMAIL_COMPOSE_ONLY=1` runs the
+    // compose view as the primary window so IME/spellcheck scripts can target its fields.
+    if std::env::var("PENMAIL_COMPOSE_ONLY").is_ok_and(|v| v == "1") {
+        rune::App::new(AppSpec {
+            fonts: theme::FONTS,
+            families: theme::FAMILIES,
+            ..AppSpec::new("New Message", (640.0, 520.0), init, compose_view)
+        })
+        .run();
+        return;
+    }
     let spec = AppSpec {
         fonts: theme::FONTS,
         families: theme::FAMILIES,
@@ -498,7 +522,9 @@ fn main() {
     };
     let mut app = rune::App::new(spec)
         .chrome(rune::Chrome { full_size_content: true, traffic_lights: Some((14.0, 12.0)), drag_regions: true });
-    app.shared_window(compose_spec().options(rune::WindowOptions { visible: false, ..Default::default() }));
+    // Registered for headless (`--window compose`); on a real run it opens with the app, and
+    // ⌘N re-opens it after it's closed.
+    app.shared_window(compose_spec());
     #[cfg(target_os = "macos")]
     {
         perf::install();

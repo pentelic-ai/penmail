@@ -1,0 +1,12 @@
+{"events": [
+  {"t": 0.10, "type": "tap", "key": "body"},
+  {"t": 0.20, "type": "key", "name": "Down", "cmd": true},
+  {"t": 0.27, "type": "key", "name": "Enter"},
+  {"t": 0.30, "type": "type", "text": "PS: "},
+  {"t": 0.60, "type": "ime", "preedit": "にほんご", "cursor": [12, 12]},
+  {"t": 0.80, "type": "ime", "preedit": "日本語", "cursor": [0, 9], "clauses": [[0, 9, true]]},
+  {"t": 1.00, "type": "ime", "commit": "日本語"},
+  {"t": 1.05, "type": "ime", "preedit": ""},
+  {"t": 1.10, "type": "type", "text": "のメールです。 Recieve teh draft "},
+  {"t": 2.20, "type": "key", "name": "Enter"}
+]}
