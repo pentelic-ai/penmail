@@ -78,6 +78,8 @@ pub struct Device {
     pub id: String,
     pub name: String,
     #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
     pub os: Option<String>,
@@ -103,4 +105,38 @@ pub struct Vault {
 pub struct LimitCheck {
     pub allowed: bool,
     pub limit: Option<u32>,
+}
+
+/// Where a pairing slot is (`/v1/pairing`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PairingState {
+    /// The new device opened it with its commitment.
+    Waiting,
+    /// An unlocked device posted its public key.
+    Responded,
+    /// The new device revealed its public key.
+    Revealed,
+    /// The unlocked device sealed the vault key to the new one.
+    Approved,
+}
+
+/// A pairing slot: "Approve from another device". Keys and the sealed vault key are base64.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Pairing {
+    pub id: String,
+    pub state: PairingState,
+    #[serde(default)]
+    pub device_name: String,
+    #[serde(default)]
+    pub commitment: Option<String>,
+    #[serde(default)]
+    pub responder_key: Option<String>,
+    #[serde(default)]
+    pub initiator_key: Option<String>,
+    /// Only ever returned to the device that opened the slot.
+    #[serde(default)]
+    pub sealed: Option<String>,
+    #[serde(default)]
+    pub expires_in: i64,
 }

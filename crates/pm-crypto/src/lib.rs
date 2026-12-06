@@ -5,12 +5,15 @@
 //! - [`RecoveryKey`]: 30 base32 characters in six groups of five, shown to the person once. An
 //!   argon2id key-wrapping key derived from it wraps the vault key ([`KeyWrap`]), so a new device
 //!   can unlock the vault without any other device.
+//! - [`pairing`]: hands the vault key to a new device over an X25519 exchange the person
+//!   confirms with a 6-digit code.
 //! - [`keychain`]: secrets stored in the macOS Keychain. The vault key is an iCloud Keychain
 //!   (synchronizable) item in the team access group; account passwords and the cloud refresh
 //!   token stay on this device.
 
 mod b32;
 pub mod keychain;
+pub mod pairing;
 mod recovery;
 mod vault;
 

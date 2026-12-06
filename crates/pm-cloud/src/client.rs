@@ -8,7 +8,7 @@ use serde::de::DeserializeOwned;
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
-use crate::types::{Device, DeviceInfo, LimitCheck, Me, Tokens, Vault};
+use crate::types::{Device, DeviceInfo, LimitCheck, Me, Pairing, Tokens, Vault};
 use crate::{Callback, Error, Flavor, Result, SignIn};
 
 /// Refresh this long before the access token's stated expiry.
@@ -248,9 +248,88 @@ impl Client {
         })
     }
 
+    /// `DELETE /v1/devices/{id}`: signs another device out (its slot frees at once).
+    pub async fn remove_device(&self, id: &str) -> Result<()> {
+        let r = self.authed::<()>(Method::DELETE, &format!("/devices/{id}"), None, None).await?;
+        check(r).await.map(|_| ())
+    }
+
     /// `POST /v1/limits/mailbox`: may this account have `count` mailboxes?
     pub async fn check_mailbox_limit(&self, count: u32) -> Result<LimitCheck> {
         self.post_json("/limits/mailbox", &serde_json::json!({ "count": count })).await
+    }
+
+    /// `POST /v1/limits/rules`: may this account have `count` provider rules?
+    pub async fn check_rules_limit(&self, count: u32) -> Result<LimitCheck> {
+        self.post_json("/limits/rules", &serde_json::json!({ "count": count })).await
+    }
+
+    /// `POST /v1/billing/checkout`: the Polar checkout URL for Penmail Plus.
+    pub async fn checkout_url(&self) -> Result<String> {
+        self.post_json::<_, UrlBody>("/billing/checkout", &serde_json::json!({})).await.map(|u| u.url)
+    }
+
+    /// `POST /v1/billing/portal`: the Polar customer portal (404 `no_billing_account` before the
+    /// first checkout).
+    pub async fn portal_url(&self) -> Result<String> {
+        self.post_json::<_, UrlBody>("/billing/portal", &serde_json::json!({})).await.map(|u| u.url)
+    }
+
+    /// `POST /v1/crash` (anonymous, opt-in): no token is sent. The server refuses anything with
+    /// an `@` in it.
+    pub async fn crash(&self, report: &serde_json::Value) -> Result<()> {
+        let r = self.http.post(self.url("/crash")).json(report).send().await?;
+        check(r).await.map(|_| ())
+    }
+
+    // ── pairing ("Approve from another device") ──
+
+    /// New device: opens a slot with the commitment to its ephemeral key. Returns its id.
+    pub async fn pairing_open(&self, commitment: &[u8; 32], device_name: &str) -> Result<String> {
+        #[derive(serde::Deserialize)]
+        struct Id {
+            id: String,
+        }
+        let body = serde_json::json!({ "commitment": b64(commitment), "device_name": device_name });
+        self.post_json::<_, Id>("/pairing", &body).await.map(|i| i.id)
+    }
+
+    /// Open slots from this account's other devices.
+    pub async fn pairings(&self) -> Result<Vec<Pairing>> {
+        self.get_json("/pairing").await
+    }
+
+    /// One slot. `None` once it expired or was cleared.
+    pub async fn pairing(&self, id: &str) -> Result<Option<Pairing>> {
+        let r = self.authed::<()>(Method::GET, &format!("/pairing/{id}"), None, None).await?;
+        if r.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        decode(r).await.map(Some)
+    }
+
+    /// Unlocked device: posts its ephemeral public key.
+    pub async fn pairing_respond(&self, id: &str, public: &[u8; 32]) -> Result<Pairing> {
+        self.post_json(&format!("/pairing/{id}/respond"), &serde_json::json!({ "public_key": b64(public) })).await
+    }
+
+    /// New device: reveals its public key.
+    pub async fn pairing_reveal(&self, id: &str, public: &[u8; 32]) -> Result<Pairing> {
+        self.post_json(&format!("/pairing/{id}/reveal"), &serde_json::json!({ "public_key": b64(public) })).await
+    }
+
+    /// Unlocked device, after the person compared codes: the vault key sealed to the new device.
+    pub async fn pairing_approve(&self, id: &str, sealed: &[u8]) -> Result<Pairing> {
+        self.post_json(&format!("/pairing/{id}/approve"), &serde_json::json!({ "sealed": b64(sealed) })).await
+    }
+
+    /// Either side cancels, or the new device clears the slot once unlocked.
+    pub async fn pairing_cancel(&self, id: &str) -> Result<()> {
+        let r = self.authed::<()>(Method::DELETE, &format!("/pairing/{id}"), None, None).await?;
+        if r.status() == StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        check(r).await.map(|_| ())
     }
 
     /// `GET /v1/vault`. `None` when the account has no vault yet.
@@ -278,7 +357,8 @@ impl Client {
 
     /// `POST /v1/activity/ping`: the once-a-day active flag.
     pub async fn ping(&self) -> Result<()> {
-        let r = self.authed(Method::POST, "/activity/ping", Some(&serde_json::json!({})), None).await?;
+        let body = serde_json::json!({ "app_version": env!("CARGO_PKG_VERSION") });
+        let r = self.authed(Method::POST, "/activity/ping", Some(&body), None).await?;
         check(r).await.map(|_| ())
     }
 
@@ -302,6 +382,16 @@ impl Client {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct UrlBody {
+    url: String,
+}
+
+fn b64(bytes: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
 async fn check(r: reqwest::Response) -> Result<reqwest::Response> {
     let status = r.status();
     if status.is_success() {
@@ -314,6 +404,10 @@ async fn check(r: reqwest::Response) -> Result<reqwest::Response> {
         parsed.and_then(|e| e.message.or(e.error)).unwrap_or_else(|| text.chars().take(200).collect::<String>()).trim().to_owned();
     if status == StatusCode::UNAUTHORIZED {
         return Err(Error::SignedOut);
+    }
+    if status == StatusCode::FORBIDDEN && code.as_deref() == Some("device_limit") {
+        let limit = serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v["limit"].as_u64()).unwrap_or(2) as u32;
+        return Err(Error::DeviceLimit { limit });
     }
     Err(Error::Api { status: status.as_u16(), code, message: if message.is_empty() { status.to_string() } else { message } })
 }

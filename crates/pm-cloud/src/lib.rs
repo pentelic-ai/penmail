@@ -23,7 +23,7 @@ mod types;
 pub use client::{Client, Session, TokenStore};
 pub use flavor::Flavor;
 pub use pkce::{Callback, SignIn};
-pub use types::{Device, DeviceInfo, LimitCheck, Me, PlanLimits, Tokens, User, Vault};
+pub use types::{Device, DeviceInfo, LimitCheck, Me, Pairing, PairingState, PlanLimits, Tokens, User, Vault};
 
 /// Errors from the cloud client.
 #[derive(Debug, thiserror::Error)]
@@ -42,6 +42,9 @@ pub enum Error {
     Denied(String),
     #[error("someone else changed the vault first")]
     VaultConflict,
+    /// `403 device_limit` at sign-in: the plan's devices are all signed in.
+    #[error("your plan allows {limit} devices, and they're all signed in")]
+    DeviceLimit { limit: u32 },
     #[error("keychain: {0}")]
     Keychain(#[from] pm_crypto::Error),
     #[error("unexpected response: {0}")]
