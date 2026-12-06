@@ -18,8 +18,8 @@ mod migrations;
 use std::path::{Path, PathBuf};
 
 use pm_core::{
-    Account, AccountId, Address, Draft, DraftKind, DraftState, Flags, Identity, ImapSettings, Mailbox, MailboxId, MailboxRole, MessageId,
-    MessageMeta, ProviderKind, ThreadId,
+    Account, AccountId, Address, Draft, DraftKind, DraftState, Flags, Identity, ImapSettings, MailAction, Mailbox, MailboxId, MailboxRole,
+    MessageId, MessageMeta, ProviderKind, ThreadId,
 };
 use pm_crypto::VaultKey;
 use pm_crypto::keychain::{Scope, SecretStore};
@@ -101,6 +101,50 @@ pub struct ListItem {
     /// The receiving address ("→ support@fernhill.example").
     pub account_email: String,
     pub thread_count: u32,
+}
+
+/// Where an op is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpState {
+    Pending,
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+impl OpState {
+    fn parse(s: &str) -> Self {
+        match s {
+            "running" => Self::Running,
+            "done" => Self::Done,
+            "failed" => Self::Failed,
+            "cancelled" => Self::Cancelled,
+            _ => Self::Pending,
+        }
+    }
+}
+
+/// One entry of the op log: an action and where the message was when it was taken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Op {
+    pub id: i64,
+    pub message: MessageId,
+    pub account: AccountId,
+    pub action: MailAction,
+    pub mailbox: MailboxId,
+    /// The folder's name on the server when the action was taken.
+    pub remote_name: String,
+    pub uid: u32,
+    pub remote_id: Option<String>,
+    /// RFC 5322 Message-ID, to find the message again after a move.
+    pub header_id: Option<String>,
+    pub flags_before: Flags,
+    pub state: OpState,
+    pub attempts: u32,
+    pub dest: Option<String>,
+    pub error: Option<String>,
+    pub created_at: i64,
 }
 
 /// Which messages a list shows.
@@ -313,7 +357,7 @@ impl Store {
         self.conn.execute(
             "UPDATE mailboxes SET
                total = (SELECT COUNT(*) FROM messages WHERE mailbox_id = ?1),
-               unread = (SELECT COUNT(*) FROM messages WHERE mailbox_id = ?1 AND (flags & 1) = 0)
+               unread = (SELECT COUNT(*) FROM messages WHERE mailbox_id = ?1 AND (flags & 1) = 0 AND hidden_by IS NULL)
              WHERE id = ?1",
             [mailbox.as_str()],
         )?;
@@ -324,10 +368,26 @@ impl Store {
 
     /// Inserts or updates messages in one transaction. Threads are resolved here: a message
     /// joins the thread of any stored message it references, else starts its own.
+    ///
+    /// The server's flags win, except for a flag the person changed here that hasn't reached the
+    /// server yet (a pending or running op): that one keeps its local value until the op lands.
     pub fn upsert_messages(&mut self, msgs: &mut [MessageMeta]) -> Result<()> {
         let tx = self.conn.transaction()?;
         for m in msgs.iter_mut() {
             m.thread = resolve_thread(&tx, m)?;
+            let local: Option<i64> = tx.query_row("SELECT flags FROM messages WHERE id = ?1", [m.id.as_str()], |r| r.get(0)).optional()?;
+            if let Some(local) = local.map(Flags::from_bits) {
+                let mut st =
+                    tx.prepare_cached("SELECT DISTINCT kind FROM ops WHERE message_id = ?1 AND state IN ('pending', 'running')")?;
+                let kinds: Vec<String> = st.query_map([m.id.as_str()], |r| r.get(0))?.collect::<Result<_, _>>()?;
+                for k in kinds {
+                    match k.as_str() {
+                        "seen" => m.flags.seen = local.seen,
+                        "flagged" => m.flags.flagged = local.flagged,
+                        _ => {}
+                    }
+                }
+            }
             tx.execute(
                 "INSERT INTO messages (id, account_id, mailbox_id, uid, remote_id, message_id, in_reply_to, refs, thread_id,
                     from_name, from_email, to_json, cc_json, subject, snippet, date, flags, size, has_attachments)
@@ -378,6 +438,12 @@ impl Store {
         Ok(n)
     }
 
+    /// Every stored UID of a mailbox, hidden ones included.
+    pub fn uids(&self, mailbox: &MailboxId) -> Result<Vec<u32>> {
+        let mut st = self.conn.prepare("SELECT uid FROM messages WHERE mailbox_id = ?1 AND uid > 0")?;
+        Ok(st.query_map([mailbox.as_str()], |r| r.get(0))?.collect::<Result<_, _>>()?)
+    }
+
     pub fn message(&self, id: &MessageId) -> Result<MessageMeta> {
         self.conn
             .query_row(&format!("SELECT {MSG_COLS} FROM messages m WHERE m.id = ?1"), [id.as_str()], message_row)
@@ -397,7 +463,7 @@ impl Store {
             "SELECT {MSG_COLS}, a.color, a.email,
                     (SELECT COUNT(*) FROM messages t WHERE t.thread_id = m.thread_id)
              FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id JOIN accounts a ON a.id = m.account_id
-             WHERE {cond} AND (m.flags & 16) = 0
+             WHERE {cond} AND (m.flags & 16) = 0 AND m.hidden_by IS NULL
              ORDER BY m.date DESC LIMIT ?1"
         );
         let mut st = self.conn.prepare(&sql)?;
@@ -422,7 +488,7 @@ impl Store {
     /// Unread count across every inbox.
     pub fn unread_inbox_count(&self) -> Result<u32> {
         Ok(self.conn.query_row(
-            "SELECT COUNT(*) FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id WHERE mb.role = 'inbox' AND (m.flags & 1) = 0",
+            "SELECT COUNT(*) FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id WHERE mb.role = 'inbox' AND (m.flags & 1) = 0 AND m.hidden_by IS NULL",
             [],
             |r| r.get(0),
         )?)
@@ -484,6 +550,204 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
+    }
+
+    // ───────────────────────────── mail actions (the op log) ─────────────────────────────
+
+    /// Applies an action to the local store at once and records it in the op log for the
+    /// provider. Flag changes update the row; moves and deletes hide it until the server agrees.
+    /// A newer flag change of the same kind replaces an older one that hasn't been sent yet.
+    pub fn apply_action(&mut self, id: &MessageId, action: &MailAction, now: i64) -> Result<i64> {
+        let m = self.message(id)?;
+        let remote: String = self
+            .conn
+            .query_row("SELECT remote_name FROM mailboxes WHERE id = ?1", [m.mailbox.as_str()], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| Error::NotFound(format!("mailbox {}", m.mailbox)))?;
+        let kind = op_kind(action);
+        let tx = self.conn.transaction()?;
+        let mut flags_before = m.flags;
+        if !action.moves() {
+            // Coalesce: an unsent change of the same kind is superseded; keep its "before".
+            let older: Option<(i64, i64)> = tx
+                .query_row(
+                    "SELECT id, flags_before FROM ops WHERE message_id = ?1 AND kind = ?2 AND state = 'pending' ORDER BY id LIMIT 1",
+                    params![id.as_str(), kind],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((_, before)) = older {
+                flags_before = Flags::from_bits(before);
+                tx.execute(
+                    "UPDATE ops SET state = 'cancelled' WHERE message_id = ?1 AND kind = ?2 AND state = 'pending'",
+                    params![id.as_str(), kind],
+                )?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO ops (message_id, account_id, kind, action, mailbox_id, remote_name, uid, remote_id, header_id, flags_before, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                id.as_str(),
+                m.account.as_str(),
+                kind,
+                serde_json::to_string(action)?,
+                m.mailbox.as_str(),
+                remote,
+                m.uid,
+                m.remote_id,
+                m.message_id,
+                flags_before.bits(),
+                now
+            ],
+        )?;
+        let op = tx.last_insert_rowid();
+        if action.moves() {
+            tx.execute("UPDATE messages SET hidden_by = ?2 WHERE id = ?1", params![id.as_str(), op])?;
+        } else {
+            tx.execute("UPDATE messages SET flags = ?2 WHERE id = ?1", params![id.as_str(), action.apply_flags(m.flags).bits()])?;
+        }
+        tx.execute(
+            "UPDATE mailboxes SET unread = (SELECT COUNT(*) FROM messages WHERE mailbox_id = ?1 AND (flags & 1) = 0 AND hidden_by IS NULL)
+             WHERE id = ?1",
+            [m.mailbox.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(op)
+    }
+
+    pub fn op(&self, id: i64) -> Result<Option<Op>> {
+        Ok(self.conn.query_row(&format!("SELECT {OP_COLS} FROM ops WHERE id = ?1"), [id], op_row).optional()?)
+    }
+
+    /// Ops not yet done (pending or running), oldest first.
+    pub fn open_ops(&self) -> Result<Vec<Op>> {
+        let mut st = self.conn.prepare(&format!("SELECT {OP_COLS} FROM ops WHERE state IN ('pending', 'running') ORDER BY id"))?;
+        Ok(st.query_map([], op_row)?.collect::<Result<_, _>>()?)
+    }
+
+    /// Claims pending ops that are due, oldest first, marking them running.
+    pub fn claim_ops(&mut self, now: i64, limit: usize) -> Result<Vec<Op>> {
+        let tx = self.conn.transaction()?;
+        let ops: Vec<Op> = {
+            let mut st =
+                tx.prepare(&format!("SELECT {OP_COLS} FROM ops WHERE state = 'pending' AND not_before <= ?1 ORDER BY id LIMIT ?2"))?;
+            st.query_map(params![now, limit as i64], op_row)?.collect::<Result<_, _>>()?
+        };
+        for o in &ops {
+            tx.execute("UPDATE ops SET state = 'running', attempts = attempts + 1 WHERE id = ?1", [o.id])?;
+        }
+        tx.commit()?;
+        Ok(ops.into_iter().map(|o| Op { state: OpState::Running, attempts: o.attempts + 1, ..o }).collect())
+    }
+
+    /// The earliest `not_before` of a pending op.
+    pub fn next_op_due(&self) -> Result<Option<i64>> {
+        Ok(self.conn.query_row("SELECT MIN(not_before) FROM ops WHERE state = 'pending'", [], |r| r.get(0))?)
+    }
+
+    /// The server did it. `dest` is the folder a move landed in (to undo it later).
+    pub fn finish_op(&self, id: i64, dest: Option<&str>) -> Result<()> {
+        self.conn.execute("UPDATE ops SET state = 'done', dest = ?2, error = NULL WHERE id = ?1", params![id, dest])?;
+        Ok(())
+    }
+
+    /// A transient failure (offline, timeout): try again at `retry_at`.
+    pub fn retry_op(&self, id: i64, error: &str, retry_at: i64) -> Result<()> {
+        self.conn.execute("UPDATE ops SET state = 'pending', not_before = ?3, error = ?2 WHERE id = ?1", params![id, error, retry_at])?;
+        Ok(())
+    }
+
+    /// A permanent failure: the op is dropped and its local effect rolled back, so the list
+    /// shows what the server has again.
+    pub fn fail_op(&self, id: i64, error: &str) -> Result<()> {
+        self.conn.execute("UPDATE ops SET state = 'failed', error = ?2 WHERE id = ?1", params![id, error])?;
+        self.roll_back(id)
+    }
+
+    /// Undoes an action. An op the server hasn't seen is cancelled and rolled back locally; a
+    /// flag change already done gets its inverse queued; a move already done gets a
+    /// [`MailAction::Restore`] from the folder it landed in. Returns the new op, if one was
+    /// queued.
+    pub fn undo_op(&mut self, id: i64, now: i64) -> Result<Option<i64>> {
+        let Some(op) = self.op(id)? else { return Ok(None) };
+        match op.state {
+            OpState::Pending => {
+                self.conn.execute("UPDATE ops SET state = 'cancelled' WHERE id = ?1", [id])?;
+                self.roll_back(id)?;
+                Ok(None)
+            }
+            OpState::Done | OpState::Running => {
+                if let Some(inv) = op.action.inverse_flags(op.flags_before) {
+                    return match self.message(&op.message) {
+                        Ok(_) => Ok(Some(self.apply_action(&op.message, &inv, now)?)),
+                        Err(Error::NotFound(_)) => Ok(None),
+                        Err(e) => Err(e),
+                    };
+                }
+                if matches!(op.action, MailAction::MoveToRole { .. } | MailAction::MoveTo { .. }) {
+                    // Show it again where it was; the restore op moves it back on the server.
+                    self.conn.execute("UPDATE messages SET hidden_by = NULL WHERE id = ?1", [op.message.as_str()])?;
+                    let dest = op.dest.clone().unwrap_or_default();
+                    let action = MailAction::Restore { to: op.mailbox.clone() };
+                    self.conn.execute(
+                        "INSERT INTO ops (message_id, account_id, kind, action, mailbox_id, remote_name, uid, remote_id, header_id,
+                                          flags_before, not_before, created_at)
+                         VALUES (?1, ?2, 'restore', ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9, ?9)",
+                        params![
+                            op.message.as_str(),
+                            op.account.as_str(),
+                            serde_json::to_string(&action)?,
+                            op.mailbox.as_str(),
+                            dest,
+                            op.remote_id,
+                            op.header_id,
+                            op.flags_before.bits(),
+                            // A running move must finish first.
+                            if op.state == OpState::Running { now + 2 } else { now }
+                        ],
+                    )?;
+                    return Ok(Some(self.conn.last_insert_rowid()));
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn roll_back(&self, id: i64) -> Result<()> {
+        let Some(op) = self.op(id)? else { return Ok(()) };
+        if op.action.moves() {
+            self.conn.execute("UPDATE messages SET hidden_by = NULL WHERE id = ?1 AND hidden_by = ?2", params![op.message.as_str(), id])?;
+        } else {
+            // Only when no newer change of the same kind is still on its way.
+            let newer: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM ops WHERE message_id = ?1 AND kind = ?2 AND id > ?3 AND state IN ('pending', 'running', 'done')",
+                params![op.message.as_str(), op_kind(&op.action), id],
+                |r| r.get(0),
+            )?;
+            if newer == 0
+                && let Ok(m) = self.message(&op.message)
+            {
+                let restored = match op.action {
+                    MailAction::Seen { .. } => Flags { seen: op.flags_before.seen, ..m.flags },
+                    MailAction::Flagged { .. } => Flags { flagged: op.flags_before.flagged, ..m.flags },
+                    _ => m.flags,
+                };
+                self.set_flags(&op.message, restored)?;
+            }
+        }
+        self.recount(&op.mailbox)
+    }
+
+    /// After a crash, ops left running go back to pending (every op is safe to repeat).
+    pub fn requeue_running_ops(&self) -> Result<usize> {
+        Ok(self.conn.execute("UPDATE ops SET state = 'pending' WHERE state = 'running'", [])?)
+    }
+
+    /// Drops finished ops older than `before` (the log only needs recent ones for undo).
+    pub fn prune_ops(&self, before: i64) -> Result<usize> {
+        Ok(self.conn.execute("DELETE FROM ops WHERE state IN ('done', 'failed', 'cancelled') AND created_at < ?1", [before])?)
     }
 
     // ───────────────────────────── drafts and the outbox ─────────────────────────────
@@ -629,6 +893,41 @@ impl Store {
             .or(ids.first())
             .cloned())
     }
+}
+
+fn op_kind(a: &MailAction) -> &'static str {
+    match a {
+        MailAction::Seen { .. } => "seen",
+        MailAction::Flagged { .. } => "flagged",
+        MailAction::MoveToRole { .. } | MailAction::MoveTo { .. } => "move",
+        MailAction::Expunge => "expunge",
+        MailAction::Restore { .. } => "restore",
+    }
+}
+
+const OP_COLS: &str = "id, message_id, account_id, action, mailbox_id, remote_name, uid, remote_id, header_id, flags_before, state,
+     attempts, dest, error, created_at";
+
+fn op_row(r: &Row<'_>) -> rusqlite::Result<Op> {
+    let action: String = r.get(3)?;
+    Ok(Op {
+        id: r.get(0)?,
+        message: MessageId::new(r.get::<_, String>(1)?),
+        account: AccountId::new(r.get::<_, String>(2)?),
+        action: serde_json::from_str(&action)
+            .map_err(|e| rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(e)))?,
+        mailbox: MailboxId::new(r.get::<_, String>(4)?),
+        remote_name: r.get(5)?,
+        uid: r.get(6)?,
+        remote_id: r.get(7)?,
+        header_id: r.get(8)?,
+        flags_before: Flags::from_bits(r.get(9)?),
+        state: OpState::parse(&r.get::<_, String>(10)?),
+        attempts: r.get(11)?,
+        dest: r.get(12)?,
+        error: r.get(13)?,
+        created_at: r.get(14)?,
+    })
 }
 
 const DRAFT_COLS: &str = "id, account_id, kind, from_name, from_email, to_list, cc_list, bcc_list, subject, body,

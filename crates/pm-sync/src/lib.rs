@@ -137,6 +137,36 @@ pub trait Provider: Send + Sync {
 
     /// Sends a message, returning its Message-ID.
     async fn send(&self, msg: &Outgoing) -> Result<String>;
+
+    /// Replays mail actions from the op log on the server, in order, one result per op. A move's
+    /// result is the folder it landed in. Every op must be safe to repeat: a crash between the
+    /// server's OK and the log's update replays it.
+    async fn apply(&self, ops: &[pm_store::Op]) -> Vec<Result<Applied>>;
+}
+
+/// What applying one op did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Applied {
+    /// Done; for moves, the remote folder it landed in.
+    Done(Option<String>),
+    /// The message wasn't where the op expected (moved or deleted elsewhere). The server wins:
+    /// the next sync shows where it is.
+    Gone,
+}
+
+impl Error {
+    /// Worth retrying later (network trouble), as opposed to the server refusing.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Error::Connect { .. } | Error::Tls { .. } | Error::Timeout(_) => true,
+            Error::Imap(m) => {
+                let m = m.to_ascii_lowercase();
+                m.contains("connection") || m.contains("broken pipe") || m.contains("io error") || m.contains("eof")
+            }
+            Error::Other(m) => m.contains("HTTP 5") || m.contains("HTTP 429") || m.contains("network"),
+            _ => false,
+        }
+    }
 }
 
 /// The result of [`Provider::fetch_recent`].
@@ -223,12 +253,7 @@ pub fn store_batch(store: &mut pm_store::Store, mailbox: &Mailbox, mut batch: Fe
 
 /// UIDs older than the fetched window: kept, since this pass didn't look at them.
 fn store_uids_below(store: &pm_store::Store, mailbox: &pm_core::MailboxId, min: u32) -> Result<Vec<u32>> {
-    Ok(store
-        .list(&pm_store::ListFilter::Mailbox(mailbox.clone()), usize::MAX >> 1)?
-        .into_iter()
-        .map(|i| i.meta.uid)
-        .filter(|u| *u < min)
-        .collect())
+    Ok(store.uids(mailbox)?.into_iter().filter(|u| *u < min).collect())
 }
 
 /// Builds the provider for an account, reading its secret from `secrets`.
@@ -287,5 +312,73 @@ mod tests {
         let mut none = draft("");
         none.bcc.clear();
         assert!(Outgoing::from_draft(&none).is_err());
+    }
+}
+
+/// How one op ended, for the caller (the UI's status bar).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpOutcome {
+    pub op: i64,
+    pub account: pm_core::AccountId,
+    pub result: Result<Applied, String>,
+    /// A transient failure that will be retried.
+    pub retrying: bool,
+}
+
+/// Retry delay after `attempts` transient failures: 5 s doubling to 5 min.
+pub fn backoff_secs(attempts: u32) -> i64 {
+    (5i64 << attempts.saturating_sub(1).min(6)).min(300)
+}
+
+/// Ops give up after this many transient failures.
+pub const MAX_ATTEMPTS: u32 = 8;
+
+/// Writes the results of [`Provider::apply`] back to the op log: done, retry later, or failed
+/// (rolled back). A message gone from where the op expected it counts as done; the server wins.
+pub fn record_results(store: &pm_store::Store, ops: &[pm_store::Op], results: Vec<Result<Applied>>, now: i64) -> Result<Vec<OpOutcome>> {
+    let mut out = Vec::new();
+    for (op, r) in ops.iter().zip(results) {
+        let (result, retrying) = match r {
+            Ok(a) => {
+                let dest = match &a {
+                    Applied::Done(d) => d.as_deref(),
+                    Applied::Gone => None,
+                };
+                store.finish_op(op.id, dest)?;
+                (Ok(a), false)
+            }
+            Err(e) if e.is_transient() && op.attempts < MAX_ATTEMPTS => {
+                store.retry_op(op.id, &e.to_string(), now + backoff_secs(op.attempts))?;
+                (Err(e.to_string()), true)
+            }
+            Err(e) => {
+                store.fail_op(op.id, &e.to_string())?;
+                (Err(e.to_string()), false)
+            }
+        };
+        out.push(OpOutcome { op: op.id, account: op.account.clone(), result, retrying });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod op_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn backoff_grows_and_caps() {
+        assert_eq!(backoff_secs(1), 5);
+        assert_eq!(backoff_secs(2), 10);
+        assert_eq!(backoff_secs(4), 40);
+        assert_eq!(backoff_secs(20), 300);
+    }
+
+    #[test]
+    fn transient_errors() {
+        assert!(Error::Timeout("x".into()).is_transient());
+        assert!(Error::Imap("connection reset".into()).is_transient());
+        assert!(!Error::Imap("NO [TRYCREATE] no such mailbox".into()).is_transient());
+        assert!(!Error::Login("a".into()).is_transient());
     }
 }

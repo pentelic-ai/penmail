@@ -342,3 +342,125 @@ fn outbox_undo_window_and_claim() {
     assert_eq!(s.draft("d2").unwrap().unwrap().state, DraftState::Failed);
     assert_eq!(s.next_due().unwrap(), None);
 }
+
+fn first(s: &Store) -> MessageMeta {
+    s.list(&ListFilter::AllInboxes, 50).unwrap().into_iter().find(|i| i.meta.uid == 1).unwrap().meta
+}
+
+#[test]
+fn actions_apply_at_once_and_wait_in_the_log() {
+    let mut s = seeded();
+    let m = first(&s);
+    let op = s.apply_action(&m.id, &MailAction::Seen { on: true }, 100).unwrap();
+    assert!(s.message(&m.id).unwrap().flags.seen);
+    assert_eq!(s.unread_inbox_count().unwrap(), 2);
+    let o = s.op(op).unwrap().unwrap();
+    assert_eq!((o.state, o.remote_name.as_str(), o.uid), (OpState::Pending, "INBOX", 1));
+    assert_eq!(o.header_id.as_deref(), Some("m1@lakeside.example"));
+    // Archiving hides it from the list until the server catches up.
+    s.apply_action(&m.id, &MailAction::MoveToRole { role: MailboxRole::Archive }, 101).unwrap();
+    assert_eq!(s.list(&ListFilter::AllInboxes, 50).unwrap().len(), 2);
+    assert_eq!(s.open_ops().unwrap().len(), 2);
+}
+
+#[test]
+fn flag_changes_coalesce_and_keep_the_original_before() {
+    let mut s = seeded();
+    let m = first(&s);
+    s.apply_action(&m.id, &MailAction::Flagged { on: true }, 1).unwrap();
+    let op = s.apply_action(&m.id, &MailAction::Flagged { on: false }, 2).unwrap();
+    let open = s.open_ops().unwrap();
+    assert_eq!(open.len(), 1, "the first star was never sent");
+    assert_eq!(open[0].id, op);
+    assert!(!open[0].flags_before.flagged);
+}
+
+#[test]
+fn claim_finish_retry_and_fail_with_rollback() {
+    let mut s = seeded();
+    let m = first(&s);
+    let seen = s.apply_action(&m.id, &MailAction::Seen { on: true }, 1).unwrap();
+    let arch = s.apply_action(&m.id, &MailAction::MoveToRole { role: MailboxRole::Archive }, 1).unwrap();
+    let claimed = s.claim_ops(10, 10).unwrap();
+    assert_eq!(claimed.iter().map(|o| o.id).collect::<Vec<_>>(), [seen, arch]);
+    assert!(s.claim_ops(10, 10).unwrap().is_empty(), "not claimed twice");
+    s.finish_op(seen, None).unwrap();
+    // Offline: retried later.
+    s.retry_op(arch, "timed out", 40).unwrap();
+    assert!(s.claim_ops(20, 10).unwrap().is_empty());
+    assert_eq!(s.next_op_due().unwrap(), Some(40));
+    assert_eq!(s.claim_ops(40, 10).unwrap().len(), 1);
+    // The server refuses (no Archive folder, say): the message comes back.
+    s.fail_op(arch, "no archive folder").unwrap();
+    assert_eq!(s.list(&ListFilter::AllInboxes, 50).unwrap().len(), 3);
+    assert!(s.message(&m.id).unwrap().flags.seen, "the read flag that did land stays");
+}
+
+#[test]
+fn failed_flag_change_rolls_back() {
+    let mut s = seeded();
+    let m = first(&s);
+    let op = s.apply_action(&m.id, &MailAction::Flagged { on: true }, 1).unwrap();
+    s.claim_ops(1, 10).unwrap();
+    s.fail_op(op, "read-only mailbox").unwrap();
+    assert!(!s.message(&m.id).unwrap().flags.flagged);
+}
+
+#[test]
+fn undo_cancels_or_inverts() {
+    let mut s = seeded();
+    let m = first(&s);
+    // Not sent yet: cancelled and rolled back, nothing queued.
+    let op = s.apply_action(&m.id, &MailAction::MoveToRole { role: MailboxRole::Trash }, 1).unwrap();
+    assert_eq!(s.undo_op(op, 2).unwrap(), None);
+    assert_eq!(s.list(&ListFilter::AllInboxes, 50).unwrap().len(), 3);
+    assert!(s.open_ops().unwrap().is_empty());
+    // A star that reached the server gets an unstar.
+    let op = s.apply_action(&m.id, &MailAction::Flagged { on: true }, 3).unwrap();
+    s.claim_ops(3, 10).unwrap();
+    s.finish_op(op, None).unwrap();
+    let inv = s.undo_op(op, 4).unwrap().unwrap();
+    assert_eq!(s.op(inv).unwrap().unwrap().action, MailAction::Flagged { on: false });
+    assert!(!s.message(&m.id).unwrap().flags.flagged);
+    // An archive that reached the server gets a restore from where it landed.
+    let op = s.apply_action(&m.id, &MailAction::MoveToRole { role: MailboxRole::Archive }, 5).unwrap();
+    s.claim_ops(5, 10).unwrap();
+    s.finish_op(op, Some("Archive")).unwrap();
+    let restore = s.undo_op(op, 6).unwrap().unwrap();
+    let r = s.op(restore).unwrap().unwrap();
+    assert_eq!(r.action, MailAction::Restore { to: inbox("a1").id });
+    assert_eq!(r.remote_name, "Archive");
+    assert_eq!(s.list(&ListFilter::AllInboxes, 50).unwrap().len(), 3);
+}
+
+#[test]
+fn sync_does_not_overwrite_a_pending_local_change() {
+    let mut s = seeded();
+    let m = first(&s);
+    s.apply_action(&m.id, &MailAction::Flagged { on: true }, 1).unwrap();
+    // The server still says unflagged (the op hasn't run) and, meanwhile, read elsewhere.
+    let mut from_server = vec![MessageMeta { flags: Flags { seen: true, ..Flags::default() }, ..m.clone() }];
+    s.upsert_messages(&mut from_server).unwrap();
+    let now = s.message(&m.id).unwrap().flags;
+    assert!(now.flagged, "local star kept while pending");
+    assert!(now.seen, "the server's other flag change applied");
+    // Once the op is done, the server is the truth again.
+    let op = s.open_ops().unwrap()[0].id;
+    s.claim_ops(2, 1).unwrap();
+    s.finish_op(op, None).unwrap();
+    let mut again = vec![MessageMeta { flags: Flags::default(), ..m }];
+    s.upsert_messages(&mut again).unwrap();
+    assert!(!s.message(&again[0].id).unwrap().flags.flagged);
+}
+
+#[test]
+fn crash_recovery_and_pruning() {
+    let mut s = seeded();
+    let m = first(&s);
+    let op = s.apply_action(&m.id, &MailAction::Seen { on: true }, 1).unwrap();
+    s.claim_ops(1, 1).unwrap();
+    assert_eq!(s.requeue_running_ops().unwrap(), 1);
+    assert_eq!(s.claim_ops(1, 1).unwrap()[0].attempts, 2);
+    s.finish_op(op, None).unwrap();
+    assert_eq!(s.prune_ops(100).unwrap(), 1);
+}

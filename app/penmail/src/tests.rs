@@ -187,3 +187,66 @@ fn forward_and_reply_all_buttons() {
     click(&mut rt, "reply-all");
     assert_eq!(rt.state.compose.as_ref().unwrap().kind, pm_core::DraftKind::ReplyAll);
 }
+
+fn key(rt: &mut Runtime<AppState>, t: &str) {
+    press(rt, Key::Text(t.into()));
+}
+
+#[test]
+fn triage_keys_act_on_the_selection_and_z_undoes() {
+    let mut rt = rt(crate::sample::inbox);
+    let n = rt.state.items.len();
+    let first = rt.state.items[0].meta.id.clone();
+    // s stars, u toggles read.
+    key(&mut rt, "s");
+    assert!(rt.state.items[0].meta.flags.flagged);
+    key(&mut rt, "u");
+    assert!(rt.state.items[0].meta.flags.seen);
+    // e archives and selects the next message.
+    let second = rt.state.items[1].meta.id.clone();
+    key(&mut rt, "e");
+    assert_eq!(rt.state.items.len(), n - 1);
+    assert_eq!(rt.state.selected_item().map(|i| i.meta.id.clone()), Some(second));
+    assert!(rt.state.notice.as_ref().is_some_and(|(m, _)| m.starts_with("Archived")));
+    // # deletes.
+    key(&mut rt, "#");
+    assert_eq!(rt.state.items.len(), n - 2);
+    // z takes back the delete, then the archive, then the read, then the star.
+    for _ in 0..4 {
+        key(&mut rt, "z");
+    }
+    assert_eq!(rt.state.items.len(), n);
+    assert_eq!(rt.state.items[0].meta.id, first);
+    assert!(!rt.state.items[0].meta.flags.flagged && !rt.state.items[0].meta.flags.seen);
+    // Nothing left to undo.
+    assert!(!rt.state.undo_last());
+}
+
+#[test]
+fn move_picker_moves_with_a_number_key() {
+    let mut rt = rt(crate::sample::inbox);
+    let n = rt.state.items.len();
+    key(&mut rt, "v");
+    assert_eq!(rt.state.sheet, Some(crate::state::Sheet::Move));
+    assert!(rt.find("move-sheet").is_some());
+    key(&mut rt, "2");
+    assert_eq!(rt.state.sheet, None);
+    assert_eq!(rt.state.items.len(), n - 1);
+    // Escape closes without moving.
+    key(&mut rt, "v");
+    press(&mut rt, Key::Escape);
+    assert_eq!(rt.state.sheet, None);
+    assert_eq!(rt.state.items.len(), n - 1);
+}
+
+#[test]
+fn toolbar_buttons_act() {
+    let mut rt = rt(crate::sample::inbox);
+    click(&mut rt, "star");
+    assert!(rt.state.items[0].meta.flags.flagged);
+    let n = rt.state.items.len();
+    click(&mut rt, "trash");
+    assert_eq!(rt.state.items.len(), n - 1);
+    click(&mut rt, "archive");
+    assert_eq!(rt.state.items.len(), n - 2);
+}

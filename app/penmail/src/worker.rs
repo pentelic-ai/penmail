@@ -27,6 +27,8 @@ pub struct Ctx {
     pub store_key: Mutex<Option<StoreKey>>,
     /// Wakes the outbox when a draft is queued.
     pub outbox: tokio::sync::Notify,
+    /// Wakes the op runner when a mail action is recorded.
+    pub ops: tokio::sync::Notify,
 }
 
 static CTX: OnceLock<Arc<Ctx>> = OnceLock::new();
@@ -62,6 +64,7 @@ pub fn start(handle: AppHandle<AppState>) {
         data_dir: data_dir(flavor),
         store_key: Mutex::new(None),
         outbox: tokio::sync::Notify::new(),
+        ops: tokio::sync::Notify::new(),
     });
     if CTX.set(ctx.clone()).is_err() {
         return;
@@ -70,6 +73,66 @@ pub fn start(handle: AppHandle<AppState>) {
     ctx.rt.spawn(async move { launch(c).await });
     let c = ctx.clone();
     ctx.rt.spawn(async move { outbox(c).await });
+    let c = ctx.clone();
+    ctx.rt.spawn(async move { op_runner(c).await });
+}
+
+/// Asks the op runner to look at the log now.
+pub fn kick_ops() {
+    if let Some(c) = ctx() {
+        c.ops.notify_one();
+    }
+}
+
+/// Replays the op log against each provider: claims due ops, applies them per account, records
+/// the results, and refreshes the UI. Transient failures back off; refusals roll back.
+async fn op_runner(ctx: Arc<Ctx>) {
+    let c = ctx.clone();
+    let _ = tokio::task::spawn_blocking(move || open_store(&c).map(|s| s.requeue_running_ops())).await;
+    loop {
+        let c = ctx.clone();
+        let now = crate::compose::now();
+        let (ops, accounts) = tokio::task::spawn_blocking(move || {
+            let Some(mut store) = open_store(&c) else { return (Vec::new(), Vec::new()) };
+            let _ = store.prune_ops(now - 7 * 86_400);
+            (store.claim_ops(now, 200).unwrap_or_default(), store.accounts().unwrap_or_default())
+        })
+        .await
+        .unwrap_or_default();
+        let mut outcomes = Vec::new();
+        for account in &accounts {
+            let mine: Vec<_> = ops.iter().filter(|o| o.account == account.id).cloned().collect();
+            if mine.is_empty() {
+                continue;
+            }
+            let results = match pm_sync::provider_for(account, ctx.secrets.as_ref()) {
+                Ok(p) => p.apply(&mine).await,
+                Err(e) => mine.iter().map(|_| Err(pm_sync::Error::Other(e.to_string()))).collect(),
+            };
+            let c = ctx.clone();
+            let recorded =
+                tokio::task::spawn_blocking(move || open_store(&c).and_then(|s| pm_sync::record_results(&s, &mine, results, now).ok()))
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+            if recorded.iter().any(|o| o.result.is_err() && !o.retrying || o.result == Ok(pm_sync::Applied::Gone)) {
+                // The server disagreed: show what it has.
+                spawn_sync_once(&ctx, account.clone());
+            }
+            outcomes.extend(recorded);
+        }
+        if !outcomes.is_empty() {
+            ctx.handle.update(move |s, _| s.ops_finished(outcomes));
+        }
+        let c = ctx.clone();
+        let next = tokio::task::spawn_blocking(move || open_store(&c).and_then(|s| s.next_op_due().ok().flatten())).await.ok().flatten();
+        let wait = match next {
+            Some(t) => Duration::from_secs((t - crate::compose::now()).clamp(0, 3600) as u64).max(Duration::from_millis(100)),
+            None => Duration::from_secs(3600),
+        };
+        let _ = tokio::time::timeout(wait, ctx.ops.notified()).await;
+    }
 }
 
 /// Opens the store on the calling thread (each thread gets its own connection).

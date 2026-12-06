@@ -93,6 +93,16 @@ fn scenes() -> &'static [Scene] {
                 error: "SMTP: 535 authentication failed".into(),
             });
         }),
+        ("move", |s| {
+            sample::inbox(s);
+            s.open_move();
+        }),
+        ("archived", |s| {
+            sample::inbox(s);
+            s.act(pm_core::MailAction::Flagged { on: true });
+            s.select(1);
+            s.archive();
+        }),
         ("empty", |s| {
             s.sample = true;
             s.phase = Phase::Inbox;
@@ -122,7 +132,7 @@ fn on_key(s: &mut AppState, ev: &rune::KeyEvent, _: &mut Tx) -> bool {
         s.open_new_message();
         return true;
     }
-    if ev.is_command('z') && s.undo_send() {
+    if ev.is_command('z') && s.undo_last() {
         return true;
     }
     let plain = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt;
@@ -136,7 +146,24 @@ fn on_key(s: &mut AppState, ev: &rune::KeyEvent, _: &mut Tx) -> bool {
         "r" => s.open_answer(K::Reply),
         "a" => s.open_answer(K::ReplyAll),
         "f" => s.open_answer(K::Forward),
-        "z" => return s.undo_send(),
+        "z" => return s.undo_last(),
+        "j" | "k" => {
+            let vis = s.visible();
+            let pos = s.selected.and_then(|sel| vis.iter().position(|&v| v == sel));
+            let next = match (t.as_str(), pos) {
+                ("j", Some(p)) => vis.get(p + 1).or(vis.last()),
+                ("k", Some(p)) => vis.get(p.saturating_sub(1)),
+                _ => vis.first(),
+            };
+            if let Some(&n) = next {
+                s.select(n);
+            }
+        }
+        "e" => s.archive(),
+        "#" => s.delete(),
+        "s" => s.toggle_star(),
+        "u" => s.toggle_read(),
+        "v" => s.open_move(),
         _ => return false,
     }
     true

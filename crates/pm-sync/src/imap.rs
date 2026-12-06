@@ -75,6 +75,8 @@ pub struct ImapProvider {
     account: AccountId,
     settings: ImapSettings,
     password: zeroize::Zeroizing<String>,
+    /// Capabilities to ignore even when the server offers them (tests of the fallbacks).
+    without: Caps,
 }
 
 impl std::fmt::Debug for ImapProvider {
@@ -93,7 +95,14 @@ async fn timed<T>(what: &str, fut: impl std::future::Future<Output = Result<T>>)
 
 impl ImapProvider {
     pub fn new(account: AccountId, settings: ImapSettings, password: String) -> Self {
-        Self { account, settings, password: zeroize::Zeroizing::new(password) }
+        Self { account, settings, password: zeroize::Zeroizing::new(password), without: Caps::default() }
+    }
+
+    /// Ignores the capabilities set in `caps` (to exercise the fallbacks against servers that
+    /// have them).
+    pub fn without(mut self, caps: Caps) -> Self {
+        self.without = caps;
+        self
     }
 
     pub fn settings(&self) -> &ImapSettings {
@@ -374,6 +383,146 @@ impl Provider for ImapProvider {
             tracing::warn!("sent, but couldn't save to Sent: {e}");
         }
         Ok(id)
+    }
+
+    async fn apply(&self, ops: &[pm_store::Op]) -> Vec<Result<crate::Applied>> {
+        if ops.is_empty() {
+            return Vec::new();
+        }
+        let needs_boxes = ops.iter().any(|o| matches!(o.action, pm_core::MailAction::MoveToRole { .. }));
+        let boxes = if needs_boxes {
+            match self.list_mailboxes().await {
+                Ok(b) => b,
+                Err(e) => return ops.iter().map(|_| Err(Error::Imap(e.to_string()))).collect(),
+            }
+        } else {
+            Vec::new()
+        };
+        let mut s = match self.session().await {
+            Ok(s) => s,
+            Err(e) => {
+                let msg = e.to_string();
+                let transient = e.is_transient();
+                return ops.iter().map(|_| Err(if transient { Error::Timeout(msg.clone()) } else { Error::Imap(msg.clone()) })).collect();
+            }
+        };
+        let caps = self.caps(&mut s).await.unwrap_or_default();
+        let mut out = Vec::with_capacity(ops.len());
+        for op in ops {
+            out.push(timed("apply", self.apply_one(&mut s, caps, &boxes, op)).await);
+        }
+        let _ = s.logout().await;
+        out
+    }
+}
+
+/// What the server can do, from CAPABILITY.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Caps {
+    pub mv: bool,
+    pub uidplus: bool,
+    pub condstore: bool,
+    pub qresync: bool,
+}
+
+impl Caps {
+    pub fn parse(c: &async_imap::types::Capabilities) -> Self {
+        Self { mv: c.has_str("MOVE"), uidplus: c.has_str("UIDPLUS"), condstore: c.has_str("CONDSTORE"), qresync: c.has_str("QRESYNC") }
+    }
+}
+
+impl ImapProvider {
+    pub async fn caps(&self, s: &mut ImapSession) -> Result<Caps> {
+        let c = timed("CAPABILITY", async { s.capabilities().await.map(|c| Caps::parse(&c)).map_err(imap_err) }).await?;
+        let w = self.without;
+        Ok(Caps {
+            mv: c.mv && !w.mv,
+            uidplus: c.uidplus && !w.uidplus,
+            condstore: c.condstore && !w.condstore,
+            qresync: c.qresync && !w.qresync,
+        })
+    }
+
+    /// Runs one op in an open session.
+    async fn apply_one(&self, s: &mut ImapSession, caps: Caps, boxes: &[Mailbox], op: &pm_store::Op) -> Result<crate::Applied> {
+        use pm_core::MailAction as A;
+        let dest_of = |role: MailboxRole| boxes.iter().find(|m| m.role == role).map(|m| m.remote_name.clone());
+        // Find the message: by UID where the op saw it, else by Message-ID (after a move).
+        s.select(&op.remote_name).await.map_err(imap_err)?;
+        let uid = if op.uid > 0 {
+            let found = s.uid_search(format!("UID {}", op.uid)).await.map_err(imap_err)?;
+            found.contains(&op.uid).then_some(op.uid)
+        } else {
+            None
+        };
+        let uid = match uid {
+            Some(u) => Some(u),
+            None => match &op.header_id {
+                Some(h) if !h.contains(['"', '\\', '\r', '\n']) => {
+                    s.uid_search(format!("HEADER Message-ID \"{h}\"")).await.map_err(imap_err)?.into_iter().max()
+                }
+                _ => None,
+            },
+        };
+        let Some(uid) = uid else { return Ok(crate::Applied::Gone) };
+        let set = uid.to_string();
+        match &op.action {
+            A::Seen { on } | A::Flagged { on } => {
+                let flag = if matches!(op.action, A::Seen { .. }) { "\\Seen" } else { "\\Flagged" };
+                let q = format!("{}FLAGS.SILENT ({flag})", if *on { "+" } else { "-" });
+                let st = s.uid_store(&set, q).await.map_err(imap_err)?;
+                let _: Vec<_> = st.try_collect().await.map_err(imap_err)?;
+                Ok(crate::Applied::Done(None))
+            }
+            A::MoveToRole { .. } | A::MoveTo { .. } | A::Restore { .. } => {
+                let dest = match &op.action {
+                    A::MoveToRole { role } => match dest_of(*role) {
+                        Some(d) => d,
+                        // No Archive or Trash folder: create one (as Apple Mail and Thunderbird do).
+                        None if matches!(role, MailboxRole::Archive | MailboxRole::Trash) => {
+                            let name = if *role == MailboxRole::Archive { "Archive" } else { "Trash" };
+                            s.create(name).await.map_err(imap_err)?;
+                            name.to_owned()
+                        }
+                        None => return Err(Error::Imap(format!("this account has no {} folder", role.as_str()))),
+                    },
+                    A::MoveTo { mailbox } | A::Restore { to: mailbox } => remote_name(mailbox, &self.account),
+                    _ => unreachable!(),
+                };
+                if dest == op.remote_name {
+                    return Ok(crate::Applied::Done(Some(dest)));
+                }
+                if caps.mv {
+                    s.uid_mv(&set, &dest).await.map_err(imap_err)?;
+                } else {
+                    s.uid_copy(&set, &dest).await.map_err(imap_err)?;
+                    self.delete_uid(s, caps, &set).await?;
+                }
+                Ok(crate::Applied::Done(Some(dest)))
+            }
+            A::Expunge => {
+                self.delete_uid(s, caps, &set).await?;
+                Ok(crate::Applied::Done(None))
+            }
+        }
+    }
+
+    /// `\Deleted` + expunge of one UID. Without UIDPLUS a plain EXPUNGE would also remove other
+    /// clients' `\Deleted` messages, so it only runs when nothing else in the folder is marked.
+    async fn delete_uid(&self, s: &mut ImapSession, caps: Caps, set: &str) -> Result<()> {
+        let st = s.uid_store(set, "+FLAGS.SILENT (\\Deleted)").await.map_err(imap_err)?;
+        let _: Vec<_> = st.try_collect().await.map_err(imap_err)?;
+        if caps.uidplus {
+            let st = s.uid_expunge(set).await.map_err(imap_err)?;
+            let _: Vec<_> = st.try_collect().await.map_err(imap_err)?;
+        } else {
+            let others = s.uid_search("DELETED").await.map_err(imap_err)?;
+            if others.iter().all(|u| u.to_string() == set) {
+                let st = s.expunge().await.map_err(imap_err)?;
+                let _: Vec<_> = st.try_collect().await.map_err(imap_err)?;
+            }
+        }
+        Ok(())
     }
 }
 
