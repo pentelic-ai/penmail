@@ -6,6 +6,7 @@ use wiremock::matchers::{body_partial_json, header, method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use super::*;
+use crate::PairingState;
 use crate::pkce::challenge_for;
 
 fn device() -> DeviceInfo {
@@ -229,4 +230,90 @@ fn flavors() {
     assert_eq!(Flavor::Production.default_api_base(), "https://api.pentelic.ai");
     assert_eq!(Flavor::Staging.default_api_base(), "https://api-staging.pentelic.ai");
     assert_eq!(Flavor::Staging.bundle_id(), "ai.pentelic.penmail.dev");
+}
+
+#[tokio::test]
+async fn device_limit_at_sign_in_is_its_own_error() {
+    let server = MockServer::start().await;
+    let store = TokenStore::memory(Flavor::Staging);
+    let client = Client::with_base(server.uri(), store.clone()).unwrap();
+    let attempt = SignIn::start(Flavor::Staging, "Test Mac").unwrap();
+    Mock::given(method("POST"))
+        .and(path("/v1/auth/app/exchange"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({ "error": "device_limit", "limit": 2 })))
+        .mount(&server)
+        .await;
+    let cb = attempt.accept_callback(&format!("penmail-dev://auth/callback?code=c0de1234&state={}", attempt.state)).unwrap();
+    assert!(matches!(client.exchange(&attempt, &cb, &device()).await, Err(Error::DeviceLimit { limit: 2 })));
+    assert!(!store.has_session());
+}
+
+#[tokio::test]
+async fn devices_rules_billing_and_crash() {
+    let server = MockServer::start().await;
+    let (client, _) = signed_in(&server).await;
+    Mock::given(method("DELETE")).and(path("/v1/devices/dev-2")).respond_with(ResponseTemplate::new(204)).expect(1).mount(&server).await;
+    client.remove_device("dev-2").await.unwrap();
+    Mock::given(method("POST"))
+        .and(path("/v1/limits/rules"))
+        .and(body_partial_json(serde_json::json!({ "count": 11 })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "allowed": false, "limit": 10 })))
+        .mount(&server)
+        .await;
+    assert_eq!(client.check_rules_limit(11).await.unwrap(), LimitCheck { allowed: false, limit: Some(10) });
+    Mock::given(method("POST"))
+        .and(path("/v1/billing/checkout"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "url": "https://sandbox.polar.example/c/1", "founder": true })),
+        )
+        .mount(&server)
+        .await;
+    assert_eq!(client.checkout_url().await.unwrap(), "https://sandbox.polar.example/c/1");
+    Mock::given(method("POST"))
+        .and(path("/v1/billing/portal"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({ "error": "no_billing_account" })))
+        .mount(&server)
+        .await;
+    assert!(matches!(client.portal_url().await, Err(Error::Api { status: 404, .. })));
+    // Crash reports carry no token.
+    struct NoAuth;
+    impl Respond for NoAuth {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            assert!(!req.headers.contains_key("authorization"));
+            ResponseTemplate::new(201).set_body_json(serde_json::json!({ "id": "x" }))
+        }
+    }
+    Mock::given(method("POST")).and(path("/v1/crash")).respond_with(NoAuth).expect(1).mount(&server).await;
+    client.crash(&serde_json::json!({ "app_version": "0.1.0", "os": "macOS", "model": "Mac", "stack": "boom" })).await.unwrap();
+}
+
+#[tokio::test]
+async fn pairing_calls() {
+    let server = MockServer::start().await;
+    let (client, _) = signed_in(&server).await;
+    let slot = |state: &str| serde_json::json!({ "id": "p1", "state": state, "device_name": "Studio", "responder_key": "AAAA", "expires_in": 280 });
+    Mock::given(method("POST"))
+        .and(path("/v1/pairing"))
+        .and(body_partial_json(serde_json::json!({ "device_name": "Test Mac" })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({ "id": "p1", "expires_in": 300 })))
+        .mount(&server)
+        .await;
+    assert_eq!(client.pairing_open(&[1; 32], "Test Mac").await.unwrap(), "p1");
+    Mock::given(method("GET"))
+        .and(path("/v1/pairing"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([slot("waiting")])))
+        .mount(&server)
+        .await;
+    assert_eq!(client.pairings().await.unwrap()[0].state, PairingState::Waiting);
+    Mock::given(method("POST"))
+        .and(path("/v1/pairing/p1/reveal"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(slot("revealed")))
+        .mount(&server)
+        .await;
+    let p = client.pairing_reveal("p1", &[2; 32]).await.unwrap();
+    assert_eq!((p.state, p.responder_key.as_deref()), (PairingState::Revealed, Some("AAAA")));
+    Mock::given(method("GET")).and(path("/v1/pairing/gone")).respond_with(ResponseTemplate::new(404)).mount(&server).await;
+    assert_eq!(client.pairing("gone").await.unwrap(), None);
+    Mock::given(method("DELETE")).and(path("/v1/pairing/gone")).respond_with(ResponseTemplate::new(404)).mount(&server).await;
+    client.pairing_cancel("gone").await.unwrap();
 }
