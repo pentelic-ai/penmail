@@ -1,0 +1,28 @@
+//! - `PENMAIL_VERSION` (set by `scripts/release.sh`) overrides the version the app reports, so a
+//!   release can be `0.1.0-beta.1` without a commit; otherwise it is the crate version.
+//! - `PENMAIL_SPARKLE_FRAMEWORKS` (set by `scripts/bundle.sh` only) links Sparkle.framework from
+//!   that directory, with an rpath to the bundle's `Contents/Frameworks`. `cargo run` and the
+//!   tests never link it and run without updates.
+
+fn main() {
+    println!("cargo:rerun-if-env-changed=PENMAIL_VERSION");
+    println!("cargo:rerun-if-env-changed=PENMAIL_SPARKLE_FRAMEWORKS");
+    let version = std::env::var("PENMAIL_VERSION")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var("CARGO_PKG_VERSION").ok())
+        .unwrap_or_default();
+    println!("cargo:rustc-env=PENMAIL_VERSION={version}");
+
+    let macos = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "macos");
+    if let Ok(dir) = std::env::var("PENMAIL_SPARKLE_FRAMEWORKS")
+        && macos
+        && !dir.is_empty()
+    {
+        println!("cargo:rustc-link-arg-bins=-F{dir}");
+        // Needed, not just linked: nothing references a Sparkle symbol directly (the updater
+        // looks its class up by name), and the linker would otherwise drop the framework.
+        println!("cargo:rustc-link-arg-bins=-Wl,-needed_framework,Sparkle");
+        println!("cargo:rustc-link-arg-bins=-Wl,-rpath,@executable_path/../Frameworks");
+    }
+}

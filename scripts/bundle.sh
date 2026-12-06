@@ -20,7 +20,17 @@
 #   without the access group and keeps device secrets in the login keychain; the synced vault
 #   key is unavailable there. Register ai.pentelic.penmail.dev with its own profile to change that.
 #
-# Environment: IDENTITY (signing identity), NOTARY_PROFILE, PROVISIONING_PROFILE, BUILD_NUMBER.
+# Sparkle 2 (updates): the official framework (scripts/fetch-sparkle.sh, pinned version and
+# SHA-256, cached outside git) is linked and embedded in Contents/Frameworks. Signing goes inside
+# out with the hardened runtime: Installer.xpc, Downloader.xpc, Autoupdate, Updater.app, the
+# framework, then the app. Never --deep. docs/RELEASING.md has the whole release.
+#
+# Environment:
+#   IDENTITY, NOTARY_PROFILE, PROVISIONING_PROFILE
+#   PENMAIL_VERSION   CFBundleShortVersionString and the version the app shows (default: the crate's)
+#   BUILD_NUMBER      CFBundleVersion, what Sparkle compares (default: commits on HEAD)
+#   UPDATE_CHANNEL    stable (default) or beta: a beta build also takes beta items from the appcast
+#   FEED_URL          SUFeedURL (default https://pentelic.ai/penmail/appcast.xml; dev appcast-dev.xml)
 set -euo pipefail
 cd "${0:A:h}/.."
 
@@ -38,28 +48,46 @@ TEAM=P3299KUW6U
 IDENTITY="${IDENTITY:-Developer ID Application: Dylan Johnston ($TEAM)}"
 NOTARY_PROFILE="${NOTARY_PROFILE:-pentelic-notary}"
 ICONSET_SRC="${ICONSET_SRC:-/Users/dylan/DEV/penmail/work/logos/r4-penmail/final/AppIcon.appiconset}"
-VERSION=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="penmail"))')
+# The Sparkle EdDSA public key (generate_keys; the private key is in the login Keychain and
+# ~/.config/pentelic/keys/sparkle_ed25519_private.key, never in git).
+SPARKLE_PUBLIC_KEY=g8cJfTqMGYQ41MUNAvLgQ5Hw05erlsbCSacXjyiDpLQ=
+VERSION="${PENMAIL_VERSION:-$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="penmail"))')}"
 BUILD="${BUILD_NUMBER:-$(git rev-list --count HEAD)}"
+CHANNEL="${UPDATE_CHANNEL:-stable}"
+[[ "$CHANNEL" == stable || "$CHANNEL" == beta ]] || { echo "error: UPDATE_CHANNEL must be stable or beta" >&2; exit 2; }
+[[ "$BUILD" == <-> ]] || { echo "error: BUILD_NUMBER must be a whole number" >&2; exit 2; }
 
 if [[ $DEV == 1 ]]; then
   NAME="Penmail Dev"; BUNDLE_ID=ai.pentelic.penmail.dev; SCHEME=penmail-dev; FEATURES=(--features dev)
+  FEED_URL="${FEED_URL:-https://pentelic.ai/penmail/appcast-dev.xml}"
 else
   NAME="Penmail"; BUNDLE_ID=ai.pentelic.penmail; SCHEME=penmail; FEATURES=()
+  FEED_URL="${FEED_URL:-https://pentelic.ai/penmail/appcast.xml}"
 fi
 APP="build/$NAME.app"
 ZIP="build/$NAME.zip"
 
+SPARKLE_DIR=$(scripts/fetch-sparkle.sh)
+export PENMAIL_SPARKLE_FRAMEWORKS="$SPARKLE_DIR"
+export PENMAIL_VERSION="$VERSION"
 export MACOSX_DEPLOYMENT_TARGET=15.0
 for target in aarch64-apple-darwin x86_64-apple-darwin; do
   cargo build -p penmail --release --target "$target" "${FEATURES[@]}"
 done
 
-rm -rf "$APP" "$ZIP" && mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+rm -rf "$APP" "$ZIP" && mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
 lipo -create -output "$APP/Contents/MacOS/penmail" \
   target/aarch64-apple-darwin/release/penmail target/x86_64-apple-darwin/release/penmail
+otool -L "$APP/Contents/MacOS/penmail" | grep -q '@rpath/Sparkle.framework' \
+  || { echo "error: penmail is not linked against Sparkle.framework" >&2; exit 1; }
+# ditto keeps the framework's symlinks, which its signature covers.
+ditto "$SPARKLE_DIR/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework"
+cp "$SPARKLE_DIR/LICENSE" "$APP/Contents/Resources/Sparkle-LICENSE.txt"
 sed -e "s/@NAME@/$NAME/g" -e "s/@BUNDLE_ID@/$BUNDLE_ID/g" -e "s/@SCHEME@/$SCHEME/g" \
-  -e "s/@VERSION@/$VERSION/g" -e "s/@BUILD@/$BUILD/g" bundle/Info.plist.in > "$APP/Contents/Info.plist"
+  -e "s/@VERSION@/$VERSION/g" -e "s/@BUILD@/$BUILD/g" -e "s|@FEED_URL@|$FEED_URL|g" \
+  -e "s|@ED_KEY@|$SPARKLE_PUBLIC_KEY|g" -e "s/@CHANNEL@/$CHANNEL/g" bundle/Info.plist.in > "$APP/Contents/Info.plist"
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
+echo "== $NAME $VERSION ($BUILD), $CHANNEL channel, feed $FEED_URL"
 
 # The .appiconset is named for Xcode (app-icon-dark-N.png); iconutil wants icon_NxN[@2x].png.
 ICONSET=build/AppIcon.iconset
@@ -102,7 +130,16 @@ else
   cp bundle/entitlements.plist "$ENTITLEMENTS"
 fi
 
-codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$IDENTITY" "$APP"
+# Inside out, as Sparkle documents (sparkle-project.org/documentation/sandboxing): each helper
+# with the hardened runtime and a secure timestamp, the Downloader keeping its own entitlements.
+SPARKLE=$APP/Contents/Frameworks/Sparkle.framework
+sign() { codesign --force --options runtime --timestamp --sign "$IDENTITY" "$@"; }
+sign "$SPARKLE/Versions/B/XPCServices/Installer.xpc"
+sign --preserve-metadata=entitlements "$SPARKLE/Versions/B/XPCServices/Downloader.xpc"
+sign "$SPARKLE/Versions/B/Autoupdate"
+sign "$SPARKLE/Versions/B/Updater.app"
+sign "$SPARKLE"
+sign --entitlements "$ENTITLEMENTS" "$APP"
 
 echo "== codesign --verify --deep --strict"
 codesign --verify --deep --strict --verbose=2 "$APP"

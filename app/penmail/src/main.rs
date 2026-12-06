@@ -16,6 +16,8 @@ mod snooze;
 mod state;
 mod theme;
 mod ui;
+#[cfg(target_os = "macos")]
+mod updater;
 mod worker;
 
 use rune::{App, AppSpec, Tx};
@@ -430,9 +432,20 @@ fn main() -> std::process::ExitCode {
     let mut app = App::new(spec)
         .chrome(rune::Chrome { full_size_content: true, traffic_lights: Some((16.0, 13.0)), drag_regions: true })
         .on_open_url(on_open_url);
+    #[cfg(target_os = "macos")]
+    {
+        // The app menu, right after About Penmail.
+        app = app.menu_item(
+            rune::MenuItem::new("Check for Updates…", |_, _| updater::check()).id("check-for-updates").enabled(updater::linked()),
+        );
+    }
     if !rune::is_headless() {
         let handle = app.handle();
-        app = app.on_ready(move |_| worker::start(handle.clone()));
+        app = app.on_ready(move |_| {
+            #[cfg(target_os = "macos")]
+            updater::start();
+            worker::start(handle.clone());
+        });
     }
     #[cfg(target_os = "macos")]
     {
