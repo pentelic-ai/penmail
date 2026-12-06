@@ -245,6 +245,8 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
         } else {
             format!("{} · replying as {}", s.folder_title(), it.account_email)
         }
+    } else if crate::onboarding::zero_visible(s) && !s.accounts.is_empty() {
+        "All Inboxes · 0 unread".into()
     } else {
         s.folder_title()
     };

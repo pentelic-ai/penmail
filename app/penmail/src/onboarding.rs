@@ -160,8 +160,12 @@ pub struct Upcoming {
 /// What the inbox-zero screen shows besides what the inbox already has.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Zero {
+    /// Messages archived locally today; `None` when 0 (hidden).
+    pub archived_today: Option<u32>,
     pub snoozed: usize,
     pub next: Vec<Upcoming>,
+    /// Median reply time in seconds over the last 30 days; `None` when no data (hidden).
+    pub avg_reply_secs: Option<i64>,
 }
 
 /// The shortcuts primer's six cards.
@@ -176,6 +180,8 @@ pub struct Onboarding {
     pub preset: Preset,
     /// Mailboxes in the store with no password or token on this Mac (synced from another Mac).
     pub missing: HashSet<AccountId>,
+    /// Non-secret mailboxes imported from `penmail.json` that aren't in the store yet.
+    pub imported: Vec<Account>,
     /// The account count `missing` was last checked for.
     checked_for: Option<usize>,
     /// Show the provider tiles even though there are mailboxes to reconnect.
@@ -429,10 +435,97 @@ pub fn apply(s: &mut AppState, saved: &Saved) {
 pub fn added(s: &mut AppState, id: Option<&AccountId>) {
     if let Some(id) = id {
         s.onboarding.missing.remove(id);
+        if let Some(added_acct) = s.account(id).cloned() {
+            s.onboarding.imported.retain(|m| !(m.provider == added_acct.provider && m.email.eq_ignore_ascii_case(&added_acct.email)));
+        }
     }
     s.onboarding.checked_for = Some(s.accounts.len());
     if s.onboarding.flow == Some(Step::Providers) && to_reconnect(s).is_empty() {
         go(s, Step::Accounts);
+    }
+}
+
+/// Opens the native file picker for `penmail.json` from the onboarding welcome step (⌘I).
+pub fn open_config_file(tx: &mut Tx) {
+    let opts = rune::FileDialogOptions { title: "Import penmail.json".into(), ..Default::default() }.filter("JSON", &["json"]);
+    tx.open_file(opts, |s: &mut AppState, res, tx| match res {
+        Ok(Some(path)) => match std::fs::read_to_string(&path) {
+            Ok(raw) => match serde_json::from_str::<crate::settings::PortableConfig>(&raw) {
+                Ok(cfg) => apply_imported_config(s, cfg, Some(tx)),
+                Err(e) => s.toast(&format!("Invalid penmail.json: {e}")),
+            },
+            Err(e) => s.toast(&format!("Could not read file: {e}")),
+        },
+        Ok(None) => {}
+        Err(e) => s.toast(&format!("Import failed: {e}")),
+    });
+}
+
+/// Applies an imported `penmail.json` during onboarding: restores settings/keymap/appearance,
+/// stages any non-secret `mailboxes` for reconnection (reusing existing synced account records
+/// with no duplicates or extra plan count), and advances to Providers.
+pub fn apply_imported_config(s: &mut AppState, cfg: crate::settings::PortableConfig, tx: Option<&mut Tx>) {
+    let mailboxes = cfg.mailboxes.clone();
+    let core = cfg.apply_into(&mut s.prefs, &mut s.keymap);
+    s.set_density(core.density);
+    s.set_undo_send_secs(core.undo_send_secs);
+    s.onboarding.density = Density::of_list(core.density);
+    s.onboarding.preset = s.keymap.preset();
+    if !s.sample {
+        crate::worker::save_all_prefs(s.prefs.clone(), s.keymap.clone());
+    }
+    if let Some(tx) = tx {
+        s.set_appearance(core.appearance, tx);
+    } else {
+        s.appearance = core.appearance;
+    }
+
+    let mut staged = 0usize;
+    for (idx, mb) in mailboxes.into_iter().enumerate() {
+        if let Some(existing) = s.accounts.iter_mut().find(|a| a.provider == mb.provider && a.email.eq_ignore_ascii_case(&mb.address)) {
+            // Reuse the existing synced account record (no duplicate, no extra plan count).
+            if existing.imap.is_none() {
+                existing.imap = mb.to_imap_settings();
+            }
+            if existing.display_name.is_none() {
+                existing.display_name = mb.display_name.clone();
+            }
+            if existing.aliases.is_empty() && !mb.aliases.is_empty() {
+                existing.aliases = mb.aliases.clone();
+            }
+            let existing_id = existing.id.clone();
+            if s.sample {
+                s.onboarding.missing.insert(existing_id);
+            } else {
+                // Force credential check so accounts lacking a local Keychain secret appear in Reconnect.
+                s.onboarding.checked_for = None;
+                s.onboarding.missing.insert(existing_id);
+            }
+            staged += 1;
+            continue;
+        }
+        if s.onboarding.imported.iter().any(|a| a.provider == mb.provider && a.email.eq_ignore_ascii_case(&mb.address)) {
+            continue;
+        }
+        let color = ((s.accounts.len() + s.onboarding.imported.len() + idx) % 8) as u8;
+        let imap = mb.to_imap_settings();
+        s.onboarding.imported.push(Account {
+            id: AccountId::new(format!("import-{}-{}", s.onboarding.imported.len(), idx)),
+            provider: mb.provider,
+            email: mb.address,
+            display_name: mb.display_name,
+            color,
+            imap,
+            aliases: mb.aliases,
+        });
+        staged += 1;
+    }
+
+    go(s, Step::Providers);
+    if staged > 0 {
+        s.toast(&format!("Imported penmail.json · {staged} mailbox{} to reconnect", if staged == 1 { "" } else { "es" }));
+    } else {
+        s.toast("Imported penmail.json");
     }
 }
 
@@ -453,20 +546,33 @@ pub fn reconnect_label(a: &Account) -> &'static str {
     }
 }
 
-/// Opens the account's form, filled in from the synced setup (Microsoft goes straight to the
-/// browser). Saving it stores the secret for the existing account (same id, colour and record).
+/// Opens the account's form, filled in from the synced setup or imported `penmail.json`
+/// (Microsoft goes straight to the browser). Saving it stores the secret for the existing account
+/// (same id, colour and record) or creates it if imported from a config file.
 pub fn reconnect(s: &mut AppState, id: &AccountId) {
-    let Some(a) = s.account(id).cloned() else { return };
+    let Some(a) = s.account(id).or_else(|| s.onboarding.imported.iter().find(|m| &m.id == id)).cloned() else { return };
     let choice = choice_for(&a);
     if !choice.available() || s.add.busy {
         return;
     }
-    let mut add = AddAccount { choice, form: true, email: TextEdit::new(a.email.clone()), ..AddAccount::default() };
+    let mut add = AddAccount {
+        choice,
+        form: true,
+        email: TextEdit::new(a.email.clone()),
+        display_name: a.display_name.clone(),
+        ..AddAccount::default()
+    };
     if let Some(im) = &a.imap {
         add.imap_host = TextEdit::new(im.imap.host.clone());
         add.imap_port = TextEdit::new(im.imap.port.to_string());
+        add.imap_security = Some(im.imap.security);
         add.smtp_host = TextEdit::new(im.smtp.host.clone());
         add.smtp_port = TextEdit::new(im.smtp.port.to_string());
+        add.smtp_security = Some(im.smtp.security);
+        if im.username != a.email {
+            add.username = TextEdit::new(im.username.clone());
+        }
+        add.discover.manual_override = true;
     }
     add.aliases = TextEdit::new(a.aliases.join(", "));
     s.add = add;
@@ -477,9 +583,16 @@ pub fn reconnect(s: &mut AppState, id: &AccountId) {
     }
 }
 
-/// Mailboxes still to reconnect, in sidebar order.
+/// Mailboxes still to reconnect: synced accounts missing credentials plus non-secret accounts
+/// imported from `penmail.json` that haven't been connected yet.
 pub fn to_reconnect(s: &AppState) -> Vec<&Account> {
-    s.accounts.iter().filter(|a| s.onboarding.missing.contains(&a.id)).collect()
+    let mut out: Vec<&Account> = s.accounts.iter().filter(|a| s.onboarding.missing.contains(&a.id)).collect();
+    for imp in &s.onboarding.imported {
+        if !s.accounts.iter().any(|a| a.provider == imp.provider && a.email.eq_ignore_ascii_case(&imp.email)) {
+            out.push(imp);
+        }
+    }
+    out
 }
 
 /// Looks for each mailbox's password or token in the Keychain, off the UI thread.
@@ -555,7 +668,7 @@ pub fn caps(km: &keys::Keymap, cmd: Command) -> Vec<String> {
 
 /// Keys while onboarding shows. `Some(handled)` when onboarding owns the key (its screens take
 /// every key, so the inbox's shortcuts don't run behind them); `None` passes it on.
-pub fn on_key(s: &mut AppState, ev: &KeyEvent) -> Option<bool> {
+pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
     if s.phase != Phase::Inbox || s.vault.needs_screen() || s.limit.is_some() || s.confirm_sign_out {
         return None;
     }
@@ -573,6 +686,15 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent) -> Option<bool> {
             }
         }
         return None;
+    }
+    if step == Step::Welcome
+        && ev.mods.cmd
+        && !ev.mods.ctrl
+        && !ev.mods.alt
+        && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("i"))
+    {
+        open_config_file(tx);
+        return Some(true);
     }
     if ev.key == Key::Escape {
         back(s);
@@ -695,6 +817,10 @@ fn refresh(s: &mut AppState) {
         .collect();
     s.onboarding.indexed = s.onboarding.progress.iter().map(|p| p.stored).sum();
     if zero_visible(s) {
+        let now = s.now_secs();
+        let midnight = local_midnight(now, s.snooze_offset());
+        let archived_today = store.archived_today(midnight).ok().filter(|&n| n > 0);
+        let avg_reply_secs = store.median_reply_secs(now - 30 * 86_400).ok().flatten();
         let snoozed = store.snoozes().map(|v| v.len()).unwrap_or(0);
         let next = store
             .list(&pm_store::ListFilter::Snoozed, 3)
@@ -707,7 +833,57 @@ fn refresh(s: &mut AppState) {
                 until: store.snoozed_until(&it.meta.id).ok().flatten().unwrap_or(0),
             })
             .collect();
-        s.onboarding.zero = Zero { snoozed, next };
+        s.onboarding.zero = Zero { archived_today, snoozed, next, avg_reply_secs };
+    }
+}
+
+/// Start of the local calendar day containing `now` (unix seconds) under `off`.
+pub fn local_midnight(now: i64, off: time::UtcOffset) -> i64 {
+    let dt = time::OffsetDateTime::from_unix_timestamp(now).unwrap_or(time::OffsetDateTime::UNIX_EPOCH).to_offset(off);
+    dt.replace_time(time::Time::MIDNIGHT).unix_timestamp()
+}
+
+/// Formats a median reply duration for the inbox-zero stats bar (`"45s"`, `"14m"`, `"2h"`, `"2d"`).
+pub fn format_reply_duration(secs: i64) -> String {
+    let s = secs.max(1);
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m", (s + 30) / 60)
+    } else if s < 86_400 {
+        let h = s / 3600;
+        let m = (s % 3600) / 60;
+        if m == 0 || h >= 4 { format!("{h}h") } else { format!("{h}h {m}m") }
+    } else {
+        format!("{}d", (s + 43_200) / 86_400)
+    }
+}
+
+/// Human phrase for when the next snoozed thread wakes, e.g. `"until Monday"`.
+pub fn snoozed_until_phrase(until: i64, now: i64, off: time::UtcOffset) -> Option<String> {
+    if until <= 0 {
+        return None;
+    }
+    let cur = time::OffsetDateTime::from_unix_timestamp(now).ok()?.to_offset(off);
+    let target = time::OffsetDateTime::from_unix_timestamp(until).ok()?.to_offset(off);
+    let days = (target.date() - cur.date()).whole_days();
+    if days <= 0 {
+        Some("until later today".into())
+    } else if days == 1 {
+        Some("until tomorrow".into())
+    } else if days < 7 {
+        let day = match target.weekday() {
+            time::Weekday::Monday => "Monday",
+            time::Weekday::Tuesday => "Tuesday",
+            time::Weekday::Wednesday => "Wednesday",
+            time::Weekday::Thursday => "Thursday",
+            time::Weekday::Friday => "Friday",
+            time::Weekday::Saturday => "Saturday",
+            time::Weekday::Sunday => "Sunday",
+        };
+        Some(format!("until {day}"))
+    } else {
+        None
     }
 }
 
@@ -809,21 +985,136 @@ pub mod samples {
     }
 
     pub fn imap(s: &mut AppState) {
+        use pm_sync::discover::{Step as DiscStep, StepStatus};
         providers(s);
         s.add.choice = ProviderChoice::Fastmail;
         s.add.form = true;
         s.add.prefill_servers();
         s.add.email = TextEdit::new("me@alexrivera.example");
-        s.add.password = TextEdit::new("abcd-efgh-ijkl-mnop");
+        s.add.password = TextEdit::new("abcd-efgh-ijkl-mnop").secure();
+        s.add.discover.for_email = "me@alexrivera.example".into();
+        s.add.discover.mx_hint = Some("MX records matched Fastmail (in1-smtp.messagingengine.com)".into());
+        s.add.discover.provider_name = Some("Fastmail".into());
+        s.add.discover.tls_verified = true;
+        s.add.discover.elapsed_ms = Some(18);
+        s.add.discover.steps = vec![
+            DiscStep::new("SRV _imaps._tcp", "imap.fastmail.com:993", StepStatus::Ok, "TLS 1.3", 6),
+            DiscStep::new("SRV _submissions._tcp", "smtp.fastmail.com:465", StepStatus::Ok, "TLS", 5),
+            DiscStep::new("IMAP CAPABILITY", "IDLE supported", StepStatus::Ok, "push ready", 7),
+        ];
+    }
+
+    pub fn imap_test(s: &mut AppState) {
+        use pm_sync::discover::{Step as DiscStep, StepStatus};
+        imap(s);
+        s.add.discover.mode = crate::state::LogMode::Test;
+        s.add.discover.test_ok = true;
+        s.add.discover.elapsed_ms = Some(42);
+        s.add.discover.steps = vec![
+            DiscStep::new("DNS RESOLVE", "imap.fastmail.com (103.168.172.60)", StepStatus::Ok, "resolved", 6),
+            DiscStep::new("IMAP TLS", "imap.fastmail.com:993", StepStatus::Ok, "TLS 1.3", 12),
+            DiscStep::new("IMAP LOGIN", "me@alexrivera.example", StepStatus::Ok, "authenticated", 11),
+            DiscStep::new("IMAP CAPABILITY", "IDLE supported", StepStatus::Ok, "push ready", 4),
+            DiscStep::new("SMTP AUTH", "smtp.fastmail.com:465", StepStatus::Ok, "TLS", 9),
+        ];
+    }
+
+    /// Populates the neutral `.example` Resend domains and addresses used by `onboarding-resend`
+    /// and `add-resend`.
+    pub fn seed_resend_domains(s: &mut AppState) {
+        use crate::state::{ResendAddress, ResendDomainCard};
+        use pm_sync::resend::{Domain, DomainCapabilities, DomainRecord, DomainStatus};
+
+        s.add.password = TextEdit::new("re_8a9f2c1d0e3b4a5f6789012345678f2a").secure();
+        s.add.resend.verified = true;
+        s.add.resend.permissions_hint = Some("Key verified · Sending & Inbound permissions active".into());
+        s.add.resend.synced_label = Some("synced just now".into());
+        s.add.resend.domains = vec![
+            ResendDomainCard {
+                domain: Domain {
+                    id: "dom-harbor-0001".into(),
+                    name: "harbor.example".into(),
+                    status: DomainStatus::Verified,
+                    region: "us-east-1".into(),
+                    capabilities: DomainCapabilities { sending: "enabled".into(), receiving: "enabled".into() },
+                    records: vec![
+                        DomainRecord {
+                            record: "DKIM".into(),
+                            name: "resend._domainkey".into(),
+                            kind: "TXT".into(),
+                            ttl: "Auto".into(),
+                            status: "verified".into(),
+                            value: "p=MIGfMA0...".into(),
+                            priority: None,
+                        },
+                        DomainRecord {
+                            record: "Receiving".into(),
+                            name: "harbor.example".into(),
+                            kind: "MX".into(),
+                            ttl: "Auto".into(),
+                            status: "verified".into(),
+                            value: "inbound-smtp.us-east-1.amazonaws.com".into(),
+                            priority: Some(10),
+                        },
+                    ],
+                },
+                addresses: vec![
+                    ResendAddress { email: "hello@harbor.example".into(), note: "Inbound & replies".into(), hue: 4, enabled: true },
+                    ResendAddress { email: "alerts@harbor.example".into(), note: "Deploys & system alerts".into(), hue: 5, enabled: true },
+                    ResendAddress { email: "support@harbor.example".into(), note: "Inbound & replies".into(), hue: 6, enabled: false },
+                ],
+                checking_dns: false,
+                show_records: false,
+                dns_error: None,
+            },
+            ResendDomainCard {
+                domain: Domain {
+                    id: "dom-northwind-0002".into(),
+                    name: "northwind.example".into(),
+                    status: DomainStatus::Pending,
+                    region: "us-east-1".into(),
+                    capabilities: DomainCapabilities { sending: "enabled".into(), receiving: "disabled".into() },
+                    records: vec![
+                        DomainRecord {
+                            record: "DKIM".into(),
+                            name: "resend._domainkey.northwind.example".into(),
+                            kind: "TXT".into(),
+                            ttl: "Auto".into(),
+                            status: "verified".into(),
+                            value: "p=MIGfMA0...".into(),
+                            priority: None,
+                        },
+                        DomainRecord {
+                            record: "Receiving".into(),
+                            name: "northwind.example".into(),
+                            kind: "MX".into(),
+                            ttl: "Auto".into(),
+                            status: "not_started".into(),
+                            value: "inbound-smtp.us-east-1.amazonaws.com".into(),
+                            priority: Some(10),
+                        },
+                    ],
+                },
+                addresses: vec![],
+                checking_dns: false,
+                show_records: false,
+                dns_error: None,
+            },
+        ];
     }
 
     pub fn resend(s: &mut AppState) {
         providers(s);
         s.add.choice = ProviderChoice::Resend;
         s.add.form = true;
-        s.add.email = TextEdit::new("hello@harbor.example");
-        s.add.aliases = TextEdit::new("alerts@harbor.example");
-        s.add.password = TextEdit::new("re_8a9f2c1d0e3b4a5f6789");
+        seed_resend_domains(s);
+    }
+
+    pub fn resend_dns(s: &mut AppState) {
+        resend(s);
+        if let Some(card) = s.add.resend.domains.get_mut(1) {
+            card.show_records = true;
+        }
     }
 
     pub fn microsoft(s: &mut AppState) {
@@ -915,19 +1206,29 @@ pub mod samples {
         s.selected = None;
         s.body = crate::state::Body::default();
         s.unread = 0;
-        let up = |from: &str, subject: &str, color, days: i64| Upcoming {
+        s.inbox.needs_reply_count = 0;
+        s.inbox.starred_count = 0;
+        s.inbox.drafts_count = 0;
+        s.inbox.snoozed_count = 3;
+        s.inbox.account_unreads.clear();
+        s.inbox.smart_counts.clear();
+        // Monday 7 Dec 2026 00:00 UTC (sample scenes format in UTC).
+        let mon_midnight = local_midnight(sample::now(), time::UtcOffset::UTC) + 3 * 86_400;
+        let up = |from: &str, subject: &str, color, h: i64, m: i64| Upcoming {
             from: from.into(),
             subject: subject.into(),
             color,
-            until: sample::now() + days * 86_400 - 3600,
+            until: mon_midnight + h * 3600 + m * 60,
         };
         s.onboarding.zero = Zero {
+            archived_today: Some(142),
             snoozed: 3,
             next: vec![
-                up("Jordan Lee", "Re: Portal access for new team members", 3, 3),
-                up("Theo Marsh", "Invoice #1042 question", 1, 3),
-                up("Cloudflare", "Your SSL certificate renews in 7 days", 5, 3),
+                up("Jordan Lee", "Re: Portal access for new team members", 3, 8, 30),
+                up("Sam Okafor", "Invoice INV-2291 question", 1, 9, 0),
+                up("Cloudflare", "Your SSL certificate renews in 7 days", 5, 13, 0),
             ],
+            avg_reply_secs: Some(14 * 60),
         };
     }
 }
@@ -997,5 +1298,87 @@ mod tests {
         add_another(&mut s);
         assert!(matches!(s.limit, Some(crate::account::Limit::Mailboxes { used: 3, limit: 3, .. })));
         assert_eq!(thousands(41_220), "41,220");
+    }
+
+    #[test]
+    fn inbox_zero_duration_and_midnight_helpers() {
+        assert_eq!(format_reply_duration(45), "45s");
+        assert_eq!(format_reply_duration(840), "14m");
+        assert_eq!(format_reply_duration(3600), "1h");
+        assert_eq!(format_reply_duration(5400), "1h 30m");
+        assert_eq!(format_reply_duration(90_000), "1d");
+        let off = time::UtcOffset::UTC;
+        let now = 1_796_377_260; // Fri Dec 4 2026 09:41 UTC
+        assert_eq!(local_midnight(now, off), 1_796_342_400);
+        assert_eq!(snoozed_until_phrase(now + 3 * 86_400, now, off).as_deref(), Some("until Monday"));
+    }
+
+    #[test]
+    fn import_config_routes_to_providers_or_reconnect_without_duplicating_synced_accounts() {
+        use crate::settings::{PortableConfig, PortableCore, PortableMailbox, Prefs};
+
+        // 1. Legacy file without `mailboxes` imports settings and opens the normal Providers picker.
+        let mut s = AppState::new();
+        samples::welcome(&mut s);
+        let cfg = PortableConfig::from_prefs(
+            &Prefs::default(),
+            &crate::keys::Keymap::for_preset(Preset::Superhuman),
+            PortableCore { appearance: crate::theme::Appearance::Light, density: crate::inbox_view::Density::Compact, undo_send_secs: 20 },
+        );
+        apply_imported_config(&mut s, cfg, None);
+        assert_eq!(s.onboarding.flow, Some(Step::Providers));
+        assert!(to_reconnect(&s).is_empty());
+        assert_eq!(s.appearance, crate::theme::Appearance::Light);
+        assert_eq!(s.onboarding.preset, Preset::Superhuman);
+
+        // 2. File with `mailboxes`: reuses an existing synced account (no duplicate) and stages new ones.
+        let mut s2 = AppState::new();
+        samples::reconnect(&mut s2);
+        s2.onboarding.flow = Some(Step::Welcome);
+        let before_accounts = s2.accounts.len();
+        let mut cfg2 = PortableConfig::from_prefs(&Prefs::default(), &crate::keys::Keymap::default(), PortableCore::of(&s2));
+        cfg2.mailboxes = vec![
+            // Already exists in `s2.accounts` as Fastmail IMAP:
+            PortableMailbox {
+                provider: ProviderKind::Imap,
+                address: "me@alexrivera.example".into(),
+                display_name: Some("Alex Personal".into()),
+                aliases: vec![],
+                imap_host: Some("imap.fastmail.com".into()),
+                imap_port: Some(993),
+                imap_security: Some(pm_core::Security::Tls),
+                smtp_host: Some("smtp.fastmail.com".into()),
+                smtp_port: Some(465),
+                smtp_security: Some(pm_core::Security::Tls),
+                username: Some("me@alexrivera.example".into()),
+            },
+            // New mailbox from config:
+            PortableMailbox {
+                provider: ProviderKind::Imap,
+                address: "ops@northwind.example".into(),
+                display_name: Some("Northwind Ops".into()),
+                aliases: vec![],
+                imap_host: Some("imap.northwind.example".into()),
+                imap_port: Some(143),
+                imap_security: Some(pm_core::Security::StartTls),
+                smtp_host: Some("smtp.northwind.example".into()),
+                smtp_port: Some(587),
+                smtp_security: Some(pm_core::Security::StartTls),
+                username: Some("ops-login".into()),
+            },
+        ];
+        apply_imported_config(&mut s2, cfg2, None);
+        assert_eq!(s2.onboarding.flow, Some(Step::Providers));
+        assert_eq!(s2.accounts.len(), before_accounts, "existing synced account reused, no duplicate");
+        assert_eq!(s2.onboarding.imported.len(), 1);
+        let imp_id = s2.onboarding.imported[0].id.clone();
+        reconnect(&mut s2, &imp_id);
+        assert!(s2.add.form);
+        assert_eq!(s2.add.email.text, "ops@northwind.example");
+        assert_eq!(s2.add.imap_host.text, "imap.northwind.example");
+        assert_eq!(s2.add.imap_port.text, "143");
+        assert_eq!(s2.add.imap_security, Some(pm_core::Security::StartTls));
+        assert_eq!(s2.add.username.text, "ops-login");
+        assert!(s2.add.password.text.is_empty(), "passwords are never in penmail.json");
     }
 }

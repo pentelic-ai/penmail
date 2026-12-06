@@ -375,3 +375,67 @@ async fn send_429_returns_rate_limited_with_retry_after() {
         other => panic!("expected RateLimited, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn lists_fetches_and_verifies_domains_with_records() {
+    let (server, p) = setup().await;
+    let base = server.uri();
+    Mock::given(method("GET"))
+        .and(path("/domains"))
+        .and(header("authorization", format!("Bearer {KEY}").as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json_fixture("domains-list.json", &base)))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/domains/dom-harbor-0001"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json_fixture("domain-detail-verified.json", &base)))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/domains/dom-northwind-0002/verify"))
+        .and(header("authorization", format!("Bearer {KEY}").as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json_fixture("domain-verify.json", &base)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/domains/dom-northwind-0002"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json_fixture("domain-detail-pending.json", &base)))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let domains = p.list_domains().await.unwrap();
+    assert_eq!(domains.len(), 2);
+    assert_eq!(domains[0].name, "harbor.example");
+    assert!(domains[0].is_verified());
+    assert_eq!(domains[1].name, "northwind.example");
+    assert_eq!(domains[1].status, DomainStatus::Pending);
+
+    let harbor = p.get_domain("dom-harbor-0001").await.unwrap();
+    assert_eq!(harbor.records.len(), 3);
+    assert_eq!(harbor.verified_label(), "Verified · MX & DKIM");
+
+    let northwind = p.verify_domain("dom-northwind-0002").await.unwrap();
+    assert_eq!(northwind.status, DomainStatus::Pending);
+    assert_eq!(northwind.records.len(), 2);
+    assert_eq!(northwind.pending_reason(), "MX record not detected");
+    assert!(northwind.records[0].is_verified());
+    assert!(!northwind.records[1].is_verified());
+}
+
+#[tokio::test]
+async fn discovers_receiving_addresses_from_received_emails() {
+    let (server, p) = setup().await;
+    let base = server.uri();
+    Mock::given(method("GET"))
+        .and(path("/emails/receiving"))
+        .and(query_param("limit", "50"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json_fixture("receiving-page1.json", &base)))
+        .mount(&server)
+        .await;
+
+    let addrs = p.receiving_addresses().await.unwrap();
+    assert!(!addrs.is_empty());
+    assert!(addrs.contains(&"hello@harbor.example".to_owned()));
+}

@@ -249,7 +249,13 @@ fn remote_name(id: &MailboxId, account: &AccountId) -> String {
     id.as_str().strip_prefix(account.as_str()).and_then(|s| s.strip_prefix('/')).unwrap_or(id.as_str()).to_owned()
 }
 
-async fn tls_wrap(host: &str, port: u16, tcp: TcpStream, pinned_sha256: Option<&str>, starttls: bool) -> Result<TlsStream<TcpStream>> {
+pub(crate) async fn tls_wrap(
+    host: &str,
+    port: u16,
+    tcp: TcpStream,
+    pinned_sha256: Option<&str>,
+    starttls: bool,
+) -> Result<TlsStream<TcpStream>> {
     let connector = native_tls::TlsConnector::builder()
         .min_protocol_version(Some(native_tls::Protocol::Tlsv12))
         .build()
@@ -1053,6 +1059,25 @@ pub mod smtp {
         let (id, message) = build(msg)?;
         submit(settings, password, message).await?;
         Ok(id)
+    }
+
+    /// Tests SMTP connection and authentication without sending a message.
+    pub async fn test_connection(settings: &ImapSettings, password: &str) -> Result<()> {
+        let ep = &settings.smtp;
+        let tls = |host: &str| TlsParameters::new(host.to_owned()).map_err(|e| Error::Tls { host: host.to_owned(), detail: e.to_string() });
+        let tls = match ep.security {
+            Security::Tls => Tls::Wrapper(tls(&ep.host)?),
+            Security::StartTls => Tls::Required(tls(&ep.host)?),
+            Security::Plain => Tls::None,
+        };
+        let transport: AsyncSmtpTransport<Tokio1Executor> = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(ep.host.clone())
+            .port(ep.port)
+            .tls(tls)
+            .credentials(Credentials::new(settings.username.clone(), password.to_owned()))
+            .timeout(Some(std::time::Duration::from_secs(15)))
+            .build();
+        let ok = transport.test_connection().await.map_err(|e| Error::Smtp(e.to_string()))?;
+        if ok { Ok(()) } else { Err(Error::Smtp("server closed connection".into())) }
     }
 
     /// Submits a built message over SMTP.

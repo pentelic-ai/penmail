@@ -1,0 +1,40 @@
+{
+  "object": "domain",
+  "id": "dom-harbor-0001",
+  "name": "harbor.example",
+  "status": "verified",
+  "created_at": "2026-10-01T12:00:00.000Z",
+  "region": "us-east-1",
+  "capabilities": {
+    "sending": "enabled",
+    "receiving": "enabled"
+  },
+  "records": [
+    {
+      "record": "SPF",
+      "name": "send",
+      "type": "MX",
+      "ttl": "Auto",
+      "status": "verified",
+      "value": "feedback-smtp.us-east-1.amazonses.com",
+      "priority": 10
+    },
+    {
+      "record": "DKIM",
+      "name": "resend._domainkey",
+      "type": "TXT",
+      "ttl": "Auto",
+      "status": "verified",
+      "value": "p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQ..."
+    },
+    {
+      "record": "Receiving",
+      "name": "harbor.example",
+      "type": "MX",
+      "ttl": "Auto",
+      "status": "verified",
+      "value": "inbound-smtp.us-east-1.amazonaws.com",
+      "priority": 10
+    }
+  ]
+}

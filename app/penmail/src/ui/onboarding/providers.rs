@@ -119,7 +119,7 @@ fn reconnect(s: &AppState, i: &Ink) -> El {
                         .child(text(s.provider_name(a)).font(sans(size::XS, 400.0)).color(i.muted)),
                 )
                 .child(text("needs approval on this Mac").font(mono(size::XS)).color(i.warning))
-                .child(go),
+                .child(row().w(148.0).justify_end().child(go)),
             n,
             0.06,
         ));
@@ -135,31 +135,25 @@ fn reconnect(s: &AppState, i: &Ink) -> El {
     let later = button(i, "reconnect-later", "Continue", Some("↵"), Tone::Ink, Size::Md)
         .default_button()
         .on_press(|s: &mut AppState| onboarding::go(s, onboarding::Step::Accounts));
+    let from_config = !s.onboarding.imported.is_empty();
+    let (eyebrow, sub) = if from_config {
+        (
+            "Step 02 · From penmail.json",
+            "These came from your penmail.json config. Passwords and keys are never exported, so approve each one once here and its mail starts syncing.",
+        )
+    } else {
+        (
+            "Step 02 · From your other Mac",
+            "These came with your synced setup. Passwords and tokens never leave a Mac, so approve each one once here and its mail starts syncing.",
+        )
+    };
     col()
         .w_full()
         .max_w(760.0)
-        .child(heading(
-            i,
-            "Step 02 · From your other Mac",
-            "Reconnect your mailboxes",
-            "These came with your synced setup. Passwords and tokens never leave a Mac, so approve each one once here and its mail starts syncing.",
-        ))
+        .child(heading(i, eyebrow, "Reconnect your mailboxes", sub))
         .child(list)
-        .child(
-            row()
-                .mt(14.0)
-                .w_full()
-                .gap(12.0)
-                .center_y()
-                .child(label("Not on the list?", i.muted))
-                .child(other),
-        )
-        .child(footer(
-            i,
-            Some(back_button(i)),
-            &format!("{n} to reconnect · you can finish later in Settings"),
-            later,
-        ))
+        .child(row().mt(14.0).w_full().gap(12.0).center_y().child(label("Not on the list?", i.muted)).child(other))
+        .child(footer(i, Some(back_button(i)), &format!("{n} to reconnect · you can finish later in Settings"), later))
 }
 
 /// "1 of 3 on Free" for the mailbox being added.

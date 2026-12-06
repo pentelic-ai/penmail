@@ -1,0 +1,31 @@
+{
+  "object": "domain",
+  "id": "dom-northwind-0002",
+  "name": "northwind.example",
+  "status": "pending",
+  "created_at": "2026-12-05T09:15:00.000Z",
+  "region": "us-east-1",
+  "capabilities": {
+    "sending": "enabled",
+    "receiving": "disabled"
+  },
+  "records": [
+    {
+      "record": "DKIM",
+      "name": "resend._domainkey",
+      "type": "TXT",
+      "ttl": "Auto",
+      "status": "verified",
+      "value": "p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQ..."
+    },
+    {
+      "record": "Receiving",
+      "name": "northwind.example",
+      "type": "MX",
+      "ttl": "Auto",
+      "status": "not_started",
+      "value": "inbound-smtp.us-east-1.amazonaws.com",
+      "priority": 10
+    }
+  ]
+}

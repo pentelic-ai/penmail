@@ -23,7 +23,8 @@ fn persist_privacy(s: &AppState) {
 }
 
 fn export_config(s: &mut AppState, tx: &mut Tx) {
-    let json = PortableConfig::from_prefs(&s.prefs, &s.keymap, crate::settings::PortableCore::of(s)).to_pretty_json();
+    let json =
+        PortableConfig::from_prefs(&s.prefs, &s.keymap, crate::settings::PortableCore::of(s)).with_accounts(&s.accounts).to_pretty_json();
     let opts = FileDialogOptions { title: "Export penmail.json".into(), file_name: Some("penmail.json".into()), ..Default::default() }
         .filter("JSON", &["json"]);
     tx.save_file(opts, move |s: &mut AppState, res, _| match res {
@@ -280,7 +281,7 @@ pub(super) fn privacy(s: &AppState, i: &Ink) -> El {
     let left_col = col().grow(1.0).w(1.0).min_w(0.0).pr(28.0).child(privacy_sec).child(storage_sec);
 
     // Right column: Portable config penmail.json.
-    let portable = PortableConfig::from_prefs(&s.prefs, &s.keymap, crate::settings::PortableCore::of(s));
+    let portable = PortableConfig::from_prefs(&s.prefs, &s.keymap, crate::settings::PortableCore::of(s)).with_accounts(&s.accounts);
     let preview_lines = portable.preview_json();
     let full_json = portable.to_pretty_json();
     let mut code_body = col().w_full().px(12.0).py(10.0).gap(1.0).grow(1.0);

@@ -74,14 +74,23 @@ fn scenes() -> &'static [Scene] {
             s.add.choice = state::ProviderChoice::Microsoft;
         }),
         ("add-imap", |s| {
+            use pm_sync::discover::{Step as DiscStep, StepStatus};
             sample::inbox(s);
             s.open_add_account();
             s.add.choice = state::ProviderChoice::OtherImap;
             s.add.form = true;
+            s.add.advanced = true;
             s.add.email = rune::TextEdit::new("support@fernhill.example");
-            s.add.password = rune::TextEdit::new("abcd-efgh-ijkl-mnop");
+            s.add.password = rune::TextEdit::new("abcd-efgh-ijkl-mnop").secure();
             s.add.imap_host = rune::TextEdit::new("imap.fernhill.example");
             s.add.smtp_host = rune::TextEdit::new("smtp.fernhill.example");
+            s.add.discover.tls_verified = true;
+            s.add.discover.elapsed_ms = Some(24);
+            s.add.discover.steps = vec![
+                DiscStep::new("AUTOCONFIG IMAP", "imap.fernhill.example:993", StepStatus::Ok, "TLS 1.3", 9),
+                DiscStep::new("AUTOCONFIG SMTP", "smtp.fernhill.example:465", StepStatus::Ok, "TLS", 7),
+                DiscStep::new("IMAP CAPABILITY", "IDLE supported", StepStatus::Ok, "push ready", 8),
+            ];
         }),
         ("add-microsoft", |s| {
             sample::inbox(s);
@@ -95,9 +104,7 @@ fn scenes() -> &'static [Scene] {
             s.open_add_account();
             s.add.choice = state::ProviderChoice::Resend;
             s.add.form = true;
-            s.add.email = rune::TextEdit::new("hello@harbor.example");
-            s.add.aliases = rune::TextEdit::new("alerts@harbor.example");
-            s.add.password = rune::TextEdit::new("re_8a9f2c1d0e3b4a5f6789");
+            onboarding::samples::seed_resend_domains(s);
         }),
         ("compose", |s| {
             sample::inbox(s);
@@ -581,7 +588,9 @@ fn scenes() -> &'static [Scene] {
         ("onboarding-reconnect", onboarding::samples::reconnect),
         ("onboarding-microsoft", onboarding::samples::microsoft),
         ("onboarding-imap", onboarding::samples::imap),
+        ("onboarding-imap-test", onboarding::samples::imap_test),
         ("onboarding-resend", onboarding::samples::resend),
+        ("onboarding-resend-dns", onboarding::samples::resend_dns),
         ("onboarding-accounts", onboarding::samples::accounts),
         ("onboarding-personalize", onboarding::samples::personalize),
         ("onboarding-shortcuts", onboarding::samples::shortcuts),
@@ -746,6 +755,7 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     changed |= macos::drag::poll_auto_expand(s, tx);
     sync_macos_chrome(s);
     changed |= s.tick_system(now, tx);
+    changed |= ui::add_account::poll(s, now, tx);
     changed | poll_reader(s)
 }
 

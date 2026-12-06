@@ -32,17 +32,20 @@ pub fn view(s: &AppState, i: &Ink) -> El {
         Step::Shortcuts => tour::view(s, i),
         Step::FirstInbox => return el(),
     };
-    let main = col()
+    let tall = s.add.form && (s.add.advanced || s.add.resend.domains.len() > 2 || s.add.resend.domains.iter().any(|d| d.show_records));
+    let mut main = col()
         .key(format!("onb-{}{}", step.id(), if s.add.form { format!("-{}", s.add.choice.name()) } else { String::new() }))
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .items_center()
-        .justify_center()
         .px(48.0)
-        .pb(24.0)
-        .child(body)
-        .enter(motion::rise(8.0), motion::PAGE);
+        .py(24.0)
+        .scroll(rune::ScrollSpec { stick_bottom: false });
+    if !tall {
+        main = main.justify_center();
+    }
+    let main = main.child(body).enter(motion::rise(8.0), motion::PAGE);
     col().key("onboarding").w_full().h_full().fill(i.bg).child(titlebar(s, i, step)).child(main).child(status)
 }
 
@@ -54,6 +57,9 @@ fn titlebar(s: &AppState, i: &Ink, step: Step) -> El {
         Step::Providers if s.add.form => match s.add.choice {
             crate::state::ProviderChoice::Resend => "Resend Inboxes",
             crate::state::ProviderChoice::Microsoft => "Microsoft 365",
+            crate::state::ProviderChoice::Fastmail => "Fastmail IMAP",
+            crate::state::ProviderChoice::ICloud => "iCloud IMAP",
+            crate::state::ProviderChoice::OtherImap => "Manual IMAP",
             c => c.name(),
         },
         Step::Providers if !onboarding::to_reconnect(s).is_empty() && !s.onboarding.picker => "Reconnect",
@@ -71,7 +77,13 @@ fn titlebar(s: &AppState, i: &Ink, step: Step) -> El {
         .gap(12.0)
         .center_y()
         .child(el().w(1.0).h(14.0).fill(i.border))
-        .child(text(format!("{n:02} / 06")).font(mono(size::XS)).color(i.emphasis))
+        .child(
+            row()
+                .gap(4.0)
+                .center_y()
+                .child(text(format!("{n:02}")).font(mono(size::XS)).color(i.emphasis))
+                .child(text("/ 06").font(mono(size::XS)).color(i.muted)),
+        )
         .child(text("·").font(mono(size::XS)).color(i.icon))
         .child(label(title, i.muted));
     let skip = text("Skip for now")
@@ -79,8 +91,8 @@ fn titlebar(s: &AppState, i: &Ink, step: Step) -> El {
         .role("button")
         .label("Skip for now")
         .focusable(true)
-        .font(sans(size::SM, 500.0))
-        .color(i.emphasis)
+        .font(sans(size::SM, 400.0))
+        .color(i.muted)
         .on_press(onboarding::skip);
     let bar = row()
         .key("onb-titlebar")
@@ -125,7 +137,7 @@ fn footer(i: &Ink, back: Option<El>, note: &str, primary: El) -> El {
 }
 
 fn back_button(i: &Ink) -> El {
-    parts::button(i, "onb-back", "Back", None, parts::Tone::Quiet, parts::Size::Md).on_press(onboarding::back)
+    parts::button(i, "onb-back", "Back", None, parts::Tone::Quiet, parts::Size::Md).ml(-16.0).on_press(onboarding::back)
 }
 
 /// A stagger for the `n`th card or row (`rowin`, 35–60 ms apart).
@@ -264,5 +276,75 @@ mod tests {
         assert!(!rt.state.add.form);
         click(&mut rt, "reconnect-other");
         assert!(rt.find("provider-0").is_some(), "the tiles, for a mailbox that isn't on the list");
+    }
+
+    #[test]
+    fn welcome_has_import_config_button() {
+        let rt = rt(samples::welcome);
+        assert!(rt.find("onb-import").is_some());
+    }
+
+    #[test]
+    fn imap_form_has_eye_toggle_advanced_collapse_and_test_connection() {
+        let mut rt = rt(samples::imap);
+        assert!(rt.find("imap-email-pill").is_some());
+        assert!(rt.find("log-row-0").is_some());
+        assert!(rt.find("advanced-fields").is_none(), "advanced settings start collapsed");
+        assert!(!rt.state.add.password.is_revealed());
+        assert!(rt.state.add.password.is_secure());
+
+        // Clicking eye toggle reveals password while preserving secure protections.
+        click(&mut rt, "password-reveal");
+        assert!(rt.state.add.password.is_revealed());
+        assert!(rt.state.add.password.is_secure());
+        click(&mut rt, "password-reveal");
+        assert!(!rt.state.add.password.is_revealed());
+
+        // Expanding advanced server settings shows host/port/username fields.
+        click(&mut rt, "advanced");
+        assert!(rt.state.add.advanced);
+        assert!(rt.find("advanced-fields").is_some());
+
+        // Clicking "Test connection" runs credentialed IMAP+SMTP steps.
+        click(&mut rt, "test-connection");
+        assert_eq!(rt.state.add.discover.mode, crate::state::LogMode::Test);
+        assert!(rt.state.add.discover.test_ok);
+        assert_eq!(rt.state.add.discover.steps.len(), 5);
+    }
+
+    #[test]
+    fn resend_form_toggles_addresses_reveals_key_and_checks_dns() {
+        let mut rt = rt(samples::resend);
+        assert_eq!(rt.state.add.resend.enabled_addresses().len(), 2);
+        assert!(rt.find("resend-records-1").is_none());
+
+        // Eye toggle reveals API key while keeping secure mode.
+        assert!(!rt.state.add.password.is_revealed());
+        click(&mut rt, "password-reveal");
+        assert!(rt.state.add.password.is_revealed());
+        assert!(rt.state.add.password.is_secure());
+
+        // Toggling an address updates enabled addresses.
+        click(&mut rt, "resend-toggle-0-2");
+        assert_eq!(rt.state.add.resend.enabled_addresses().len(), 3);
+        click(&mut rt, "resend-toggle-0-1");
+        assert_eq!(rt.state.add.resend.enabled_addresses().len(), 2);
+
+        // Clicking Check DNS expands per-record DNS verification rows.
+        click(&mut rt, "check-dns-1");
+        assert!(rt.state.add.resend.domains[1].show_records);
+        assert!(rt.find("resend-records-1").is_some());
+    }
+
+    #[test]
+    fn inbox_zero_shows_stats_when_present_and_hides_when_empty() {
+        let rt_full = rt(samples::inbox_zero);
+        assert!(rt_full.find("zero-stats").is_some());
+
+        let rt_empty = rt(|s| {
+            samples::inbox_zero(s);
+            s.onboarding.zero = crate::onboarding::Zero::default();
+        });
+        assert!(rt_empty.find("zero-stats").is_none(), "stats bar hidden when there is no data yet");
     }
 }

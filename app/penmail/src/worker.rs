@@ -1365,6 +1365,232 @@ fn persist_provider_choice(store: &Store, account: &Account, choice: crate::stat
     }
 }
 
+/// Runs IMAP/SMTP autodiscovery for `email`, streaming steps into `s.add.discover`.
+pub fn discover_imap(email: String, seq: u64) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let mut stream = pm_sync::discover::discover(email.clone());
+        while let Some(ev) = stream.next().await {
+            let c2 = c.clone();
+            match ev {
+                pm_sync::discover::DiscoverEvent::MxHint { provider, hint } => {
+                    c2.handle.update(move |s, tx| {
+                        if s.add.discover.seq == seq {
+                            s.add.discover.provider_name = provider;
+                            s.add.discover.mx_hint = Some(hint);
+                            tx.animated();
+                        }
+                    });
+                }
+                pm_sync::discover::DiscoverEvent::Step { index, step } => {
+                    c2.handle.update(move |s, tx| {
+                        if s.add.discover.seq == seq {
+                            if index < s.add.discover.steps.len() {
+                                s.add.discover.steps[index] = step;
+                            } else {
+                                s.add.discover.steps.push(step);
+                            }
+                            tx.animated();
+                        }
+                    });
+                }
+                pm_sync::discover::DiscoverEvent::Done(outcome) => {
+                    let email = email.clone();
+                    c2.handle.update(move |s, tx| {
+                        if s.add.discover.seq == seq {
+                            s.add.discover.running = false;
+                            s.add.discover.tls_verified = outcome.tls_verified;
+                            s.add.discover.elapsed_ms = Some(outcome.elapsed_ms);
+                            if let Some(p) = outcome.provider_name {
+                                s.add.discover.provider_name = Some(p);
+                            }
+                            if let Some(h) = outcome.mx_hint {
+                                s.add.discover.mx_hint = Some(h);
+                            }
+                            if !s.add.discover.manual_override
+                                && let Some(st) = outcome.settings
+                            {
+                                s.add.imap_host = rune::TextEdit::new(st.imap.host);
+                                s.add.imap_port = rune::TextEdit::new(st.imap.port.to_string());
+                                s.add.imap_security = Some(st.imap.security);
+                                s.add.smtp_host = rune::TextEdit::new(st.smtp.host);
+                                s.add.smtp_port = rune::TextEdit::new(st.smtp.port.to_string());
+                                s.add.smtp_security = Some(st.smtp.security);
+                                if st.username != email.trim() {
+                                    s.add.username = rune::TextEdit::new(st.username);
+                                }
+                            }
+                            tx.animated();
+                        }
+                    });
+                }
+            }
+        }
+    });
+}
+
+/// Runs a live credentialed IMAP + SMTP test, streaming steps into `s.add.discover`.
+pub fn test_imap_connection(settings: ImapSettings, password: String, seq: u64) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let mut stream = pm_sync::discover::test(settings, password);
+        while let Some(ev) = stream.next().await {
+            let c2 = c.clone();
+            match ev {
+                pm_sync::discover::TestEvent::Step { index, step } => {
+                    c2.handle.update(move |s, tx| {
+                        if s.add.discover.seq == seq {
+                            if index < s.add.discover.steps.len() {
+                                s.add.discover.steps[index] = step;
+                            } else {
+                                s.add.discover.steps.push(step);
+                            }
+                            tx.animated();
+                        }
+                    });
+                }
+                pm_sync::discover::TestEvent::Done(outcome) => {
+                    c2.handle.update(move |s, tx| {
+                        if s.add.discover.seq == seq {
+                            s.add.discover.running = false;
+                            s.add.discover.test_ok = outcome.ok;
+                            s.add.discover.tls_verified |= outcome.ok;
+                            s.add.discover.elapsed_ms = Some(outcome.elapsed_ms);
+                            s.add.error = outcome.error;
+                            tx.animated();
+                        }
+                    });
+                }
+            }
+        }
+    });
+}
+
+/// Fetches Resend domains, per-record DNS status, and recent receiving addresses for an API key.
+pub fn fetch_resend_domains(key: String, seq: u64, prefill_addresses: Vec<String>, base_hue: u8) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let provider = pm_sync::resend::ResendProvider::new(AccountId::new("probe"), key, vec![], reqwest::Client::new());
+        let list = match provider.list_domains().await {
+            Ok(d) => d,
+            Err(e) => {
+                let msg = e.to_string();
+                c.handle.update(move |s, _| {
+                    if s.add.resend.seq == seq {
+                        s.add.resend.loading = false;
+                        s.add.resend.verified = false;
+                        s.add.resend.error = Some(msg);
+                    }
+                });
+                return;
+            }
+        };
+        let mut detailed = Vec::with_capacity(list.len());
+        for d in list.into_iter().take(16) {
+            match provider.get_domain(&d.id).await {
+                Ok(full) => detailed.push(full),
+                Err(_) => detailed.push(d),
+            }
+        }
+        let received = provider.receiving_addresses().await.unwrap_or_default();
+        let has_sending = detailed.iter().any(|d| d.capabilities.sending_enabled());
+        let has_receiving = detailed.iter().any(|d| d.capabilities.receiving_enabled());
+        let perm_hint = match (has_sending, has_receiving) {
+            (true, true) => "Key verified · Sending & Inbound permissions active",
+            (true, false) => "Key verified · Sending permissions active",
+            (false, true) => "Key verified · Inbound permissions active",
+            (false, false) => "Key verified · Resend API connected",
+        }
+        .to_owned();
+
+        let mut hue = base_hue;
+        let cards: Vec<state::ResendDomainCard> = detailed
+            .into_iter()
+            .map(|domain| {
+                let mut addresses = Vec::new();
+                if domain.is_verified() {
+                    let suffix = format!("@{}", domain.name.to_ascii_lowercase());
+                    let mut seen = Vec::<String>::new();
+                    for addr in prefill_addresses.iter().chain(&received) {
+                        let lower = addr.trim().to_ascii_lowercase();
+                        if lower.ends_with(&suffix) && !seen.contains(&lower) {
+                            seen.push(lower.clone());
+                            let role = if lower.starts_with("alerts@") { "Deploys & system alerts" } else { "Inbound & replies" };
+                            addresses.push(state::ResendAddress { email: lower, note: role.into(), hue: hue % 8, enabled: true });
+                            hue = hue.wrapping_add(1);
+                        }
+                    }
+                    if addresses.is_empty() {
+                        addresses.push(state::ResendAddress {
+                            email: format!("hello@{}", domain.name),
+                            note: "Inbound & replies".into(),
+                            hue: hue % 8,
+                            enabled: true,
+                        });
+                        hue = hue.wrapping_add(1);
+                    }
+                }
+                state::ResendDomainCard { domain, addresses, checking_dns: false, show_records: false, dns_error: None }
+            })
+            .collect();
+
+        c.handle.update(move |s, tx| {
+            if s.add.resend.seq == seq {
+                s.add.resend.loading = false;
+                s.add.resend.verified = true;
+                s.add.resend.error = None;
+                s.add.resend.permissions_hint = Some(perm_hint);
+                s.add.resend.synced_label = Some("synced just now".into());
+                s.add.resend.domains = cards;
+                tx.animated();
+            }
+        });
+    });
+}
+
+/// Calls `POST /domains/{id}/verify` then re-fetches `GET /domains/{id}` for fresh DNS records.
+pub fn verify_resend_domain(key: String, domain_id: String, seq: u64) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let provider = pm_sync::resend::ResendProvider::new(AccountId::new("probe"), key, vec![], reqwest::Client::new());
+        let res = provider.verify_domain(&domain_id).await.map_err(|e| e.to_string());
+        c.handle.update(move |s, tx| {
+            if s.add.resend.seq != seq {
+                return;
+            }
+            if let Some(card) = s.add.resend.domains.iter_mut().find(|d| d.domain.id == domain_id) {
+                card.checking_dns = false;
+                match res {
+                    Ok(updated) => {
+                        let newly_verified = updated.is_verified() && card.addresses.is_empty();
+                        let name = updated.name.clone();
+                        card.domain = updated;
+                        card.show_records = !card.domain.is_verified();
+                        card.dns_error = None;
+                        if newly_verified {
+                            card.addresses.push(state::ResendAddress {
+                                email: format!("hello@{name}"),
+                                note: "Inbound & replies".into(),
+                                hue: (s.accounts.len() as u8 + 4) % 8,
+                                enabled: true,
+                            });
+                        }
+                        s.add.resend.synced_label = Some("checked just now".into());
+                    }
+                    Err(err) => {
+                        card.dns_error = Some(err);
+                    }
+                }
+                tx.animated();
+            }
+        });
+    });
+}
+
 /// Checks the server and password, then saves the account (password to the Keychain) and
 /// starts syncing it.
 pub fn add_imap_account(new: NewImap) {

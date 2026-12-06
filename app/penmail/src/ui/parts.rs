@@ -241,6 +241,9 @@ pub fn disabled(e: El) -> El {
 }
 
 /// A labelled text field (canvas `Input`): uppercase label, 36 pt field, optional hint.
+/// When `secure` is true, masks the input and renders an eye / eye-off reveal toggle on the right;
+/// the revealed state lives on [`TextEdit`] while accessibility value stays hidden and `Debug`
+/// stays redacted.
 #[allow(clippy::too_many_arguments)]
 pub fn field(
     i: &Ink,
@@ -252,7 +255,38 @@ pub fn field(
     secure: bool,
     access: fn(&mut AppState) -> &mut TextEdit,
 ) -> El {
-    let mut input = text_input(edit, sans(size::MD, 400.0))
+    field_styled(i, key, label_text, edit, placeholder, hint, secure, false, access)
+}
+
+/// Same as [`field`] using OpenMono text (for API keys and technical identifiers).
+#[allow(clippy::too_many_arguments)]
+pub fn field_mono(
+    i: &Ink,
+    key: &str,
+    label_text: &str,
+    edit: &TextEdit,
+    placeholder: &str,
+    hint: Option<&str>,
+    secure: bool,
+    access: fn(&mut AppState) -> &mut TextEdit,
+) -> El {
+    field_styled(i, key, label_text, edit, placeholder, hint, secure, true, access)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn field_styled(
+    i: &Ink,
+    key: &str,
+    label_text: &str,
+    edit: &TextEdit,
+    placeholder: &str,
+    hint: Option<&str>,
+    secure: bool,
+    is_mono: bool,
+    access: fn(&mut AppState) -> &mut TextEdit,
+) -> El {
+    let font = if is_mono { mono(size::SM) } else { sans(size::MD, 400.0) };
+    let mut input = text_input(edit, font)
         .single_line()
         .key(key)
         .label(label_text)
@@ -260,17 +294,37 @@ pub fn field(
         .caret_color(i.accent)
         .color(i.ink)
         .w_full()
-        .px(12.0)
+        .pl(12.0)
+        .pr(if secure { 38.0 } else { 12.0 })
         .py(9.0)
         .fill(i.subtle)
         .border(1.0, i.border)
         .focus_border(i.accent)
         .focus_ring(3.0, 0.0, i.accent_soft)
         .on_edit(access);
-    if secure {
-        input = input.secure();
-    }
-    let mut c = col().w_full().gap(6.0).child(label(label_text, i.muted)).child(input);
+    let field_el = if secure {
+        let revealed = edit.is_revealed();
+        input = input.secure().revealed(revealed);
+        let toggle_label =
+            if revealed { format!("Hide {}", label_text.to_lowercase()) } else { format!("Show {}", label_text.to_lowercase()) };
+        let eye = row()
+            .key(format!("{key}-reveal"))
+            .role("button")
+            .label(toggle_label)
+            .focusable(true)
+            .size(24.0, 24.0)
+            .center()
+            .hover_fill(i.hover)
+            .on_press(move |s: &mut AppState| {
+                let e = access(s);
+                e.set_revealed(!e.is_revealed());
+            })
+            .child(icon(if revealed { &icons::EYE_OFF } else { &icons::EYE }, 14.0).color(i.muted));
+        el().w_full().child(input).child(row().pin(None, Some(0.0), Some(8.0), Some(0.0)).center_y().child(eye))
+    } else {
+        input
+    };
+    let mut c = col().w_full().gap(6.0).child(label(label_text, i.muted)).child(field_el);
     if let Some(h) = hint {
         c = c.child(text(h).font(sans(size::XS, 400.0)).color(i.muted).wrap());
     }
