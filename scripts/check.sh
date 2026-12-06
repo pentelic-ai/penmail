@@ -34,11 +34,10 @@ mkdir -p "$OUT"
 export PENMAIL_KEYCHAIN=memory
 export CARGO_TERM_COLOR=never
 
-STEPS_JSON=()
+STEPS_TSV="$OUT/steps.tsv"
+: > "$STEPS_TSV"
 FAILED=0
 START_ALL=$EPOCHSECONDS
-
-json_escape() { python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$1"; }
 
 run_step() {
   local name=$1; shift
@@ -52,7 +51,8 @@ run_step() {
     local ok=false; FAILED=1; echo "FAILED (see $log)"
   fi
   local secs=$(printf '%.1f' $(( EPOCHREALTIME - t0 )))
-  STEPS_JSON+=("{\"name\":$(json_escape $name),\"command\":$(json_escape $cmd),\"passed\":$ok,\"seconds\":$secs,\"log\":$(json_escape $log)}")
+  # Tab-separated; commands contain no tabs.
+  printf '%s\t%s\t%s\t%s\t%s\n' "$name" "$cmd" "$ok" "$secs" "$log" >> "$STEPS_TSV"
 }
 
 run_step rune-pins 'git show HEAD:Cargo.toml >/dev/null && rev=$(grep -m1 -o "rev = \"[0-9a-f]*\"" Cargo.toml | cut -d\" -f2) && curl -fsSL "https://raw.githubusercontent.com/anomalyco/rune/$rev/Cargo.toml" -o "$OUT/rune-Cargo.toml" && python3 scripts/check_rune_pins.py --rune-manifest "$OUT/rune-Cargo.toml"'
@@ -64,28 +64,20 @@ if [[ $RELEASE == 1 ]]; then
 fi
 
 TOTAL=$(( EPOCHSECONDS - START_ALL ))
-PASSED=$([[ $FAILED == 0 ]] && echo true || echo false)
-{
-  echo "{"
-  echo "  \"sha\": \"$SHA\","
-  echo "  \"branch\": $(json_escape $BRANCH),"
-  echo "  \"dirty\": $DIRTY,"
-  echo "  \"started_utc\": \"$STAMP\","
-  echo "  \"host\": $(json_escape "$(sw_vers -productName) $(sw_vers -productVersion) $(uname -m)"),"
-  echo "  \"rustc\": $(json_escape "$(rustc --version)"),"
-  echo "  \"release\": $([[ $RELEASE == 1 ]] && echo true || echo false),"
-  echo "  \"passed\": $PASSED,"
-  echo "  \"seconds\": $TOTAL,"
-  echo "  \"steps\": ["
-  i=0
-  for s in "${STEPS_JSON[@]}"; do
-    i=$((i + 1))
-    if [[ $i -lt ${#STEPS_JSON[@]} ]]; then echo "    $s,"; else echo "    $s"; fi
-  done
-  echo "  ]"
-  echo "}"
-} > "$OUT/summary.json"
-python3 -m json.tool "$OUT/summary.json" >/dev/null || { echo "summary.json is not valid JSON" >&2; exit 1; }
+python3 - "$OUT" "$SHA" "$BRANCH" "$DIRTY" "$STAMP" "$RELEASE" "$FAILED" "$TOTAL" \
+  "$(sw_vers -productName) $(sw_vers -productVersion) $(uname -m)" "$(rustc --version)" <<'PY'
+import json, sys
+out, sha, branch, dirty, stamp, release, failed, total, host, rustc = sys.argv[1:11]
+steps = []
+for line in open(f"{out}/steps.tsv"):
+    name, cmd, ok, secs, log = line.rstrip("\n").split("\t")
+    steps.append({"name": name, "command": cmd, "passed": ok == "true", "seconds": float(secs), "log": log})
+summary = {
+    "sha": sha, "branch": branch, "dirty": dirty == "true", "started_utc": stamp, "host": host, "rustc": rustc,
+    "release": release == "1", "passed": failed == "0", "seconds": int(total), "steps": steps,
+}
+json.dump(summary, open(f"{out}/summary.json", "w"), indent=2)
+PY
 
 echo "summary: $OUT/summary.json ($([[ $FAILED == 0 ]] && echo passed || echo FAILED) in ${TOTAL}s)"
 exit $FAILED
