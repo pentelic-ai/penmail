@@ -182,6 +182,7 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
 
     #[test]
@@ -189,7 +190,7 @@ mod tests {
         let mut f = RuleForm::default();
         assert!(f.build("r".into(), "imap:a@b.example".into()).is_err());
         f.value = rune::TextEdit::new("@receipts.example");
-        assert_eq!(f.build("r".into(), "m".into()).unwrap_err(), "Name the folder.");
+        assert_eq!(f.build("r".into(), "m".into()).expect_err("no folder"), "Name the folder.");
         f.target = rune::TextEdit::new("Receipts");
         let r = f.build("r1".into(), "imap:me@alexrivera.example".into()).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(r.name, "@receipts.example to Receipts");
@@ -200,6 +201,6 @@ mod tests {
         assert_eq!(r.summary(), "has list-id → mark read");
         f.then = 5;
         f.target = rune::TextEdit::new("books");
-        assert_eq!(f.build("r".into(), "m".into()).unwrap_err(), "Forward to an email address.");
+        assert_eq!(f.build("r".into(), "m".into()).expect_err("not an address"), "Forward to an email address.");
     }
 }

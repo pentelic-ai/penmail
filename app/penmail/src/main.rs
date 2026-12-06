@@ -198,10 +198,11 @@ fn scenes() -> &'static [Scene] {
         ("rules-new", |s| {
             sample::settings(s, settings::Section::Rules);
             if let Some(st) = &mut s.settings {
-                let mut f = settings::RuleForm::default();
-                f.value = rune::TextEdit::new("@harbor.example");
-                f.target = rune::TextEdit::new("Billing");
-                st.form = Some(f);
+                st.form = Some(settings::RuleForm {
+                    value: rune::TextEdit::new("@harbor.example"),
+                    target: rune::TextEdit::new("Billing"),
+                    ..Default::default()
+                });
             }
         }),
         ("limit-rules", |s| {

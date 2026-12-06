@@ -173,9 +173,9 @@ pub async fn check(c: &Arc<Ctx>, repair: bool) -> Vec<(String, Drift)> {
             Host::Graph => check_graph(c, a, &mine, repair).await,
             Host::None => continue,
         };
-        match res {
-            Ok(rc) => out.extend(rc.rules),
-            Err(_) => {}
+        // A provider that can't be reached is checked again next time.
+        if let Ok(rc) = res {
+            out.extend(rc.rules);
         }
     }
     out
