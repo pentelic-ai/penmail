@@ -25,6 +25,8 @@ pub struct Ctx {
     pub secrets: Arc<dyn SecretStore>,
     pub data_dir: PathBuf,
     pub store_key: Mutex<Option<StoreKey>>,
+    /// Wakes the outbox when a draft is queued.
+    pub outbox: tokio::sync::Notify,
 }
 
 static CTX: OnceLock<Arc<Ctx>> = OnceLock::new();
@@ -52,12 +54,22 @@ pub fn start(handle: AppHandle<AppState>) {
     let Ok(rt) = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().thread_name("penmail-worker").build() else {
         return;
     };
-    let ctx = Arc::new(Ctx { rt, handle, cloud, secrets, data_dir: data_dir(flavor), store_key: Mutex::new(None) });
+    let ctx = Arc::new(Ctx {
+        rt,
+        handle,
+        cloud,
+        secrets,
+        data_dir: data_dir(flavor),
+        store_key: Mutex::new(None),
+        outbox: tokio::sync::Notify::new(),
+    });
     if CTX.set(ctx.clone()).is_err() {
         return;
     }
     let c = ctx.clone();
     ctx.rt.spawn(async move { launch(c).await });
+    let c = ctx.clone();
+    ctx.rt.spawn(async move { outbox(c).await });
 }
 
 /// Opens the store on the calling thread (each thread gets its own connection).
@@ -387,5 +399,128 @@ pub fn load_body(account: Account, msg: pm_core::MessageMeta) {
         .await;
         let id = msg.id.clone();
         c.handle.update(move |s, _| s.body_loaded(&id));
+    });
+}
+
+// ───────────────────────────── drafts and the outbox ─────────────────────────────
+
+/// Saves a draft on a blocking thread. Nothing leaves the Mac.
+pub fn save_draft(d: pm_core::Draft) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn_blocking(move || {
+        if let Some(store) = open_store(&c) {
+            let _ = store.save_draft(&d);
+        }
+    });
+}
+
+pub fn discard_draft(id: String) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn_blocking(move || {
+        if let Some(store) = open_store(&c) {
+            let _ = store.delete_draft(&id);
+        }
+    });
+}
+
+/// Saves the draft as queued until `send_at`, then wakes the outbox.
+pub fn queue_send(d: pm_core::Draft, send_at: i64) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let c2 = c.clone();
+        let ok = tokio::task::spawn_blocking(move || {
+            let store = open_store(&c2)?;
+            store.save_draft(&d).ok()?;
+            store.queue_draft(&d.id, send_at).ok()
+        })
+        .await
+        .ok()
+        .flatten()
+        .is_some();
+        if ok {
+            c.outbox.notify_one();
+        }
+    });
+}
+
+/// Undo send: takes the draft back if the outbox hasn't started on it, and reopens it.
+pub fn undo_send(id: String) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let c2 = c.clone();
+        let back = tokio::task::spawn_blocking(move || {
+            let store = open_store(&c2)?;
+            if store.unqueue_draft(&id).ok()? { store.draft(&id).ok().flatten() } else { None }
+        })
+        .await
+        .ok()
+        .flatten();
+        c.handle.update(move |s, _| s.undo_finished(back));
+    });
+}
+
+/// The outbox: sends queued drafts once their undo window passes. Runs for the app's life.
+async fn outbox(ctx: Arc<Ctx>) {
+    let c = ctx.clone();
+    let _ = tokio::task::spawn_blocking(move || open_store(&c).map(|s| s.fail_interrupted())).await;
+    loop {
+        let c = ctx.clone();
+        let now = crate::compose::now();
+        let (due, next) = tokio::task::spawn_blocking(move || {
+            let Some(mut store) = open_store(&c) else { return (Vec::new(), None) };
+            (store.claim_due(now).unwrap_or_default(), store.next_due().ok().flatten())
+        })
+        .await
+        .unwrap_or_default();
+        for d in due {
+            send_now(&ctx, d).await;
+        }
+        let wait = match next {
+            Some(t) => Duration::from_secs((t - crate::compose::now()).clamp(0, 3600) as u64).max(Duration::from_millis(200)),
+            None => Duration::from_secs(3600),
+        };
+        let _ = tokio::time::timeout(wait, ctx.outbox.notified()).await;
+    }
+}
+
+async fn send_now(ctx: &Arc<Ctx>, d: pm_core::Draft) {
+    let c = ctx.clone();
+    let account_id = d.account.clone();
+    let account = tokio::task::spawn_blocking(move || open_store(&c).and_then(|s| s.account(&account_id).ok())).await.ok().flatten();
+    let result = async {
+        let account = account.ok_or_else(|| pm_sync::Error::Other("that mailbox was removed".into()))?;
+        let out = pm_sync::Outgoing::from_draft(&d)?;
+        let provider = pm_sync::provider_for(&account, ctx.secrets.as_ref())?;
+        provider.send(&out).await?;
+        Ok::<_, pm_sync::Error>(account)
+    }
+    .await;
+    let c = ctx.clone();
+    let from = d.from.email.clone();
+    match result {
+        Ok(account) => {
+            let id = d.id.clone();
+            let _ = tokio::task::spawn_blocking(move || open_store(&c).map(|s| s.delete_draft(&id))).await;
+            ctx.handle.update(move |s, _| s.send_finished(&d.id, crate::compose::Outcome::Sent { from }));
+            // Pick up the Sent copy.
+            spawn_sync_once(ctx, account);
+        }
+        Err(e) => {
+            let (id, msg) = (d.id.clone(), e.to_string());
+            let m2 = msg.clone();
+            let _ = tokio::task::spawn_blocking(move || open_store(&c).map(|s| s.fail_draft(&id, &m2))).await;
+            ctx.handle.update(move |s, _| s.send_finished(&d.id, crate::compose::Outcome::Failed { from, error: msg }));
+        }
+    }
+}
+
+fn spawn_sync_once(ctx: &Arc<Ctx>, account: Account) {
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let _ = sync_once(&c, &account).await;
     });
 }

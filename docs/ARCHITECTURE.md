@@ -48,6 +48,12 @@ app/penmail     Rune UI shell: screens, sheets, the background worker
   2. Rune's `App::on_open_url` (its `kAEGetURL` Apple Event handler) delivers `penmail://auth/callback?code&state`.
   3. The worker exchanges the code, stores the refresh token and loads `/me`.
 - **Accounts:** the add-mailbox sheet verifies the server and password first, asks the cloud whether the plan allows another mailbox, then saves the account and its password (to the Keychain) and starts a sync loop: sync, IDLE, sync on change.
+- **Compose:** `compose.rs` holds the window's state; `ui/compose.rs` draws it over the inbox (canvas `compose-01`).
+  - `C` / ⌘N new message, `r` reply, `a` reply all, `f` forward. The From picker defaults to the identity the thread was received on (`Store::reply_identity`) and marks it "Received here"; 1–9 switch while it's open.
+  - The body is a Rune TextArea with `return_inserts_newline(true)`: Return breaks lines, ⌘Return sends. [docs/compose-body.md](compose-body.md) has the NSTextView follow-up.
+  - Drafts autosave to the store every 2 s and on close (`drafts` table, migration 2). They never leave the Mac until sent.
+  - **Undo send:** sending queues the draft with `send_at = now + 10 s`. The worker's outbox claims due drafts atomically (`Store::claim_due`), so `z`/⌘Z either takes the draft back (`unqueue_draft`) and reopens it, or finds it already on its way.
+  - IMAP sends over SMTP, then APPENDs a `\Seen` copy to the Sent folder (creating `Sent` if the server has none). A failed send becomes a failed draft with the reason; a send cut short by quitting is never retried by itself.
 - **Reader:** HTML mail renders in the native WKWebView laid over the `reader-slot` element. Plain-text mail is drawn by Rune, so it shows up in headless snapshots too. Nothing Rune draws can sit over the webview, so it is hidden while a sheet is open.
 - **Headless:** `penmail --scene <name> --snap out.png` renders a screen with sample data. Headless runs never start the worker, so they don't touch the network or the Keychain. `scripts/shots.sh` renders every scene into `docs/shots/`.
 

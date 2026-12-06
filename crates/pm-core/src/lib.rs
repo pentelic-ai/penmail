@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod compose;
 mod error;
 mod ids;
 
@@ -326,6 +327,98 @@ pub struct Identity {
     pub is_default: bool,
 }
 
+/// What a compose window was opened for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DraftKind {
+    New,
+    Reply,
+    ReplyAll,
+    Forward,
+}
+
+impl DraftKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::New => "new",
+            Self::Reply => "reply",
+            Self::ReplyAll => "reply_all",
+            Self::Forward => "forward",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "reply" => Self::Reply,
+            "reply_all" => Self::ReplyAll,
+            "forward" => Self::Forward,
+            _ => Self::New,
+        }
+    }
+}
+
+/// Where a draft is on its way out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DraftState {
+    /// Being written (or reopened after an undo).
+    #[default]
+    Draft,
+    /// Sent by the person, waiting out the undo window until `send_at`.
+    Queued,
+    /// Claimed by the outbox and being submitted.
+    Sending,
+    /// Submission failed; `error` says why. Stays as a draft to fix and retry.
+    Failed,
+}
+
+impl DraftState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Draft => "draft",
+            Self::Queued => "queued",
+            Self::Sending => "sending",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "queued" => Self::Queued,
+            "sending" => Self::Sending,
+            "failed" => Self::Failed,
+            _ => Self::Draft,
+        }
+    }
+}
+
+/// A message being written, kept in the local store until it is sent. Recipients are kept as
+/// typed ("Mira Santos <mira@lakeside.example>, jordan@brightwater.example") and parsed on send.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Draft {
+    pub id: String,
+    /// The account it is sent through.
+    pub account: AccountId,
+    pub kind: DraftKind,
+    pub from: Address,
+    pub to: String,
+    pub cc: String,
+    pub bcc: String,
+    pub subject: String,
+    pub body: String,
+    /// Message-ID being answered, without angle brackets.
+    pub in_reply_to: Option<String>,
+    pub references: Vec<String>,
+    /// The stored message this replies to or forwards.
+    pub source: Option<MessageId>,
+    pub state: DraftState,
+    /// Unix seconds when a queued draft goes out (the end of the undo window).
+    pub send_at: Option<i64>,
+    pub error: Option<String>,
+    /// Unix seconds.
+    pub updated_at: i64,
+}
+
 /// Collapses whitespace and trims a plain-text body to a one-line snippet of at most `max`
 /// characters.
 pub fn snippet_of(text: &str, max: usize) -> String {
@@ -400,6 +493,16 @@ mod tests {
     fn initials() {
         assert_eq!(Address::new(Some("Mira Santos"), "m@x.example").initials(), "MS");
         assert_eq!(Address::new(None, "jordan@x.example").initials(), "JX");
+    }
+
+    #[test]
+    fn draft_enums_round_trip() {
+        for k in [DraftKind::New, DraftKind::Reply, DraftKind::ReplyAll, DraftKind::Forward] {
+            assert_eq!(DraftKind::parse(k.as_str()), k);
+        }
+        for s in [DraftState::Draft, DraftState::Queued, DraftState::Sending, DraftState::Failed] {
+            assert_eq!(DraftState::parse(s.as_str()), s);
+        }
     }
 
     #[test]

@@ -1,0 +1,387 @@
+//! The compose window over the inbox, after "Compose · 01 New Window" (`compose-01`) and the
+//! From picker in "Reading · 02 Reply Identity": a 760 pt panel with From / To / Cc / Subject
+//! rows, the body, and a bottom bar with Send ⌘↵. Also the undo-send toast after "Compose · 06
+//! Send States" (06 undo countdown, 07 failed).
+//!
+//! The body is a Rune TextArea with `return_inserts_newline(true)`: Return breaks lines and ⌘Return
+//! sends. docs/compose-body.md has the plan for a native NSTextView island.
+
+use rune::{Align, El, Key, KeyEvent, Side, TextEdit, Tx, col, el, icon, row, text, text_input};
+
+use crate::compose::{Compose, Outcome, UNDO_SECS};
+use crate::icons;
+use crate::state::AppState;
+use crate::theme::{Ink, mono, sans, size};
+use crate::ui::parts::{Size, Tone, account_dot, button, icon_button, kbd, label};
+
+const W: f32 = 760.0;
+const ROW_H: f32 = 44.0;
+const LABEL_W: f32 = 68.0;
+
+fn field_row(i: &Ink, name: &str, content: El) -> El {
+    row()
+        .w_full()
+        .min_h(ROW_H)
+        .px(20.0)
+        .gap(12.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+        .child(label(name, i.muted).w(LABEL_W))
+        .child(content.grow(1.0).min_w(0.0))
+}
+
+fn line_input(
+    i: &Ink,
+    key: &str,
+    label_text: &str,
+    edit: &TextEdit,
+    placeholder: &str,
+    font: rune::TextStyle,
+    access: fn(&mut AppState) -> &mut TextEdit,
+) -> El {
+    text_input(edit, font)
+        .single_line()
+        .key(key)
+        .label(label_text)
+        .placeholder(placeholder, i.icon)
+        .color(i.ink)
+        .w_full()
+        .py(6.0)
+        .on_edit(access)
+        .on_input_key(compose_key)
+}
+
+fn from_pill(i: &Ink, c: &Compose) -> El {
+    let Some(ch) = c.choice() else { return text("No mailbox to send from").font(sans(size::SM, 400.0)).color(i.danger) };
+    let mut r = row()
+        .key("compose-from")
+        .role("button")
+        .label(format!("From {}", ch.address.email))
+        .focusable(true)
+        .h(28.0)
+        .px(10.0)
+        .gap(8.0)
+        .center_y()
+        .fill(i.subtle)
+        .border(1.0, if c.from_open { i.accent } else { i.border })
+        .hover_fill(i.hover)
+        .on_press(|s: &mut AppState| {
+            if let Some(c) = s.compose.as_mut() {
+                c.from_open = !c.from_open;
+            }
+        })
+        .child(account_dot(ch.color, 8.0))
+        .child(text(ch.address.email.clone()).font(mono(size::SM)).color(i.ink))
+        .child(icon(if c.from_open { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT }, 12.0).color(i.icon));
+    if c.choices.len() < 2 {
+        r = r.disabled(true);
+    }
+    let note = match &c.received_on {
+        Some(addr) if addr.eq_ignore_ascii_case(&ch.address.email) => "matched to where it landed".to_owned(),
+        Some(addr) => format!("received on {addr}"),
+        None => String::new(),
+    };
+    row().w_full().gap(12.0).center_y().child(r).child(el().grow(1.0)).child(text(note).font(mono(size::XS)).color(i.muted).truncate())
+}
+
+/// The identity list under the From pill (keys 1–9 pick).
+fn from_menu(i: &Ink, c: &Compose) -> El {
+    let mut list = col()
+        .key("compose-from-menu")
+        .role("listbox")
+        .label("Send from")
+        .w(520.0)
+        .fill(i.surface)
+        .border(1.0, i.border_strong)
+        .anchored("compose-from", Side::Bottom, Align::Start, 4.0)
+        .child(
+            row()
+                .w_full()
+                .h(32.0)
+                .px(14.0)
+                .center_y()
+                .justify_between()
+                .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+                .child(label(format!("Send from · {} identities", c.choices.len()), i.muted))
+                .child(label("Keys 1-9", i.icon)),
+        );
+    for (n, ch) in c.choices.iter().enumerate() {
+        let on = n == c.from;
+        let here = c.received_on.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(&ch.address.email));
+        let mut r = row()
+            .key(format!("compose-from-{n}"))
+            .role("option")
+            .label(ch.address.email.clone())
+            .focusable(true)
+            .w_full()
+            .h(32.0)
+            .px(14.0)
+            .gap(10.0)
+            .center_y()
+            .fill(if on { i.accent_soft } else { rune::Color::TRANSPARENT })
+            .hover_fill(if on { i.accent_soft } else { i.hover })
+            .on_press(move |s: &mut AppState| pick_from(s, n))
+            .child(account_dot(ch.color, 8.0))
+            .child(text(ch.address.email.clone()).font(mono(size::SM)).color(i.ink).truncate());
+        if here {
+            r = r.child(row().px(6.0).border(1.0, i.accent).child(text("Received here").font(mono(size::XS)).color(i.accent)));
+        }
+        r = r.child(el().grow(1.0)).child(text(ch.detail.clone()).font(sans(size::XS, 400.0)).color(i.muted).truncate());
+        if on {
+            r = r.child(icon(&icons::CHECK, 14.0).color(i.accent));
+        }
+        if n < 9 {
+            r = r.child(kbd(i, &(n + 1).to_string()));
+        }
+        list = list.child(r);
+    }
+    if let Some(addr) = &c.received_on {
+        list = list.child(
+            row()
+                .w_full()
+                .px(14.0)
+                .py(10.0)
+                .gap(8.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
+                .child(icon(&icons::ALERT, 14.0).color(i.icon))
+                .child(
+                    text(format!("Penmail picked this because the message was sent to {addr}"))
+                        .font(sans(size::XS, 400.0))
+                        .color(i.text)
+                        .wrap()
+                        .grow(1.0),
+                ),
+        );
+    }
+    list
+}
+
+fn pick_from(s: &mut AppState, n: usize) {
+    if let Some(c) = s.compose.as_mut()
+        && n < c.choices.len()
+    {
+        c.from = n;
+        c.from_open = false;
+    }
+}
+
+/// Keys anywhere in the compose window: ⌘Return sends, Escape closes the From menu or the
+/// window (keeping the draft), 1–9 pick a From address while its menu is open.
+fn compose_key(s: &mut AppState, ev: &KeyEvent, _: &mut Tx) -> bool {
+    if ev.key == Key::Enter && ev.mods.cmd {
+        s.send_compose();
+        return true;
+    }
+    let Some(c) = s.compose.as_mut() else { return false };
+    if c.from_open {
+        match &ev.key {
+            Key::Escape => {
+                c.from_open = false;
+                return true;
+            }
+            Key::Text(t) if !ev.mods.cmd => {
+                if let Ok(n @ 1..=9) = t.parse::<usize>() {
+                    pick_from(s, n - 1);
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if ev.is_command('s') {
+        s.save_draft();
+        return true;
+    }
+    false
+}
+
+pub fn window(s: &AppState, i: &Ink) -> El {
+    let Some(c) = &s.compose else { return el() };
+    let head = row()
+        .key("compose-titlebar")
+        .h(38.0)
+        .w_full()
+        .px(12.0)
+        .center_y()
+        .fill(i.bg)
+        .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+        .child(
+            row().grow(1.0).child(icon_button(i, "compose-close", "Close and keep draft", &icons::CLOSE).on_press(AppState::close_compose)),
+        )
+        .child(label(c.title(), i.text))
+        .child(
+            row()
+                .grow(1.0)
+                .justify_end()
+                .child(icon_button(i, "compose-discard", "Discard draft", &icons::TRASH).on_press(AppState::discard_compose)),
+        );
+    let cc_toggle = row()
+        .key("compose-show-cc")
+        .role("button")
+        .label("Cc and Bcc")
+        .focusable(true)
+        .h(24.0)
+        .px(8.0)
+        .center()
+        .border(1.0, i.border)
+        .hover_fill(i.hover)
+        .on_press(|s: &mut AppState| {
+            if let Some(c) = s.compose.as_mut() {
+                c.show_cc = !c.show_cc;
+            }
+        })
+        .child(text("Cc Bcc").font(mono(size::XS)).color(i.text));
+    let mut fields = col().w_full().child(field_row(i, "From", from_pill(i, c))).child(field_row(
+        i,
+        "To",
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                line_input(i, "compose-to", "To", &c.to, "Name <address>, …", sans(size::MD, 400.0), |s| {
+                    &mut s.compose.as_mut().expect("compose").to
+                })
+                .grow(1.0),
+            )
+            .child(if c.show_cc { el() } else { cc_toggle }),
+    ));
+    if c.show_cc {
+        fields = fields
+            .child(field_row(
+                i,
+                "Cc",
+                line_input(i, "compose-cc", "Cc", &c.cc, "", sans(size::MD, 400.0), |s| &mut s.compose.as_mut().expect("compose").cc),
+            ))
+            .child(field_row(
+                i,
+                "Bcc",
+                line_input(i, "compose-bcc", "Bcc", &c.bcc, "", sans(size::MD, 400.0), |s| &mut s.compose.as_mut().expect("compose").bcc),
+            ));
+    }
+    fields = fields.child(field_row(
+        i,
+        "Subject",
+        line_input(i, "compose-subject", "Subject", &c.subject, "Subject", mono(size::BASE), |s| {
+            &mut s.compose.as_mut().expect("compose").subject
+        }),
+    ));
+    let body = text_input(&c.body, sans(size::BASE, 400.0).lh(24.0))
+        .key("compose-body")
+        .label("Message")
+        .placeholder("Write your message", i.icon)
+        .color(i.emphasis)
+        .return_inserts_newline(true)
+        .w_full()
+        .min_h(260.0)
+        .px(20.0)
+        .py(16.0)
+        .on_edit(|s: &mut AppState| &mut s.compose.as_mut().expect("compose").body)
+        .on_submit(|s: &mut AppState, _: &mut Tx| s.send_compose())
+        .on_input_key(compose_key);
+    let body = col().key("compose-body-scroll").w_full().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).child(body);
+    let status = match (&c.error, c.saved_at) {
+        (Some(e), _) => text(e.clone()).font(mono(size::XS)).color(i.danger).truncate(),
+        (None, Some(_)) if !c.dirty() => text("draft saved on this Mac").font(mono(size::XS)).color(i.muted),
+        _ => text("draft · not sent").font(mono(size::XS)).color(i.icon),
+    };
+    let send = button(i, "compose-send", "Send", Some("⌘ ↵"), Tone::Ink, Size::Sm).on_press(AppState::send_compose);
+    let bar = row()
+        .w_full()
+        .h(52.0)
+        .px(20.0)
+        .gap(12.0)
+        .center_y()
+        .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
+        .child(text(format!("Undo for {UNDO_SECS}s after sending")).font(mono(size::XS)).color(i.icon))
+        .child(el().grow(1.0))
+        .child(status.key("compose-status"))
+        .child(send);
+    let panel = col()
+        .key("compose")
+        .role("dialog")
+        .label(c.title())
+        .modal(false, |s: &mut AppState| {
+            if let Some(c) = s.compose.as_mut()
+                && c.from_open
+            {
+                c.from_open = false;
+                return;
+            }
+            s.close_compose();
+        })
+        .on_key_preview(compose_key)
+        .w(W)
+        .h(620.0)
+        .max_h(820.0)
+        .fill(i.surface)
+        .border(1.0, i.border_strong)
+        .shadow(24.0, 64.0, rune::Color::BLACK.alpha(0.5))
+        .child(head)
+        .child(fields)
+        .child(body)
+        .child(bar);
+    let mut layer = el()
+        .key("compose-layer")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(rune::Color::BLACK.alpha(0.45))
+        .child(col().w_full().h_full().items_center().pt(72.0).child(panel));
+    if c.from_open {
+        layer = layer.child(from_menu(i, c));
+    }
+    layer
+}
+
+/// The undo-send toast (bottom centre) and the result of the last send.
+pub fn toast(s: &AppState, i: &Ink) -> Option<El> {
+    let shell = |key: &str, accent: rune::Color| {
+        row().key(key).role("status").h(44.0).px(16.0).gap(14.0).center_y().fill(i.surface).border(1.0, accent).shadow(
+            12.0,
+            32.0,
+            rune::Color::BLACK.alpha(0.45),
+        )
+    };
+    let t = if let Some(p) = &s.pending {
+        let left = (p.send_at - s.now_secs()).clamp(0, UNDO_SECS);
+        shell("undo-toast", i.border_strong)
+            .label(format!("Sending as {}, undo within {left} seconds", p.from))
+            .child(text(format!("Sending as {}", p.from)).font(sans(size::SM, 400.0)).color(i.emphasis))
+            .child(
+                row()
+                    .key("undo-send")
+                    .role("button")
+                    .label("Undo send")
+                    .focusable(true)
+                    .px(6.0)
+                    .h(26.0)
+                    .center_y()
+                    .hover_fill(i.hover)
+                    .on_press(|s: &mut AppState| {
+                        s.undo_send();
+                    })
+                    .child(text("Undo send").font(sans(size::SM, 500.0)).color(i.accent)),
+            )
+            .child(
+                row()
+                    .size(22.0, 22.0)
+                    .center()
+                    .radius(11.0)
+                    .border(1.0, i.border_strong)
+                    .child(text(left.to_string()).font(mono(size::XS)).color(i.text)),
+            )
+            .child(kbd(i, "Z"))
+    } else {
+        match s.outcome.as_ref()? {
+            Outcome::Sent { from } => shell("sent-toast", i.border)
+                .child(icon(&icons::CHECK, 14.0).color(i.success))
+                .child(text(format!("Sent as {from}")).font(sans(size::SM, 400.0)).color(i.emphasis))
+                .child(icon_button(i, "toast-close", "Dismiss", &icons::CLOSE).on_press(|s: &mut AppState| s.outcome = None)),
+            Outcome::Failed { from, error } => shell("failed-toast", i.danger)
+                .child(icon(&icons::ALERT, 14.0).color(i.danger))
+                .child(text(format!("Couldn't send as {from}: {error}")).font(mono(size::XS)).color(i.danger).max_w(520.0).truncate())
+                .child(button(i, "retry-send", "Open draft", None, Tone::Ghost, Size::Sm).on_press(AppState::retry_failed))
+                .child(icon_button(i, "toast-close", "Dismiss", &icons::CLOSE).on_press(|s: &mut AppState| s.outcome = None)),
+        }
+    };
+    Some(el().pin(None, Some(0.0), Some(40.0), Some(0.0)).child(row().w_full().justify_center().child(t)))
+}

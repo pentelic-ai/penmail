@@ -1,4 +1,5 @@
 //! UI behaviour, run headless on Rune's `Runtime` with the sample inbox.
+#![allow(clippy::unwrap_used)]
 
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
@@ -8,6 +9,8 @@ fn rt(setup: fn(&mut AppState)) -> Runtime<AppState> {
     let mut s = AppState::new();
     setup(&mut s);
     let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
+    rt.on_key = Some(crate::on_key);
+    rt.poll = Some(crate::poll);
     rt.frame(0.0);
     rt
 }
@@ -91,4 +94,96 @@ fn every_scene_renders() {
         }
         assert!(rt.find("root").is_some(), "scene {name}");
     }
+}
+
+fn cmd(c: char) -> KeyEvent {
+    KeyEvent { key: Key::Command(c), mods: Mods { cmd: true, ..Mods::default() } }
+}
+
+fn type_into(rt: &mut Runtime<AppState>, key: &str, s: &str) {
+    click(rt, key);
+    for ch in s.chars() {
+        rt.key(KeyEvent { key: Key::Text(ch.to_string()), mods: Mods::default() });
+    }
+    rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn r_replies_from_the_address_the_thread_landed_on() {
+    let mut rt = rt(crate::sample::inbox);
+    // Jordan's message landed on support@fernhill.example.
+    let jordan = rt.state.items[2].meta.id.to_string();
+    click(&mut rt, &jordan);
+    press(&mut rt, Key::Text("r".into()));
+    let c = rt.state.compose.as_ref().expect("compose open");
+    assert_eq!(c.kind, pm_core::DraftKind::Reply);
+    assert_eq!(c.choice().unwrap().address.email, "support@fernhill.example");
+    assert!(c.to.text.contains("jordan@brightwater.example"));
+    assert!(c.subject.text.starts_with("Re: "));
+    // The From picker: 2 switches to the second identity.
+    click(&mut rt, "compose-from");
+    assert!(rt.state.compose.as_ref().unwrap().from_open);
+    press(&mut rt, Key::Text("2".into()));
+    let c = rt.state.compose.as_ref().unwrap();
+    assert!(!c.from_open);
+    assert_eq!(c.choice().unwrap().address.email, "billing@northwind.example");
+}
+
+#[test]
+fn return_breaks_lines_and_cmd_return_sends_with_undo() {
+    let mut rt = rt(|s| {
+        crate::sample::inbox(s);
+        s.clock_now = Some(crate::sample::now());
+    });
+    press(&mut rt, Key::Text("c".into()));
+    assert!(rt.state.compose.is_some());
+    type_into(&mut rt, "compose-to", "jordan@brightwater.example");
+    type_into(&mut rt, "compose-subject", "Portal access");
+    click(&mut rt, "compose-body");
+    rt.key(KeyEvent { key: Key::Text("Hi".into()), mods: Mods::default() });
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    rt.key(KeyEvent { key: Key::Text("Done".into()), mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    let body = rt.state.compose.as_ref().unwrap().body.text.clone();
+    // The click put the caret after the signature; Return inserted a line break there.
+    assert!(body.ends_with("Hi\nDone"), "{body:?}");
+    assert!(rt.state.compose.is_some(), "plain Return must not send");
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods { cmd: true, ..Mods::default() } });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.compose.is_none(), "⌘Return sends");
+    let p = rt.state.pending.clone().expect("in the undo window");
+    assert_eq!(p.send_at, crate::sample::now() + crate::compose::UNDO_SECS);
+    assert!(rt.find("undo-toast").is_some());
+    // z undoes.
+    press(&mut rt, Key::Text("z".into()));
+    assert!(rt.state.pending.is_none());
+}
+
+#[test]
+fn send_without_recipients_shows_why() {
+    let mut rt = rt(crate::sample::inbox);
+    rt.key(cmd('n'));
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "compose-send");
+    let c = rt.state.compose.as_ref().expect("still open");
+    assert_eq!(c.error.as_deref(), Some("add at least one recipient"));
+    type_into(&mut rt, "compose-to", "jordan@");
+    click(&mut rt, "compose-send");
+    assert!(rt.state.compose.as_ref().unwrap().error.as_deref().unwrap().contains("jordan@"));
+    // Escape closes and keeps the draft (headless: nothing written).
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.compose.is_none());
+}
+
+#[test]
+fn forward_and_reply_all_buttons() {
+    let mut rt = rt(crate::sample::inbox);
+    click(&mut rt, "forward");
+    let c = rt.state.compose.clone().unwrap();
+    assert_eq!(c.kind, pm_core::DraftKind::Forward);
+    assert!(c.to.text.is_empty());
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.compose.is_none());
+    click(&mut rt, "reply-all");
+    assert_eq!(rt.state.compose.as_ref().unwrap().kind, pm_core::DraftKind::ReplyAll);
 }

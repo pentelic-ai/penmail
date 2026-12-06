@@ -8,6 +8,8 @@ use pm_core::{Account, AccountId, Endpoint, ImapSettings, MailboxRole, MessageId
 use pm_store::{ListFilter, ListItem};
 use rune::TextEdit;
 
+use crate::compose::{Compose, FromChoice, Outcome, Pending, UNDO_SECS};
+
 /// Which full-window screen shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -239,6 +241,14 @@ pub struct AppState {
     pub reader_focused: bool,
     /// The reader shows this message id (the webview loaded it).
     pub shown: Option<MessageId>,
+    /// The compose window, when open.
+    pub compose: Option<Compose>,
+    /// A sent message inside its undo window.
+    pub pending: Option<Pending>,
+    /// The last send's result, shown as a toast until dismissed or replaced.
+    pub outcome: Option<Outcome>,
+    /// Seconds on the UI clock (for the undo countdown in headless runs and tests).
+    pub clock_now: Option<i64>,
 }
 
 impl AppState {
@@ -266,6 +276,10 @@ impl AppState {
             attachments_only: false,
             reader_focused: false,
             shown: None,
+            compose: None,
+            pending: None,
+            outcome: None,
+            clock_now: None,
         }
     }
 
@@ -390,6 +404,152 @@ impl AppState {
                     crate::worker::load_body(account, item.meta.clone());
                 }
             }
+        }
+    }
+}
+
+// ───────────────────────────── compose ─────────────────────────────
+
+impl AppState {
+    /// Unix seconds; tests and headless scenes pin it.
+    pub fn now_secs(&self) -> i64 {
+        self.clock_now.unwrap_or_else(crate::compose::now)
+    }
+
+    /// Every address the person can send from.
+    pub fn sender_choices(&self) -> Vec<FromChoice> {
+        if self.sample {
+            return crate::compose::from_choices(&self.accounts, |_| Vec::new());
+        }
+        let store = crate::worker::ctx().and_then(|c| crate::worker::open_store(&c));
+        crate::compose::from_choices(&self.accounts, |a| store.as_ref().and_then(|s| s.identities(a).ok()).unwrap_or_default())
+    }
+
+    pub fn open_new_message(&mut self) {
+        if self.compose.is_some() || self.accounts.is_empty() {
+            return;
+        }
+        let account = match &self.folder {
+            Folder::Account(a) => Some(a.clone()),
+            _ => self.selected_item().map(|i| i.meta.account.clone()),
+        };
+        self.compose = Some(Compose::new_message(self.sender_choices(), account.as_ref()));
+    }
+
+    /// Reply, reply-all or forward to the selected message.
+    pub fn open_answer(&mut self, kind: pm_core::DraftKind) {
+        if self.compose.is_some() {
+            return;
+        }
+        let Some(item) = self.selected_item().cloned() else { return };
+        let body = self.body.text.clone().unwrap_or_else(|| item.meta.snippet.clone());
+        let identity = if self.sample {
+            None
+        } else {
+            crate::worker::ctx().and_then(|c| crate::worker::open_store(&c)).and_then(|s| s.reply_identity(&item.meta).ok().flatten())
+        };
+        let when = crate::ui::inbox::long_time(item.meta.date);
+        self.compose = Some(Compose::answer(kind, self.sender_choices(), &item.meta, &body, identity.as_ref(), &when));
+    }
+
+    pub fn reopen_draft(&mut self, d: &pm_core::Draft) {
+        self.compose = Some(Compose::from_draft(self.sender_choices(), d));
+    }
+
+    /// Writes the draft to the store when it changed.
+    pub fn save_draft(&mut self) {
+        let now = self.now_secs();
+        let sample = self.sample;
+        let Some(c) = self.compose.as_mut() else { return };
+        if !c.dirty() {
+            return;
+        }
+        let Some(d) = c.draft(now) else { return };
+        c.saved = Some(c.fingerprint());
+        c.saved_at = Some(now);
+        if !sample {
+            crate::worker::save_draft(d);
+        }
+    }
+
+    /// Closes the window, keeping the draft (Escape, the close button).
+    pub fn close_compose(&mut self) {
+        self.save_draft();
+        self.compose = None;
+    }
+
+    pub fn discard_compose(&mut self) {
+        if let Some(c) = self.compose.take()
+            && !self.sample
+        {
+            crate::worker::discard_draft(c.id);
+        }
+    }
+
+    /// ⌘Return: checks the recipients, then queues the message for `UNDO_SECS` and closes the
+    /// window. The outbox sends it when the window passes unless it's undone.
+    pub fn send_compose(&mut self) {
+        let now = self.now_secs();
+        let Some(c) = self.compose.as_mut() else { return };
+        if let Err(e) = c.validate() {
+            c.error = Some(e);
+            return;
+        }
+        let Some(d) = c.draft(now) else { return };
+        let send_at = now + UNDO_SECS;
+        self.pending = Some(Pending { draft: d.id.clone(), from: d.from.email.clone(), send_at });
+        self.outcome = None;
+        self.compose = None;
+        if !self.sample {
+            crate::worker::queue_send(d, send_at);
+        }
+    }
+
+    /// Undo send from the toast (or `z`/⌘Z).
+    pub fn undo_send(&mut self) -> bool {
+        let Some(p) = self.pending.clone() else { return false };
+        if self.now_secs() >= p.send_at + 2 {
+            return false;
+        }
+        if self.sample {
+            self.pending = None;
+            return true;
+        }
+        crate::worker::undo_send(p.draft);
+        true
+    }
+
+    /// The worker took the draft back (`Some`) or found it already on its way (`None`).
+    pub fn undo_finished(&mut self, draft: Option<pm_core::Draft>) {
+        if let Some(d) = draft {
+            self.pending = None;
+            if self.compose.is_none() {
+                self.reopen_draft(&d);
+            }
+        }
+    }
+
+    pub fn send_finished(&mut self, draft: &str, outcome: Outcome) {
+        if self.pending.as_ref().is_some_and(|p| p.draft == draft) {
+            self.pending = None;
+        }
+        self.outcome = Some(outcome);
+        self.reload_from_store();
+    }
+
+    /// Reopens a failed send to fix and retry.
+    pub fn retry_failed(&mut self) {
+        let Some(Outcome::Failed { .. }) = &self.outcome else { return };
+        if self.sample || self.compose.is_some() {
+            return;
+        }
+        let failed = crate::worker::ctx()
+            .and_then(|c| crate::worker::open_store(&c))
+            .and_then(|s| s.drafts().ok())
+            .and_then(|ds| ds.into_iter().find(|d| d.state == pm_core::DraftState::Failed));
+        if let Some(d) = failed {
+            self.outcome = None;
+            self.reopen_draft(&d);
         }
     }
 }

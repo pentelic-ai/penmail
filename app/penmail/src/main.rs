@@ -7,6 +7,7 @@
 //! `penmail --scene welcome|waiting|inbox|add|add-imap --snap shot.png --size 1440x900 --settle`.
 //! Headless runs use sample data and never touch the network or the Keychain.
 
+mod compose;
 mod icons;
 mod sample;
 mod state;
@@ -42,6 +43,56 @@ fn scenes() -> &'static [Scene] {
             s.add.imap_host = rune::TextEdit::new("imap.fernhill.example");
             s.add.smtp_host = rune::TextEdit::new("smtp.fernhill.example");
         }),
+        ("compose", |s| {
+            sample::inbox(s);
+            s.open_new_message();
+            if let Some(c) = s.compose.as_mut() {
+                c.to = rune::TextEdit::new("Jordan Lee <jordan@brightwater.example>, Casey Reyes <casey@brightwater.example>");
+                c.subject = rune::TextEdit::new("Portal access ready for Monday's new hires");
+                c.body = rune::TextEdit::new(format!(
+                    "Hi Jordan,\n\nBoth new hire accounts are set up with the same permissions as Casey. Their sign-in links are live now and will ask for MFA on first sign-in Monday morning.\n\nLet me know if either of them also needs billing access.{}",
+                    c.body.text
+                ))
+                .with_return_inserts_newline(true);
+            }
+        }),
+        ("reply", |s| {
+            sample::inbox(s);
+            s.open_answer(pm_core::DraftKind::Reply);
+            if let Some(c) = s.compose.as_mut() {
+                c.body = rune::TextEdit::new(format!(
+                    "Hi Mira,\n\nI can see the export job stalled on page 311. I've restarted it and bumped it to the front of the queue; the PDF should land in your inbox within ten minutes.{}",
+                    c.body.text
+                ))
+                .with_return_inserts_newline(true);
+            }
+        }),
+        ("reply-from", |s| {
+            sample::inbox(s);
+            s.select(2);
+            s.open_answer(pm_core::DraftKind::ReplyAll);
+            if let Some(c) = s.compose.as_mut() {
+                c.from_open = true;
+            }
+        }),
+        ("forward", |s| {
+            sample::inbox(s);
+            s.select(6);
+            s.open_answer(pm_core::DraftKind::Forward);
+        }),
+        ("undo", |s| {
+            sample::inbox(s);
+            s.clock_now = Some(sample::now());
+            s.pending =
+                Some(compose::Pending { draft: "sample".into(), from: "support@fernhill.example".into(), send_at: sample::now() + 7 });
+        }),
+        ("send-failed", |s| {
+            sample::inbox(s);
+            s.outcome = Some(compose::Outcome::Failed {
+                from: "billing@northwind.example".into(),
+                error: "SMTP: 535 authentication failed".into(),
+            });
+        }),
         ("empty", |s| {
             s.sample = true;
             s.phase = Phase::Inbox;
@@ -64,19 +115,71 @@ fn on_key(s: &mut AppState, ev: &rune::KeyEvent, _: &mut Tx) -> bool {
     if s.phase == Phase::Welcome && ev.key == rune::Key::Enter && !ev.mods.cmd {
         return false;
     }
-    if s.phase == Phase::Inbox && ev.is_command('n') && s.sheet.is_none() {
-        s.open_add_account();
+    if s.phase != Phase::Inbox || s.sheet.is_some() || s.compose.is_some() {
+        return false;
+    }
+    if ev.is_command('n') {
+        s.open_new_message();
         return true;
     }
-    false
+    if ev.is_command('z') && s.undo_send() {
+        return true;
+    }
+    let plain = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt;
+    let rune::Key::Text(t) = &ev.key else { return false };
+    if !plain {
+        return false;
+    }
+    use pm_core::DraftKind as K;
+    match t.as_str() {
+        "c" => s.open_new_message(),
+        "r" => s.open_answer(K::Reply),
+        "a" => s.open_answer(K::ReplyAll),
+        "f" => s.open_answer(K::Forward),
+        "z" => return s.undo_send(),
+        _ => return false,
+    }
+    true
 }
 
-fn poll(s: &mut AppState, _now: f64, _tx: &mut Tx) -> bool {
+/// Autosave: a changed draft is written at most every two seconds.
+const AUTOSAVE: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn poll(s: &mut AppState, _now: f64, tx: &mut Tx) -> bool {
+    let mut changed = false;
+    // The undo countdown ticks once a second while a send is pending.
+    if let Some(p) = &s.pending {
+        let left = p.send_at - s.now_secs();
+        if left < -30 {
+            // The outbox never reported back (it's offline, say): stop counting.
+            s.pending = None;
+        } else {
+            tx.wake_after_key(rune::WakeKey::new(1), std::time::Duration::from_millis(250));
+        }
+        changed = true;
+    }
+    if s.compose.as_ref().is_some_and(compose::Compose::dirty) {
+        let last = s.compose.as_ref().and_then(|c| c.saved_at).unwrap_or(0);
+        if s.now_secs() - last >= AUTOSAVE.as_secs() as i64 {
+            s.save_draft();
+            changed = true;
+        } else {
+            tx.wake_after_key(rune::WakeKey::new(2), AUTOSAVE);
+        }
+    }
+    changed | poll_reader(s)
+}
+
+fn poll_reader(s: &mut AppState) -> bool {
     #[cfg(target_os = "macos")]
     {
         // Show the selected message's HTML in the webview once per selection; hide the webview
         // under sheets and when there's no HTML to show.
-        let want = if s.phase == Phase::Inbox && s.sheet.is_none() { s.body.html.as_ref().and(s.body.id.clone()) } else { None };
+        let want = if s.phase == Phase::Inbox && s.sheet.is_none() && s.compose.is_none() {
+            s.body.html.as_ref().and(s.body.id.clone())
+        } else {
+            None
+        };
         pm_render::reader::set_visible(want.is_some());
         if want.is_some() && s.shown != want {
             if let Some(html) = &s.body.html {

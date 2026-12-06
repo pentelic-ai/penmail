@@ -98,4 +98,28 @@ CREATE VIRTUAL TABLE bodies_fts USING fts5 (
     tokenize = 'unicode61 remove_diacritics 2'
 );
 "#,
+    // 2: drafts and the outbox (undo send).
+    r#"
+CREATE TABLE drafts (
+    id           TEXT PRIMARY KEY,
+    account_id   TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    kind         TEXT NOT NULL DEFAULT 'new',
+    from_name    TEXT,
+    from_email   TEXT NOT NULL,
+    to_list      TEXT NOT NULL DEFAULT '',
+    cc_list      TEXT NOT NULL DEFAULT '',
+    bcc_list     TEXT NOT NULL DEFAULT '',
+    subject      TEXT NOT NULL DEFAULT '',
+    body         TEXT NOT NULL DEFAULT '',
+    in_reply_to  TEXT,
+    refs         TEXT NOT NULL DEFAULT '[]',
+    source_id    TEXT,
+    -- draft | queued | sending | failed
+    state        TEXT NOT NULL DEFAULT 'draft',
+    send_at      INTEGER,
+    error        TEXT,
+    updated_at   INTEGER NOT NULL
+);
+CREATE INDEX drafts_by_state ON drafts (state, send_at);
+"#,
 ];

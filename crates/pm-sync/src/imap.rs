@@ -366,7 +366,33 @@ impl Provider for ImapProvider {
     }
 
     async fn send(&self, msg: &Outgoing) -> Result<String> {
-        smtp::send(&self.settings, &self.password, msg).await
+        let (id, message) = smtp::build(msg)?;
+        let raw = message.formatted();
+        smtp::submit(&self.settings, &self.password, message).await?;
+        // The message is out; a failed Sent copy must not look like a failed send.
+        if let Err(e) = self.save_sent(&raw).await {
+            tracing::warn!("sent, but couldn't save to Sent: {e}");
+        }
+        Ok(id)
+    }
+}
+
+impl ImapProvider {
+    /// Appends a sent message to the account's Sent folder (`\Seen`), creating `Sent` when the
+    /// server has no folder with that role.
+    pub async fn save_sent(&self, raw: &[u8]) -> Result<String> {
+        let boxes = self.list_mailboxes().await?;
+        let name = match boxes.iter().find(|m| m.role == MailboxRole::Sent) {
+            Some(m) => m.remote_name.clone(),
+            None => {
+                let mut s = self.session().await?;
+                timed("CREATE", async { s.create("Sent").await.map_err(imap_err) }).await?;
+                let _ = s.logout().await;
+                "Sent".to_owned()
+            }
+        };
+        self.append(&name, raw, true).await?;
+        Ok(name)
     }
 }
 
@@ -412,6 +438,12 @@ pub mod smtp {
 
     pub async fn send(settings: &ImapSettings, password: &str, msg: &Outgoing) -> Result<String> {
         let (id, message) = build(msg)?;
+        submit(settings, password, message).await?;
+        Ok(id)
+    }
+
+    /// Submits a built message over SMTP.
+    pub async fn submit(settings: &ImapSettings, password: &str, message: Message) -> Result<()> {
         let ep = &settings.smtp;
         let tls = |host: &str| TlsParameters::new(host.to_owned()).map_err(|e| Error::Tls { host: host.to_owned(), detail: e.to_string() });
         let tls = match ep.security {
@@ -426,7 +458,7 @@ pub mod smtp {
             .timeout(Some(std::time::Duration::from_secs(60)))
             .build();
         transport.send(message).await.map_err(|e| Error::Smtp(e.to_string()))?;
-        Ok(id)
+        Ok(())
     }
 }
 
