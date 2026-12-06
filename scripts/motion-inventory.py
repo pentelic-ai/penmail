@@ -83,7 +83,7 @@ s("cardin", "done", "sheets and cards", "`motion::sheet_in` on the limit, sign-o
 s("tipin", "done", "tooltips", "Rune tooltips (`help`) fade and slide 4 pt")
 s("mpop", "done", "menus", "anchored menus `motion::menu_in`; native macOS context menus animate themselves (package G)")
 s("treein chipin", "done", "filter chips", "chip fill/border cross-fade; account rows rise 3 pt")
-s("dockin", "done", "bulk select / minimized drafts", "floating bulk action bar rises 8 pt and fades in over `--dur-row` (`motion::rise(8)`)")
+s("dockin", "done", "bulk select / minimized drafts", "the floating bulk action bar rises 8 pt and fades in over `--dur-row` (`motion::rise(8)`); minimized draft pills (`ui::compose::docked_pills`) rise 10 pt and fade over 220 ms")
 s("warnin sumin bnrin qin heroin bargrow progin coachin panelin", "done", "banners", "banners and notices rise in (`rise(±3–6)`, 220–280 ms); offline banner uses `bnrin`")
 
 # ── Micro-interactions (motion-05) ───────────────────────────────────
@@ -134,6 +134,7 @@ prov-ring-draw prov-logo-out prov-check-pop sync-bar-1 sync-bar-2 sync-bar-3
 stepup stepdown archivego composelift cmdpop pkt-travel wireflow routehop coachin panelin
 flow-dash inbox-pulse conv-settled-up conv-settled-dn conv-mid-up conv-mid-dn conv-high-up conv-high-dn
 chipin dockin popin treein tipin heroin bargrow sb-width
+winin popin popup chk drain dockin sendpulse warnin toastin fadein cmp-grow cmp-extra
 """.split())
 
 

@@ -389,6 +389,8 @@ fn draft(id: &str) -> Draft {
         bcc: String::new(),
         subject: "Re: Can't export report to PDF".into(),
         body: "Restarted the export job.".into(),
+        markdown: false,
+        attachments: Vec::new(),
         in_reply_to: Some("m1@lakeside.example".into()),
         references: vec!["m1@lakeside.example".into()],
         source: Some(MessageId::new("a1/INBOX/7/1")),
@@ -918,4 +920,68 @@ fn follow_ups_resurface_unread_or_cancel_on_reply() {
     s.upsert_messages(&mut [reply]).unwrap();
     assert!(s.wake_due_follow_ups(5_000).unwrap().is_empty());
     assert!(s.follow_ups().unwrap().into_iter().all(|f| f.id != "fu-2"));
+}
+
+#[test]
+fn contacts_index_ranks_by_recency_and_tracks_typical_hour() {
+    let mut s = seeded();
+    // Add a second account and messages from Mira at 15:00 UTC twice and 10:00 UTC once.
+    s.upsert_account(&account("a2", "alex@northwind.example")).unwrap();
+    let mb2 = MailboxId::new("a2/INBOX");
+    s.upsert_mailbox(&Mailbox {
+        id: mb2.clone(),
+        account: AccountId::new("a2"),
+        remote_name: "INBOX".into(),
+        name: "Inbox".into(),
+        role: MailboxRole::Inbox,
+        uid_validity: Some(1),
+        unread: 0,
+        total: 0,
+    })
+    .unwrap();
+    let mut m1 = msg("a2", 10, "Portal", "j1@brightwater.example", &[], 1_796_396_400);
+    m1.from = Some(Address::new(Some("Jordan Lee"), "jordan@brightwater.example"));
+    let mut m2 = msg("a2", 11, "Portal 2", "j2@brightwater.example", &[], 1_796_482_800);
+    m2.from = Some(Address::new(Some("Jordan Lee"), "jordan@brightwater.example"));
+    s.upsert_messages(&mut [m1, m2]).unwrap();
+    let hits = s.search_contacts("jor", 10).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].email, "jordan@brightwater.example");
+    assert_eq!(hits[0].account, AccountId::new("a2"));
+    assert_eq!(hits[0].typical_hour, Some(15));
+    assert_eq!(s.contact_typical_hour("jordan@brightwater.example").unwrap(), Some(15));
+    assert_eq!(s.last_account_for_domain("brightwater.example").unwrap(), Some(AccountId::new("a2")));
+    // Recording a sent contact updates recency.
+    s.record_contacts_sent(&AccountId::new("a1"), &[Address::new(Some("Casey Reyes"), "casey@brightwater.example")], 1_796_500_000)
+        .unwrap();
+    assert_eq!(s.last_account_for_domain("brightwater.example").unwrap(), Some(AccountId::new("a1")));
+}
+
+#[test]
+fn drafts_persist_markdown_and_attachments_and_templates_crud() {
+    let s = seeded();
+    let mut d = draft("md1");
+    d.markdown = true;
+    d.attachments = vec![pm_core::DraftAttachment {
+        path: "/tmp/guide.pdf".into(),
+        filename: "guide.pdf".into(),
+        content_type: "application/pdf".into(),
+        size: 421_888,
+    }];
+    s.save_draft(&d).unwrap();
+    let loaded = s.draft("md1").unwrap().unwrap();
+    assert!(loaded.markdown);
+    assert_eq!(loaded.attachments, d.attachments);
+
+    let tpl = pm_core::Template {
+        id: "t1".into(),
+        title: "Support · export issue".into(),
+        shortcut: ";export".into(),
+        body: "Hi {{first_name}}".into(),
+        updated_at: 99,
+    };
+    s.put_template(&tpl).unwrap();
+    assert_eq!(s.templates().unwrap(), vec![tpl]);
+    assert!(s.delete_template("t1").unwrap());
+    assert!(s.templates().unwrap().is_empty());
 }

@@ -156,7 +156,7 @@ pub(super) fn toolbar(s: &AppState, i: &Ink) -> El {
         icon_button_active(i, "toggle-density", "Toggle compact density", &icons::LIST_DENSE, s.inbox.density == Density::Compact)
             .on_press(AppState::toggle_density)
     } else {
-        icon_button(i, "compose", "New message", &icons::PEN).on_press(AppState::open_new_message)
+        icon_button(i, "compose", "New message", &icons::PEN).on_press_tx(AppState::open_new_message_tx)
     };
 
     let left_and_list = if collapsed {

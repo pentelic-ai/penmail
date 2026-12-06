@@ -786,6 +786,8 @@ impl crate::state::AppState {
         if !self.sample && !to.is_empty() {
             let now = self.now_secs();
             let draft = pm_core::Draft {
+                markdown: false,
+                attachments: Vec::new(),
                 id: format!("rsvp-{}-{now}", inv.uid),
                 account: item.meta.account.clone(),
                 kind: pm_core::DraftKind::Reply,

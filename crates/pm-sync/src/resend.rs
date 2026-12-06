@@ -237,6 +237,7 @@ async fn check(res: reqwest::Response) -> Result<reqwest::Response> {
 
 /// The `POST /emails` body for a message.
 pub fn send_body(msg: &Outgoing) -> Value {
+    use base64::Engine;
     let fmt = pm_core::compose::format_address;
     let mut body = json!({
         "from": fmt(&msg.from),
@@ -244,6 +245,23 @@ pub fn send_body(msg: &Outgoing) -> Value {
         "subject": msg.subject,
         "text": msg.text,
     });
+    if let Some(html) = &msg.html {
+        body["html"] = json!(html);
+    }
+    if !msg.attachments.is_empty() {
+        body["attachments"] = json!(
+            msg.attachments
+                .iter()
+                .map(|a| {
+                    json!({
+                        "filename": a.filename,
+                        "content": base64::engine::general_purpose::STANDARD.encode(&a.data),
+                        "content_type": a.content_type,
+                    })
+                })
+                .collect::<Vec<_>>()
+        );
+    }
     if !msg.cc.is_empty() {
         body["cc"] = json!(msg.cc.iter().map(fmt).collect::<Vec<_>>());
     }

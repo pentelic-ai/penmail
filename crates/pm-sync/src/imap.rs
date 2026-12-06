@@ -897,7 +897,7 @@ impl ImapProvider {
 
 /// SMTP submission with lettre.
 pub mod smtp {
-    use lettre::message::{Mailbox as LMailbox, header::ContentType};
+    use lettre::message::{Attachment, Mailbox as LMailbox, MultiPart, SinglePart, header::ContentType};
     use lettre::transport::smtp::authentication::Credentials;
     use lettre::transport::smtp::client::{Tls, TlsParameters};
     use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
@@ -931,7 +931,25 @@ pub mod smtp {
         if !msg.references.is_empty() {
             b = b.references(msg.references.iter().map(|r| format!("<{r}>")).collect::<Vec<_>>().join(" "));
         }
-        let m = b.header(ContentType::TEXT_PLAIN).body(msg.text.clone()).map_err(|e| Error::Smtp(e.to_string()))?;
+        let m = match (&msg.html, msg.attachments.is_empty()) {
+            (None, true) => b.header(ContentType::TEXT_PLAIN).body(msg.text.clone()),
+            (Some(html), true) => b.multipart(MultiPart::alternative_plain_html(msg.text.clone(), html.clone())),
+            (html_opt, false) => {
+                let mut mixed = match html_opt {
+                    Some(html) => MultiPart::mixed().multipart(MultiPart::alternative_plain_html(msg.text.clone(), html.clone())),
+                    None => MultiPart::mixed().singlepart(SinglePart::plain(msg.text.clone())),
+                };
+                for att in &msg.attachments {
+                    let ct = att
+                        .content_type
+                        .parse::<ContentType>()
+                        .unwrap_or(ContentType::parse("application/octet-stream").unwrap_or(ContentType::TEXT_PLAIN));
+                    mixed = mixed.singlepart(Attachment::new(att.filename.clone()).body(att.data.clone(), ct));
+                }
+                b.multipart(mixed)
+            }
+        }
+        .map_err(|e| Error::Smtp(e.to_string()))?;
         Ok((id, m))
     }
 
@@ -991,6 +1009,8 @@ mod tests {
             bcc: vec![Address::new(None, "audit@fernhill.example")],
             subject: "Re: Can't export report to PDF".into(),
             text: "Restarted the job.".into(),
+            html: None,
+            attachments: vec![],
             in_reply_to: Some("m2@lakeside.example".into()),
             references: vec!["m1@lakeside.example".into(), "m2@lakeside.example".into()],
             send_at: None,
@@ -1002,6 +1022,33 @@ mod tests {
         assert!(raw.contains("References: <m1@lakeside.example> <m2@lakeside.example>"));
         assert!(!raw.contains("audit@"), "Bcc must not appear in the headers");
         assert_eq!(m.envelope().to().len(), 2);
+    }
+
+    #[test]
+    fn builds_multipart_markdown_and_attachment_message() {
+        let out = Outgoing {
+            from: Address::new(Some("Harbor"), "hello@harbor.example"),
+            to: vec![Address::new(Some("Jordan Lee"), "jordan@brightwater.example")],
+            cc: vec![],
+            bcc: vec![],
+            subject: "Release notes".into(),
+            text: "## Ready\n\nAll green.".into(),
+            html: Some("<html><body><h2>Ready</h2><p>All green.</p></body></html>".into()),
+            attachments: vec![pm_core::OutgoingAttachment {
+                filename: "checklist.pdf".into(),
+                content_type: "application/pdf".into(),
+                data: b"%PDF-1.7 test".to_vec(),
+            }],
+            in_reply_to: None,
+            references: vec![],
+            send_at: None,
+        };
+        let (_, m) = smtp::build(&out).unwrap();
+        let raw = String::from_utf8(m.formatted()).unwrap();
+        assert!(raw.contains("multipart/mixed"));
+        assert!(raw.contains("multipart/alternative"));
+        assert!(raw.contains("text/html"));
+        assert!(raw.contains("checklist.pdf"));
     }
 
     #[test]

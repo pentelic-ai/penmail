@@ -67,6 +67,9 @@ impl From<Error> for pm_core::Error {
     }
 }
 
+/// Maximum total outgoing attachment payload size (25 MB).
+pub const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
+
 /// A message to send.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outgoing {
@@ -76,6 +79,10 @@ pub struct Outgoing {
     pub bcc: Vec<pm_core::Address>,
     pub subject: String,
     pub text: String,
+    /// Optional HTML alternative (compiled from Markdown when `Draft::markdown` is true).
+    pub html: Option<String>,
+    /// File attachments to include as MIME parts / provider attachments.
+    pub attachments: Vec<pm_core::OutgoingAttachment>,
     /// The Message-ID being replied to, without angle brackets.
     pub in_reply_to: Option<String>,
     pub references: Vec<String>,
@@ -86,10 +93,35 @@ pub struct Outgoing {
 
 impl Outgoing {
     /// Turns a draft into a message to send: parses its recipient lists, which must name at
-    /// least one recipient.
+    /// least one recipient, compiles Markdown to HTML when enabled, and reads queued attachments.
     pub fn from_draft(d: &pm_core::Draft) -> Result<Self> {
-        use pm_core::compose::parse_addresses;
+        use pm_core::compose::{format_bytes, markdown_to_html, parse_addresses};
         let parse = |field: &str, s: &str| parse_addresses(s).map_err(|bad| Error::Invalid(format!("{field}: “{bad}” isn't an address")));
+        let mut total_att: u64 = 0;
+        let mut attachments = Vec::with_capacity(d.attachments.len());
+        for att in &d.attachments {
+            total_att = total_att.saturating_add(att.size);
+            if total_att > MAX_ATTACHMENT_BYTES {
+                return Err(Error::Invalid(format!(
+                    "attachments total {} (max {})",
+                    format_bytes(total_att),
+                    format_bytes(MAX_ATTACHMENT_BYTES)
+                )));
+            }
+            if !att.path.is_empty() {
+                let data =
+                    std::fs::read(&att.path).map_err(|e| Error::Invalid(format!("couldn't read attachment {}: {e}", att.filename)))?;
+                if (data.len() as u64) > MAX_ATTACHMENT_BYTES {
+                    return Err(Error::Invalid(format!("{} exceeds the 25 MB attachment limit", att.filename)));
+                }
+                attachments.push(pm_core::OutgoingAttachment {
+                    filename: att.filename.clone(),
+                    content_type: att.content_type.clone(),
+                    data,
+                });
+            }
+        }
+        let html = d.markdown.then(|| markdown_to_html(&d.body));
         let out = Self {
             from: d.from.clone(),
             to: parse("To", &d.to)?,
@@ -97,6 +129,8 @@ impl Outgoing {
             bcc: parse("Bcc", &d.bcc)?,
             subject: d.subject.trim().to_owned(),
             text: d.body.clone(),
+            html,
+            attachments,
             in_reply_to: d.in_reply_to.clone(),
             references: d.references.clone(),
             send_at: None,
@@ -491,6 +525,8 @@ mod tests {
             bcc: "audit@fernhill.example".into(),
             subject: "  Portal access  ".into(),
             body: "Done.".into(),
+            markdown: false,
+            attachments: vec![],
             in_reply_to: None,
             references: vec![],
             source: None,
@@ -512,6 +548,27 @@ mod tests {
         let mut none = draft("");
         none.bcc.clear();
         assert!(Outgoing::from_draft(&none).is_err());
+
+        // Markdown compiles to multipart HTML + plaintext.
+        let mut md = draft("jordan@brightwater.example");
+        md.markdown = true;
+        md.body = "## Ready\n\nShipped `v0.4`.".into();
+        let o = Outgoing::from_draft(&md).unwrap();
+        assert!(o.html.as_deref().is_some_and(|h| h.contains("<h2>Ready</h2>") && h.contains("<code>v0.4</code>")));
+
+        // Real attachment from disk loads into OutgoingAttachment.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("notes.txt");
+        std::fs::write(&p, b"hello attachment").unwrap();
+        md.attachments.push(pm_core::DraftAttachment {
+            path: p.to_string_lossy().into_owned(),
+            filename: "notes.txt".into(),
+            content_type: "text/plain; charset=utf-8".into(),
+            size: 16,
+        });
+        let o = Outgoing::from_draft(&md).unwrap();
+        assert_eq!(o.attachments.len(), 1);
+        assert_eq!(o.attachments[0].data, b"hello attachment");
     }
 }
 

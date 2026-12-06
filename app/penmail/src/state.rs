@@ -9,7 +9,7 @@ use pm_core::{Account, AccountId, Endpoint, ImapSettings, MailboxRole, MessageId
 use pm_store::{ListFilter, ListItem};
 use rune::TextEdit;
 
-use crate::compose::{Compose, FromChoice, Outcome, Pending, UNDO_SECS};
+use crate::compose::{Compose, FromChoice, Outcome, Pending};
 
 /// Which full-window screen shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -373,6 +373,22 @@ pub struct AppState {
     pub shortcuts_filter: TextEdit,
     /// Cached snoozed messages with return timestamps (for palette "Currently snoozed").
     pub snoozed_items: Vec<(ListItem, i64)>,
+    /// Settings -> Compose: undo-send delay in seconds (0 = Off, default 10).
+    pub undo_send_secs: u16,
+    /// Minimized drafts docked as bottom-right pills (`compose-08`).
+    pub docked_drafts: Vec<Compose>,
+    /// Local contacts index derived from stored mail headers (never uploaded).
+    pub contacts: Vec<pm_core::Contact>,
+    /// Saved compose templates (Plus, synced in the encrypted vault).
+    pub templates: Vec<pm_core::Template>,
+    /// Messages replied to in this session (shows the `Replied` badge in the list).
+    pub replied_ids: HashSet<MessageId>,
+    /// Inline reply lifting out right after send while the undo window runs (`reading-03`).
+    pub sending_inline: Option<crate::compose::SendingInline>,
+    /// Detached native secondary compose window handle (lead decision 5), when open.
+    pub compose_window: Option<rune::WindowHandle>,
+    /// Renders the interactive Send States Spec Board (`compose-06` scene).
+    pub compose_spec_board: bool,
 }
 
 impl AppState {
@@ -437,6 +453,14 @@ impl AppState {
             triage: None,
             shortcuts_filter: TextEdit::new(""),
             snoozed_items: Vec::new(),
+            undo_send_secs: crate::compose::UNDO_SECS as u16,
+            docked_drafts: Vec::new(),
+            contacts: Vec::new(),
+            templates: Vec::new(),
+            replied_ids: HashSet::new(),
+            sending_inline: None,
+            compose_window: None,
+            compose_spec_board: false,
         }
     }
 
@@ -800,6 +824,8 @@ impl AppState {
         self.coverage = store.coverage_by_role(MailboxRole::Inbox).unwrap_or_default();
         self.selected =
             keep.and_then(|id| self.items.iter().position(|i| i.meta.id == id)).or(if self.items.is_empty() { None } else { Some(0) });
+        self.contacts = store.contacts(200).unwrap_or_default();
+        self.templates = store.templates().unwrap_or_default();
         self.load_selected_body(&store);
     }
 
@@ -1555,20 +1581,61 @@ impl AppState {
     }
 
     pub fn open_new_message(&mut self) {
-        if self.compose.is_some() || self.accounts.is_empty() {
+        if self.accounts.is_empty() {
             return;
+        }
+        if self.compose.is_some() {
+            self.minimize_compose();
         }
         let account = match &self.folder {
             Folder::Account(a) => Some(a.clone()),
             _ => self.selected_item().map(|i| i.meta.account.clone()),
         };
-        self.compose = Some(Compose::new_message(self.sender_choices(), account.as_ref()));
+        let mut c = Compose::new_message(self.sender_choices(), account.as_ref());
+        if self.offline.is_some() {
+            c.send_state = crate::compose::SendState::OfflineQueued;
+        }
+        c.refresh_schedule(self.now_secs(), self.snooze_offset(), &self.contacts);
+        self.compose = Some(c);
     }
 
-    /// Reply, reply-all or forward to the selected message.
-    pub fn open_answer(&mut self, kind: pm_core::DraftKind) {
-        if self.compose.is_some() {
+    /// Opens Compose in a separate native macOS window in live desktop mode (lead decision 5),
+    /// or as an in-window floating overlay in headless scenes and tests.
+    /// Picks the draft's From identity by index, with the `alignment` trackpad detent when it
+    /// changes (motion-07).
+    pub fn pick_compose_from(&mut self, idx: usize) {
+        let Some(c) = self.compose.as_mut() else { return };
+        if idx >= c.choices.len() {
             return;
+        }
+        if idx != c.from {
+            self.fx.haptics.push(crate::motion::haptic::FROM_STEP);
+        }
+        if let Some(c) = self.compose.as_mut() {
+            c.set_from(idx, true);
+        }
+    }
+
+    pub fn open_new_message_tx(&mut self, tx: &mut rune::Tx) {
+        self.open_new_message();
+        self.maybe_detach_compose_window(tx);
+    }
+
+    /// Reply, reply-all or forward to the selected message (opens docked inline in the reader).
+    pub fn open_answer(&mut self, kind: pm_core::DraftKind) {
+        let now = self.now_secs();
+        let off = self.snooze_offset();
+        let sel_id = self.selected_item().map(|i| i.meta.id.clone());
+        if let Some(c) = self.compose.as_mut()
+            && c.surface == crate::compose::ComposeSurface::Inline
+            && c.source == sel_id
+        {
+            c.switch_kind(kind);
+            c.refresh_schedule(now, off, &self.contacts);
+            return;
+        }
+        if self.compose.is_some() {
+            self.minimize_compose();
         }
         let Some(item) = self.selected_item().cloned() else { return };
         let body = self.body.text.clone().unwrap_or_else(|| item.meta.snippet.clone());
@@ -1578,11 +1645,183 @@ impl AppState {
             crate::worker::ctx().and_then(|c| crate::worker::open_store(&c)).and_then(|s| s.reply_identity(&item.meta).ok().flatten())
         };
         let when = crate::ui::inbox::long_time(item.meta.date);
-        self.compose = Some(Compose::answer(kind, self.sender_choices(), &item.meta, &body, identity.as_ref(), &when));
+        let mut c = Compose::answer(kind, self.sender_choices(), &item.meta, &body, identity.as_ref(), &when);
+        if self.offline.is_some() {
+            c.send_state = crate::compose::SendState::OfflineQueued;
+        }
+        c.refresh_schedule(self.now_secs(), self.snooze_offset(), &self.contacts);
+        c.refresh_from_hint(&self.contacts);
+        self.sending_inline = None;
+        self.compose = Some(c);
     }
 
     pub fn reopen_draft(&mut self, d: &pm_core::Draft) {
-        self.compose = Some(Compose::from_draft(self.sender_choices(), d));
+        let mut c = Compose::from_draft(self.sender_choices(), d);
+        c.refresh_schedule(self.now_secs(), self.snooze_offset(), &self.contacts);
+        c.refresh_from_hint(&self.contacts);
+        self.compose = Some(c);
+    }
+
+    /// Spawns or focuses the separate native compose window when running live on desktop.
+    pub fn maybe_detach_compose_window(&mut self, tx: &mut rune::Tx) {
+        if rune::is_headless() || self.sample {
+            return;
+        }
+        let Some(c) = self.compose.as_mut() else { return };
+        if c.surface != crate::compose::ComposeSurface::Window {
+            return;
+        }
+        c.window_detached = true;
+        let size = if c.markdown && c.live_preview { (960.0, 696.0) } else { (760.0, 640.0) };
+        let title = c.title();
+        if let Some(h) = &self.compose_window {
+            h.resize(size);
+            h.focus();
+            return;
+        }
+        let spec = rune::SharedWindowSpec::new("compose", title, size, crate::ui::compose::standalone_window_view)
+            .min_size((620.0, 520.0))
+            .centered()
+            .chrome(rune::Chrome { full_size_content: true, traffic_lights: Some((16.0, 13.0)), drag_regions: true })
+            .color_scheme(rune::ColorScheme::Dark)
+            .on_key(crate::ui::compose::standalone_window_key)
+            .on_close(crate::ui::compose::on_standalone_close);
+        self.compose_window = Some(tx.open_shared_window(spec));
+    }
+
+    /// Closes the detached native compose window handle if open.
+    pub fn close_compose_window(&mut self) {
+        if let Some(h) = self.compose_window.take() {
+            h.close();
+        }
+    }
+
+    /// Minimizes the active compose window or inline reply into a bottom-right docked pill (`compose-08`).
+    pub fn minimize_compose(&mut self) {
+        self.save_draft();
+        self.close_compose_window();
+        let Some(mut c) = self.compose.take() else { return };
+        c.window_detached = false;
+        c.surface = crate::compose::ComposeSurface::Window;
+        c.from_open = false;
+        c.later_open = false;
+        c.autocomplete = None;
+        c.templates.open = false;
+        c.sig_open = false;
+        self.docked_drafts.retain(|d| d.id != c.id);
+        self.docked_drafts.push(c);
+    }
+
+    /// Restores minimized draft `idx` from the bottom-right dock.
+    pub fn restore_docked_draft(&mut self, idx: usize, tx: Option<&mut rune::Tx>) {
+        if idx >= self.docked_drafts.len() {
+            return;
+        }
+        let draft = self.docked_drafts.remove(idx);
+        if self.compose.is_some() {
+            self.minimize_compose();
+        }
+        self.compose = Some(draft);
+        if let Some(tx) = tx {
+            self.maybe_detach_compose_window(tx);
+        }
+    }
+
+    /// Dismisses minimized draft pill `idx` (saves any non-empty draft to Drafts first).
+    pub fn close_docked_draft(&mut self, idx: usize) {
+        if idx >= self.docked_drafts.len() {
+            return;
+        }
+        let c = self.docked_drafts.remove(idx);
+        let empty = c.to_addresses_string().is_empty() && c.subject.text.trim().is_empty() && c.body.text.trim().is_empty();
+        if !self.sample {
+            if empty {
+                crate::worker::discard_draft(c.id);
+            } else if let Some(d) = c.draft(self.now_secs()) {
+                crate::worker::save_draft(d);
+            }
+        }
+    }
+
+    /// Pops a docked inline reply out into the separate Compose window.
+    pub fn pop_out_inline_compose(&mut self, tx: &mut rune::Tx) {
+        if let Some(c) = self.compose.as_mut() {
+            c.surface = crate::compose::ComposeSurface::Window;
+            c.from_open = false;
+            c.later_open = false;
+        }
+        self.maybe_detach_compose_window(tx);
+    }
+
+    /// Toggles fullscreen focus mode (`compose-07`).
+    pub fn toggle_focus_mode(&mut self, tx: Option<&mut rune::Tx>) {
+        let Some(c) = self.compose.as_mut() else { return };
+        if c.surface == crate::compose::ComposeSurface::Focus {
+            c.surface = crate::compose::ComposeSurface::Window;
+            if let Some(tx) = tx {
+                self.maybe_detach_compose_window(tx);
+            }
+        } else {
+            c.surface = crate::compose::ComposeSurface::Focus;
+            c.window_detached = false;
+            c.from_open = false;
+            c.later_open = false;
+            self.close_compose_window();
+        }
+    }
+
+    /// Opens the `;` templates palette (Plus feature, calm upsell on Free).
+    pub fn open_templates(&mut self, trigger_byte: Option<usize>) {
+        let plus = self.me.as_ref().is_some_and(|m| m.is_plus()) || (self.sample && self.me.is_none());
+        if !plus {
+            let (name, blurb) = crate::account::features::TEMPLATES;
+            self.limit = Some(crate::account::Limit::Feature { name, blurb });
+            return;
+        }
+        if self.templates.is_empty() {
+            self.templates = pm_core::compose::default_templates();
+        }
+        if let Some(c) = self.compose.as_mut() {
+            c.from_open = false;
+            c.later_open = false;
+            c.autocomplete = None;
+            c.templates.open = true;
+            c.templates.managing = false;
+            c.templates.query = TextEdit::new("");
+            c.templates.selected = 0;
+            c.templates.trigger_byte = trigger_byte;
+        }
+    }
+
+    /// Creates or updates a saved compose template (Plus, vault-synced).
+    pub fn save_template(&mut self, tpl: pm_core::Template) {
+        if let Some(slot) = self.templates.iter_mut().find(|t| t.id == tpl.id) {
+            *slot = tpl.clone();
+        } else {
+            self.templates.push(tpl.clone());
+        }
+        if !self.sample {
+            crate::worker::save_template(tpl);
+        }
+    }
+
+    /// Deletes a saved compose template by id (Plus, vault-synced).
+    pub fn delete_template(&mut self, id: &str) {
+        self.templates.retain(|t| t.id != id);
+        if !self.sample {
+            crate::worker::delete_template(id.to_owned());
+        }
+    }
+
+    /// Updates the configured undo-send delay (Off / 5 / 10 / 20 / 30 s) and persists it.
+    /// Exposed by Settings -> Compose (Package E) and tested in unit tests.
+    #[allow(dead_code)]
+    pub fn set_undo_send_secs(&mut self, secs: u16) {
+        let valid = if crate::compose::UNDO_SEND_CHOICES.contains(&secs) { secs } else { crate::compose::UNDO_SECS as u16 };
+        self.undo_send_secs = valid;
+        if !self.sample {
+            crate::worker::set_undo_send_secs(valid);
+        }
     }
 
     /// Undo send handed the draft back: reopen it, rewinding into place (`undo-composer-in`).
@@ -1611,10 +1850,12 @@ impl AppState {
     /// Closes the window, keeping the draft (Escape, the close button).
     pub fn close_compose(&mut self) {
         self.save_draft();
+        self.close_compose_window();
         self.compose = None;
     }
 
     pub fn discard_compose(&mut self) {
+        self.close_compose_window();
         if let Some(c) = self.compose.take()
             && !self.sample
         {
@@ -1622,28 +1863,69 @@ impl AppState {
         }
     }
 
-    /// ⌘Return: checks the recipients, then queues the message for `UNDO_SECS` and closes the
-    /// window. The outbox sends it when the window passes unless it's undone.
+    /// ⌘Return: validates recipients & attachments, handles scheduled/offline states, then queues
+    /// the message for the configured undo delay (default 10 s) and closes compose.
     pub fn send_compose(&mut self) {
         let now = self.now_secs();
-        let Some(c) = self.compose.as_mut() else { return };
-        if let Err(e) = c.validate() {
-            c.error = Some(e);
+        let scheduled_at = match self.compose.as_ref().map(|c| &c.send_state) {
+            Some(crate::compose::SendState::Scheduled { at }) => Some(*at),
+            _ => None,
+        };
+        if let Some(at) = scheduled_at {
+            self.send_later(at);
             return;
         }
-        let Some(d) = c.draft(now) else { return };
-        let follow_up_days = c.follow_up_days;
-        let send_at = now + UNDO_SECS;
-        self.pending = Some(Pending { draft: d.id.clone(), from: d.from.email.clone(), send_at });
-        self.outcome = None;
-        let sent = self.compose.take();
+        let undo_secs = self.undo_send_secs;
+        let offline = self.offline.is_some();
+        let (d, inline_snap, source_id, follow_up_days) = {
+            let Some(c) = self.compose.as_mut() else { return };
+            c.from_open = false;
+            c.later_open = false;
+            c.autocomplete = None;
+            c.templates.open = false;
+            c.sig_open = false;
+            if let Err(e) = c.validate() {
+                c.error = Some(e);
+                return;
+            }
+            let Some(d) = c.draft(now) else { return };
+            let inline_snap = (c.surface == crate::compose::ComposeSurface::Inline).then(|| c.to_sending_inline(undo_secs));
+            let source_id = c.source.clone();
+            (d, inline_snap, source_id, c.follow_up_days)
+        };
+        self.close_compose_window();
+        if offline {
+            self.compose = None;
+            self.notice = Some(("Queued in Outbox · will send when online".into(), false));
+            if !self.sample {
+                crate::worker::queue_send(d, now);
+            }
+            return;
+        }
+        let undo = i64::from(undo_secs);
+        let send_at = now + undo;
         if let Some(days) = follow_up_days {
             self.create_follow_up_for_draft(&d, send_at, days);
         }
-        if self.sample {
-            // Sample runs have no outbox to hand the draft back: keep it for undo.
-            self.sample_sent = sent;
+        if let Some(src) = &source_id {
+            self.replied_ids.insert(src.clone());
         }
+        self.sending_inline = inline_snap;
+        if undo > 0 {
+            self.pending = Some(Pending { draft: d.id.clone(), from: d.from.email.clone(), send_at, duration: undo, source: source_id });
+            self.outcome = None;
+            if self.sample {
+                // Sample runs have no outbox to hand the draft back: keep it for undo.
+                self.sample_sent = self.compose.clone();
+            }
+        } else {
+            self.pending = None;
+            if self.sample {
+                self.sending_inline = None;
+                self.outcome = Some(Outcome::Sent { from: d.from.email.clone() });
+            }
+        }
+        self.compose = None;
         if !self.sample {
             crate::worker::queue_send(d, send_at);
         }
@@ -1670,6 +1952,7 @@ impl AppState {
         let Some(d) = c.draft(now) else { return };
         let follow_up_days = c.follow_up_days;
         let from = d.from.email.clone();
+        self.close_compose_window();
         self.compose = None;
         if let Some(days) = follow_up_days {
             self.create_follow_up_for_draft(&d, at, days);
@@ -1679,6 +1962,21 @@ impl AppState {
         if !self.sample {
             crate::worker::schedule_send(d, at);
         }
+    }
+
+    /// Clears a failed state on the open compose and retries sending.
+    pub fn retry_compose_send(&mut self) {
+        if let Some(c) = self.compose.as_mut() {
+            c.send_state = crate::compose::SendState::Idle;
+            c.error = None;
+        }
+        self.send_compose();
+    }
+
+    /// Opens the mailbox settings / re-auth sheet for a failed compose send (`compose-06`).
+    pub fn reauth_compose_account(&mut self) {
+        self.minimize_compose();
+        self.open_settings(crate::settings::Section::Account);
     }
 
     /// Whether the account behind the open draft can hold mail itself (so it goes out with the
@@ -1696,6 +1994,10 @@ impl AppState {
             return false;
         }
         self.fx.haptics.push(crate::motion::haptic::UNDO_SEND);
+        self.sending_inline = None;
+        if let Some(src) = &p.source {
+            self.replied_ids.remove(src);
+        }
         if self.sample {
             self.pending = None;
             if let Some(mut c) = self.sample_sent.take() {
@@ -1712,6 +2014,10 @@ impl AppState {
     pub fn undo_finished(&mut self, draft: Option<pm_core::Draft>) {
         if let Some(d) = draft {
             self.pending = None;
+            self.sending_inline = None;
+            if let Some(src) = &d.source {
+                self.replied_ids.remove(src);
+            }
             if self.compose.is_none() {
                 self.restore_draft(&d);
             }
@@ -1728,6 +2034,14 @@ impl AppState {
         }
         if self.pending.as_ref().is_some_and(|p| p.draft == draft) {
             self.pending = None;
+        }
+        self.sending_inline = None;
+        if let Outcome::Failed { ref from, ref error } = outcome
+            && let Some(c) = self.compose.as_mut()
+            && c.id == draft
+        {
+            c.send_state = crate::compose::SendState::failed_from_error(from, error);
+            c.error = Some(error.clone());
         }
         self.outcome = Some(outcome);
         self.reload_from_store();

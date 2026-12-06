@@ -18,6 +18,7 @@ SCENES=(
   inbox-unified inbox-needs-reply inbox-account-filter inbox-bulk-select inbox-snoozed inbox-merged
   inbox-sidebar-tree inbox-collapsed-rail inbox-morning-briefing inbox-starred inbox-follow-ups compose-follow-up
   search-suggest search-no-results go-to-account triage
+  compose-autocomplete compose-markdown compose-schedule compose-templates compose-send-states compose-focus compose-drafts reply-sending
 )
 for scene in "${SCENES[@]}"; do
   "$BIN" --scene "$scene" --theme dark --snap "docs/shots/$scene.png" --size 1440x900 --settle >/dev/null

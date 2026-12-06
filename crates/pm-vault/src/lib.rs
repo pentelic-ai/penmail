@@ -38,7 +38,9 @@ pub mod collections {
     pub const RULES: &str = "rules";
     pub const SNOOZES: &str = "snoozes";
     pub const SETTINGS: &str = "settings";
-    pub const ALL: [&str; 5] = [MAILBOXES, IDENTITIES, RULES, SNOOZES, SETTINGS];
+    /// Reusable compose templates and snippets (Plus).
+    pub const TEMPLATES: &str = "templates";
+    pub const ALL: [&str; 6] = [MAILBOXES, IDENTITIES, RULES, SNOOZES, SETTINGS, TEMPLATES];
 }
 
 #[derive(Debug, thiserror::Error)]

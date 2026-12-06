@@ -472,9 +472,17 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
         .child(article.transition(motion::rise(6.0)).transition_motion(motion::out(motion::PANE), motion::out(motion::FAST)));
 
     // Docked-reply slot at bottom of reading pane (for Package C inline composer, or compact trigger bar).
-    let docked = match merged.and_then(|conv| super::panels::merged_reply_bar(s, i, conv)) {
-        Some(bar) => Some(bar),
-        None => docked_reply_slot(s, i, it.account_color, &it.account_email),
+    // The bottom slot: Package C's docked inline reply/forward while composing (or lifting away
+    // after send), A's cross-mailbox reply bar on a merged conversation, else B's resting bar.
+    let composing_inline = s.compose.as_ref().is_some_and(|c| c.surface == crate::compose::ComposeSurface::Inline);
+    let sending_here = s.sending_inline.as_ref().is_some_and(|si| si.source.as_ref() == Some(&m.id));
+    let docked = if composing_inline || sending_here {
+        Some(crate::ui::compose::inline_reply_slot(s, i))
+    } else {
+        match merged.and_then(|conv| super::panels::merged_reply_bar(s, i, conv)) {
+            Some(bar) => Some(bar),
+            None => docked_reply_slot(s, i, it.account_color, &it.account_email),
+        }
     };
 
     col().key("reader").grow(1.0).min_w(0.0).h_full().min_h(0.0).fill(i.surface).child(scroll_pane).children(docked)
@@ -694,7 +702,9 @@ fn docked_reply_slot(s: &AppState, i: &Ink, hue: u8, account_email: &str) -> Opt
             .key("reader-docked-slot")
             .w_full()
             .items_center()
-            .py(8.0)
+            .pt(8.0)
+            // Minimized draft pills dock bottom-right (`compose-08`); the bar sits above them.
+            .pb(if s.docked_drafts.is_empty() { 8.0 } else { 44.0 })
             .px(32.0)
             .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
             .fill(i.bg)

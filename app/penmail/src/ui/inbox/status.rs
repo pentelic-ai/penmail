@@ -138,6 +138,15 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
         } else {
             s.folder_title()
         }
+    } else if !s.docked_drafts.is_empty() {
+        let total = s.docked_drafts.len();
+        let unsaved = s.docked_drafts.iter().filter(|d| d.dirty()).count();
+        let suffix = if unsaved > 0 { format!(" ({unsaved} unsaved)") } else { String::new() };
+        format!("{} · {total} draft{} docked{suffix}", s.folder_title(), if total == 1 { "" } else { "s" })
+    } else if let Some(sending) = &s.sending_inline {
+        format!("{} · sent as {}", s.folder_title(), sending.from_email)
+    } else if let Some(c) = s.compose.as_ref().filter(|c| c.kind == pm_core::DraftKind::Forward) {
+        format!("{} · forwarding as {}", s.folder_title(), c.sender_email())
     } else if let Some(ql) = &s.reader.quick_look {
         let files = s.reader.file_attachments();
         let name = files.get(ql.index).map(|a| a.filename.as_str()).unwrap_or("Attachment");
@@ -211,7 +220,13 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
     } else {
         s.folder_title()
     };
-    let right = if s.account_hud.is_some() {
+    let from_keys =
+        s.compose.as_ref().filter(|c| c.from_open).map(|c| format!("1-{} switch identity · ⌘↵ send · ⌘K commands", c.choices.len().min(9)));
+    let right = if let Some(k) = from_keys.as_deref() {
+        k
+    } else if s.pending.is_some() {
+        "Z undo send · ⌘K commands"
+    } else if s.account_hud.is_some() {
         "⌘0-8 switch account · esc close"
     } else if s.shortcuts {
         "⌘K commands · esc close shortcuts"

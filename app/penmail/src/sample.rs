@@ -206,6 +206,79 @@ pub fn now() -> i64 {
     NOW
 }
 
+/// Sample local contacts index derived from fictional `.example` mail headers.
+pub fn contacts(accounts: &[Account]) -> Vec<pm_core::Contact> {
+    let a0 = accounts.first().map(|a| a.id.clone()).unwrap_or_else(|| AccountId::new("sample-0"));
+    let a1 = accounts.get(1).map(|a| a.id.clone()).unwrap_or_else(|| a0.clone());
+    let a2 = accounts.get(2).map(|a| a.id.clone()).unwrap_or_else(|| a0.clone());
+    vec![
+        pm_core::Contact {
+            account: a0.clone(),
+            email: "mira@lakeside.example".into(),
+            name: Some("Mira Santos".into()),
+            msg_count: 24,
+            last_seen: NOW,
+            typical_hour: Some(15),
+        },
+        pm_core::Contact {
+            account: a0.clone(),
+            email: "jordan@brightwater.example".into(),
+            name: Some("Jordan Lee".into()),
+            msg_count: 19,
+            last_seen: NOW - 54 * 60,
+            typical_hour: Some(16),
+        },
+        pm_core::Contact {
+            account: a0.clone(),
+            email: "casey@brightwater.example".into(),
+            name: Some("Casey Reyes".into()),
+            msg_count: 11,
+            last_seen: NOW - 4 * 86_400,
+            typical_hour: Some(15),
+        },
+        pm_core::Contact {
+            account: a1.clone(),
+            email: "sam@northwind.example".into(),
+            name: Some("Sam Okafor".into()),
+            msg_count: 14,
+            last_seen: NOW - 2 * 86_400,
+            typical_hour: Some(14),
+        },
+        pm_core::Contact {
+            account: a1.clone(),
+            email: "theo@oakline.example".into(),
+            name: Some("Theo Marsh".into()),
+            msg_count: 8,
+            last_seen: NOW - 26 * 3600,
+            typical_hour: Some(15),
+        },
+        pm_core::Contact {
+            account: a0,
+            email: "nina@lakeside.example".into(),
+            name: Some("Nina Okoro".into()),
+            msg_count: 7,
+            last_seen: NOW - 75 * 3600,
+            typical_hour: Some(16),
+        },
+        pm_core::Contact {
+            account: a1,
+            email: "jordan@fernhill.example".into(),
+            name: Some("Jordan Chen".into()),
+            msg_count: 5,
+            last_seen: NOW - 6 * 86_400,
+            typical_hour: Some(14),
+        },
+        pm_core::Contact {
+            account: a2,
+            email: "jules@harbor.example".into(),
+            name: Some("Jules Patel".into()),
+            msg_count: 4,
+            last_seen: NOW - 9 * 86_400,
+            typical_hour: Some(16),
+        },
+    ]
+}
+
 /// Fills the state with the sample inbox.
 pub fn inbox(s: &mut AppState) {
     s.sample = true;
@@ -213,6 +286,8 @@ pub fn inbox(s: &mut AppState) {
     s.accounts = accounts();
     s.items = items(&s.accounts);
     s.sample_items = s.items.clone();
+    s.contacts = contacts(&s.accounts);
+    s.templates = pm_core::compose::default_templates();
     s.unread = s.items.iter().filter(|i| i.meta.unread()).count() as u32;
     s.selected = Some(0);
     s.body = body(&s.items[0]);

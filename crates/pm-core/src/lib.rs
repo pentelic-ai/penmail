@@ -470,6 +470,48 @@ impl DraftState {
     }
 }
 
+/// An attachment queued on a local draft. The file stays on disk until sent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftAttachment {
+    /// Absolute local file path (may be empty in sample/headless scenes).
+    pub path: String,
+    pub filename: String,
+    pub content_type: String,
+    pub size: u64,
+}
+
+/// An attachment loaded into memory for outgoing MIME / API submission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutgoingAttachment {
+    pub filename: String,
+    pub content_type: String,
+    pub data: Vec<u8>,
+}
+
+/// A local correspondent derived strictly from stored mail headers (never uploaded).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Contact {
+    pub account: AccountId,
+    pub email: String,
+    pub name: Option<String>,
+    /// Unix seconds of the most recent message with this contact on `account`.
+    pub last_seen: i64,
+    pub msg_count: u32,
+    /// Typical hour of day (0..23 UTC) when this contact sends messages, from local history.
+    pub typical_hour: Option<u8>,
+}
+
+/// A reusable compose snippet or template (`;shortcut`), stored in the encrypted vault (Plus).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Template {
+    pub id: String,
+    pub title: String,
+    /// Trigger shortcut including leading semicolon, e.g. `;export`.
+    pub shortcut: String,
+    pub body: String,
+    pub updated_at: i64,
+}
+
 /// A message being written, kept in the local store until it is sent. Recipients are kept as
 /// typed ("Mira Santos <mira@lakeside.example>, jordan@brightwater.example") and parsed on send.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -484,6 +526,12 @@ pub struct Draft {
     pub bcc: String,
     pub subject: String,
     pub body: String,
+    /// When true, `body` is authored in Markdown and compiled to multipart HTML + plaintext on send.
+    #[serde(default)]
+    pub markdown: bool,
+    /// Local files attached to this draft.
+    #[serde(default)]
+    pub attachments: Vec<DraftAttachment>,
     /// Message-ID being answered, without angle brackets.
     pub in_reply_to: Option<String>,
     pub references: Vec<String>,

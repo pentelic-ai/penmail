@@ -36,6 +36,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let system_dark = cx.system_dark();
     s.record_system_dark(system_dark);
     let i = Ink::for_dark(s.effective_dark(system_dark));
+    if s.compose_spec_board {
+        return col().key("root").w_full().h_full().fill(i.bg).child(compose::send_states_board(s, &i));
+    }
     let screen = match s.phase {
         Phase::Loading => parts::window(&i, "Penmail", None, col().grow(1.0), parts::status_plain(&i, "", "")),
         Phase::Welcome => welcome::welcome(s, &i),
@@ -64,9 +67,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         root = root.child(snooze_sheet::sheet(s, &i));
     }
     if inbox {
-        if s.compose.is_some() {
-            root = root.children(compose::window(s, &i));
+        if !s.docked_drafts.is_empty() && s.compose.as_ref().is_none_or(|c| c.surface != crate::compose::ComposeSurface::Focus) {
+            root = root.child(compose::docked_pills(s, &i));
         }
+        root = root.children(compose::window(s, &i));
         if let Some(t) = compose::toast(s, &i) {
             root = root.child(t);
         }

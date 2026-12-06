@@ -711,7 +711,7 @@ pub fn execute(cmd: Command, s: &mut AppState, tx: &mut Tx) -> bool {
             }
             return s.handle_escape();
         }
-        Command::Compose => s.open_new_message(),
+        Command::Compose => s.open_new_message_tx(tx),
         Command::Reply => s.open_answer(DraftKind::Reply),
         Command::ReplyAll => s.open_answer(DraftKind::ReplyAll),
         Command::Forward => s.open_answer(DraftKind::Forward),
@@ -841,8 +841,11 @@ pub fn handle_with(keymap: &Keymap, s: &mut AppState, ev: &KeyEvent, tx: &mut Tx
     if s.settings.is_some() {
         return false;
     }
-    if s.phase != Phase::Inbox || s.sheet.is_some() || s.compose.is_some() || s.palette.is_some() {
+    if s.phase != Phase::Inbox || s.sheet.is_some() || s.palette.is_some() {
         return false;
+    }
+    if s.compose.is_some() {
+        return crate::ui::compose::compose_key(s, ev, tx);
     }
     if s.shortcuts {
         if matches!(ev.key, Key::Escape) {

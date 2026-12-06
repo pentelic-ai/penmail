@@ -244,4 +244,38 @@ CREATE TABLE attachments (
 CREATE INDEX attachments_by_message ON attachments (message_id, position);
 ALTER TABLE messages ADD COLUMN auth_results TEXT;
 "#,
+    // 9: compose extras (Package C): draft markdown + attachments, local contacts index derived
+    // strictly from stored headers (never uploaded), and reusable Plus templates (vault-synced).
+    r#"
+ALTER TABLE drafts ADD COLUMN markdown INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE drafts ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]';
+
+CREATE TABLE contacts (
+    account_id  TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    email       TEXT NOT NULL,
+    name        TEXT,
+    last_seen   INTEGER NOT NULL,
+    msg_count   INTEGER NOT NULL DEFAULT 1,
+    -- 24-element JSON array of UTC send-hour counts for incoming messages from this contact.
+    hour_hist   TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY (account_id, email)
+);
+CREATE INDEX contacts_by_last_seen ON contacts (last_seen DESC);
+CREATE INDEX contacts_by_email ON contacts (email);
+
+INSERT OR IGNORE INTO contacts (account_id, email, name, last_seen, msg_count)
+SELECT account_id, lower(trim(from_email)), max(from_name), max(date), count(*)
+FROM messages
+WHERE from_email IS NOT NULL AND trim(from_email) <> ''
+GROUP BY account_id, lower(trim(from_email));
+
+CREATE TABLE templates (
+    id          TEXT PRIMARY KEY,
+    title       TEXT NOT NULL,
+    shortcut    TEXT NOT NULL,
+    body        TEXT NOT NULL,
+    updated_at  INTEGER NOT NULL
+);
+CREATE INDEX templates_by_shortcut ON templates (shortcut);
+"#,
 ];
