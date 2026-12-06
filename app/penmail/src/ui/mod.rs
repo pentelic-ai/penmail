@@ -52,7 +52,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     }
     if inbox {
         if s.compose.is_some() {
-            root = root.child(compose::window(s, &i));
+            root = root.children(compose::window(s, &i));
         }
         if let Some(t) = compose::toast(s, &i) {
             root = root.child(t);
@@ -61,20 +61,20 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             root = root.child(t);
         }
         if s.palette.is_some() {
-            root = root.child(palette::palette(s, &i));
+            root = root.children(palette::palette(s, &i));
         }
         if s.shortcuts {
-            root = root.child(shortcuts::sheet(s, &i));
+            root = root.children(shortcuts::sheet(s, &i));
         }
     }
     if s.phase == Phase::Inbox && !s.vault.needs_screen() && s.approval.is_some() {
-        root = root.child(encryption::approval_sheet(s, &i));
+        root = root.children(encryption::approval_sheet(s, &i));
     }
     if s.limit.is_some() {
-        root = root.child(limit_sheet::sheet(s, &i));
+        root = root.children(limit_sheet::sheet(s, &i));
     }
     if s.confirm_sign_out {
-        root = root.child(limit_sheet::sign_out_sheet(s, &i));
+        root = root.children(limit_sheet::sign_out_sheet(s, &i));
     }
     root
 }

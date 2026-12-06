@@ -52,4 +52,7 @@ clip palette-reduced inbox 1.4 260,0,920,560 '[{"t":0.3,"type":"key","name":"k",
 clip sidebar inbox 1.8 0,0,900,300 '[{"t":0.3,"type":"tap","key":"toggle-sidebar"},{"t":1.1,"type":"tap","key":"toggle-sidebar"}]'
 clip thread inbox 1.4 640,38,800,360 '[{"t":0.3,"type":"key","name":"j"},{"t":0.8,"type":"key","name":"j"}]'
 clip compose inbox 1.0 300,40,840,640 '[{"t":0.3,"type":"key","name":"c"}]'
+clip send inbox 2.0 260,40,920,860 '[{"t":0.3,"type":"key","name":"r"},{"t":0.9,"type":"key","name":"Enter","cmd":true}]'
+clip undo-send inbox 2.6 260,40,920,860 '[{"t":0.3,"type":"key","name":"r"},{"t":0.9,"type":"key","name":"Enter","cmd":true},{"t":1.7,"type":"key","name":"z"}]'
+clip from-roll reply-from 1.2 430,100,560,240 '[{"t":0.3,"type":"key","name":"2"}]'
 rm -rf "$TMP"

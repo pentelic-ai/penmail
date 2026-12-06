@@ -101,14 +101,51 @@ pub fn scrim(e: El) -> El {
     e.transition(Transition::opacity()).transition_motion(out(0.20), out(FAST))
 }
 
+/// A modal overlay as two root children: a dimming scrim of `alpha`, and a full-window layer
+/// holding `panel` (placed by `place`) above it. They stay siblings so each plays its own exit
+/// (a removed element takes its subtree with it). The layer carries the panel's entrance, built
+/// by `enter` with the scale origin `origin` (where the panel sits, in window fractions), so
+/// scaling the transparent layer looks like scaling the panel about it. Add both with
+/// `El::children`.
+pub fn overlay(
+    key: &str,
+    alpha: f32,
+    place: impl FnOnce(El) -> El,
+    panel: El,
+    enter: fn(El, rune::Vec2) -> El,
+    origin: (f32, f32),
+) -> [El; 2] {
+    let full = |e: El| e.pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
+    [
+        scrim(full(rune::el().key(format!("{key}-scrim")).fill(rune::Color::BLACK.alpha(alpha)))),
+        enter(full(place(panel).key(key.to_owned())), rune::Vec2::new(origin.0, origin.1)),
+    ]
+}
+
+fn lift_at(dy: f32, scale: f32, origin: rune::Vec2) -> Transition {
+    Transition::offset(0.0, dy).combined(Transition::scale_anchor(scale, origin))
+}
+
 /// The command palette (`palin`, `pal-dialog`): from −6 pt and 0.98 over 160 ms, out in 120 ms.
-pub fn palette_in(e: El) -> El {
-    e.transition(lift(-6.0, 0.98)).transition_motion(out(0.16), out(FAST))
+pub fn palette_in(e: El, origin: rune::Vec2) -> El {
+    e.transition(lift_at(-6.0, 0.98, origin)).transition_motion(out(0.16), out(FAST))
 }
 
 /// Sheets and dialogs (`sheetin`, `cardin`): from −8 pt and 0.985 over `--dur-pane`.
-pub fn sheet_in(e: El) -> El {
-    e.enter(lift(-8.0, 0.985), PANE)
+pub fn sheet_in(e: El, origin: rune::Vec2) -> El {
+    e.transition(lift_at(-8.0, 0.985, origin)).transition_motion(out(PANE), out(exit(PANE)))
+}
+
+/// The compose window (`winin`): from +8 pt and 0.985 over `--dur-pane`; on its way out (sent)
+/// it lifts 8 pt (`send-lift`).
+pub fn window_in(e: El, origin: rune::Vec2) -> El {
+    e.transition(Transition::asymmetric(lift_at(8.0, 0.985, origin), lift_at(-8.0, 0.985, origin))).transition_motion(out(PANE), out(PANE))
+}
+
+/// The compose window coming back after undo send (`undo-composer-in`): down from −8 pt, where
+/// it lifted away to.
+pub fn window_rewind(e: El, origin: rune::Vec2) -> El {
+    e.transition(lift_at(-8.0, 0.985, origin)).transition_motion(out(PANE), out(PANE))
 }
 
 /// Anchored menus and pickers (`popin`, `hudin`, `mpop`): from −4 pt and 0.985 over 160 ms.
@@ -121,14 +158,80 @@ pub fn menu_up(e: El) -> El {
     e.enter(lift(6.0, 0.985), 0.18)
 }
 
-/// The compose window (`winin`): from +8 pt and 0.985 over `--dur-pane`.
-pub fn window_in(e: El) -> El {
-    e.enter(lift(8.0, 0.985), PANE)
-}
-
 /// Settings and full-window panes (`panein`): rises 4 pt and fades in over `--dur-pane`.
 pub fn pane_in(e: El) -> El {
     e.enter(rise(4.0), PANE)
+}
+
+// ───────────────────────────── send (motion-03) ─────────────────────────────
+
+/// The undo ring (`ring-drain`): an arc from 12 o'clock, clockwise, `frac` of the way round.
+pub fn ring(d: f32, frac: f32, track: rune::Color, fill: rune::Color) -> El {
+    let frac = frac.clamp(0.0, 1.0);
+    el_ring(d, frac, track, fill)
+}
+
+fn el_ring(d: f32, frac: f32, track: rune::Color, fill: rune::Color) -> El {
+    rune::el().size(d, d).shape_with(move |[w, h], _| {
+        let r = w.min(h) / 2.0 - 1.5;
+        let (cx, cy) = (w / 2.0, h / 2.0);
+        let n = 48;
+        let pts = |a: f32| -> Vec<[f32; 2]> {
+            (0..=((n as f32 * a).ceil() as usize).max(1))
+                .map(|k| {
+                    let t = (k as f32 / n as f32).min(a) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+                    [cx + r * t.cos(), cy + r * t.sin()]
+                })
+                .collect()
+        };
+        let s = rune::Shape::new().stroke(pts(1.0), 1.5, track);
+        if frac > 0.0 { s.stroke(pts(frac), 2.0, fill) } else { s }
+    })
+}
+
+/// `chk` / `chk-draw`: a tick that draws on.
+pub fn draw_on(e: El) -> El {
+    e.transition(Transition::draw()).transition_motion(out(PAGE), out(FAST))
+}
+
+// ───────────────────────────── haptics (motion-07) ─────────────────────────────
+
+/// "Motion · 07 Haptics & sound": what each moment feels like on a Force Touch trackpad. macOS
+/// has three patterns (level change, alignment, generic); Rune maps these onto them and skips
+/// them where the hardware or the user's settings don't allow. Sounds are off: the frame keeps
+/// them opt-in, and Penmail has no sound setting yet.
+pub mod haptic {
+    use rune::{Haptic, ImpactStrength};
+    /// Send commits after the undo window (`levelChange`, a snap).
+    pub const SENT: Haptic = Haptic::Selection;
+    /// Snooze lands (`generic`, a soft click).
+    pub const SNOOZE: Haptic = Haptic::Impact(ImpactStrength::Medium);
+    /// One detent per From identity step (`alignment`, a wheel tick).
+    pub const FROM_STEP: Haptic = Haptic::Impact(ImpactStrength::Light);
+    /// Undo send rewinds (`generic`, a soft tap).
+    pub const UNDO_SEND: Haptic = Haptic::Impact(ImpactStrength::Medium);
+    /// An SMTP or auth error (`generic` ×2, a knock); the second follows 140 ms later.
+    pub const ERROR: Haptic = Haptic::Impact(ImpactStrength::Heavy);
+}
+
+/// Plays the haptics state asked for since the last frame. Call from `poll`.
+pub fn play_haptics(fx: &mut Fx, tx: &mut rune::Tx) -> bool {
+    if fx.haptics.is_empty() {
+        if fx.knock && fx.knock_at.is_some_and(|t| t.elapsed().as_millis() >= 140) {
+            fx.knock = false;
+            fx.knock_at = None;
+            tx.haptic(haptic::ERROR);
+        }
+        return false;
+    }
+    for h in fx.haptics.drain(..) {
+        tx.haptic(h);
+    }
+    if fx.knock {
+        fx.knock_at = Some(std::time::Instant::now());
+        tx.wake_after_key(rune::WakeKey::new(4), std::time::Duration::from_millis(140));
+    }
+    false
 }
 
 // ───────────────────────────── loops ─────────────────────────────
@@ -275,6 +378,11 @@ pub struct Fx {
     /// Seq of the last snooze: the toolbar clock pops as the row arrives.
     pub snooze: u64,
     pub toast: Option<Toast>,
+    /// Trackpad haptics the latest actions asked for (`motion-07`), played on the next frame.
+    pub haptics: Vec<rune::Haptic>,
+    /// The error knock's second tap is owed, 140 ms after the first.
+    pub knock: bool,
+    pub knock_at: Option<std::time::Instant>,
 }
 
 impl Fx {

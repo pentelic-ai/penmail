@@ -77,7 +77,7 @@ fn column(i: &Ink, title: &str, rows: &[(&str, &str)]) -> El {
     c
 }
 
-pub fn sheet(_s: &AppState, i: &Ink) -> El {
+pub fn sheet(_s: &AppState, i: &Ink) -> [El; 2] {
     let mut cols = row().w_full().items_start();
     for (n, (title, rows)) in SECTIONS.iter().enumerate() {
         let c = column(i, title, rows);
@@ -125,6 +125,12 @@ pub fn sheet(_s: &AppState, i: &Ink) -> El {
                 .child(kbd(i, "esc"))
                 .child(text("close").font(mono(size::XS)).color(i.muted)),
         );
-    crate::motion::scrim(el().key("shortcuts-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(rune::Color::BLACK.alpha(0.45)))
-        .child(col().w_full().h_full().items_center().justify_center().child(crate::motion::sheet_in(panel)))
+    crate::motion::overlay(
+        "shortcuts-layer",
+        0.45,
+        |p| col().items_center().justify_center().child(p),
+        panel,
+        crate::motion::sheet_in,
+        (0.5, 0.5),
+    )
 }

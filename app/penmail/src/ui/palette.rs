@@ -75,8 +75,8 @@ fn item_row(i: &Ink, n: usize, it: &Item, on: bool) -> El {
     r
 }
 
-pub fn palette(s: &AppState, i: &Ink) -> El {
-    let Some(p) = &s.palette else { return el() };
+pub fn palette(s: &AppState, i: &Ink) -> [El; 2] {
+    let Some(p) = &s.palette else { return [el(), el()] };
     let rows = palette::rows(s, &p.input.text);
     let sel = p.selected.min(rows.len().min(MAX_ROWS).saturating_sub(1));
     let input = text_input(&p.input, sans(size::BASE, 400.0))
@@ -145,6 +145,5 @@ pub fn palette(s: &AppState, i: &Ink) -> El {
         .child(foot);
     // `motion-04`: the scrim fades in as the palette settles from the top third, −6 pt and 0.98
     // to rest in 160 ms; both leave 25 % faster.
-    crate::motion::scrim(el().key("palette-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(rune::Color::BLACK.alpha(0.35)))
-        .child(col().w_full().h_full().items_center().pt(80.0).child(crate::motion::palette_in(panel)))
+    crate::motion::overlay("palette-layer", 0.35, |p| col().items_center().pt(80.0).child(p), panel, crate::motion::palette_in, (0.5, 0.18))
 }

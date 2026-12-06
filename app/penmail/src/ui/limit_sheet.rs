@@ -49,8 +49,8 @@ pub fn plan_badge(i: &Ink, plan: &str) -> El {
         .child(text(plan).font(LABEL).text_case(rune::TextCase::Uppercase).color(i.emphasis))
 }
 
-pub fn sheet(s: &AppState, i: &Ink) -> El {
-    let Some(limit) = s.limit.clone() else { return el() };
+pub fn sheet(s: &AppState, i: &Ink) -> [El; 2] {
+    let Some(limit) = s.limit.clone() else { return [el(), el()] };
     let mut top = col()
         .px(28.0)
         .pt(28.0)
@@ -137,12 +137,11 @@ pub fn sheet(s: &AppState, i: &Ink) -> El {
         .child(top)
         .child(plus)
         .child(footer);
-    crate::motion::scrim(el().key("limit-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(rune::Color::BLACK.alpha(0.55)))
-        .child(col().w_full().h_full().items_center().pt(38.0).child(crate::motion::sheet_in(panel)))
+    crate::motion::overlay("limit-layer", 0.55, |p| col().items_center().pt(38.0).child(p), panel, crate::motion::sheet_in, (0.5, 0.3))
 }
 
 /// "Sign out of Penmail?": what happens, then Cancel / Sign out.
-pub fn sign_out_sheet(s: &AppState, i: &Ink) -> El {
+pub fn sign_out_sheet(s: &AppState, i: &Ink) -> [El; 2] {
     let close = |s: &mut AppState| s.confirm_sign_out = false;
     let email = s.me.as_ref().map(|m| m.user.email.clone()).unwrap_or_else(|| "your Pentelic account".into());
     let panel = col()
@@ -193,6 +192,12 @@ pub fn sign_out_sheet(s: &AppState, i: &Ink) -> El {
                     },
                 )),
         );
-    crate::motion::scrim(el().key("sign-out-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(rune::Color::BLACK.alpha(0.55)))
-        .child(col().w_full().h_full().items_center().justify_center().child(crate::motion::sheet_in(panel)))
+    crate::motion::overlay(
+        "sign-out-layer",
+        0.55,
+        |p| col().items_center().justify_center().child(p),
+        panel,
+        crate::motion::sheet_in,
+        (0.5, 0.5),
+    )
 }

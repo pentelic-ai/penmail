@@ -47,6 +47,11 @@ pub struct Compose {
     pub saved_at: Option<i64>,
     /// The send-later picker is open (Plus).
     pub later_open: bool,
+    /// Which way the From address last rolled: 1 to a later identity, −1 to an earlier one.
+    pub from_dir: i8,
+    /// Reopened by undo send: the window rewinds into place with a "draft restored" chip,
+    /// shown until the draft is edited (this is its fingerprint then).
+    pub restored: Option<String>,
 }
 
 /// A sent message inside its undo window.
@@ -75,6 +80,8 @@ impl Compose {
             received_on: None,
             from_open: false,
             later_open: false,
+            from_dir: 0,
+            restored: None,
             to: TextEdit::new(""),
             cc: TextEdit::new(""),
             bcc: TextEdit::new(""),
