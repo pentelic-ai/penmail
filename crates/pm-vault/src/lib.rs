@@ -73,9 +73,15 @@ impl Field {
         match self.at.cmp(&other.at) {
             std::cmp::Ordering::Greater => true,
             std::cmp::Ordering::Less => false,
-            std::cmp::Ordering::Equal => self.v.to_string() > other.v.to_string(),
+            std::cmp::Ordering::Equal => canonical(&self.v) > canonical(&other.v),
         }
     }
+}
+
+/// A value's JSON text (object keys are sorted: serde_json keeps them in a BTreeMap), the
+/// tie-breaker when two writes carry the same timestamp.
+fn canonical(v: &Value) -> String {
+    serde_json::to_string(v).unwrap_or_default()
 }
 
 /// A record: field name → field.
