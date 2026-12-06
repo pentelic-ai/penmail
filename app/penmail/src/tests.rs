@@ -743,6 +743,16 @@ fn fill_of(rt: &Runtime<AppState>, key: &str) -> rune::Color {
     rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("no element {key}")).fill
 }
 
+/// A message row's visible fill: since motion-02 the row keyed by message id is a column holding
+/// the day header and the `msg` row, and the selection is the `sel` plane inside `msg`.
+fn row_fill(rt: &Runtime<AppState>, id: &str) -> rune::Color {
+    let els = rt.elements();
+    let outer = els.iter().find(|e| e.key.as_deref() == Some(id)).unwrap_or_else(|| panic!("no row {id}"));
+    let msg_path = format!("{}/msg", outer.path);
+    let msg = els.iter().find(|e| e.path == msg_path).unwrap_or_else(|| panic!("no msg row for {id}"));
+    els.iter().find(|e| e.key.as_deref() == Some("sel") && e.path.starts_with(&msg.path)).map_or(msg.fill, |sel| sel.fill)
+}
+
 fn settle(rt: &mut Runtime<AppState>) {
     rt.frame(1.0 / 60.0);
     for _ in 0..60 {
@@ -766,10 +776,10 @@ fn live_theme_switching_updates_chrome_rows_and_respects_appearance_pref() {
     assert_eq!(fill_of(&rt, "root"), dark.bg);
     assert_eq!(fill_of(&rt, "list"), dark.surface);
     assert_eq!(fill_of(&rt, "reader"), dark.surface);
-    assert_eq!(fill_of(&rt, &second_row), dark.surface);
+    assert_eq!(row_fill(&rt, &second_row), dark.surface);
     rt.update(|s, _| s.select(1));
     settle(&mut rt);
-    assert_eq!(fill_of(&rt, &second_row), dark.accent_soft);
+    assert_eq!(row_fill(&rt, &second_row), dark.accent_soft);
 
     // Live OS appearance flip to Light updates chrome AND invalidates memoized virtual rows.
     rt.set_system_dark(false);
@@ -778,10 +788,10 @@ fn live_theme_switching_updates_chrome_rows_and_respects_appearance_pref() {
     assert_eq!(fill_of(&rt, "root"), light.bg);
     assert_eq!(fill_of(&rt, "list"), light.surface);
     assert_eq!(fill_of(&rt, "reader"), light.surface);
-    assert_eq!(fill_of(&rt, &second_row), light.accent_soft);
+    assert_eq!(row_fill(&rt, &second_row), light.accent_soft);
     rt.update(|s, _| s.select(0));
     settle(&mut rt);
-    assert_eq!(fill_of(&rt, &second_row), light.surface);
+    assert_eq!(row_fill(&rt, &second_row), light.surface);
 
     // Cmd+Shift+L toggles live to Dark, overriding system_dark=false.
     rt.key(KeyEvent { key: Key::Command('l'), mods: Mods { cmd: true, shift: true, ..Mods::default() } });
@@ -789,7 +799,7 @@ fn live_theme_switching_updates_chrome_rows_and_respects_appearance_pref() {
     assert_eq!(rt.state.appearance, Appearance::Dark);
     assert!(rt.state.is_dark());
     assert_eq!(fill_of(&rt, "root"), dark.bg);
-    assert_eq!(fill_of(&rt, &second_row), dark.surface);
+    assert_eq!(row_fill(&rt, &second_row), dark.surface);
 
     // Explicit Appearance::Light overrides system_dark=true.
     rt.set_system_dark(true);
@@ -797,7 +807,7 @@ fn live_theme_switching_updates_chrome_rows_and_respects_appearance_pref() {
     settle(&mut rt);
     assert!(!rt.state.is_dark());
     assert_eq!(fill_of(&rt, "root"), light.bg);
-    assert_eq!(fill_of(&rt, &second_row), light.surface);
+    assert_eq!(row_fill(&rt, &second_row), light.surface);
 
     // Switching back to Appearance::System follows system_dark=true again immediately.
     rt.update(|s, tx| s.set_appearance(Appearance::System, tx));

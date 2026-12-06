@@ -97,8 +97,8 @@ pub(super) fn msg_row(s: &AppState, i: &Ink, idx: usize) -> El {
         }
         match star_fx {
             // `star-pop`: the star the action just set pops in, with its rays.
-            Some((true, n)) if m.flags.flagged => top = top.child(star(&i, 12.0, Some(n))),
-            _ if m.flags.flagged => top = top.child(star(&i, 12.0, None)),
+            Some((true, n)) if m.flags.flagged => top = top.child(star(i, 12.0, Some(n))),
+            _ if m.flags.flagged => top = top.child(star(i, 12.0, None)),
             _ => {}
         }
         top = top.child(text(short_time(m.date, now)).font(mono(size::XS)).color(i.muted));
@@ -147,7 +147,7 @@ pub(super) fn msg_row(s: &AppState, i: &Ink, idx: usize) -> El {
                     .matched_in_place()
                     .matched_motion(motion::spring(motion::ROW))
             }))
-            .child(unread_dot(&i, unread, read_fx.map(|(_, n)| n)).key("dot"))
+            .child(unread_dot(i, unread, read_fx.map(|(_, n)| n)).key("dot"))
             .child(body.key("body"));
         // The account's hue as the 2 pt left rule; the selected row's rule is the accent.
         let r = r.child(el().key("rule").pin(Some(0.0), Some(0.0), None, Some(0.0)).w(2.0).fill(if on {
