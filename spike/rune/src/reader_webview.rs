@@ -41,9 +41,12 @@ use objc2_web_kit::{
 
 /// Blocks every load except inline `data:`/`about:`/`cid:` URLs. WebKit applies the rule list
 /// to subresources (img, css, iframe, script, font, media, fetch) before any network request.
+/// (WebKit's rule regexes don't support `|`, so one exception rule per scheme.)
 const RULES: &str = r#"[
   {"trigger": {"url-filter": ".*"}, "action": {"type": "block"}},
-  {"trigger": {"url-filter": "^(data|about|cid):"}, "action": {"type": "ignore-previous-rules"}}
+  {"trigger": {"url-filter": "^data:"}, "action": {"type": "ignore-previous-rules"}},
+  {"trigger": {"url-filter": "^about:"}, "action": {"type": "ignore-previous-rules"}},
+  {"trigger": {"url-filter": "^cid:"}, "action": {"type": "ignore-previous-rules"}}
 ]"#;
 
 thread_local! {
@@ -228,6 +231,9 @@ pub fn load(html: &str) {
 pub fn set_frame(rect: [f32; 4]) {
     if LAST.with(|l| l.get()) == rect { return; }
     LAST.with(|l| l.set(rect));
+    if std::env::var_os("PENMAIL_LOG_FRAMES").is_some() {
+        eprintln!("reader: webview frame {rect:?}");
+    }
     READER.with(|r| {
         let r = r.borrow();
         let Some(r) = r.as_ref() else { return };
@@ -239,7 +245,10 @@ pub fn set_frame(rect: [f32; 4]) {
     });
 }
 
-/// Hides or shows the reader without moving it (e.g. while a modal Rune overlay is up).
+/// Hides or shows the reader without moving it. A Rune popover or menu can't draw *over* the
+/// webview (it's an AppKit view above the Metal layer), so a real app hides it, or swaps in a
+/// snapshot, while one is open over the reader.
+#[allow(dead_code)]
 pub fn set_visible(on: bool) {
     READER.with(|r| {
         if let Some(r) = r.borrow().as_ref() {
@@ -247,6 +256,34 @@ pub fn set_visible(on: bool) {
             r.web.setHidden(!on || w < 1.0 || h < 1.0);
         }
     });
+}
+
+thread_local! {
+    static ON_EXIT: RefCell<Option<Box<dyn Fn(bool)>>> = const { RefCell::new(None) };
+}
+
+/// Rune never sees keys while the webview is first responder, so it can't route Tab/Escape out
+/// of it. An AppKit local event monitor watches key-downs: when the webview has focus, Escape or
+/// Shift+Tab hands focus back to Rune's view and calls `on_exit(shift_tab)`, which the app
+/// uses to focus the selected list row. (Plain Tab stays in the page, moving through links.)
+pub fn install_key_monitor(on_exit: impl Fn(bool) + 'static) {
+    use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags};
+    ON_EXIT.with(|o| *o.borrow_mut() = Some(Box::new(on_exit)));
+    let block = block2::RcBlock::new(|event: std::ptr::NonNull<NSEvent>| -> *mut NSEvent {
+        // SAFETY: AppKit passes a live NSEvent on the main thread.
+        let ev = unsafe { event.as_ref() };
+        let code = ev.keyCode();
+        let shift = ev.modifierFlags().contains(NSEventModifierFlags::Shift);
+        let (esc, shift_tab) = (code == 53, code == 48 && shift);
+        if (esc || shift_tab) && has_focus() && unfocus() {
+            ON_EXIT.with(|o| if let Some(f) = o.borrow().as_ref() { f(shift_tab) });
+            return std::ptr::null_mut();
+        }
+        event.as_ptr()
+    });
+    // SAFETY: registers a main-thread monitor; the returned token lives for the process.
+    let token = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &block) };
+    std::mem::forget(token);
 }
 
 /// Gives the webview keyboard focus (AppKit first responder).

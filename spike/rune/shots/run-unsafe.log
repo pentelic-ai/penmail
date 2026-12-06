@@ -1,0 +1,4 @@
+reader: PENMAIL_READER_UNSAFE=1 — control run, JavaScript ON and network OPEN
+reader: blocked navigation WKNavigationType(-1) to https://login.attacker.example/frame
+reader: blocked navigation WKNavigationType(-1) to http://127.0.0.1:8765/beacon/iframe
+reader: blocked navigation WKNavigationType(-1) to https://phish.attacker.example/refresh

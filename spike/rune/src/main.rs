@@ -262,8 +262,11 @@ fn reader(s: &State, i: &Ink) -> El {
                 .child(el().grow(1.0))
                 .child(text(m.time.clone()).font(MONO_SM).color(i.faint)),
         );
-    // The native webview is laid over this slot. It reports its rect on every layout change
-    // (window resize, splitter drag, sidebar collapse) and the webview frame follows.
+    // The native webview is laid over this slot. `App::on_frame_drawn` (see `main`) copies the
+    // slot's *drawn* rect to the webview after every drawn frame, so it follows window resize,
+    // splitter drags and springs mid-flight (sidebar collapse). An earlier version also used
+    // `on_layout_tx`, which reports the layout *target*: mixing the two made the webview jump to
+    // the end of a spring for one frame and then back.
     let slot = el()
         .key("reader-slot")
         .role("document")
@@ -272,12 +275,7 @@ fn reader(s: &State, i: &Ink) -> El {
         .grow(1.0)
         .min_h(0.0)
         .fill(theme::c("#ffffff"))
-        .border(if s.reader_focused { 1.0 } else { 0.0 }, i.accent)
-        .on_layout_tx(|_: &mut State, r: [f32; 4], tx: &mut Tx| {
-            #[cfg(target_os = "macos")]
-            reader_webview::set_frame(r);
-            tx.live_only();
-        });
+        .border(if s.reader_focused { 1.0 } else { 0.0 }, i.accent);
     col().key("reader").grow(1.0).h_full().min_w(0.0).min_h(0.0).fill(i.pane).child(head).child(
         // 1pt inset so the hairline focus border around the slot stays visible over the webview.
         col().w_full().grow(1.0).min_h(0.0).padding(if s.reader_focused { 1.0 } else { 0.0 }).child(slot),
@@ -403,7 +401,7 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
-    if ev.is_command('\\') {
+    if ev.is_command('\\') || ev.is_command('b') {
         s.sidebar_open = !s.sidebar_open;
         return true;
     }
@@ -504,6 +502,16 @@ fn main() {
     #[cfg(target_os = "macos")]
     {
         perf::install();
+        // Escape / Shift+Tab inside the webview: AppKit gives focus back to Rune's view, then
+        // this moves Rune's own focus to the selected row (through the app handle, since the
+        // key never reached Rune).
+        let handle = app.handle();
+        reader_webview::install_key_monitor(move |_| {
+            handle.update(|s: &mut State, tx: &mut Tx| {
+                s.reader_focused = false;
+                tx.focus(s.msgs[s.selected].id.clone(), true);
+            });
+        });
         app = app
             .on_window(|w| {
                 let _ = w.with_raw_handle(|h| {
@@ -511,6 +519,12 @@ fn main() {
                         reader_webview::attach(a.ns_view.as_ptr());
                     }
                 });
+            })
+            // Every drawn frame: move the webview to where this frame drew the reader slot.
+            .on_frame_drawn(|rt| {
+                if let Some((r, _)) = rt.presented("reader-slot") {
+                    reader_webview::set_frame(r);
+                }
             })
             .on_frame_encoded(perf::on_encoded)
             .on_frame_presented(perf::on_presented);

@@ -25,7 +25,7 @@ rune-perf = { git = "https://github.com/anomalyco/rune", rev = "a4221e7e3eada1a0
 objc2 = "0.6"
 block2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSString", "NSURL", "NSURLRequest", "NSArray", "NSError", "NSGeometry", "NSObject", "NSData", "NSDictionary", "NSValue", "block2"] }
-objc2-app-kit = { version = "0.3", features = ["NSView", "NSWindow", "NSResponder", "NSWorkspace", "NSAccessibility", "NSAccessibilityConstants", "NSAccessibilityProtocols", "NSColor", "objc2-core-foundation"] }
+objc2-app-kit = { version = "0.3", features = ["NSView", "NSWindow", "NSEvent", "NSResponder", "NSWorkspace", "NSAccessibility", "NSAccessibilityConstants", "NSAccessibilityProtocols", "NSColor", "objc2-core-foundation"] }
 objc2-web-kit = { version = "0.3", features = ["WKWebView", "WKWebViewConfiguration", "WKPreferences", "WKWebpagePreferences", "WKWebsiteDataStore", "WKNavigationDelegate", "WKNavigationAction", "WKNavigation", "WKContentRuleList", "WKContentRuleListStore", "WKUserContentController", "WKFrameInfo", "WKUIDelegate", "WKWindowFeatures", "objc2-app-kit", "block2"] }
 objc2-core-foundation = { version = "0.3", features = ["CFCGTypes"] }
 
