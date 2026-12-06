@@ -1025,3 +1025,72 @@ fn settings_store_reorder_stats_compact_and_kv_prefix() {
     assert_eq!(s.kv("acct.acc-1.b").unwrap(), None);
     assert_eq!(s.kv("acct.acc-2.a").unwrap().as_deref(), Some("3"));
 }
+
+#[test]
+fn outbox_defer_requeue_contacts_and_cache_trim() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Store::open(dir.path(), StoreKey::generate().unwrap()).unwrap();
+    let acc = Account {
+        id: AccountId::new("a1"),
+        provider: ProviderKind::Imap,
+        email: "support@fernhill.example".into(),
+        display_name: Some("Fernhill".into()),
+        color: 0,
+        imap: None,
+        aliases: vec![],
+    };
+    s.upsert_account(&acc).unwrap();
+    let mb = Mailbox {
+        id: MailboxId::for_remote(&acc.id, "INBOX"),
+        account: acc.id.clone(),
+        remote_name: "INBOX".into(),
+        name: "Inbox".into(),
+        role: MailboxRole::Inbox,
+        uid_validity: Some(1),
+        unread: 0,
+        total: 0,
+    };
+    s.upsert_mailbox(&mb).unwrap();
+    let mut old_msg = msg("a1", 1, "Old", "m1@example", &[], 1_000);
+    let mut new_msg = msg("a1", 2, "New", "m2@example", &[], 10_000);
+    old_msg.from = Some(Address::new(Some("Mira"), "mira@lakeside.example"));
+    new_msg.from = Some(Address::new(Some("Jordan"), "jordan@brightwater.example"));
+    s.upsert_messages(&mut [old_msg.clone(), new_msg.clone()]).unwrap();
+    s.put_body(&old_msg.id, b"old raw payload", "old text").unwrap();
+    s.put_body(&new_msg.id, b"new raw payload", "new text").unwrap();
+
+    // Known contacts returns both senders.
+    let contacts = s.known_contact_emails(10).unwrap();
+    assert!(contacts.contains(&"mira@lakeside.example".to_owned()));
+    assert!(contacts.contains(&"jordan@brightwater.example".to_owned()));
+
+    // Trimming bodies older than 5000 removes only old_msg's cached file while keeping headers.
+    let (evicted, freed) = s.trim_cached_bodies(5_000).unwrap();
+    assert_eq!(evicted, 1);
+    assert!(freed > 0);
+    assert!(s.body(&old_msg.id).unwrap().is_none());
+    assert!(s.body(&new_msg.id).unwrap().is_some());
+    assert!(s.message(&old_msg.id).is_ok());
+
+    // Outbox lists queued + failed, excludes plain drafts, and requeues per account.
+    let mut d1 = draft("q1");
+    d1.account = acc.id.clone();
+    let mut d2 = draft("f1");
+    d2.account = acc.id.clone();
+    let mut d3 = draft("plain");
+    d3.account = acc.id.clone();
+    s.save_draft(&d1).unwrap();
+    s.save_draft(&d2).unwrap();
+    s.save_draft(&d3).unwrap();
+    s.queue_draft("q1", 2_000).unwrap();
+    s.fail_draft("f1", "SMTP 535").unwrap();
+    assert_eq!(s.outbox_drafts().unwrap().len(), 2);
+
+    s.defer_draft("q1", 3_000, Some("HTTP 429")).unwrap();
+    assert_eq!(s.draft("q1").unwrap().unwrap().send_at, Some(3_000));
+
+    let requeued = s.requeue_account_drafts(&acc.id, 4_000).unwrap();
+    assert_eq!(requeued, 2);
+    assert_eq!(s.draft("f1").unwrap().unwrap().state, DraftState::Queued);
+    assert_eq!(s.draft("f1").unwrap().unwrap().error, None);
+}

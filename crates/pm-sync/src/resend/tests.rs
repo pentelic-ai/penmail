@@ -339,3 +339,39 @@ async fn parses_and_downloads_resend_attachments() {
     let bytes = p.fetch_attachment(&msg, &atts[0]).await.unwrap();
     assert_eq!(bytes, b"%PDF-1.7 resend");
 }
+
+#[tokio::test]
+async fn send_429_returns_rate_limited_with_retry_after() {
+    let (server, p) = setup().await;
+    Mock::given(method("POST"))
+        .and(path("/emails"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "42")
+                .set_body_json(json!({"message": "Too many requests. You can only make 2 requests per second."})),
+        )
+        .mount(&server)
+        .await;
+    let out = Outgoing {
+        from: Address::new(None, "hello@harbor.example"),
+        to: vec![Address::new(None, "theo@oakline.example")],
+        cc: vec![],
+        bcc: vec![],
+        subject: "Rate test".into(),
+        text: "Hello".into(),
+        html: None,
+        attachments: vec![],
+        in_reply_to: None,
+        references: vec![],
+        send_at: None,
+    };
+    let err = p.send(&out).await.unwrap_err();
+    match err {
+        Error::RateLimited { provider, host, retry_after_secs, .. } => {
+            assert_eq!(provider, "Resend");
+            assert_eq!(host, "api.resend.com");
+            assert_eq!(retry_after_secs, 42);
+        }
+        other => panic!("expected RateLimited, got {other:?}"),
+    }
+}

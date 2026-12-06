@@ -1,0 +1,1278 @@
+//! System states (Package F): network reachability & offline Outbox, auth-expired banners &
+//! reconnect flows, classified error cards (SMTP 535, DSN bounce, attachment cap, HTTP 429,
+//! TLS certificate change, disk space), ⌘R check-all drawer, and 180ms reader skeleton gate.
+
+use std::collections::HashSet;
+
+use pm_core::{Account, AccountId, Draft, DraftKind, DraftState, MessageId, ProviderKind};
+use pm_sync::disk::DiskStatus;
+use pm_sync::dsn::BounceReport;
+use rune::{TextEdit, Tx};
+
+use crate::compose::{Compose, Outcome, SendState};
+use crate::state::{AppState, Folder};
+
+/// Threshold before showing the reading-pane skeleton on a cold body fetch (`states-06` #03).
+pub const READER_SKELETON_DELAY_SECS: f64 = 0.180;
+
+/// Per-account authentication expiration (`states-04`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthIssue {
+    pub account: AccountId,
+    pub provider_name: String,
+    pub email: String,
+    pub provider: ProviderKind,
+    pub color: u8,
+    pub since: i64,
+    pub detail: String,
+    pub dismissed: bool,
+}
+
+/// Active re-authentication sheet for an existing account (Graph PKCE, IMAP password, or Resend key).
+#[derive(Clone, Debug)]
+pub struct ReauthFlow {
+    pub account: Account,
+    pub secret: TextEdit,
+    pub oauth_url: Option<String>,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
+/// Active HTTP 429 rate-limit pause (`states-05` #04).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RateLimitIssue {
+    pub account: AccountId,
+    pub provider: String,
+    pub provider_kind: ProviderKind,
+    pub email: String,
+    pub color: u8,
+    pub host: String,
+    pub retry_until: i64,
+    pub total_secs: u64,
+    pub queued_count: usize,
+    pub detail: String,
+}
+
+/// Self-signed or rotated TLS certificate warning (`states-05` #05).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TlsIssue {
+    pub account: AccountId,
+    pub host: String,
+    pub port: u16,
+    pub presented_sha256: String,
+    pub pinned_sha256: Option<String>,
+    pub self_signed: bool,
+    pub cert_summary: String,
+    pub detail: String,
+}
+
+/// Rich send-failure card (`states-05` #01).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SendFailureCard {
+    pub draft_id: Option<String>,
+    pub account: AccountId,
+    pub provider: ProviderKind,
+    pub color: u8,
+    pub email: String,
+    pub server: String,
+    pub recipient: String,
+    pub code: String,
+    pub detail: String,
+    pub response: String,
+    pub log_lines: Vec<String>,
+    pub show_log: bool,
+    pub auth_error: bool,
+}
+
+/// Parsed Mailer-Daemon bounce card shown in the reading pane (`states-05` #02).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BounceCard {
+    pub message_id: MessageId,
+    pub report: BounceReport,
+    pub suggested: Option<String>,
+    pub thread_meta: String,
+    pub show_raw: bool,
+}
+
+/// Pre-send attachment size limit warning (`states-05` #03, hook for Package C).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OversizeWarning {
+    pub filename: String,
+    pub size_mb: f32,
+    pub limit_mb: u32,
+    pub provider_name: String,
+    pub provider: ProviderKind,
+    pub email: String,
+    pub dismissed: bool,
+}
+
+/// State of the ⌘R "Checking N accounts…" drawer (`states-06` #02).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckAllState {
+    pub accounts: Vec<AccountId>,
+    pub completed: HashSet<AccountId>,
+    pub started_at: f64,
+    pub active: bool,
+}
+
+/// Spec-board display mode (headless `--scene states-05 | states-06 | compose-06`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoardView {
+    Errors,
+    Loading,
+}
+
+/// All Package F system state attached to [`AppState`].
+#[derive(Clone, Debug)]
+pub struct SystemState {
+    /// Whether the Mac currently has network reachability (mail servers reachable).
+    pub network_online: bool,
+    /// Unix seconds when network reachability dropped.
+    pub offline_since: Option<i64>,
+    /// Optional fixed elapsed seconds since last sync (sample scenes).
+    pub last_sync_ago_secs: Option<u64>,
+    /// Drafts currently in Outbox (`queued`, `sending`, `failed`, `scheduled`).
+    pub outbox: Vec<Draft>,
+    /// Selected index when viewing `Folder::Outbox`.
+    pub outbox_selected: Option<usize>,
+    /// Floating offline queue toast message (with "View outbox" action).
+    pub offline_toast: Option<String>,
+    /// Accounts whose auth tokens/passwords expired or were rejected.
+    pub auth_expired: Vec<AuthIssue>,
+    /// Accounts explicitly paused by the user (or held on TLS mismatch).
+    pub paused_accounts: HashSet<AccountId>,
+    /// Active reconnect sheet for an account.
+    pub reauth: Option<ReauthFlow>,
+    /// Active HTTP 429 rate-limit pauses.
+    pub rate_limits: Vec<RateLimitIssue>,
+    /// Active TLS certificate mismatch issues.
+    pub tls_issues: Vec<TlsIssue>,
+    /// Certificate detail inspector sheet, when open.
+    pub cert_inspect: Option<TlsIssue>,
+    /// Local disk storage status (low-disk banner when `low == true`).
+    pub disk: Option<DiskStatus>,
+    /// User dismissed the low-disk banner for this session.
+    pub disk_dismissed: bool,
+    /// Structured send-failure card (composer footer / Outbox row).
+    pub send_failure: Option<SendFailureCard>,
+    /// Parsed bounce card for the currently selected message, if it is a DSN.
+    pub bounce: Option<BounceCard>,
+    /// Pre-send attachment size limit warning (hook for Package C).
+    pub attachment_oversize: Option<OversizeWarning>,
+    /// ⌘R check-all accounts drawer state.
+    pub check_all: Option<CheckAllState>,
+    /// Window clock timestamp when the selected body started cold-fetching.
+    pub body_loading_since: Option<f64>,
+    /// True once 180 ms have passed since `body_loading_since` without the body arriving.
+    pub reader_skeleton_visible: bool,
+    /// Force the reading-pane skeleton in headless scenes / tests.
+    pub force_reader_skeleton: bool,
+    /// Compact skeleton density flag.
+    pub list_compact: bool,
+    /// Headless spec-board view (`None` in normal app usage).
+    pub board: Option<BoardView>,
+}
+
+impl Default for SystemState {
+    fn default() -> Self {
+        Self {
+            network_online: true,
+            offline_since: None,
+            last_sync_ago_secs: None,
+            outbox: Vec::new(),
+            outbox_selected: None,
+            offline_toast: None,
+            auth_expired: Vec::new(),
+            paused_accounts: HashSet::new(),
+            reauth: None,
+            rate_limits: Vec::new(),
+            tls_issues: Vec::new(),
+            cert_inspect: None,
+            disk: None,
+            disk_dismissed: false,
+            send_failure: None,
+            bounce: None,
+            attachment_oversize: None,
+            check_all: None,
+            body_loading_since: None,
+            reader_skeleton_visible: false,
+            force_reader_skeleton: false,
+            list_compact: false,
+            board: None,
+        }
+    }
+}
+
+impl SystemState {
+    /// Number of queued/sending/failed messages currently in Outbox.
+    pub fn outbox_count(&self) -> usize {
+        self.outbox.len()
+    }
+
+    /// Number of queued replies waiting for network reconnect.
+    pub fn queued_count(&self) -> usize {
+        self.outbox.iter().filter(|d| matches!(d.state, DraftState::Queued | DraftState::Sending)).count()
+    }
+
+    /// Number of accounts currently paused or needing re-authentication/TLS approval.
+    pub fn paused_or_expired_count(&self) -> usize {
+        let mut set: HashSet<&AccountId> = self.paused_accounts.iter().collect();
+        for a in &self.auth_expired {
+            set.insert(&a.account);
+        }
+        for t in &self.tls_issues {
+            set.insert(&t.account);
+        }
+        set.len()
+    }
+
+    /// Whether `id` has an active auth-expired issue.
+    pub fn auth_issue_for(&self, id: &AccountId) -> Option<&AuthIssue> {
+        self.auth_expired.iter().find(|a| &a.account == id)
+    }
+
+    /// Whether `id` has an active TLS certificate warning.
+    pub fn tls_issue_for(&self, id: &AccountId) -> Option<&TlsIssue> {
+        self.tls_issues.iter().find(|t| &t.account == id)
+    }
+
+    /// First non-dismissed auth-expired banner to show at the top of the list.
+    pub fn active_auth_banner(&self) -> Option<&AuthIssue> {
+        self.auth_expired.iter().find(|a| !a.dismissed && !self.paused_accounts.contains(&a.account))
+    }
+
+    /// First active TLS warning banner to show at the top of the list.
+    pub fn active_tls_banner(&self) -> Option<&TlsIssue> {
+        self.tls_issues.iter().find(|t| !self.paused_accounts.contains(&t.account))
+    }
+
+    /// Whether `msg_id` has a queued outgoing reply waiting in Outbox.
+    pub fn queued_reply_for(&self, msg_id: &MessageId) -> Option<&Draft> {
+        self.outbox.iter().find(|d| matches!(d.state, DraftState::Queued | DraftState::Sending) && d.source.as_ref() == Some(msg_id))
+    }
+
+    /// Marks that a cold body fetch just began; the skeleton waits for 180 ms before showing.
+    pub fn begin_body_load(&mut self) {
+        self.body_loading_since = None;
+        self.reader_skeleton_visible = false;
+    }
+
+    /// Marks that the selected body is ready; hides any loading skeleton.
+    pub fn finish_body_load(&mut self) {
+        self.body_loading_since = None;
+        self.reader_skeleton_visible = false;
+    }
+}
+
+/// Parses `/usr/sbin/scutil -r <host>` output into whether the network is reachable.
+pub fn parse_scutil_reachability(stdout: &str) -> bool {
+    let lc = stdout.to_ascii_lowercase();
+    lc.contains("reachable") && !lc.contains("not reachable")
+}
+
+/// Short elapsed label (`just now`, `14m ago`, `2h ago`, `3d ago`).
+pub fn ago_short(secs: i64) -> String {
+    let s = secs.max(0);
+    if s < 60 {
+        "just now".into()
+    } else if s < 3600 {
+        format!("{}m ago", s / 60)
+    } else if s < 86_400 {
+        format!("{}h ago", s / 3600)
+    } else {
+        format!("{}d ago", s / 86_400)
+    }
+}
+
+/// Human-friendly provider short name for banners and error cards.
+pub fn provider_short_name(account: &Account) -> String {
+    match account.provider {
+        ProviderKind::Graph => "Outlook".into(),
+        ProviderKind::Resend => "Resend".into(),
+        ProviderKind::Gmail => "Gmail".into(),
+        ProviderKind::Imap => {
+            let host = account.imap.as_ref().map(|im| im.imap.host.to_ascii_lowercase()).unwrap_or_default();
+            if host.contains("fastmail") {
+                "Fastmail".into()
+            } else if host.contains("mail.me.com") || host.contains("icloud") {
+                "iCloud".into()
+            } else if host.contains("yahoo") {
+                "Yahoo".into()
+            } else if host.contains("zoho") {
+                "Zoho".into()
+            } else {
+                "IMAP".into()
+            }
+        }
+    }
+}
+
+/// Per-identity attachment size limit in MB (`states-05` #03, hook for Package C).
+#[allow(dead_code)]
+pub fn attachment_limit_mb(provider: ProviderKind, host_or_email: &str) -> u32 {
+    let lc = host_or_email.to_ascii_lowercase();
+    match provider {
+        ProviderKind::Gmail => 25,
+        ProviderKind::Resend => 40,
+        ProviderKind::Graph => 35,
+        ProviderKind::Imap => {
+            if lc.contains("fastmail") {
+                50
+            } else if lc.contains("icloud") || lc.contains("me.com") {
+                20
+            } else {
+                25
+            }
+        }
+    }
+}
+
+impl AppState {
+    /// Updates network reachability from the background monitor or a sync failure.
+    pub fn set_network_online(&mut self, online: bool) {
+        if self.sys.network_online == online {
+            return;
+        }
+        self.sys.network_online = online;
+        if online {
+            self.sys.offline_since = None;
+            self.sys.offline_toast = None;
+            if let Some(c) = self.compose.as_mut()
+                && c.send_state == SendState::OfflineQueued
+            {
+                c.send_state = SendState::Idle;
+            }
+            if !self.sample {
+                self.notice = Some(("Back online · syncing queued changes".into(), false));
+            }
+        } else {
+            self.sys.offline_since = Some(self.now_secs());
+            if let Some(c) = self.compose.as_mut()
+                && c.send_state == SendState::Idle
+            {
+                c.send_state = SendState::OfflineQueued;
+            }
+        }
+    }
+
+    /// Classifies and records a sync error for `account`.
+    pub fn record_sync_error(&mut self, account: &Account, err: &pm_sync::Error) {
+        use pm_sync::ErrorKind;
+        let now = self.now_secs();
+        self.syncing_accounts.remove(&account.id);
+        self.finish_check_all_account(&account.id);
+        match err.classify() {
+            ErrorKind::Network => {
+                self.set_network_online(false);
+                self.sync_error(&account.id, err.to_string());
+            }
+            ErrorKind::Auth { .. } => {
+                let provider_name = provider_short_name(account);
+                let friendly = match account.provider {
+                    ProviderKind::Graph => "Microsoft needs you to sign in again.".into(),
+                    ProviderKind::Resend => "Resend rejected your API key. Enter a new key to resume syncing.".into(),
+                    ProviderKind::Imap => format!("{provider_name} rejected your app password. Update it to resume syncing."),
+                    ProviderKind::Gmail => "Google needs you to sign in again.".into(),
+                };
+                self.sys.auth_expired.retain(|a| a.account != account.id);
+                self.sys.auth_expired.push(AuthIssue {
+                    account: account.id.clone(),
+                    provider_name,
+                    email: account.email.clone(),
+                    provider: account.provider,
+                    color: account.color,
+                    since: now,
+                    detail: friendly,
+                    dismissed: false,
+                });
+                self.fx.haptics.push(crate::motion::haptic::ERROR);
+                self.fx.knock = true;
+                self.sync_error(&account.id, "sign in required".into());
+            }
+            ErrorKind::RateLimited { provider, host, retry_after_secs, detail } => {
+                let queued_count = self.sys.outbox.iter().filter(|d| d.account == account.id).count().max(1);
+                self.sys.rate_limits.retain(|r| r.account != account.id);
+                self.sys.rate_limits.push(RateLimitIssue {
+                    account: account.id.clone(),
+                    provider,
+                    provider_kind: account.provider,
+                    email: account.email.clone(),
+                    color: account.color,
+                    host,
+                    retry_until: now + retry_after_secs as i64,
+                    total_secs: retry_after_secs.max(1),
+                    queued_count,
+                    detail,
+                });
+                self.sync_error(&account.id, format!("rate limited ({retry_after_secs}s)"));
+            }
+            ErrorKind::TlsCertChanged { host, port, presented_sha256, pinned_sha256, self_signed, detail } => {
+                self.sys.tls_issues.retain(|t| t.account != account.id);
+                let cert_summary = if self_signed { "self-signed certificate".into() } else { "certificate changed".into() };
+                self.sys.tls_issues.push(TlsIssue {
+                    account: account.id.clone(),
+                    host,
+                    port,
+                    presented_sha256,
+                    pinned_sha256,
+                    self_signed,
+                    cert_summary,
+                    detail,
+                });
+                self.fx.haptics.push(crate::motion::haptic::ERROR);
+                self.fx.knock = true;
+                self.sync_error(&account.id, "certificate changed".into());
+            }
+            ErrorKind::DiskSpace { available_bytes, total_bytes, percent_used } => {
+                let cache = self.sys.disk.as_ref().map(|d| d.cache_bytes).unwrap_or(0);
+                self.sys.disk = Some(DiskStatus::from_usage("Macintosh HD".into(), total_bytes, available_bytes, percent_used, cache));
+                self.sys.disk_dismissed = false;
+            }
+            ErrorKind::SendFailed { response, .. } | ErrorKind::Other(response) => {
+                self.sync_error(&account.id, response);
+            }
+        }
+    }
+
+    /// Classifies and records a failed send (SMTP 535, HTTP 429, or general error).
+    pub fn record_send_failure(&mut self, draft_id: &str, account: &Account, recipient: &str, err: &pm_sync::Error) {
+        use pm_sync::ErrorKind;
+        let kind = err.classify();
+        let (code, response, auth_error) = match &kind {
+            ErrorKind::Auth { code, detail } => (code.clone().unwrap_or_else(|| "SMTP 535".into()), detail.clone(), true),
+            ErrorKind::SendFailed { code, response } => (code.clone().unwrap_or_else(|| "SEND FAILED".into()), response.clone(), false),
+            ErrorKind::RateLimited { .. } => {
+                self.record_sync_error(account, err);
+                return;
+            }
+            ErrorKind::Network => {
+                self.set_network_online(false);
+                self.sys.offline_toast = Some("Reply queued · sends when you reconnect".into());
+                return;
+            }
+            other => ("SEND FAILED".into(), format!("{other:?}"), false),
+        };
+        let server = match account.provider {
+            ProviderKind::Imap => {
+                account.imap.as_ref().map(|im| format!("{}:{}", im.smtp.host, im.smtp.port)).unwrap_or_else(|| "smtp".into())
+            }
+            ProviderKind::Graph => "graph.microsoft.com".into(),
+            ProviderKind::Resend => "api.resend.com".into(),
+            ProviderKind::Gmail => "gmail.googleapis.com".into(),
+        };
+        let prov = provider_short_name(account);
+        let detail = if auth_error {
+            format!("{prov} rejected your credentials for {}. Your message to {recipient} is safely saved in Outbox.", account.email)
+        } else {
+            format!("{prov} couldn't deliver your message to {recipient}. It is safely saved in Outbox.")
+        };
+        self.sys.send_failure = Some(SendFailureCard {
+            draft_id: Some(draft_id.to_owned()),
+            account: account.id.clone(),
+            provider: account.provider,
+            color: account.color,
+            email: account.email.clone(),
+            server: server.clone(),
+            recipient: recipient.to_owned(),
+            code: code.clone(),
+            detail,
+            response: response.clone(),
+            log_lines: vec![format!("C: CONNECT {server}"), format!("C: AUTH LOGIN {}", account.email), format!("S: {response}")],
+            show_log: false,
+            auth_error,
+        });
+        if auth_error {
+            self.record_sync_error(account, err);
+        }
+        if let Some(c) = self.compose.as_mut()
+            && c.id == draft_id
+        {
+            c.send_state = SendState::Failed {
+                message: if auth_error { format!("SMTP auth failed on {} · {code}", account.email) } else { response.clone() },
+                code: Some(code),
+                is_auth: auth_error,
+            };
+        }
+        self.send_finished(draft_id, Outcome::Failed { from: account.email.clone(), error: response });
+    }
+
+    /// Clears sync/auth/TLS/rate-limit errors for `id` after a successful sync or reconnect.
+    pub fn clear_account_errors(&mut self, id: &AccountId) {
+        self.sync_errors.retain(|(a, _)| a != id);
+        self.sys.auth_expired.retain(|a| &a.account != id);
+        self.sys.tls_issues.retain(|t| &t.account != id);
+        self.sys.rate_limits.retain(|r| &r.account != id);
+        self.sys.paused_accounts.remove(id);
+        if self.sys.send_failure.as_ref().is_some_and(|f| &f.account == id) {
+            self.sys.send_failure = None;
+        }
+    }
+
+    /// Opens the provider-specific reconnect sheet for `id`.
+    pub fn open_reauth(&mut self, id: &AccountId) {
+        let Some(account) = self.account(id).cloned() else { return };
+        self.sys.reauth = Some(ReauthFlow { account, secret: TextEdit::new(""), oauth_url: None, busy: false, error: None });
+    }
+
+    pub fn close_reauth(&mut self) {
+        if self.sys.reauth.as_ref().is_some_and(|r| r.busy) {
+            return;
+        }
+        self.sys.reauth = None;
+    }
+
+    /// Submits the active reconnect flow (Graph PKCE, IMAP password, or Resend API key).
+    pub fn submit_reauth(&mut self) {
+        let Some(flow) = self.sys.reauth.as_mut() else { return };
+        if flow.busy {
+            return;
+        }
+        let account = flow.account.clone();
+        let secret = flow.secret.text.trim().to_owned();
+        match account.provider {
+            ProviderKind::Imap if secret.is_empty() => {
+                flow.error = Some("Enter an app password.".into());
+                return;
+            }
+            ProviderKind::Resend if !secret.starts_with("re_") => {
+                flow.error = Some("Resend API keys start with re_.".into());
+                return;
+            }
+            ProviderKind::Gmail => {
+                flow.error = Some("Gmail is coming soon.".into());
+                return;
+            }
+            _ => {}
+        }
+        flow.busy = true;
+        flow.error = None;
+        if self.sample {
+            let id = account.id.clone();
+            self.reauth_succeeded(&id);
+            return;
+        }
+        match account.provider {
+            ProviderKind::Graph => crate::worker::reauth_microsoft(account),
+            ProviderKind::Imap => crate::worker::reauth_imap(account, secret),
+            ProviderKind::Resend => crate::worker::reauth_resend(account, secret),
+            ProviderKind::Gmail => {}
+        }
+    }
+
+    pub fn reauth_succeeded(&mut self, id: &AccountId) {
+        let label = self.account(id).map(|a| a.label().to_owned()).unwrap_or_else(|| "Account".into());
+        self.sys.reauth = None;
+        self.clear_account_errors(id);
+        if let Some(c) = self.compose.as_mut()
+            && matches!(c.send_state, SendState::Failed { .. })
+            && c.choice().is_some_and(|ch| &ch.account == id)
+        {
+            c.send_state = SendState::Idle;
+        }
+        let n = self.fx.next();
+        self.fx.connected = Some((id.clone(), n));
+        self.notice = Some((format!("{label} reconnected · resuming sync"), false));
+        self.reload_from_store();
+    }
+
+    pub fn reauth_failed(&mut self, msg: String) {
+        if let Some(r) = self.sys.reauth.as_mut() {
+            r.busy = false;
+            r.error = Some(msg);
+        }
+    }
+
+    /// Pauses syncing for an account (dismisses its inline auth/TLS banner without losing its sidebar status).
+    pub fn pause_account(&mut self, id: &AccountId) {
+        self.sys.paused_accounts.insert(id.clone());
+        for a in &mut self.sys.auth_expired {
+            if &a.account == id {
+                a.dismissed = true;
+            }
+        }
+        let who = self.account(id).map(|a| a.label().to_owned()).unwrap_or_else(|| "Account".into());
+        self.notice = Some((format!("{who} paused · other mailboxes keep syncing"), false));
+    }
+
+    /// Dismisses the inline auth-expired banner while keeping the sidebar warning visible.
+    pub fn dismiss_auth_banner(&mut self, id: &AccountId) {
+        for a in &mut self.sys.auth_expired {
+            if &a.account == id {
+                a.dismissed = true;
+            }
+        }
+    }
+
+    /// Pins the presented SHA-256 TLS fingerprint to Keychain and resumes syncing.
+    pub fn trust_tls_cert(&mut self, id: &AccountId) {
+        let Some(issue) = self.sys.tls_issues.iter().find(|t| &t.account == id).cloned() else { return };
+        self.sys.cert_inspect = None;
+        self.clear_account_errors(id);
+        if self.sample {
+            self.notice = Some((format!("Trusted certificate for {}", issue.host), false));
+            return;
+        }
+        if let Some(account) = self.account(id).cloned() {
+            crate::worker::trust_tls_fingerprint(account, issue.host, issue.port, issue.presented_sha256);
+        }
+    }
+
+    /// Retries a rate-limited account immediately.
+    pub fn retry_rate_limited(&mut self, id: &AccountId) {
+        self.sys.rate_limits.retain(|r| &r.account != id);
+        if self.sample {
+            self.notice = Some(("Retrying queued messages…".into(), false));
+            return;
+        }
+        crate::worker::retry_outbox_now(id.clone());
+    }
+
+    /// Trims cached raw message bodies older than 90 days while keeping headers and search intact.
+    pub fn trim_local_cache(&mut self) {
+        if self.sample {
+            if let Some(d) = self.sys.disk.as_mut() {
+                d.cache_bytes /= 10;
+                d.percent_used = 78;
+                d.available_bytes = 15_600_000_000;
+                d.low = false;
+            }
+            self.sys.disk_dismissed = true;
+            self.notice = Some(("Trimmed cached attachments older than 90 days".into(), false));
+            return;
+        }
+        crate::worker::trim_cache(90);
+    }
+
+    /// ⌘R: reveals the "Checking N accounts…" drawer and syncs all non-paused accounts.
+    pub fn start_check_all(&mut self) {
+        let active: Vec<AccountId> =
+            self.accounts.iter().filter(|a| !self.sys.paused_accounts.contains(&a.id)).map(|a| a.id.clone()).collect();
+        if active.is_empty() {
+            return;
+        }
+        if !self.sys.network_online {
+            self.notice = Some(("Offline · will check accounts when reconnected".into(), true));
+            return;
+        }
+        for id in &active {
+            self.syncing_accounts.insert(id.clone());
+        }
+        self.sys.check_all = Some(CheckAllState { accounts: active, completed: HashSet::new(), started_at: 0.0, active: true });
+        if !self.sample {
+            crate::worker::check_all_accounts();
+        }
+    }
+
+    /// Marks one account done in the active ⌘R check-all pass; collapses drawer once all complete.
+    pub fn finish_check_all_account(&mut self, id: &AccountId) {
+        self.syncing_accounts.remove(id);
+        let done = if let Some(ch) = self.sys.check_all.as_mut() {
+            ch.completed.insert(id.clone());
+            ch.completed.len() >= ch.accounts.len()
+        } else {
+            false
+        };
+        if done {
+            self.sys.check_all = None;
+        }
+    }
+
+    /// Queues the open composer directly into Outbox when offline (`compose-06` #08 / `states-03`).
+    pub fn queue_offline_send(&mut self) {
+        let now = self.now_secs();
+        let Some(c) = self.compose.as_mut() else { return };
+        if let Err(e) = c.validate() {
+            c.error = Some(e);
+            return;
+        }
+        let Some(mut d) = c.draft(now) else { return };
+        d.state = DraftState::Queued;
+        d.send_at = Some(now);
+        self.compose = None;
+        self.sys.offline_toast = Some("Reply queued · sends when you reconnect".into());
+        if self.sample {
+            self.sys.outbox.insert(0, d);
+            return;
+        }
+        crate::worker::queue_send(d, now);
+    }
+
+    /// Opens an Outbox draft back in the composer for editing.
+    pub fn edit_outbox_draft(&mut self, draft_id: &str) {
+        let Some(d) = self.sys.outbox.iter().find(|d| d.id == draft_id).cloned() else { return };
+        self.sys.outbox.retain(|x| x.id != draft_id);
+        if !self.sample {
+            crate::worker::unqueue_for_edit(draft_id.to_owned());
+        }
+        self.reopen_draft(&d);
+    }
+
+    /// Cancels a queued Outbox draft and removes it from Outbox.
+    pub fn cancel_outbox_draft(&mut self, draft_id: &str) {
+        self.sys.outbox.retain(|d| d.id != draft_id);
+        if self.sys.outbox.is_empty() {
+            self.sys.outbox_selected = None;
+        } else if let Some(sel) = self.sys.outbox_selected {
+            self.sys.outbox_selected = Some(sel.min(self.sys.outbox.len() - 1));
+        }
+        if !self.sample {
+            crate::worker::discard_draft(draft_id.to_owned());
+        }
+        self.notice = Some(("Cancelled queued send".into(), false));
+    }
+
+    /// Inspects raw RFC 5322 bytes for a bounce / DSN and populates `sys.bounce` with a closest
+    /// contact suggestion from the local store (or sample inbox).
+    pub fn check_bounce_for_raw(&mut self, msg_id: &MessageId, raw: &[u8], store: Option<&pm_store::Store>) {
+        let Some(report) = pm_sync::dsn::parse_bounce(raw) else {
+            if self.sys.bounce.as_ref().is_some_and(|b| &b.message_id == msg_id) {
+                self.sys.bounce = None;
+            }
+            return;
+        };
+        let known: Vec<String> = match store {
+            Some(s) => s.known_contact_emails(500).unwrap_or_default(),
+            None => self.sample_items.iter().filter_map(|it| it.meta.from.as_ref().map(|a| a.email.clone())).collect(),
+        };
+        let suggested = pm_sync::dsn::suggest_contact(&report.recipient, &known);
+        let subj = report.original_subject.as_deref().unwrap_or("Original message");
+        let via = report.original_from.as_deref().unwrap_or("");
+        let thread_meta = if via.is_empty() { subj.to_owned() } else { format!("{subj} · via {via}") };
+        self.sys.bounce = Some(BounceCard { message_id: msg_id.clone(), report, suggested, thread_meta, show_raw: false });
+    }
+
+    /// Opens a composer prefilled to resend a bounced message to the suggested closest contact.
+    pub fn resend_bounce_to_suggested(&mut self) {
+        let Some(b) = self.sys.bounce.clone() else { return };
+        let recipient = b.suggested.unwrap_or_else(|| b.report.recipient.clone());
+        let account = self.selected_item().map(|it| it.meta.account.clone());
+        let mut c = Compose::new_message(self.sender_choices(), account.as_ref());
+        c.to = TextEdit::new(recipient);
+        if let Some(subj) = b.report.original_subject {
+            c.subject = TextEdit::new(subj);
+        }
+        self.compose = Some(c);
+    }
+
+    /// Periodic UI tick called from `main.rs::poll`:
+    /// - reveals the reading-pane skeleton only after 180 ms of cold fetch
+    /// - updates live HTTP 429 Retry-After countdowns
+    pub fn tick_system(&mut self, now_clock: f64, tx: &mut Tx) -> bool {
+        let mut changed = false;
+
+        // 180 ms threshold before showing the reading-pane skeleton on cold fetches.
+        let body_loading =
+            self.selected_item().is_some() && self.body.text.is_none() && self.body.html.is_none() && self.folder != Folder::Outbox;
+        if body_loading && !self.sys.force_reader_skeleton {
+            let started = *self.sys.body_loading_since.get_or_insert(now_clock);
+            let elapsed = now_clock - started;
+            if elapsed >= READER_SKELETON_DELAY_SECS {
+                if !self.sys.reader_skeleton_visible {
+                    self.sys.reader_skeleton_visible = true;
+                    changed = true;
+                }
+            } else {
+                let rem = (READER_SKELETON_DELAY_SECS - elapsed).max(0.01);
+                tx.wake_after_key(rune::WakeKey::new(6), std::time::Duration::from_secs_f64(rem));
+            }
+        } else if !body_loading && (self.sys.body_loading_since.is_some() || self.sys.reader_skeleton_visible) {
+            self.sys.body_loading_since = None;
+            self.sys.reader_skeleton_visible = false;
+            changed = true;
+        }
+
+        // Live 1 s countdown for any active HTTP 429 rate-limit banner.
+        if !self.sys.rate_limits.is_empty() && !self.sample {
+            let now = self.now_secs();
+            let before = self.sys.rate_limits.len();
+            self.sys.rate_limits.retain(|r| r.retry_until > now);
+            if self.sys.rate_limits.len() != before {
+                changed = true;
+            }
+            if !self.sys.rate_limits.is_empty() {
+                tx.wake_after_key(rune::WakeKey::new(7), std::time::Duration::from_millis(500));
+                changed = true;
+            }
+        }
+
+        changed
+    }
+
+    /// Formats the cached sync age label for offline reading pane route bar (`cached · last sync 14m ago`).
+    pub fn cached_sync_label(&self) -> String {
+        let secs = if let Some(s) = self.sys.last_sync_ago_secs {
+            s as i64
+        } else if let Some(t) = self.last_sync.and_then(|t| t.elapsed().ok()) {
+            t.as_secs() as i64
+        } else if let Some(since) = self.sys.offline_since {
+            (self.now_secs() - since).max(0)
+        } else {
+            0
+        };
+        format!("cached · last sync {}", ago_short(secs))
+    }
+
+    /// Active (non-paused) account count out of total accounts.
+    pub fn active_account_counts(&self) -> (usize, usize) {
+        let total = self.accounts.len();
+        let paused = self.sys.paused_or_expired_count().min(total);
+        (total.saturating_sub(paused), total)
+    }
+
+    /// Sample helper: opens a bounce message in the reader to test DSN card + resend.
+    #[allow(dead_code)]
+    pub fn load_sample_bounce(&mut self, msg_id: MessageId, raw: &[u8]) {
+        self.check_bounce_for_raw(&msg_id, raw, None);
+    }
+
+    /// Ensures `open_answer` marks compose as `OfflineQueued` immediately when offline.
+    pub fn sync_compose_offline_state(&mut self) {
+        if !self.sys.network_online
+            && let Some(c) = self.compose.as_mut()
+            && c.send_state == SendState::Idle
+        {
+            c.send_state = SendState::OfflineQueued;
+        }
+    }
+
+    /// Opens reply for an account / draft in sample or live mode.
+    #[allow(dead_code)]
+    pub fn open_outbox_reply_in_composer(&mut self, kind: DraftKind) {
+        self.open_answer(kind);
+        self.sync_compose_offline_state();
+    }
+}
+
+// ───────────────────────────── Headless scenes for Package F ─────────────────────────────
+
+/// Eight sample mailboxes (all `.example` domains) matching the Doop `states-03` / `states-04` cast.
+fn eight_sample_accounts() -> Vec<Account> {
+    use pm_core::{Endpoint, ImapSettings, Security};
+    let imap = |host: &str, email: &str| {
+        Some(ImapSettings {
+            imap: Endpoint::new(host, 993, Security::Tls),
+            smtp: Endpoint::new(host.replace("imap", "smtp"), 465, Security::Tls),
+            username: email.to_owned(),
+        })
+    };
+    vec![
+        Account {
+            id: AccountId::new("s-0"),
+            provider: ProviderKind::Imap,
+            email: "alex@northwind.example".into(),
+            display_name: Some("northwind.example".into()),
+            color: 0,
+            imap: imap("imap.northwind.example", "alex@northwind.example"),
+            aliases: vec![],
+        },
+        Account {
+            id: AccountId::new("s-1"),
+            provider: ProviderKind::Imap,
+            email: "billing@northwind.example".into(),
+            display_name: Some("billing@northwind".into()),
+            color: 1,
+            imap: imap("imap.northwind.example", "billing@northwind.example"),
+            aliases: vec![],
+        },
+        Account {
+            id: AccountId::new("s-2"),
+            provider: ProviderKind::Graph,
+            email: "alex.rivera@outlook.example".into(),
+            display_name: Some("Outlook · personal".into()),
+            color: 2,
+            imap: None,
+            aliases: vec![],
+        },
+        Account {
+            id: AccountId::new("s-3"),
+            provider: ProviderKind::Graph,
+            email: "support@fernhill.example".into(),
+            display_name: Some("Fernhill support".into()),
+            color: 3,
+            imap: None,
+            aliases: vec![],
+        },
+        Account {
+            id: AccountId::new("s-4"),
+            provider: ProviderKind::Resend,
+            email: "hello@harbor.example".into(),
+            display_name: Some("hello@harbor.example".into()),
+            color: 4,
+            imap: None,
+            aliases: vec![],
+        },
+        Account {
+            id: AccountId::new("s-5"),
+            provider: ProviderKind::Resend,
+            email: "alerts@harbor.example".into(),
+            display_name: Some("alerts@harbor.example".into()),
+            color: 5,
+            imap: None,
+            aliases: vec![],
+        },
+        Account {
+            id: AccountId::new("s-6"),
+            provider: ProviderKind::Imap,
+            email: "me@alexrivera.example".into(),
+            display_name: Some("me@alexrivera.example".into()),
+            color: 6,
+            imap: imap("imap.fastmail.com", "me@alexrivera.example"),
+            aliases: vec![],
+        },
+        Account {
+            id: AccountId::new("s-7"),
+            provider: ProviderKind::Imap,
+            email: "alex@icloud.example".into(),
+            display_name: Some("iCloud".into()),
+            color: 7,
+            imap: imap("imap.mail.me.com", "alex@icloud.example"),
+            aliases: vec![],
+        },
+    ]
+}
+
+fn seed_eight_inbox(s: &mut AppState) {
+    crate::sample::inbox(s);
+    s.clock_now = Some(crate::sample::now());
+    let accts = eight_sample_accounts();
+    // Remap the sample messages onto the matching 8 accounts so dots and route bars align.
+    for it in &mut s.items {
+        let target = match it.account_email.as_str() {
+            "support@fernhill.example" => &accts[3],
+            "billing@northwind.example" => &accts[1],
+            "alerts@harbor.example" => &accts[5],
+            _ => &accts[0],
+        };
+        it.meta.account = target.id.clone();
+        it.account_color = target.color;
+        it.account_email = target.email.clone();
+    }
+    s.accounts = accts;
+    s.sample_items = s.items.clone();
+}
+
+/// Scene `states-03`: Offline mode with Outbox count, queued row tags, cached route bar, inline
+/// queued reply card, floating toast, and amber offline status bar.
+pub fn scene_states_03(s: &mut AppState) {
+    seed_eight_inbox(s);
+    let now = crate::sample::now();
+    s.sys.network_online = false;
+    s.sys.offline_since = Some(now - 14 * 60);
+    s.sys.last_sync_ago_secs = Some(14 * 60);
+    let mira_id = s.items[0].meta.id.clone();
+    let jordan_id = s.items[2].meta.id.clone();
+    s.items[0].meta.flags.seen = true;
+    s.items[2].meta.flags.seen = true;
+    s.items[2].meta.account = s.accounts[0].id.clone();
+    s.items[2].account_color = s.accounts[0].color;
+    s.items[2].account_email = s.accounts[0].email.clone();
+    s.items[0].meta.snippet = "You: Hi Mira, I can see the export job stalled on page 311. I've restarted it and bumped it…".into();
+    s.items[2].meta.snippet = "You: Both accounts are provisioned and ready for Monday morning. Credentials are in 1Password.".into();
+    s.unread = s.items.iter().filter(|it| it.meta.unread()).count() as u32;
+    s.sys.outbox = vec![
+        Draft {
+            id: "q-mira".into(),
+            account: s.accounts[3].id.clone(),
+            kind: DraftKind::Reply,
+            from: pm_core::Address::new(Some("Alex Rivera"), "support@fernhill.example"),
+            to: "Mira Santos <mira@lakeside.example>".into(),
+            cc: String::new(),
+            bcc: String::new(),
+            subject: "Re: Can't export report to PDF".into(),
+            body: "Hi Mira, I can see the export job stalled on page 311. I've restarted it and bumped it to the front of the queue. You should receive the download link in about three minutes.".into(),
+            in_reply_to: None,
+            references: vec![],
+            source: Some(mira_id),
+            state: DraftState::Queued,
+            send_at: Some(now + 10),
+            error: None,
+            updated_at: now,
+            markdown: false,
+            attachments: vec![],
+        },
+        Draft {
+            id: "q-jordan".into(),
+            account: s.accounts[0].id.clone(),
+            kind: DraftKind::Reply,
+            from: pm_core::Address::new(Some("Alex Rivera"), "alex@northwind.example"),
+            to: "Jordan Lee <jordan@brightwater.example>".into(),
+            cc: String::new(),
+            bcc: String::new(),
+            subject: "Re: Portal access for new team members".into(),
+            body: "Both accounts are provisioned and ready for Monday morning. Credentials are in 1Password.".into(),
+            in_reply_to: None,
+            references: vec![],
+            source: Some(jordan_id),
+            state: DraftState::Queued,
+            send_at: Some(now + 10),
+            error: None,
+            updated_at: now - 3 * 60,
+            markdown: false,
+            attachments: vec![],
+        },
+    ];
+    s.sys.offline_toast = Some("Reply queued · sends when you reconnect".into());
+}
+
+/// Scene `states-04`: Auth expired on Outlook with 2-line sidebar warning row, dismissible inline
+/// re-auth banner, 7 of 8 active header, and uninterrupted reader workflow.
+pub fn scene_states_04(s: &mut AppState) {
+    seed_eight_inbox(s);
+    let now = crate::sample::now();
+    let outlook = s.accounts[2].clone();
+    s.unread = 24;
+    s.sys.auth_expired.push(AuthIssue {
+        account: outlook.id,
+        provider_name: "Outlook".into(),
+        email: outlook.email,
+        provider: ProviderKind::Graph,
+        color: outlook.color,
+        since: now - 2 * 3600,
+        detail: "Microsoft needs you to sign in again.".into(),
+        dismissed: false,
+    });
+}
+
+/// Scene `states-05`: Errors & feedback 2x3 spec board (all 6 inline recovery cards).
+pub fn scene_states_05(s: &mut AppState) {
+    crate::sample::inbox(s);
+    s.clock_now = Some(crate::sample::now());
+    s.sys.board = Some(BoardView::Errors);
+}
+
+/// Scene `states-06`: Loading & skeleton spec board (all 6 loading/skeleton primitives).
+pub fn scene_states_06(s: &mut AppState) {
+    crate::sample::inbox(s);
+    s.clock_now = Some(crate::sample::now());
+    s.sys.board = Some(BoardView::Loading);
+}
+
+/// Scene `compose-06`: Composer send states 2x5 spec board (including failed & offline variants).
+pub fn scene_compose_06(s: &mut AppState) {
+    crate::sample::inbox(s);
+    s.clock_now = Some(crate::sample::now());
+    // C owns the send-states board (`ui::compose::send_states_board`); F's failed/offline cells live there.
+    s.compose_spec_board = true;
+}
+
+/// Scene `outbox`: Outbox folder view with a failed SMTP 535 draft and a queued offline reply.
+pub fn scene_outbox(s: &mut AppState) {
+    scene_states_03(s);
+    s.sys.network_online = true;
+    s.sys.offline_toast = None;
+    let now = crate::sample::now();
+    let fm = s.accounts[6].clone();
+    s.sys.outbox.insert(
+        0,
+        Draft {
+            id: "f-sam".into(),
+            account: fm.id.clone(),
+            kind: DraftKind::Reply,
+            from: pm_core::Address::new(Some("Alex Rivera"), fm.email.clone()),
+            to: "Sam Okafor <sam@oakline.example>".into(),
+            cc: String::new(),
+            bcc: String::new(),
+            subject: "Re: Q4 renewal schedule".into(),
+            body: "Hi Sam, attaching the revised schedule for Monday.".into(),
+            in_reply_to: None,
+            references: vec![],
+            source: None,
+            state: DraftState::Failed,
+            send_at: None,
+            error: Some("535 5.7.8 Auth credentials invalid".into()),
+            updated_at: now - 60,
+            markdown: false,
+            attachments: vec![],
+        },
+    );
+    s.sys.send_failure = Some(SendFailureCard {
+        draft_id: Some("f-sam".into()),
+        account: fm.id,
+        provider: ProviderKind::Imap,
+        color: fm.color,
+        email: fm.email,
+        server: "smtp.fastmail.com:465".into(),
+        recipient: "Sam Okafor".into(),
+        code: "SMTP 535".into(),
+        detail: "Fastmail rejected your app password for me@alexrivera.example. Your reply to Sam Okafor is safely saved in Outbox.".into(),
+        response: "535 5.7.8 Auth credentials invalid".into(),
+        log_lines: vec![
+            "C: CONNECT smtp.fastmail.com:465".into(),
+            "C: AUTH LOGIN me@alexrivera.example".into(),
+            "S: 535 5.7.8 Auth credentials invalid".into(),
+        ],
+        show_log: false,
+        auth_error: true,
+    });
+    s.set_folder(Folder::Outbox);
+}
+
+/// Scene `reauth-microsoft`: Microsoft PKCE reconnect sheet over the auth-expired inbox.
+pub fn scene_reauth_microsoft(s: &mut AppState) {
+    scene_states_04(s);
+    let id = s.accounts[2].id.clone();
+    s.open_reauth(&id);
+}
+
+/// Scene `reauth-imap`: IMAP app-password reconnect sheet.
+pub fn scene_reauth_imap(s: &mut AppState) {
+    seed_eight_inbox(s);
+    let id = s.accounts[6].id.clone();
+    s.open_reauth(&id);
+}
+
+/// Scene `reauth-resend`: Resend API key reconnect sheet.
+pub fn scene_reauth_resend(s: &mut AppState) {
+    seed_eight_inbox(s);
+    let id = s.accounts[4].id.clone();
+    s.open_reauth(&id);
+}
+
+/// Scene `check-all`: ⌘R "Checking 8 accounts…" drawer revealed over the inbox.
+pub fn scene_check_all(s: &mut AppState) {
+    seed_eight_inbox(s);
+    s.start_check_all();
+}
+
+/// Scene `reader-skeleton`: Cold-fetch reading-pane skeleton (past 180 ms threshold).
+pub fn scene_reader_skeleton(s: &mut AppState) {
+    seed_eight_inbox(s);
+    s.body = crate::state::Body::default();
+    s.sys.force_reader_skeleton = true;
+}
+
+/// Scene `bounce`: Parsed Mailer-Daemon bounce card replacing raw body in reader.
+pub fn scene_bounce(s: &mut AppState) {
+    seed_eight_inbox(s);
+    let msg_id = s.items[0].meta.id.clone();
+    let raw = b"From: Mail Delivery System <MAILER-DAEMON@fernhill.example>\r\n\
+To: support@fernhill.example\r\n\
+Subject: Undelivered Mail Returned to Sender\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/report; report-type=delivery-status; boundary=\"b1\"\r\n\
+\r\n\
+--b1\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+\r\n\
+Your message could not be delivered to priya.p@lakeside.example.\r\n\
+\r\n\
+--b1\r\n\
+Content-Type: message/delivery-status\r\n\
+\r\n\
+Final-Recipient: rfc822; priya.p@lakeside.example\r\n\
+Action: failed\r\n\
+Status: 5.1.1\r\n\
+Diagnostic-Code: smtp; 550 5.1.1 User unknown\r\n\
+\r\n\
+--b1\r\n\
+Content-Type: text/rfc822-headers\r\n\
+\r\n\
+From: support@fernhill.example\r\n\
+To: priya.p@lakeside.example\r\n\
+Subject: Can't export report to PDF\r\n\
+\r\n\
+--b1--\r\n";
+    s.items[0].meta.from = Some(pm_core::Address::new(Some("Mail Delivery System"), "MAILER-DAEMON@fernhill.example"));
+    s.items[0].meta.subject = "Undelivered Mail Returned to Sender".into();
+    s.items[0].meta.snippet = "Your message could not be delivered to priya.p@lakeside.example.".into();
+    s.check_bounce_for_raw(&msg_id, raw, None);
+}
+
+/// Scene `rate-limited`: HTTP 429 Resend rate-limit banner with Retry-After countdown.
+pub fn scene_rate_limited(s: &mut AppState) {
+    seed_eight_inbox(s);
+    let now = crate::sample::now();
+    let rs = s.accounts[4].clone();
+    s.sys.rate_limits.push(RateLimitIssue {
+        account: rs.id,
+        provider: "Resend".into(),
+        provider_kind: ProviderKind::Resend,
+        email: rs.email,
+        color: rs.color,
+        host: "api.resend.com".into(),
+        retry_until: now + 42,
+        total_secs: 64,
+        queued_count: 4,
+        detail: "2 requests per second".into(),
+    });
+}
+
+/// Scene `tls-warning`: TLS certificate changed card in inbox list.
+pub fn scene_tls_warning(s: &mut AppState) {
+    seed_eight_inbox(s);
+    let acct = s.accounts[0].clone();
+    s.sys.tls_issues.push(TlsIssue {
+        account: acct.id,
+        host: "mail.northwind.internal".into(),
+        port: 993,
+        presented_sha256: "4F:9A:21:E8:0C:77:B2:19:D3:54:8A:11:6E:02:F0:4C".into(),
+        pinned_sha256: Some("00:11:22:33:44:55".into()),
+        self_signed: true,
+        cert_summary: "self-signed (exp Dec 2027)".into(),
+        detail: "The server presented a self-signed certificate that does not match the pinned fingerprint.".into(),
+    });
+}
+
+/// Scene `disk-full`: Local cache 94% full banner in inbox list.
+pub fn scene_disk_full(s: &mut AppState) {
+    seed_eight_inbox(s);
+    s.sys.disk = Some(DiskStatus::from_usage("Macintosh HD".into(), 256 * 1024 * 1024 * 1024, 1_503_238_553, 94, 15_891_378_995));
+}
+
+/// Scene `compose-failed`: Compose window with inline `07 · Failed · SMTP Auth Error` footer.
+pub fn scene_compose_failed(s: &mut AppState) {
+    seed_eight_inbox(s);
+    s.open_new_message();
+    let fm = s.accounts[6].clone();
+    if let Some(c) = s.compose.as_mut() {
+        if let Some(idx) = c.choices.iter().position(|ch| ch.account == fm.id) {
+            c.from = idx;
+        }
+        c.to = TextEdit::new("Sam Okafor <sam@oakline.example>");
+        c.subject = TextEdit::new("Q4 renewal schedule");
+        c.body = TextEdit::new("Hi Sam,\n\nSharing the updated schedule ahead of Monday.").with_return_inserts_newline(true);
+        c.send_state =
+            SendState::Failed { message: format!("SMTP auth failed on {} · 535", fm.email), code: Some("535".into()), is_auth: true };
+    }
+}
+
+/// Scene `compose-offline`: Compose window with inline `08 · Offline Queued` footer.
+pub fn scene_compose_offline(s: &mut AppState) {
+    seed_eight_inbox(s);
+    s.sys.network_online = false;
+    s.open_answer(DraftKind::Reply);
+    if let Some(c) = s.compose.as_mut() {
+        c.body = TextEdit::new("Hi Mira,\n\nRestarted the export job for you.").with_return_inserts_newline(true);
+        c.send_state = SendState::OfflineQueued;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_scutil_reachability_flags() {
+        assert!(parse_scutil_reachability("Reachable,Transient Connection\n"));
+        assert!(parse_scutil_reachability("Reachable\n"));
+        assert!(!parse_scutil_reachability("Not Reachable\n"));
+        assert!(!parse_scutil_reachability(""));
+    }
+
+    #[test]
+    fn formats_short_ages() {
+        assert_eq!(ago_short(12), "just now");
+        assert_eq!(ago_short(14 * 60), "14m ago");
+        assert_eq!(ago_short(2 * 3600 + 120), "2h ago");
+        assert_eq!(ago_short(3 * 86_400), "3d ago");
+    }
+
+    #[test]
+    fn attachment_caps_adapt_per_provider() {
+        assert_eq!(attachment_limit_mb(ProviderKind::Gmail, "alex@northwind.example"), 25);
+        assert_eq!(attachment_limit_mb(ProviderKind::Resend, "hello@harbor.example"), 40);
+        assert_eq!(attachment_limit_mb(ProviderKind::Graph, "alex@outlook.example"), 35);
+        assert_eq!(attachment_limit_mb(ProviderKind::Imap, "smtp.fastmail.com"), 50);
+        assert_eq!(attachment_limit_mb(ProviderKind::Imap, "imap.mail.me.com"), 20);
+    }
+}

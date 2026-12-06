@@ -140,6 +140,7 @@ winin popin popup chk drain dockin sendpulse warnin toastin fadein cmp-grow cmp-
 recpulse
 sumin
 drag-lift dragfloat dropglow
+qin bnrin
 """.split())
 
 

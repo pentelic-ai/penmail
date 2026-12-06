@@ -29,6 +29,7 @@ mod settings;
 mod snooze;
 mod state;
 mod sync;
+mod system;
 mod theme;
 mod triage;
 mod ui;
@@ -575,6 +576,23 @@ fn scenes() -> &'static [Scene] {
         ("reading-summary", ai::sample_reading_summary),
         ("morning-briefing", ai::sample_morning_briefing),
         ("settings-privacy-ai", ai::sample_settings_privacy_ai),
+        ("states-03", system::scene_states_03),
+        ("states-04", system::scene_states_04),
+        ("states-05", system::scene_states_05),
+        ("states-06", system::scene_states_06),
+        ("compose-06", system::scene_compose_06),
+        ("outbox", system::scene_outbox),
+        ("reauth-microsoft", system::scene_reauth_microsoft),
+        ("reauth-imap", system::scene_reauth_imap),
+        ("reauth-resend", system::scene_reauth_resend),
+        ("check-all", system::scene_check_all),
+        ("reader-skeleton", system::scene_reader_skeleton),
+        ("bounce", system::scene_bounce),
+        ("rate-limited", system::scene_rate_limited),
+        ("tls-warning", system::scene_tls_warning),
+        ("disk-full", system::scene_disk_full),
+        ("compose-failed", system::scene_compose_failed),
+        ("compose-offline", system::scene_compose_offline),
     ]
 }
 
@@ -671,7 +689,7 @@ static MAIN_HANDLE: std::sync::OnceLock<rune::AppHandle<AppState>> = std::sync::
 /// Autosave: a changed draft is written at most every two seconds.
 const AUTOSAVE: std::time::Duration = std::time::Duration::from_secs(2);
 
-fn poll(s: &mut AppState, _now: f64, tx: &mut Tx) -> bool {
+fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     // Live search: run the field's query when it changes.
     let typed = s.search.text.trim();
@@ -709,9 +727,10 @@ fn poll(s: &mut AppState, _now: f64, tx: &mut Tx) -> bool {
     changed |= ui::toast::expire(s, tx);
     changed |= motion::play_haptics(&mut s.fx, tx);
     changed |= motion::expire_copied(s, tx);
-    changed |= onboarding::poll(s, _now, tx);
+    changed |= onboarding::poll(s, now, tx);
     changed |= macos::drag::poll_auto_expand(s, tx);
     sync_macos_chrome(s);
+    changed |= s.tick_system(now, tx);
     changed | poll_reader(s)
 }
 

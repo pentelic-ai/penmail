@@ -299,6 +299,24 @@ lucide!(
     "pm-cpu",
     r#"<rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 2v2M15 2v2M9 20v2M15 20v2M2 9h2M2 15h2M20 9h2M20 15h2"/>"#
 );
+lucide!(
+    SHIELD_ALERT,
+    "pm-shield-alert",
+    r#"<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/><path d="M12 8v4"/><path d="M12 16h.01"/>"#
+);
+lucide!(
+    HARD_DRIVE,
+    "pm-hard-drive",
+    r#"<line x1="22" y1="12" x2="2" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" y1="16" x2="6.01" y2="16"/><line x1="10" y1="16" x2="10.01" y2="16"/>"#
+);
+lucide!(CORNER_UP_LEFT, "pm-corner-up-left", r#"<polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/>"#);
+
+/// Pointer cursor arrow for hover state specs (`compose-06` #02).
+pub static POINTER: Icon = Icon {
+    name: "pm-pointer",
+    view: 24.0,
+    body: r#"<path fill="currentColor" stroke="currentColor" stroke-width="1" stroke-linejoin="round" d="m4 4 7 17 2.5-6.5L20 12 4 4z"/>"#,
+};
 
 /// The Penmail mark (brand kit `mark.svg`): pocket at full ink, flap at 70%, lip at 20%.
 pub static MARK: Icon = Icon {

@@ -98,16 +98,40 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
             );
     }
     let syncing = !s.syncing_accounts.is_empty();
+    let mail_offline = !s.sys.network_online;
     let err = s.sync_errors.first();
-    let (dot, left) = if let (Some((days, left)), None) = (s.offline, &s.notice) {
-        (i.warning, format!("setup sync paused · offline {days} of 30 days{}", if left == 0 { " · connect to refresh limits" } else { "" }))
+    let (dot, left, left_color) = if mail_offline && s.notice.is_none() {
+        let q = s.sys.queued_count();
+        let msg = match q {
+            0 => "offline · changes will sync".to_owned(),
+            1 => "offline · 1 message queued · changes will sync".to_owned(),
+            n => format!("offline · {n} messages queued · changes will sync"),
+        };
+        (i.warning, msg, i.warning)
+    } else if let (Some((days, left)), None) = (s.offline, &s.notice) {
+        (
+            i.warning,
+            format!("setup sync paused · offline {days} of 30 days{}", if left == 0 { " · connect to refresh limits" } else { "" }),
+            i.muted,
+        )
     } else if let Some((msg, bad)) = &s.notice {
-        (if *bad { i.warning } else { i.accent }, msg.clone())
+        (if *bad { i.warning } else { i.accent }, msg.clone(), i.muted)
+    } else if let Some(auth) = s.sys.auth_expired.first() {
+        let (active, total) = s.active_account_counts();
+        (i.warning, format!("{active} of {total} synced · {} needs sign-in", auth.provider_name), i.muted)
+    } else if let Some(tls) = s.sys.tls_issues.first() {
+        let (active, total) = s.active_account_counts();
+        (i.danger, format!("{active} of {total} synced · certificate changed on {}", tls.host), i.muted)
+    } else if let Some(rl) = s.sys.rate_limits.first() {
+        let left = (rl.retry_until - s.now_secs()).max(0);
+        (i.warning, format!("{} paused · retry in {left}s", rl.provider), i.muted)
+    } else if let Some(ch) = s.sys.check_all.as_ref().filter(|c| c.active) {
+        (i.accent, format!("checking {} accounts…", ch.accounts.len()), i.muted)
     } else if let Some((id, msg)) = err {
         let who = s.account(id).map(|a| a.label().to_owned()).unwrap_or_default();
-        (i.warning, format!("{who}: {msg}"))
+        (i.warning, format!("{who}: {msg}"), i.muted)
     } else if syncing {
-        (i.accent, "syncing…".to_owned())
+        (i.accent, "syncing…".to_owned(), i.muted)
     } else {
         let ago = s.last_sync.and_then(|t| t.elapsed().ok()).map(|d| d.as_secs());
         let when = match ago {
@@ -118,19 +142,21 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
         };
         let accts = format!("{} account{}", s.accounts.len(), if s.accounts.len() == 1 { "" } else { "s" });
         match coverage_label(&s.coverage) {
-            Some(c) => (i.accent, c),
-            None => (i.success, format!("{when} · {accts}")),
+            Some(c) => (i.accent, c, i.muted),
+            None => (i.success, format!("{when} · {accts}"), i.muted),
         }
     };
     // The only idle loops: the syncing dot breathes (`sync-glow`), the offline dot pulses (`qpulse`).
-    let live = if s.offline.is_some() && s.notice.is_none() {
+    let live = if (mail_offline || s.offline.is_some()) && s.notice.is_none() {
         Some(motion::PULSE_QUEUE)
-    } else if s.notice.is_none() && err.is_none() && (syncing || coverage_label(&s.coverage).is_some()) {
+    } else if s.notice.is_none() && err.is_none() && s.sys.auth_expired.is_empty() && (syncing || coverage_label(&s.coverage).is_some()) {
         Some(motion::SYNC_GLOW)
     } else {
         None
     };
-    let center = if let Some(slot) = s.account_hud {
+    let center = if mail_offline {
+        format!("{} · local cache active", s.folder_title())
+    } else if let Some(slot) = s.account_hud {
         if slot == 0 {
             format!("All Inboxes · {} unread · ⌘0", s.unread)
         } else if let Some(a) = s.accounts.get(slot - 1) {
@@ -263,6 +289,13 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
     } else {
         "⌘K commands · ? shortcuts"
     };
+    let center_color = if mail_offline { i.emphasis } else { i.muted };
+    // Offline (`states-03`): the bar warms with the warning ink so it reads at a glance.
+    let (bar_fill, bar_border) = if mail_offline {
+        (crate::theme::srgb_mix(i.bg, i.warning, 0.18), crate::theme::srgb_mix(i.border, i.warning, 0.50))
+    } else {
+        (i.bg, i.border)
+    };
     row()
         .key("status")
         .h(24.0)
@@ -270,8 +303,8 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
         .px(12.0)
         .gap(16.0)
         .center_y()
-        .fill(i.bg)
-        .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
+        .fill(bar_fill)
+        .border_sides([1.0, 0.0, 0.0, 0.0], bar_border)
         .child(
             row()
                 .grow(1.0)
@@ -279,9 +312,9 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
                 .gap(6.0)
                 .center_y()
                 .child(status_dot(dot, live))
-                .child(text(left).font(mono(size::XS)).color(i.muted).truncate()),
+                .child(text(left).font(mono(size::XS)).color(left_color).truncate()),
         )
-        .child(text(center).font(mono(size::XS)).color(i.muted).truncate())
+        .child(text(center).font(mono(size::XS)).color(center_color).truncate())
         .child(row().grow(1.0).min_w(0.0).justify_end().child(text(right).font(mono(size::XS)).color(i.muted)))
 }
 

@@ -119,10 +119,13 @@ impl ResendProvider {
                 .send()
                 .await
                 .map_err(|e| Error::Other(format!("network: {e}")))?;
-            if res.status().as_u16() == 429 && tries < 4 {
+            if res.status().as_u16() == 429 && tries < 2 {
+                let wait = crate::parse_retry_after(res.headers(), 1);
+                if wait > 3 {
+                    return check(res).await;
+                }
                 tries += 1;
-                let wait = res.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(1u64);
-                tokio::time::sleep(std::time::Duration::from_secs(wait.min(30))).await;
+                tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
                 continue;
             }
             return check(res).await;
@@ -226,10 +229,17 @@ async fn check(res: reqwest::Response) -> Result<reqwest::Response> {
     if status.is_success() {
         return Ok(res);
     }
+    let retry_after = crate::parse_retry_after(res.headers(), 30);
     let body: Value = res.json().await.unwrap_or(Value::Null);
     let msg = body["message"].as_str().unwrap_or("").to_owned();
     Err(match status.as_u16() {
         401 | 403 => Error::Login(format!("Resend refused the API key: {msg}")),
+        429 => Error::RateLimited {
+            provider: "Resend".into(),
+            host: "api.resend.com".into(),
+            retry_after_secs: retry_after,
+            detail: if msg.is_empty() { "Resend API burst limit reached".into() } else { msg },
+        },
         s if s >= 500 => Error::Other(format!("Resend: HTTP {s}")),
         s => Error::Other(format!("Resend: HTTP {s}: {msg}")),
     })
@@ -443,8 +453,8 @@ impl Provider for ResendProvider {
             .json(&send_body(msg))
             .send()
             .await
-            .map_err(|e| Error::Smtp(format!("network: {e}")))?;
-        let v: Value = check(res).await.map_err(|e| Error::Smtp(e.to_string()))?.json().await.map_err(|e| Error::Smtp(e.to_string()))?;
+            .map_err(|e| Error::Other(format!("network: {e}")))?;
+        let v: Value = check(res).await?.json().await.map_err(|e| Error::Smtp(e.to_string()))?;
         Ok(v["id"].as_str().unwrap_or_default().to_owned())
     }
 

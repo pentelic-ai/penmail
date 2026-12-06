@@ -88,6 +88,9 @@ fn earlier_row(s: &AppState, i: &Ink, m: &MessageMeta, now: i64) -> El {
 }
 
 pub(super) fn reader(s: &AppState, i: &Ink) -> El {
+    if s.folder == crate::state::Folder::Outbox {
+        return outbox_reader(s, i);
+    }
     if !s.inbox.bulk_selected.is_empty() {
         return super::panels::bulk_summary(s, i);
     }
@@ -105,6 +108,19 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
             .child(icon(&icons::MARK, 32.0).color(i.border_strong))
             .child(text("No message selected").font(mono(size::SM)).color(i.muted).mt(12.0));
     };
+    if s.sys.force_reader_skeleton || s.sys.reader_skeleton_visible {
+        return col().key("reader").grow(1.0).min_w(0.0).h_full().min_h(0.0).fill(i.surface).child(
+            col()
+                .key("reader-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .pt(28.0)
+                .px(40.0)
+                .pb(24.0)
+                .child(col().w_full().max_w(680.0).child(crate::ui::skeleton::reader_skeleton(i))),
+        );
+    }
     let m = &it.meta;
     let now = now(s);
     let provider_kind = s.account(&m.account).map(|a| a.provider).unwrap_or(pm_core::ProviderKind::Imap);
@@ -177,7 +193,8 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
     });
 
     // Route bar (`ReadRouteBar`): provider badge, "Landed in <addr> · <provider>", SPF/DKIM/DMARC badge.
-    let auth_badge: El = match s.reader.auth.as_ref().and_then(pm_core::AuthResults::badge) {
+    // F (`states-03`): offline, the route's right side says how fresh the cached copy is.
+    let auth_badge: El = match s.reader.auth.as_ref().and_then(pm_core::AuthResults::badge).filter(|_| s.sys.network_online) {
         Some((label_text, AuthTone::Pass)) => row()
             .key("auth-badge")
             .gap(6.0)
@@ -193,6 +210,8 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
         Some((label_text, AuthTone::Neutral)) => {
             row().key("auth-badge").gap(6.0).center_y().child(text(label_text).font(mono(size::XS)).color(i.muted))
         }
+        // F (`states-03`): offline, the route says how fresh the cached copy is.
+        None if !s.sys.network_online => text(s.cached_sync_label()).font(mono(size::XS)).color(i.muted).truncate(),
         None => text(format!("replies as {}", it.account_email)).font(mono(size::XS)).color(i.muted).truncate(),
     };
 
@@ -369,7 +388,19 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
         );
 
     // Message body: live WKWebView HTML slot, headless HTML email canvas preview, or native plain body.
-    let content: El = if let Some(preview) = &s.reader.html_preview {
+    // F: a bounce (DSN) reads as a recovery card (`states-05`); a reply queued offline sits under
+    // the message it answers (`states-03`).
+    let bounce = s.sys.bounce.as_ref().filter(|b| b.message_id == m.id);
+    let queued_reply = s.sys.queued_reply_for(&m.id);
+    let content: El = if let Some(b) = bounce {
+        let mut c = col().key("reader-bounce").w_full().gap(16.0).child(crate::ui::banners::bounce_card(i, b, false));
+        if b.show_raw
+            && let Some(raw_txt) = &s.body.text
+        {
+            c = c.child(plain_body(s, i, &m.id, raw_txt));
+        }
+        c
+    } else if let Some(preview) = &s.reader.html_preview {
         html_canvas_preview(i, preview, !s.remote_images_allowed())
     } else if s.body.html.is_some() && !rune::is_headless() {
         // HTML mail: the sandboxed WKWebView (themed to match) is laid over this slot (see `main.rs`).
@@ -386,6 +417,19 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
         plain_body(s, i, &m.id, t)
     } else {
         text("Loading message…").font(mono(size::XS)).color(i.muted).mt(8.0)
+    };
+    let content = match queued_reply {
+        Some(q) => {
+            let user_initials =
+                s.me.as_ref()
+                    .map(|me| pm_core::Address::new(me.user.name.as_deref(), me.user.email.clone()).initials())
+                    .unwrap_or_else(|| "AR".into());
+            col()
+                .w_full()
+                .child(content.pb(16.0).border_sides([0.0, 0.0, 1.0, 0.0], i.border))
+                .child(crate::ui::banners::queued_reply_card(s, i, q, &user_initials, &short_time(q.updated_at, now)))
+        }
+        None => content,
     };
 
     // Optional deployment meta footer (`reading-04`).
@@ -490,7 +534,17 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
     // Quick replies (`reading-07`, keys 1-3) sit above the docked reply bar while composing isn't.
     let quick_replies = if composing_inline { None } else { crate::ui::ai::quick_replies(s, i) };
 
-    col().key("reader").grow(1.0).min_w(0.0).h_full().min_h(0.0).fill(i.surface).child(scroll_pane).children(quick_replies).children(docked)
+    col()
+        .key("reader")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .fill(i.surface)
+        .child(scroll_pane)
+        .children(quick_replies)
+        .children(docked)
+        .children(crate::ui::banners::offline_toast(s, i))
 }
 
 /// Slot for Package I (`reading-07` on-device AI summary card). Renders nothing when `None`
@@ -1484,4 +1538,87 @@ pub fn long_time(ts: i64) -> String {
 fn full_time(ts: i64, now: i64) -> String {
     let short = short_time(ts, now);
     if short.contains(':') { format!("Today {short}") } else { short }
+}
+
+fn outbox_reader(s: &AppState, i: &Ink) -> El {
+    let Some(draft) = s.sys.outbox_selected.and_then(|n| s.sys.outbox.get(n)).or_else(|| s.sys.outbox.first()) else {
+        return col()
+            .key("reader")
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .center()
+            .fill(i.surface)
+            .child(icon(&icons::UPLOAD, 28.0).color(i.border_strong))
+            .child(text("No outgoing messages waiting").font(mono(size::SM)).color(i.muted).mt(12.0));
+    };
+    let now_ts = now(s);
+    let user_initials =
+        s.me.as_ref()
+            .map(|me| pm_core::Address::new(me.user.name.as_deref(), me.user.email.clone()).initials())
+            .unwrap_or_else(|| "AR".into());
+    let mut article = col()
+        .key(format!("outbox-article-{}", draft.id))
+        .w_full()
+        .max_w(680.0)
+        .gap(14.0)
+        .child(
+            text(if draft.subject.trim().is_empty() { "(no subject)".to_owned() } else { draft.subject.clone() })
+                .font(mono(size::XXL).tracking(-0.48).lh(31.0))
+                .color(i.ink)
+                .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .py(10.0)
+                .px(12.0)
+                .gap(10.0)
+                .center_y()
+                .fill(i.subtle)
+                .border(1.0, i.border)
+                .child(text("To").font(sans(size::SM, 400.0)).color(i.muted))
+                .child(text(draft.to.clone()).font(mono(size::SM)).color(i.emphasis).grow(1.0).truncate())
+                .child(text(format!("from {}", draft.from.email)).font(mono(size::XS)).color(i.muted)),
+        );
+    if draft.state == pm_core::DraftState::Failed {
+        if let Some(card) = s.sys.send_failure.as_ref().filter(|f| f.draft_id.as_deref() == Some(&draft.id) || f.account == draft.account) {
+            article = article.child(crate::ui::banners::send_failed_card(i, card, false, true));
+        } else if let Some(err) = &draft.error {
+            let acct = s.account(&draft.account);
+            let fallback = crate::system::SendFailureCard {
+                draft_id: Some(draft.id.clone()),
+                account: draft.account.clone(),
+                provider: acct.map(|a| a.provider).unwrap_or(pm_core::ProviderKind::Imap),
+                color: acct.map(|a| a.color).unwrap_or(0),
+                email: draft.from.email.clone(),
+                server: acct
+                    .and_then(|a| a.imap.as_ref())
+                    .map(|im| format!("{}:{}", im.smtp.host, im.smtp.port))
+                    .unwrap_or_else(|| "provider".into()),
+                recipient: draft.to.clone(),
+                code: "SEND FAILED".into(),
+                detail: format!("Message to {} couldn't be sent. It is safely saved in Outbox.", draft.to),
+                response: err.clone(),
+                log_lines: vec![err.clone()],
+                show_log: false,
+                auth_error: err.to_ascii_lowercase().contains("535") || err.to_ascii_lowercase().contains("auth"),
+            };
+            article = article.child(crate::ui::banners::send_failed_card(i, &fallback, false, true));
+        }
+    }
+    let q_time = short_time(draft.updated_at, now_ts);
+    article = article.child(crate::ui::banners::queued_reply_card(s, i, draft, &user_initials, &q_time));
+    col().key("reader").grow(1.0).min_w(0.0).h_full().min_h(0.0).fill(i.surface).child(
+        col()
+            .key("outbox-reader-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .pt(28.0)
+            .px(40.0)
+            .pb(24.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(article),
+    )
 }

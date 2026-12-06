@@ -118,6 +118,12 @@ pub fn button(i: &Ink, key: &str, label_text: &str, hint: Option<&str>, tone: To
     if let Some(hint) = hint {
         let hint_el = if hint == "↵" {
             icon(&icons::ENTER, 14.0).color(fg.alpha(0.8))
+        } else if hint == "⌘ ↵" || hint == "⌘↵" {
+            row()
+                .gap(2.0)
+                .center_y()
+                .child(text("⌘").font(mono(size::XS)).color(fg.alpha(0.72)))
+                .child(icon(&icons::ENTER, 11.0).color(fg.alpha(0.72)))
         } else {
             text(hint).font(mono(size::XS)).color(fg.alpha(0.72))
         };
@@ -203,10 +209,16 @@ pub fn rolling_number(key: &str, n: i64, font: rune::TextStyle, c: Color, rising
 }
 
 /// A loading button: same geometry and tone as [`button`], with a leading 2x2 spinner and
-/// interactions disabled while the action is in flight.
+/// interactions disabled while the action is in flight (`states-06` #06).
 pub fn button_loading(i: &Ink, key: &str, label_text: &str, tone: Tone, sz: Size) -> El {
     let (h, px, fs) = button_metrics(sz);
-    let (fill, fg, border, _) = button_colors(i, tone);
+    let (fill, fg, border, alpha) = match tone {
+        Tone::Ink => (i.ink, i.on_ink, Color::TRANSPARENT, 0.90),
+        Tone::Ghost => (i.subtle, i.emphasis, i.border_strong, 1.0),
+        Tone::Quiet => (Color::TRANSPARENT, i.text, Color::TRANSPARENT, 0.90),
+        Tone::Accent => (i.accent, i.on_accent, Color::TRANSPARENT, 0.94),
+        Tone::Danger => (crate::theme::srgb_mix(i.surface, i.danger, 0.08), i.danger, i.danger, 1.0),
+    };
     row()
         .key(key)
         .role("button")
@@ -215,9 +227,10 @@ pub fn button_loading(i: &Ink, key: &str, label_text: &str, tone: Tone, sz: Size
         .h(h)
         .px(px)
         .gap(8.0)
-        .center_y()
+        .center()
         .fill(fill)
         .border(1.0, border)
+        .opacity(alpha)
         .child(spinner(&format!("{key}-spin"), Spin::Sm, fg))
         .child(text(label_text).font(sans(fs, 500.0)).color(fg))
 }
@@ -505,15 +518,15 @@ pub fn progress(i: &Ink, key: &str, label_text: &str, fill_frac: f32, bar_color:
 }
 
 /// An indeterminate progress bar (canvas `StProgress`): a 30 % segment sweeps across.
+/// Pass `w <= 0.0` to fill the parent width (`w_full`).
 pub fn progress_indeterminate(i: &Ink, key: &str, w: f32, bar_color: Color, sz: ProgressSize) -> El {
-    row()
-        .key(key)
-        .role("progressbar")
-        .w(w)
-        .h(sz.height())
-        .fill(i.border)
-        .clip_soft(0.0)
-        .child(el().h_full().w(w * 0.3).fill(bar_color).looping(motion::progress_sweep()))
+    let bar = if rune::is_headless() {
+        row().w_full().h_full().child(el().w_frac(0.32).h_full()).child(el().w_frac(0.30).h_full().fill(bar_color))
+    } else {
+        row().w_full().h_full().child(el().h_full().w_frac(0.30).fill(bar_color).looping(motion::progress_sweep()))
+    };
+    let track = row().key(key).role("progressbar").h(sz.height()).fill(i.border).clip_soft(0.0).child(bar);
+    if w > 0.0 { track.w(w) } else { track.w_full() }
 }
 
 /// An indeterminate 2 pt accent progress bar (canvas `StProgress`).
@@ -554,20 +567,40 @@ pub struct Banner<'a> {
 /// A status / error / notice banner or card (canvas `StBanner`).
 pub fn banner(i: &Ink, spec: Banner<'_>) -> El {
     let (bg, rule, ic_color, code_fg, code_border) = match spec.tone {
-        BannerTone::Warning => (i.surface.mix(i.warning, 0.06), i.warning, i.warning, i.warning, i.border.mix(i.warning, 0.35)),
-        BannerTone::Danger => (i.surface.mix(i.danger, 0.06), i.danger, i.danger, i.danger, i.border.mix(i.danger, 0.35)),
-        BannerTone::Info => (i.surface.mix(i.accent, 0.07), i.accent, i.accent, i.accent, i.border.mix(i.accent, 0.35)),
+        BannerTone::Warning => (
+            crate::theme::srgb_mix(i.surface, i.warning, 0.06),
+            i.warning,
+            i.warning,
+            i.warning,
+            crate::theme::srgb_mix(i.border, i.warning, 0.35),
+        ),
+        BannerTone::Danger => (
+            crate::theme::srgb_mix(i.surface, i.danger, 0.06),
+            i.danger,
+            i.danger,
+            i.danger,
+            crate::theme::srgb_mix(i.border, i.danger, 0.35),
+        ),
+        BannerTone::Info => (
+            crate::theme::srgb_mix(i.surface, i.accent, 0.07),
+            i.accent,
+            i.accent,
+            i.accent,
+            crate::theme::srgb_mix(i.border, i.accent, 0.35),
+        ),
         BannerTone::Neutral => (i.subtle, i.border_strong, i.muted, i.muted, i.border),
     };
     let title_el = match spec.layout {
-        BannerLayout::Card => text(spec.title).font(mono(size::MD)).color(i.ink),
-        BannerLayout::Banner => text(spec.title).font(sans(size::SM, 500.0)).color(i.ink),
+        BannerLayout::Card => text(spec.title).font(mono(size::MD)).color(i.ink).wrap(),
+        BannerLayout::Banner => text(spec.title).font(sans(size::SM, 500.0)).color(i.ink).wrap(),
     };
-    let mut head = row().w_full().gap(8.0).center_y().wrap().child(title_el);
-    if let Some(code) = spec.code {
-        head = head.child(row().h(18.0).px(6.0).center().fill(i.bg).border(1.0, code_border).child(label(code, code_fg)));
-    }
-    let mut body = col().grow(1.0).min_w(0.0).gap(if spec.layout == BannerLayout::Banner { 4.0 } else { 6.0 }).child(head);
+    let code_el = spec.code.map(|code| row().h(18.0).px(6.0).center().fill(i.bg).border(1.0, code_border).child(label(code, code_fg)));
+    let head = if spec.layout == BannerLayout::Banner {
+        row().w_full().min_w(0.0).gap(8.0).items_start().child(title_el.grow(1.0).min_w(0.0)).children(code_el)
+    } else {
+        row().w_full().min_w(0.0).gap(8.0).center_y().wrap().child(title_el).children(code_el)
+    };
+    let mut body = col().grow(1.0).min_w(0.0).h_full().gap(if spec.layout == BannerLayout::Banner { 4.0 } else { 6.0 }).child(head);
     if let Some(detail) = spec.detail {
         body = body.child(text(detail).font(sans(size::SM, 400.0)).color(i.text).wrap());
     }
@@ -575,7 +608,10 @@ pub fn banner(i: &Ink, spec: Banner<'_>) -> El {
         body = body.child(extra.mt(if spec.layout == BannerLayout::Banner { 2.0 } else { 4.0 }));
     }
     if !spec.actions.is_empty() {
-        let mut act = row().gap(8.0).center_y().wrap().mt(if spec.layout == BannerLayout::Banner { 4.0 } else { 6.0 });
+        if spec.layout == BannerLayout::Card {
+            body = body.child(el().grow(1.0));
+        }
+        let mut act = row().w_full().gap(8.0).center_y().wrap().mt(if spec.layout == BannerLayout::Banner { 4.0 } else { 6.0 });
         for a in spec.actions {
             act = act.child(a);
         }
@@ -622,7 +658,7 @@ pub fn menu_item(i: &Ink, item: MenuItem<'_>) -> El {
     let (fill, hover, fg, lead_color) = match item.state {
         MenuItemState::Default => (Color::TRANSPARENT, i.hover, i.emphasis, i.icon),
         MenuItemState::Hover => (i.hover, i.hover, i.ink, i.ink),
-        MenuItemState::Danger => (Color::TRANSPARENT, i.surface.mix(i.danger, 0.12), i.danger, i.danger),
+        MenuItemState::Danger => (Color::TRANSPARENT, crate::theme::srgb_mix(i.surface, i.danger, 0.12), i.danger, i.danger),
         MenuItemState::Disabled => (Color::TRANSPARENT, Color::TRANSPARENT, i.icon, i.icon),
     };
     let mut r = row()

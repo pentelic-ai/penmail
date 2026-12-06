@@ -20,6 +20,8 @@ pub const FAST: f32 = 0.120;
 pub const ROW: f32 = 0.180;
 /// `--dur-pane`: panes, sheets, toasts.
 pub const PANE: f32 = 0.240;
+/// Inline banners and queued cards (`bnrin`, `qin`, states-03/04): 260 ms ease-out.
+pub const BANNER_IN: f32 = 0.260;
 /// `--dur-page`: layout transitions (sidebar collapse, focus mode, staggered rows).
 pub const PAGE: f32 = 0.320;
 /// `--dur-hero`: onboarding heroes.
@@ -398,6 +400,16 @@ pub fn spin_cell(n: usize) -> Cycle {
         still: if n == 0 { 1.0 } else { 0.7 },
         fps: Cycle::DISPLAY_RATE,
     }
+}
+
+/// `dotpulse` (`states-06` 02 Checking N accounts): sequential wave of account dots pulsing
+/// opacity 0.35 -> 1.0 -> 0.35 over 1.6 s with 140 ms per-dot stagger.
+const DOT_WAVE_STOPS: &[(f32, f32)] = &[(0.00, 0.35), (0.10, 0.55), (0.22, 0.88), (0.35, 1.00), (0.55, 0.72), (0.75, 0.42), (1.00, 0.35)];
+
+pub fn dot_wave(n: usize) -> Cycle {
+    let period = 1.6_f32;
+    let delay = ((n % 8) as f32) * 0.14;
+    Cycle { period, phase: delay / period, stops: DOT_WAVE_STOPS, still: 0.75, fps: Cycle::DISPLAY_RATE }
 }
 
 /// A repeating opacity pulse (`pl`, `livepulse`, `pulsedot`, `okpulse`, `apipulse`, `qpulse`,

@@ -2101,3 +2101,153 @@ fn menubar_popover_filters_accounts_and_archives_in_place() {
     click(&mut rt, "mb-archive-0");
     assert_eq!(rt.state.items.len(), before - 1);
 }
+
+#[test]
+fn offline_mode_shows_outbox_queued_card_and_queues_replies() {
+    let mut rt = rt(crate::system::scene_states_03);
+    assert!(!rt.state.sys.network_online);
+    assert!(rt.find("f-outbox").is_some());
+    assert!(rt.find("queued-card-q-mira").is_some());
+    assert!(rt.find("offline-toast").is_some());
+
+    // Clicking "View outbox" on the floating toast switches to Folder::Outbox.
+    click(&mut rt, "offline-toast-outbox");
+    assert_eq!(rt.state.folder, crate::state::Folder::Outbox);
+    assert!(rt.state.sys.offline_toast.is_none());
+    assert!(rt.find("outbox-row-q-mira").is_some());
+
+    // Editing a queued reply opens it back in compose with OfflineQueued footer.
+    click(&mut rt, "queued-edit-reply");
+    assert!(rt.state.compose.is_some());
+    // C's footer renders the Offline Queued state (`compose-06` #08).
+    assert_eq!(rt.state.compose.as_ref().unwrap().send_state, crate::compose::SendState::OfflineQueued);
+    assert!(rt.find("compose-offline-dot").is_some());
+
+    // Clicking Queue puts it back into Outbox and restores the offline toast.
+    click(&mut rt, "compose-send");
+    assert!(rt.state.compose.is_none());
+    assert_eq!(rt.state.sys.outbox.len(), 2);
+    assert!(rt.state.sys.offline_toast.is_some());
+
+    // Cancelling a queued reply removes it from Outbox.
+    click(&mut rt, "queued-cancel-send");
+    assert_eq!(rt.state.sys.outbox.len(), 1);
+}
+
+#[test]
+fn auth_expired_reconnect_pause_and_dismiss_flows() {
+    let mut rt1 = rt(crate::system::scene_states_04);
+    assert!(rt1.find("auth-expired-banner").is_some());
+    assert_eq!(rt1.state.active_account_counts(), (7, 8));
+
+    // Reconnect opens Microsoft PKCE re-auth sheet.
+    click(&mut rt1, "auth-reconnect");
+    assert!(rt1.find("reauth-sheet").is_some());
+    click(&mut rt1, "reauth-submit");
+    assert!(rt1.state.sys.reauth.is_none());
+    assert!(rt1.state.sys.auth_expired.is_empty());
+    assert_eq!(rt1.state.active_account_counts(), (8, 8));
+
+    // Pause account marks it paused and hides the banner.
+    let mut rt2 = rt(crate::system::scene_states_04);
+    click(&mut rt2, "auth-pause");
+    assert!(rt2.find("auth-expired-banner").is_none());
+    assert_eq!(rt2.state.sys.paused_accounts.len(), 1);
+
+    // Dismiss hides banner while keeping the account's auth_expired state in sidebar.
+    let mut rt3 = rt(crate::system::scene_states_04);
+    click(&mut rt3, "auth-dismiss");
+    assert!(rt3.find("auth-expired-banner").is_none());
+    assert_eq!(rt3.state.sys.auth_expired.len(), 1);
+}
+
+#[test]
+fn imap_and_resend_reauth_validate_secret_before_reconnecting() {
+    // IMAP password re-entry rejects empty password, accepts non-empty.
+    let mut rt_imap = rt(crate::system::scene_reauth_imap);
+    click(&mut rt_imap, "reauth-submit");
+    assert!(rt_imap.state.sys.reauth.as_ref().unwrap().error.is_some());
+    type_into(&mut rt_imap, "reauth-secret", "app-pass-1234");
+    click(&mut rt_imap, "reauth-submit");
+    assert!(rt_imap.state.sys.reauth.is_none());
+
+    // Resend API key re-entry requires `re_` prefix.
+    let mut rt_rs = rt(crate::system::scene_reauth_resend);
+    type_into(&mut rt_rs, "reauth-secret", "invalid-key");
+    click(&mut rt_rs, "reauth-submit");
+    assert!(rt_rs.state.sys.reauth.as_ref().unwrap().error.is_some());
+    rt_rs.state.sys.reauth.as_mut().unwrap().secret = rune::TextEdit::new("re_valid_key_999");
+    rt_rs.frame(1.0 / 60.0);
+    click(&mut rt_rs, "reauth-submit");
+    assert!(rt_rs.state.sys.reauth.is_none());
+}
+
+#[test]
+fn cmd_r_reveals_check_all_drawer_and_collapses_when_done() {
+    let mut rt = rt(crate::sample::inbox);
+    assert!(rt.find("check-all-drawer").is_none());
+    rt.key(cmd('r'));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("check-all-drawer").is_some());
+    let ids: Vec<_> = rt.state.accounts.iter().map(|a| a.id.clone()).collect();
+    for id in ids {
+        rt.state.finish_check_all_account(&id);
+    }
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("check-all-drawer").is_none());
+}
+
+#[test]
+fn reader_skeleton_waits_180ms_before_showing() {
+    let mut rt = rt(|s| {
+        crate::sample::inbox(s);
+        s.body = crate::state::Body::default();
+        s.sys.begin_body_load();
+    });
+    // At t = 50 ms, skeleton must NOT flash yet.
+    rt.frame(0.05);
+    assert!(rt.find("reader-skeleton").is_none());
+    // Past 180 ms threshold, skeleton appears.
+    rt.frame(0.20);
+    rt.frame(0.02);
+    assert!(rt.find("reader-skeleton").is_some());
+    // Once body arrives, skeleton clears.
+    let item = rt.state.items[0].clone();
+    rt.state.body = crate::sample::body(&item);
+    rt.frame(0.02);
+    assert!(rt.find("reader-skeleton").is_none());
+}
+
+#[test]
+fn error_cards_tls_disk_bounce_and_compose_failed_are_interactive() {
+    // Bounce card: Raw notice toggles and Resend opens compose prefilled with closest contact.
+    let mut rt_b = rt(crate::system::scene_bounce);
+    assert!(rt_b.find("card-bounce").is_some());
+    click(&mut rt_b, "err-bounce-raw");
+    assert!(rt_b.state.sys.bounce.as_ref().unwrap().show_raw);
+    click(&mut rt_b, "err-bounce-resend");
+    assert_eq!(rt_b.state.compose.as_ref().unwrap().to.text, "mira@lakeside.example");
+
+    // TLS mismatch: Inspect opens cert sheet, Trust pins & clears issue.
+    let mut rt_t = rt(crate::system::scene_tls_warning);
+    assert!(rt_t.find("card-tls-mismatch").is_some());
+    click(&mut rt_t, "err-tls-inspect");
+    assert!(rt_t.find("cert-inspect-sheet").is_some());
+    click(&mut rt_t, "cert-trust");
+    assert!(rt_t.state.sys.tls_issues.is_empty());
+    assert!(rt_t.state.sys.cert_inspect.is_none());
+
+    // Disk full: Trim clears low-disk warning.
+    let mut rt_d = rt(crate::system::scene_disk_full);
+    assert!(rt_d.find("card-disk-full").is_some());
+    click(&mut rt_d, "err-disk-trim");
+    assert!(!rt_d.state.sys.disk.as_ref().unwrap().low);
+
+    // Compose failed footer: Re-auth opens reconnect sheet for the failing account.
+    let mut rt_c = rt(crate::system::scene_compose_failed);
+    assert!(matches!(rt_c.state.compose.as_ref().unwrap().send_state, crate::compose::SendState::Failed { is_auth: true, .. }));
+    assert!(rt_c.find("compose-retry").is_some());
+    click(&mut rt_c, "compose-reauth");
+    assert!(rt_c.state.sys.reauth.is_some());
+}

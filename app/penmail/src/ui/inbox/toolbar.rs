@@ -18,6 +18,9 @@ use super::{LIST_W, RAIL_W, SIDEBAR_W};
 
 fn search_placeholder(s: &AppState) -> String {
     let n = s.accounts.len();
+    if !s.sys.network_online {
+        return "Search local cache".into();
+    }
     if !s.inbox.account_filter.is_empty() {
         let k = s.inbox.account_filter.len();
         return format!("Search {k} filtered mailbox{}", if k == 1 { "" } else { "es" });
@@ -33,6 +36,16 @@ fn search_placeholder(s: &AppState) -> String {
 }
 
 fn reader_context_label(s: &AppState) -> String {
+    // F: Outbox and a reply queued offline under the open thread (`states-03`).
+    if s.folder == Folder::Outbox {
+        let q = s.sys.outbox_count();
+        return if q == 0 { "Outbox".into() } else { format!("Outbox · {q} message{}", if q == 1 { "" } else { "s" }) };
+    }
+    if let Some(it) = s.selected_item()
+        && s.sys.queued_reply_for(&it.meta.id).is_some()
+    {
+        return format!("Thread · {} messages (1 queued)", it.thread_count + 1);
+    }
     if !s.inbox.bulk_selected.is_empty() {
         let n = s.inbox.bulk_selected.len();
         let accts: HashSet<&pm_core::AccountId> =

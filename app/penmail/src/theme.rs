@@ -13,6 +13,22 @@ pub fn c(code: &str) -> Color {
     hex(code).unwrap_or(Color::WHITE)
 }
 
+/// Mixes `a` toward `b` by `t` in sRGB (matching CSS `color-mix(in srgb, ...)`), rather than
+/// `Color::mix`'s linear-light interpolation which over-brightens dark-mode tints and washes out
+/// light-mode tints.
+pub fn srgb_mix(a: Color, b: Color, t: f32) -> Color {
+    fn to_srgb(v: f32) -> f32 {
+        let x = v.clamp(0.0, 1.0);
+        if x <= 0.003_130_8 { x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 }
+    }
+    fn to_linear(v: f32) -> f32 {
+        let x = v.clamp(0.0, 1.0);
+        if x <= 0.040_45 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+    }
+    let mix = |x: f32, y: f32| to_linear(to_srgb(x) + (to_srgb(y) - to_srgb(x)) * t);
+    Color { r: mix(a.r, b.r), g: mix(a.g, b.g), b: mix(a.b, b.b), a: a.a + (b.a - a.a) * t }
+}
+
 /// The user's appearance preference (Settings > Appearance, device pref `pref.appearance`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Appearance {
