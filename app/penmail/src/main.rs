@@ -15,6 +15,7 @@ mod icons;
 mod keys;
 mod macos;
 mod motion;
+mod onboarding;
 mod palette;
 mod reader_state;
 mod rules;
@@ -255,6 +256,18 @@ fn scenes() -> &'static [Scene] {
         ("reading-05", sample::reading_05),
         ("reading-06", sample::reading_06),
         ("reading-09", sample::reading_09),
+        ("onboarding-welcome", onboarding::samples::welcome),
+        ("onboarding-providers", onboarding::samples::providers),
+        ("onboarding-reconnect", onboarding::samples::reconnect),
+        ("onboarding-microsoft", onboarding::samples::microsoft),
+        ("onboarding-imap", onboarding::samples::imap),
+        ("onboarding-resend", onboarding::samples::resend),
+        ("onboarding-accounts", onboarding::samples::accounts),
+        ("onboarding-personalize", onboarding::samples::personalize),
+        ("onboarding-shortcuts", onboarding::samples::shortcuts),
+        ("onboarding-first-sync", onboarding::samples::first_sync),
+        ("onboarding-first-inbox", onboarding::samples::first_inbox),
+        ("inbox-zero", onboarding::samples::inbox_zero),
     ]
 }
 
@@ -311,6 +324,7 @@ fn poll(s: &mut AppState, _now: f64, tx: &mut Tx) -> bool {
     changed |= ui::toast::expire(s, tx);
     changed |= motion::play_haptics(&mut s.fx, tx);
     changed |= motion::expire_copied(s, tx);
+    changed |= onboarding::poll(s, _now, tx);
     changed | poll_reader(s)
 }
 
@@ -325,6 +339,7 @@ fn poll_reader(s: &mut AppState) -> bool {
         // Show the selected message's HTML in the webview once per selection; hide the webview
         // under sheets and when there's no HTML to show.
         let want = if s.phase == Phase::Inbox
+            && !onboarding::covers_reader(s)
             && s.sheet.is_none()
             && s.compose.is_none()
             && s.limit.is_none()

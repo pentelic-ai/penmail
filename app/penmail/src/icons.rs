@@ -106,6 +106,9 @@ lucide!(FILTER, "pm-filter", r#"<path d="M3 6h18"/><path d="M7 12h10"/><path d="
 lucide!(USER, "pm-user", r#"<path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>"#);
 lucide!(CARD, "pm-card", r#"<rect width="20" height="14" x="2" y="5"/><path d="M2 10h20"/>"#);
 lucide!(ARROW_LEFT, "pm-arrow-left", r#"<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>"#);
+lucide!(ARROW_RIGHT, "pm-arrow-right", r#"<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>"#);
+lucide!(ARROW_UP, "pm-arrow-up", r#"<path d="m5 12 7-7 7 7"/><path d="M12 19V5"/>"#);
+lucide!(ARROW_DOWN, "pm-arrow-down", r#"<path d="M12 5v14"/><path d="m19 12-7 7-7-7"/>"#);
 lucide!(
     GEAR,
     "pm-gear",

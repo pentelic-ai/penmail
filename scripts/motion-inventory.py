@@ -98,10 +98,11 @@ s("tick-1 tick-2", "done", "counts change", "`parts::rolling_number`: each digit
 # ── Onboarding moments (motion-06) ───────────────────────────────────
 s("prov-ring-draw prov-logo-out prov-check-pop", "done", "mailbox connected", "the new mailbox's sidebar row: its dot shrinks out as a ring draws on from 12 o'clock and a tick pops 1.12× on `--ease-pop`, then the dot returns (`motion::connected_badge`). Package Onboarding's provider screens reuse the badge at their own size")
 s("sync-bar-1 sync-bar-2 sync-bar-3", "done", "backfill", "the coverage bar under the list header springs to each new fraction on `spring(PAGE)`; an indeterminate sweep shows before the server count is known")
-s("stepup stepdown archivego composelift cmdpop", "later", "shortcuts tour", "onboarding shortcuts tour isn't built yet")
-s("flow-dash pkt-travel inbox-pulse wireflow conv-settled-up conv-settled-dn conv-mid-up conv-mid-dn conv-high-up conv-high-dn", "later", "welcome hero", "the onboarding convergence hero isn't built yet (the app's welcome is account-01, which has no hero)")
+s("stepup stepdown archivego composelift cmdpop", "done", "shortcuts tour", "`ui/onboarding/tour.rs`: pressing a key replays its card's demo once (`motion::once` keyed by the press count): highlight steps ±34 pt, archived row slides out, compose and palette lift in")
+s("pkt-travel wireflow", "done", "welcome hero", "`ui/onboarding/welcome.rs`: a packet in each mailbox's hue slides along its wire (`LoopSpec::slide`, 2.8 s, staggered 420 ms); rows stagger in 140 ms apart")
+s("flow-dash inbox-pulse conv-settled-up conv-settled-dn conv-mid-up conv-mid-dn conv-high-up conv-high-dn", "later", "welcome hero", "the curved dashed wires and the 8-dot convergence finale need path drawing Rune elements don't do yet; the welcome uses straight hairline lanes")
 s("oauthslide dashflow", "later", "Google OAuth", "Gmail sign-in is waiting on Google's review")
-s("routehop", "later", "accounts added", "onboarding-06 isn't built yet")
+s("routehop", "done", "accounts added", "`ui/onboarding/setup.rs`: the routing arrow hops 3 pt (`motion::looped`, 2.4 s)")
 s("recpulse", "later", "shortcut recorder", "settings · keyboard isn't built yet")
 
 # ── Haptics and sound (motion-07) ────────────────────────────────────
@@ -128,6 +129,7 @@ slot-roll dot-crossfade acct-hi-1 acct-hi-2 acct-hi-3 wave-sent wave-mail wave-e
 tgl-track tgl-knob-move lbl-on lbl-off chk-box chk-draw check-icon copy-icon tick-1 tick-2
 kbd-depress kbd-tap kbd-hit j-tap k-tap arrive-row arrive-flash fadein fin fadeup
 prov-ring-draw prov-logo-out prov-check-pop sync-bar-1 sync-bar-2 sync-bar-3
+stepup stepdown archivego composelift cmdpop pkt-travel wireflow routehop coachin panelin
 """.split())
 
 

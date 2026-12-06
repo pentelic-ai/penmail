@@ -12,6 +12,8 @@ SCENES=(
   limit-mailboxes limit-devices offline sign-out encryption-setup encryption-unlock approve-device
   settings-account settings-devices settings-plan settings-rules settings-privacy rules-new
   limit-rules send-later send-later-free first-sync syncing empty
+  onboarding-welcome onboarding-providers onboarding-reconnect onboarding-microsoft onboarding-imap onboarding-resend
+  onboarding-accounts onboarding-personalize onboarding-shortcuts onboarding-first-sync onboarding-first-inbox inbox-zero
   reading-01 reading-04 reading-05 reading-06 reading-09
 )
 for scene in "${SCENES[@]}"; do

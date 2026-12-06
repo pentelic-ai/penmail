@@ -35,8 +35,19 @@ pub fn inbox(s: &AppState, _cx: &mut Cx<AppState>, i: &Ink) -> El {
         .fill(i.bg)
         .child(toolbar::toolbar(s, i))
         .child(offline_banner(s, i).unwrap_or_else(el))
-        .child(hrow().w_full().grow(1.0).min_h(0.0).child(sidebar::sidebar(s, i)).child(list::list(s, i)).child(reader::reader(s, i)))
+        .child(hrow().w_full().grow(1.0).min_h(0.0).child(sidebar::sidebar(s, i)).child(panes(s, i)))
         .child(status::status(s, i))
+}
+
+/// The list and reader, or what takes their place: inbox zero (states-01) and the first-sync
+/// queue in the reader's place (states-02).
+fn panes(s: &AppState, i: &Ink) -> El {
+    use crate::ui::onboarding::first_inbox;
+    if crate::onboarding::zero_visible(s) {
+        return first_inbox::zero(s, i);
+    }
+    let right = if crate::onboarding::sync_panel_visible(s) { first_inbox::sync_panel(s, i) } else { reader::reader(s, i) };
+    hrow().grow(1.0).min_w(0.0).h_full().child(list::list(s, i)).child(right)
 }
 
 /// "Account · 10 Offline grace notice" (`2VtDJMxUw-`): Penmail can't reach Pentelic and works
