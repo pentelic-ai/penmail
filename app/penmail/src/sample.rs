@@ -56,8 +56,8 @@ const SAMPLES: [Sample; 9] = [
     },
     Sample {
         account: 2,
-        from: ("Coolify", "deploy@coolify.example"),
-        subject: "Deployment failed on penmail-site (main)",
+        from: ("Deploy bot", "alerts@harbor.example"),
+        subject: "Deployment failed on harbor-web (main)",
         snippet: "Build step exited with code 1 · next build · Type error in app/page.tsx.",
         mins_ago: 99,
         unread: true,

@@ -17,13 +17,13 @@
     {
       "id": "b2f1c3d4-0003-4a1b-9c2d-000000000003",
       "to": ["alerts@harbor.example"],
-      "from": "Coolify <deploy@coolify.example>",
+      "from": "Deploy bot <alerts@harbor.example>",
       "created_at": "2026-12-04T13:59:10.402Z",
-      "subject": "Deployment failed on penmail-site (main)",
+      "subject": "Deployment failed on harbor-web (main)",
       "bcc": [],
       "cc": [],
       "reply_to": [],
-      "message_id": "<deploy-77@coolify.example>",
+      "message_id": "<deploy-77@harbor.example>",
       "attachments": []
     }
   ]
