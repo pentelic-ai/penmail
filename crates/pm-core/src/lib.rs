@@ -147,6 +147,10 @@ pub struct Account {
     /// Index into the eight account hues (`--acct-1..8`), 0-based.
     pub color: u8,
     pub imap: Option<ImapSettings>,
+    /// More addresses this account receives for (Resend Inboxes: every address on the domain
+    /// it reads). The primary `email` is not repeated here.
+    #[serde(default)]
+    pub aliases: Vec<String>,
 }
 
 impl Account {

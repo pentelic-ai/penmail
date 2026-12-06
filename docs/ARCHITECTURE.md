@@ -46,7 +46,13 @@ app/penmail     Rune UI shell: screens, sheets, the background worker
     - **Actions:** `PATCH isRead`/`flag`, `POST /move`, `DELETE`. A 404 means `Gone`.
     - **Requests:** a 401 refreshes once; 429 and 503 honour `Retry-After`.
     - **No push:** Graph change notifications need a public HTTPS webhook, which would mean a server, so Graph accounts are polled every 60 s while Penmail is open.
-  - Resend is a stub until it lands. Gmail is "coming soon".
+  - **`ResendProvider`** (Resend Inboxes, with the person's own API key in the Keychain):
+    - **Mailboxes:** Inbox (`GET /emails/receiving?to=<the account's addresses>`) and Sent (`GET /emails`, filtered to the account's addresses).
+    - **Sync:** lists are newest first with `after` cursors. The first pass takes the newest 200; later passes read from the top until the newest id seen before, which is kept as the sync token. Backfill continues `after` the oldest stored id.
+    - **Bodies:** fetched on open from the signed `raw.download_url` (the original source), else rebuilt from text/HTML.
+    - **Send:** `POST /emails` with an `Idempotency-Key` and In-Reply-To/References headers.
+    - **No server-side state:** Resend keeps no read, star or folder state, so those actions stay local. Polled every 60 s while open.
+  - Gmail is "coming soon".
 - **pm-cloud:** the client for `api.pentelic.ai/v1`.
   - `SignIn` makes the PKCE verifier/challenge and `state`, builds the `pentelic.ai/sign-in` URL and checks the `penmail://auth/callback` URL.
   - `Client` exchanges the code, keeps the rotating refresh token in the Keychain, refreshes before expiry and once on a 401, and signs out when a refresh is refused.
@@ -112,6 +118,6 @@ The vault key is a synchronizable (iCloud Keychain) item in the access group `P3
 
 ## What's next
 
-- **M2:** the Resend provider and snooze. (Compose, actions, incremental sync, search and Microsoft Graph are in.) A live Graph run waits for a test Outlook / Microsoft 365 account.
+- **M2:** snooze and the keyboard sheet. (Compose, actions, incremental sync, search, Microsoft Graph and Resend are in.) Live Graph and Resend runs wait for test accounts.
 - **M3:** vault sync and recovery-key flow, devices, plan-limit UI, rules.
 - **M4:** Sparkle 2 updates and a signed, notarized DMG built locally (`scripts/bundle.sh`) and uploaded with `gh release create`.

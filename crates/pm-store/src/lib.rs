@@ -245,7 +245,12 @@ impl Store {
     // ───────────────────────────── accounts ─────────────────────────────
 
     pub fn upsert_account(&self, a: &Account) -> Result<()> {
-        let settings = a.imap.as_ref().map(serde_json::to_string).transpose()?;
+        // IMAP settings as stored since M1, or `{"aliases": [...]}` for accounts without them.
+        let settings = match (&a.imap, a.aliases.is_empty()) {
+            (Some(imap), _) => Some(serde_json::to_string(imap)?),
+            (None, false) => Some(serde_json::to_string(&serde_json::json!({"aliases": a.aliases}))?),
+            (None, true) => None,
+        };
         self.conn.execute(
             "INSERT INTO accounts (id, provider, email, display_name, color, settings, position, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, (SELECT COUNT(*) FROM accounts), strftime('%s','now'))
@@ -271,8 +276,12 @@ impl Store {
         let mut out = Vec::new();
         for row in rows {
             let (id, provider, email, display_name, color, settings) = row?;
-            let imap: Option<ImapSettings> = settings.as_deref().map(serde_json::from_str).transpose()?;
+            let value: Option<serde_json::Value> = settings.as_deref().map(serde_json::from_str).transpose()?;
+            let aliases: Vec<String> =
+                value.as_ref().and_then(|v| v.get("aliases")).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+            let imap: Option<ImapSettings> = value.filter(|v| v.get("imap").is_some()).map(serde_json::from_value).transpose()?;
             out.push(Account {
+                aliases,
                 id: AccountId::new(id),
                 provider: ProviderKind::parse(&provider).unwrap_or(ProviderKind::Imap),
                 email,
@@ -434,6 +443,19 @@ impl Store {
     /// The date of the oldest stored message of a mailbox.
     pub fn oldest_date(&self, mailbox: &MailboxId) -> Result<Option<i64>> {
         Ok(self.conn.query_row("SELECT MIN(date) FROM messages WHERE mailbox_id = ?1", [mailbox.as_str()], |r| r.get(0))?)
+    }
+
+    /// The provider id of the oldest stored message of a mailbox.
+    pub fn oldest_remote_id(&self, mailbox: &MailboxId) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT remote_id FROM messages WHERE mailbox_id = ?1 AND remote_id IS NOT NULL ORDER BY date ASC, rowid ASC LIMIT 1",
+                [mailbox.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten())
     }
 
     /// The lowest stored UID of a mailbox (where backfill continues from).

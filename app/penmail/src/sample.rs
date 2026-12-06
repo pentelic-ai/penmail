@@ -125,6 +125,7 @@ fn accounts() -> Vec<Account> {
                 smtp: Endpoint::new(host.replace("imap", "smtp"), 465, Security::Tls),
                 username: (*email).into(),
             }),
+            aliases: vec![],
         })
         .collect()
 }

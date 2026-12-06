@@ -77,6 +77,7 @@ async fn connect_list_fetch_store_idle_send() {
         display_name: None,
         color: 0,
         imap: Some(settings(&user)),
+        aliases: vec![],
     };
     let mut store = Store::open_in_memory().unwrap();
     store.upsert_account(&account).unwrap();
@@ -228,6 +229,7 @@ async fn actions_replay_from_the_op_log() {
         display_name: None,
         color: 0,
         imap: Some(settings(&user)),
+        aliases: vec![],
     };
     let mut store = Store::open_in_memory().unwrap();
     store.upsert_account(&account).unwrap();
@@ -312,6 +314,7 @@ async fn moves_fall_back_to_copy_and_expunge_without_move() {
         display_name: None,
         color: 0,
         imap: Some(settings(&user)),
+        aliases: vec![],
     };
     let mut store = Store::open_in_memory().unwrap();
     store.upsert_account(&account).unwrap();
@@ -371,6 +374,7 @@ async fn delta_scenario(p: ImapProvider, settings: ImapSettings, expect: pm_sync
         display_name: None,
         color: 0,
         imap: Some(settings),
+        aliases: vec![],
     };
     for i in 1..=8 {
         p.append("INBOX", &sample(i, None), false).await.unwrap();

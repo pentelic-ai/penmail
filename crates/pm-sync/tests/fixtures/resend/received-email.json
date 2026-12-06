@@ -1,0 +1,20 @@
+{
+  "object": "email",
+  "id": "b2f1c3d4-0002-4a1b-9c2d-000000000002",
+  "to": ["hello@harbor.example"],
+  "from": "Theo Marsh <theo@oakline.example>",
+  "created_at": "2026-12-04T11:20:00.000Z",
+  "subject": "Invoice #1042 question",
+  "html": "<p>Quick one on the October invoice: is the hosting line monthly or annual?</p>",
+  "html_format": "data_uri",
+  "text": "Quick one on the October invoice: is the hosting line monthly or annual?\n\nTheo",
+  "headers": {"from": "Theo Marsh <theo@oakline.example>", "mime-version": "1.0"},
+  "bcc": [],
+  "cc": ["billing@northwind.example"],
+  "reply_to": [],
+  "received_for": [],
+  "authentication": {"spf": "pass", "dkim": "pass", "dmarc": "pass"},
+  "message_id": "<inv-q-1@oakline.example>",
+  "raw": {"download_url": "{BASE}/raw/b2f1c3d4-0002?Signature=fixture", "expires_at": "2026-12-04T12:20:00.000Z"},
+  "attachments": []
+}

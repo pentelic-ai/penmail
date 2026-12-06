@@ -51,6 +51,15 @@ fn scenes() -> &'static [Scene] {
             s.add.form = true;
             s.add.email = rune::TextEdit::new("alex@contoso.example");
         }),
+        ("add-resend", |s| {
+            sample::inbox(s);
+            s.open_add_account();
+            s.add.choice = state::ProviderChoice::Resend;
+            s.add.form = true;
+            s.add.email = rune::TextEdit::new("hello@harbor.example");
+            s.add.aliases = rune::TextEdit::new("alerts@harbor.example");
+            s.add.password = rune::TextEdit::new("re_8a9f2c1d0e3b4a5f6789");
+        }),
         ("compose", |s| {
             sample::inbox(s);
             s.open_new_message();

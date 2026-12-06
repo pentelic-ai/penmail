@@ -76,14 +76,14 @@ impl ProviderChoice {
             Self::Fastmail => "App password · IMAP",
             Self::OtherImap => "Manual · Custom server",
             Self::Microsoft => "Sign in · Microsoft Graph",
-            Self::Resend => "Coming soon · Resend API",
+            Self::Resend => "API key · Resend Receiving",
             Self::Gmail => "Coming soon · after Google's review",
         }
     }
 
     /// Everything but Gmail works in this build.
     pub fn available(self) -> bool {
-        !matches!(self, Self::Gmail | Self::Resend)
+        !matches!(self, Self::Gmail)
     }
 
     pub fn default_servers(self) -> Option<(Endpoint, Endpoint)> {
@@ -124,6 +124,8 @@ pub struct AddAccount {
     pub error: Option<String>,
     /// The Microsoft sign-in URL while the browser is open (to copy if it didn't open).
     pub oauth_url: Option<String>,
+    /// Resend: more receiving addresses on the domain, comma-separated.
+    pub aliases: TextEdit,
 }
 
 impl Default for AddAccount {
@@ -141,6 +143,7 @@ impl Default for AddAccount {
             busy: false,
             error: None,
             oauth_url: None,
+            aliases: TextEdit::new(""),
         }
     }
 }

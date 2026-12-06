@@ -1,35 +1,367 @@
-//! Resend Inboxes through Resend's receiving API, with an API key kept in the Keychain.
-//! Milestone M2.
+//! Resend Inboxes: mail received on a domain verified with Resend, read through Resend's
+//! receiving API with the person's own API key (in the Keychain), and replies sent through the
+//! Resend API. See pentelic.ai/docs/connect-resend-inboxes.
+//!
+//! - **Mailboxes:** Resend has no folders, so an account has two: Inbox (`GET
+//!   /emails/receiving?to=<the account's addresses>`) and Sent (`GET /emails`, the team's sent
+//!   mail, kept when it's from one of the account's addresses).
+//! - **Sync:** lists are newest first with cursor pagination (`after=<id>` pages older). The first
+//!   pass takes the newest window; later passes read from the top until they reach the newest id
+//!   seen before, which is the mailbox's sync token. Backfill pages older with
+//!   `after=<oldest id stored>`.
+//! - **Bodies:** fetched when a message is opened, from the signed `raw.download_url` of
+//!   `GET /emails/receiving/{id}` (the original RFC 5322 source), else rebuilt from its text/HTML.
+//! - **Read, star, archive, delete:** Resend keeps no such state; they stay on this Mac (and in the
+//!   vault later).
+//! - **Rate limit:** Resend allows a few requests a second; 429 waits out `retry-after`.
 
 use async_trait::async_trait;
-use pm_core::{Mailbox, MessageMeta};
+use pm_core::{AccountId, Address, Flags, Mailbox, MailboxId, MailboxRole, MessageId, MessageMeta, ThreadId};
+use serde::Deserialize;
+use serde_json::{Value, json};
 
-use crate::{Error, FetchBatch, Outgoing, Provider, Result};
+use crate::{Applied, Delta, DeltaRequest, Error, FetchBatch, Outgoing, Provider, Result, SyncMode};
 
-/// Placeholder until M2: every call fails with [`Error::Unsupported`].
-#[derive(Debug, Default)]
-pub struct ResendProvider;
+pub const API: &str = "https://api.resend.com";
+/// Polled like Graph: no push without a server.
+pub const POLL_SECS: u64 = 60;
+const INBOX: &str = "inbox";
+const SENT: &str = "sent";
 
-const NAME: &str = "Resend Inboxes";
+pub struct ResendProvider {
+    account: AccountId,
+    base: String,
+    http: reqwest::Client,
+    key: zeroize::Zeroizing<String>,
+    /// The account's addresses: the receiving filter and the senders kept in Sent.
+    addresses: Vec<String>,
+}
+
+impl std::fmt::Debug for ResendProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResendProvider").field("account", &self.account).field("addresses", &self.addresses).finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct List {
+    #[serde(default)]
+    has_more: bool,
+    data: Vec<Email>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Email {
+    id: String,
+    #[serde(default)]
+    from: Option<String>,
+    #[serde(default, deserialize_with = "strings")]
+    to: Vec<String>,
+    #[serde(default, deserialize_with = "strings")]
+    cc: Vec<String>,
+    #[serde(default)]
+    subject: Option<String>,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    message_id: Option<String>,
+    #[serde(default)]
+    attachments: Option<Vec<Value>>,
+}
+
+/// `null`, a string, or a list of strings.
+fn strings<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<String>, D::Error> {
+    Ok(match Option::<Value>::deserialize(d)? {
+        Some(Value::String(s)) => vec![s],
+        Some(Value::Array(a)) => a.into_iter().filter_map(|v| v.as_str().map(str::to_owned)).collect(),
+        _ => Vec::new(),
+    })
+}
+
+/// `Name <a@b>` or `a@b`.
+fn address(s: &str) -> Option<Address> {
+    pm_core::compose::parse_addresses(s).ok()?.into_iter().next()
+}
+
+/// Resend's two timestamp forms: RFC 3339 (`2026-10-09T14:37:40.951Z`) and Postgres-style
+/// (`2026-04-03 22:13:42.674981+00`).
+fn ts(s: &str) -> i64 {
+    use time::format_description::well_known::Rfc3339;
+    if let Ok(t) = time::OffsetDateTime::parse(s, &Rfc3339) {
+        return t.unix_timestamp();
+    }
+    let fixed = s.replacen(' ', "T", 1);
+    let fixed = if fixed.ends_with("+00") { format!("{fixed}:00") } else { fixed };
+    time::OffsetDateTime::parse(&fixed, &Rfc3339).map(|t| t.unix_timestamp()).unwrap_or(0)
+}
+
+pub fn message_id(account: &AccountId, id: &str) -> MessageId {
+    MessageId::new(format!("{}/resend/{id}", account.as_str()))
+}
+
+impl ResendProvider {
+    pub fn new(account: AccountId, key: String, addresses: Vec<String>, http: reqwest::Client) -> Self {
+        Self { account, base: API.into(), http, key: zeroize::Zeroizing::new(key), addresses }
+    }
+
+    pub fn with_base(mut self, base: impl Into<String>) -> Self {
+        self.base = base.into();
+        self
+    }
+
+    async fn get(&self, path_and_query: &str) -> Result<reqwest::Response> {
+        let mut tries = 0;
+        loop {
+            let res = self
+                .http
+                .get(format!("{}{path_and_query}", self.base))
+                .bearer_auth(self.key.as_str())
+                .send()
+                .await
+                .map_err(|e| Error::Other(format!("network: {e}")))?;
+            if res.status().as_u16() == 429 && tries < 4 {
+                tries += 1;
+                let wait = res.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(1u64);
+                tokio::time::sleep(std::time::Duration::from_secs(wait.min(30))).await;
+                continue;
+            }
+            return check(res).await;
+        }
+    }
+
+    fn mailbox_id(&self, remote: &str) -> MailboxId {
+        MailboxId::for_remote(&self.account, remote)
+    }
+
+    fn meta(&self, mailbox: &MailboxId, e: &Email) -> MessageMeta {
+        let mid = e.message_id.as_deref().map(crate::parse::bare_id);
+        MessageMeta {
+            id: message_id(&self.account, &e.id),
+            account: self.account.clone(),
+            mailbox: mailbox.clone(),
+            uid: 0,
+            remote_id: Some(e.id.clone()),
+            thread: ThreadId::new(mid.clone().unwrap_or_else(|| e.id.clone())),
+            message_id: mid,
+            in_reply_to: None,
+            references: Vec::new(),
+            from: e.from.as_deref().and_then(address),
+            to: e.to.iter().filter_map(|s| address(s)).collect(),
+            cc: e.cc.iter().filter_map(|s| address(s)).collect(),
+            subject: e.subject.clone().unwrap_or_default().trim().to_owned(),
+            snippet: String::new(),
+            date: e.created_at.as_deref().map(ts).unwrap_or(0),
+            // Received mail starts unread; sent mail is read.
+            flags: Flags { seen: mailbox.as_str().ends_with(SENT), ..Flags::default() },
+            size: 0,
+            has_attachments: e.attachments.as_ref().is_some_and(|a| !a.is_empty()),
+        }
+    }
+
+    fn list_path(&self, remote: &str) -> String {
+        match remote {
+            SENT => "/emails?".to_owned(),
+            _ => format!(
+                "/emails/receiving?to={}&",
+                url::form_urlencoded::byte_serialize(self.addresses.join(",").as_bytes()).collect::<String>()
+            ),
+        }
+    }
+
+    /// Keeps sent mail from this account's addresses.
+    fn mine(&self, remote: &str, e: &Email) -> bool {
+        remote != SENT
+            || e.from.as_deref().and_then(address).is_some_and(|a| self.addresses.iter().any(|x| x.eq_ignore_ascii_case(&a.email)))
+    }
+
+    /// Walks a list newest-first, starting after `after` (older than it) or from the top, and
+    /// stops at `stop` (a stored id: everything below is known), after `max` messages, or at the
+    /// end. Returns (messages, reached the oldest, the newest id seen).
+    async fn collect(
+        &self,
+        mailbox: &Mailbox,
+        after: Option<&str>,
+        stop: Option<&str>,
+        max: usize,
+    ) -> Result<(Vec<MessageMeta>, bool, Option<String>)> {
+        let mut out = Vec::new();
+        let mut cursor = after.map(|a| format!("&after={a}")).unwrap_or_default();
+        let mut newest = None;
+        loop {
+            let l: List = self
+                .get(&format!("{}limit=100{cursor}", self.list_path(&mailbox.remote_name)))
+                .await?
+                .json()
+                .await
+                .map_err(|e| Error::Other(format!("Resend: {e}")))?;
+            if newest.is_none() {
+                newest = l.data.first().map(|e| e.id.clone());
+            }
+            for e in &l.data {
+                if stop == Some(e.id.as_str()) {
+                    return Ok((out, false, newest));
+                }
+                if self.mine(&mailbox.remote_name, e) {
+                    out.push(self.meta(&mailbox.id, e));
+                }
+            }
+            match l.data.last() {
+                Some(last) if l.has_more && out.len() < max => cursor = format!("&after={}", last.id),
+                _ => return Ok((out, !l.has_more, newest)),
+            }
+        }
+    }
+}
+
+async fn check(res: reqwest::Response) -> Result<reqwest::Response> {
+    let status = res.status();
+    if status.is_success() {
+        return Ok(res);
+    }
+    let body: Value = res.json().await.unwrap_or(Value::Null);
+    let msg = body["message"].as_str().unwrap_or("").to_owned();
+    Err(match status.as_u16() {
+        401 | 403 => Error::Login(format!("Resend refused the API key: {msg}")),
+        s if s >= 500 => Error::Other(format!("Resend: HTTP {s}")),
+        s => Error::Other(format!("Resend: HTTP {s}: {msg}")),
+    })
+}
+
+/// The `POST /emails` body for a message.
+pub fn send_body(msg: &Outgoing) -> Value {
+    let fmt = pm_core::compose::format_address;
+    let mut body = json!({
+        "from": fmt(&msg.from),
+        "to": msg.to.iter().map(fmt).collect::<Vec<_>>(),
+        "subject": msg.subject,
+        "text": msg.text,
+    });
+    if !msg.cc.is_empty() {
+        body["cc"] = json!(msg.cc.iter().map(fmt).collect::<Vec<_>>());
+    }
+    if !msg.bcc.is_empty() {
+        body["bcc"] = json!(msg.bcc.iter().map(fmt).collect::<Vec<_>>());
+    }
+    let mut headers = serde_json::Map::new();
+    if let Some(irt) = &msg.in_reply_to {
+        headers.insert("In-Reply-To".into(), json!(format!("<{irt}>")));
+    }
+    if !msg.references.is_empty() {
+        headers.insert("References".into(), json!(msg.references.iter().map(|r| format!("<{r}>")).collect::<Vec<_>>().join(" ")));
+    }
+    if !headers.is_empty() {
+        body["headers"] = Value::Object(headers);
+    }
+    body
+}
+
+/// A minimal RFC 5322 source from a received email's JSON, when the raw download isn't there.
+fn rebuild(e: &Value) -> Vec<u8> {
+    let h = |k: &str| e[k].as_str().unwrap_or("").replace(['\r', '\n'], " ");
+    let list = |k: &str| e[k].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+    let mut out = format!(
+        "From: {}\r\nTo: {}\r\nSubject: {}\r\nMessage-ID: {}\r\nMIME-Version: 1.0\r\n",
+        h("from"),
+        list("to"),
+        h("subject"),
+        h("message_id")
+    );
+    match (e["html"].as_str(), e["text"].as_str()) {
+        (_, Some(t)) if !t.is_empty() => out.push_str(&format!("Content-Type: text/plain; charset=utf-8\r\n\r\n{t}")),
+        (Some(html), _) => out.push_str(&format!("Content-Type: text/html; charset=utf-8\r\n\r\n{html}")),
+        _ => out.push_str("Content-Type: text/plain; charset=utf-8\r\n\r\n"),
+    }
+    out.into_bytes()
+}
 
 #[async_trait]
 impl Provider for ResendProvider {
     async fn verify(&self) -> Result<()> {
-        Err(Error::Unsupported(NAME))
+        self.get(&format!("{}limit=1", self.list_path(INBOX))).await.map(|_| ())
     }
+
     async fn list_mailboxes(&self) -> Result<Vec<Mailbox>> {
-        Err(Error::Unsupported(NAME))
+        Ok([(INBOX, "Inbox", MailboxRole::Inbox), (SENT, "Sent", MailboxRole::Sent)]
+            .into_iter()
+            .map(|(remote, name, role)| Mailbox {
+                id: self.mailbox_id(remote),
+                account: self.account.clone(),
+                remote_name: remote.into(),
+                name: name.into(),
+                role,
+                uid_validity: None,
+                unread: 0,
+                total: 0,
+            })
+            .collect())
     }
-    async fn fetch_recent(&self, _: &Mailbox, _: u32) -> Result<FetchBatch> {
-        Err(Error::Unsupported(NAME))
+
+    async fn fetch_recent(&self, mailbox: &Mailbox, limit: u32) -> Result<FetchBatch> {
+        let (messages, _, _) = self.collect(mailbox, None, None, limit as usize).await?;
+        Ok(FetchBatch { messages, ..FetchBatch::default() })
     }
-    async fn fetch_raw(&self, _: &MessageMeta) -> Result<Vec<u8>> {
-        Err(Error::Unsupported(NAME))
+
+    async fn sync_deltas(&self, reqs: &[DeltaRequest], window: u32) -> Result<Vec<Delta>> {
+        let mut out = Vec::new();
+        for r in reqs {
+            // New mail is everything above the newest id seen last time.
+            let mode = if r.token.is_some() { SyncMode::Token } else { SyncMode::Full };
+            let max = if r.token.is_some() { usize::MAX } else { window as usize };
+            let (messages, reached_end, newest) = self.collect(&r.mailbox, None, r.token.as_deref(), max).await?;
+            let mut d = Delta { mode, token: newest.or_else(|| r.token.clone()), ..Delta::default() };
+            if mode == SyncMode::Full {
+                d.backfill_done = Some(reached_end);
+            }
+            d.messages = messages;
+            out.push(d);
+        }
+        Ok(out)
     }
-    async fn send(&self, _: &Outgoing) -> Result<String> {
-        Err(Error::Unsupported(NAME))
+
+    async fn backfill(&self, req: &DeltaRequest, batch: u32) -> Result<Delta> {
+        let Some(oldest) = req.oldest_remote_id.clone() else {
+            return Ok(Delta { backfill_done: Some(true), ..Delta::default() });
+        };
+        let (messages, reached_end, _) = self.collect(&req.mailbox, Some(&oldest), None, batch as usize).await?;
+        Ok(Delta { messages, backfill_done: Some(reached_end), ..Delta::default() })
     }
-    async fn apply(&self, ops: &[pm_store::Op]) -> Vec<Result<crate::Applied>> {
-        ops.iter().map(|_| Err(Error::Unsupported(NAME))).collect()
+
+    async fn fetch_raw(&self, msg: &MessageMeta) -> Result<Vec<u8>> {
+        let id = msg.remote_id.as_deref().ok_or_else(|| Error::Other("Resend: message has no id".into()))?;
+        let sent = msg.mailbox.as_str().ends_with(SENT);
+        let path = if sent { format!("/emails/{id}") } else { format!("/emails/receiving/{id}") };
+        let e: Value = self.get(&path).await?.json().await.map_err(|e| Error::Other(format!("Resend: {e}")))?;
+        if let Some(u) = e["raw"]["download_url"].as_str() {
+            // A signed URL: no API key on it.
+            if let Ok(res) = self.http.get(u).send().await
+                && res.status().is_success()
+                && let Ok(b) = res.bytes().await
+            {
+                return Ok(b.to_vec());
+            }
+        }
+        Ok(rebuild(&e))
+    }
+
+    async fn send(&self, msg: &Outgoing) -> Result<String> {
+        let res = self
+            .http
+            .post(format!("{}/emails", self.base))
+            .bearer_auth(self.key.as_str())
+            .header("Idempotency-Key", pm_crypto::random_token(16)?)
+            .json(&send_body(msg))
+            .send()
+            .await
+            .map_err(|e| Error::Smtp(format!("network: {e}")))?;
+        let v: Value = check(res).await.map_err(|e| Error::Smtp(e.to_string()))?.json().await.map_err(|e| Error::Smtp(e.to_string()))?;
+        Ok(v["id"].as_str().unwrap_or_default().to_owned())
+    }
+
+    async fn apply(&self, ops: &[pm_store::Op]) -> Vec<Result<Applied>> {
+        // Resend keeps no read, star or folder state: the local change is all there is.
+        ops.iter().map(|_| Ok(Applied::Done(None))).collect()
     }
 }
+
+#[cfg(test)]
+mod tests;

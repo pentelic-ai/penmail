@@ -5,7 +5,8 @@
 //!   store, IDLEs on the inbox, sends with SMTP.
 //! - [`graph::GraphProvider`]: Microsoft 365 and Outlook.com through Microsoft Graph, signed in with
 //!   a public-client PKCE flow.
-//! - [`resend::ResendProvider`]: stub until it lands.
+//! - [`resend::ResendProvider`]: Resend Inboxes, through Resend's receiving and sending API with
+//!   the person's own API key.
 //!
 //! Every provider talks to the mail service directly from this Mac. Nothing here sends mail
 //! data, addresses or credentials anywhere else.
@@ -114,6 +115,8 @@ pub struct DeltaRequest {
     pub token: Option<String>,
     /// Unix seconds of the oldest stored message (where date-based backfill continues).
     pub oldest_date: Option<i64>,
+    /// The provider id of the oldest stored message (where cursor-based backfill continues).
+    pub oldest_remote_id: Option<String>,
 }
 
 /// What changed in a mailbox since the last sync.
@@ -225,6 +228,7 @@ pub fn delta_request(store: &pm_store::Store, mailbox: &Mailbox) -> Result<Delta
         lowest_uid: store.lowest_uid(&mailbox.id)?,
         token: store.sync_token(&mailbox.id)?,
         oldest_date: store.oldest_date(&mailbox.id)?,
+        oldest_remote_id: store.oldest_remote_id(&mailbox.id)?,
     })
 }
 
@@ -389,7 +393,18 @@ pub fn provider_for(account: &Account, secrets: &pm_crypto::keychain::Shared) ->
             );
             Ok(Box::new(graph::GraphProvider::new(account.id.clone(), tokens, http)))
         }
-        K::Resend => Ok(Box::new(resend::ResendProvider)),
+        K::Resend => {
+            let key = secrets
+                .get(&account.credential_service(), &account.email, pm_crypto::keychain::Scope::Device)?
+                .ok_or(Error::NoCredentials)?;
+            let key = String::from_utf8(key.to_vec()).map_err(|_| Error::NoCredentials)?;
+            let http =
+                reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).build().map_err(|e| Error::Other(e.to_string()))?;
+            // An account's addresses: its own plus any extra receiving addresses (identities).
+            let mut addresses = vec![account.email.clone()];
+            addresses.extend(account.aliases.iter().cloned());
+            Ok(Box::new(resend::ResendProvider::new(account.id.clone(), key, addresses, http)))
+        }
         K::Gmail => Err(Error::Unsupported("Gmail")),
     }
 }

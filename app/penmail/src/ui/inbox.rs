@@ -681,6 +681,7 @@ fn reader(s: &AppState, i: &Ink) -> El {
     let now = now(s);
     let provider = match s.account(&m.account) {
         Some(a) if a.provider == pm_core::ProviderKind::Graph => "Microsoft 365".to_owned(),
+        Some(a) if a.provider == pm_core::ProviderKind::Resend => "Resend Inboxes".to_owned(),
         Some(a) => a.imap.as_ref().map(|im| format!("IMAP · {}", im.imap.host)).unwrap_or_default(),
         None => String::new(),
     };

@@ -1,0 +1,18 @@
+{
+  "object": "list",
+  "has_more": false,
+  "data": [
+    {
+      "id": "b2f1c3d4-0001-4a1b-9c2d-000000000001",
+      "to": ["hello@harbor.example"],
+      "from": "nina@lakeside.example",
+      "created_at": "2026-12-03T09:00:00.000Z",
+      "subject": "Thanks for the quick fix",
+      "bcc": [],
+      "cc": [],
+      "reply_to": [],
+      "message_id": "<fix-1@lakeside.example>",
+      "attachments": []
+    }
+  ]
+}

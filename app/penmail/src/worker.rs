@@ -345,6 +345,7 @@ pub fn add_imap_account(new: NewImap) {
                 display_name: new.name.clone(),
                 color: store.next_account_color().map_err(|e| e.to_string())?,
                 imap: Some(new.settings.clone()),
+                aliases: vec![],
             };
             c2.secrets
                 .set(&account.credential_service(), &new.settings.username, new.password.as_bytes(), Scope::Device)
@@ -365,6 +366,81 @@ pub fn add_imap_account(new: NewImap) {
         .await
         .unwrap_or_else(|e| Err(e.to_string()));
         match saved {
+            Ok(account) => {
+                c.handle.update(|s, _| {
+                    s.add = state::AddAccount::default();
+                    s.sheet = None;
+                    s.reload_from_store();
+                });
+                spawn_account(&c, account);
+            }
+            Err(msg) => c.handle.update(move |s, _| s.add.fail(msg)),
+        }
+    });
+}
+
+/// The Resend form, as submitted.
+#[derive(Clone, Debug)]
+pub struct NewResend {
+    pub email: String,
+    pub aliases: Vec<String>,
+    pub key: String,
+}
+
+/// Checks the Resend API key against the receiving API, then saves the account (key to the
+/// Keychain) and starts syncing it.
+pub fn add_resend_account(new: NewResend) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let res: Result<Account, String> = async {
+            let id = AccountId::new(pm_crypto::random_token(9).map_err(|e| e.to_string())?);
+            let mut addresses = vec![new.email.clone()];
+            addresses.extend(new.aliases.iter().cloned());
+            let probe = pm_sync::resend::ResendProvider::new(id.clone(), new.key.clone(), addresses, reqwest::Client::new());
+            pm_sync::Provider::verify(&probe).await.map_err(|e| e.to_string())?;
+            let count = c.handle_count().await + 1;
+            if !offline_dev()
+                && let Ok(check) = c.cloud.check_mailbox_limit(count).await
+                && !check.allowed
+            {
+                return Err(format!("Your plan has room for {} mailboxes. Penmail Plus has no limit.", check.limit.unwrap_or(3)));
+            }
+            let c2 = c.clone();
+            tokio::task::spawn_blocking(move || -> Result<Account, String> {
+                let store = open_store(&c2).ok_or("couldn't open the local store")?;
+                let account = Account {
+                    id,
+                    provider: ProviderKind::Resend,
+                    email: new.email.clone(),
+                    display_name: None,
+                    color: store.next_account_color().map_err(|e| e.to_string())?,
+                    imap: None,
+                    aliases: new.aliases.clone(),
+                };
+                c2.secrets
+                    .set(&account.credential_service(), &account.email, new.key.as_bytes(), Scope::Device)
+                    .map_err(|e| e.to_string())?;
+                store.upsert_account(&account).map_err(|e| e.to_string())?;
+                for (n, email) in std::iter::once(&account.email).chain(&account.aliases).enumerate() {
+                    store
+                        .upsert_identity(&pm_core::Identity {
+                            id: 0,
+                            account: account.id.clone(),
+                            email: email.clone(),
+                            name: None,
+                            signature: None,
+                            is_default: n == 0,
+                        })
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(account)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }
+        .await;
+        match res {
             Ok(account) => {
                 c.handle.update(|s, _| {
                     s.add = state::AddAccount::default();
@@ -429,6 +505,7 @@ pub fn add_microsoft_account(login_hint: Option<String>) {
                     display_name: None,
                     color: store.next_account_color().map_err(|e| e.to_string())?,
                     imap: None,
+                    aliases: vec![],
                 };
                 c2.secrets.set(&account.credential_service(), &email, refresh.as_bytes(), Scope::Device).map_err(|e| e.to_string())?;
                 store.upsert_account(&account).map_err(|e| e.to_string())?;
