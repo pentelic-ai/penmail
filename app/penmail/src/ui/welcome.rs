@@ -129,7 +129,6 @@ pub fn welcome(_s: &AppState, i: &Ink) -> El {
 
 pub fn waiting(s: &AppState, i: &Ink) -> El {
     let url = if s.sign_in_url.is_empty() { "https://pentelic.ai/sign-in?client=penmail".to_owned() } else { s.sign_in_url.clone() };
-    let copy_label = if s.copied { "Copied" } else { "Copy link" };
     let status = match &s.sign_in_error {
         Some(_) => row()
             .gap(6.0)
@@ -161,10 +160,11 @@ pub fn waiting(s: &AppState, i: &Ink) -> El {
                 .gap(12.0)
                 .center_y()
                 .child(text(url.clone()).key("sign-in-url").font(mono(size::SM)).color(i.emphasis).truncate().grow(1.0).selectable(true))
-                .child(button(i, "copy-link", copy_label, None, Tone::Ghost, Size::Sm).on_press_tx(
+                .child(parts::copy_button(i, "copy-link", "Copy link", s.copied, None, Size::Sm).on_press_tx(
                     move |s: &mut AppState, tx: &mut Tx| {
                         tx.copy(s.sign_in_url.clone());
                         s.copied = true;
+                        s.fx.copied_at = Some(tx.clock());
                     },
                 )),
         );

@@ -931,10 +931,15 @@ async fn sync_once(c: &Arc<Ctx>, account: &Account) -> Result<(), pm_sync::Error
     if ruled > 0 {
         kick_ops();
     }
-    c.handle.update(|s, _| {
+    c.handle.update(|s, tx| {
         s.last_sync = Some(std::time::SystemTime::now());
         s.syncing_accounts.clear();
-        s.reload_from_store();
+        // New mail glides in (`arrive-row`): a sync commit has no input behind it, so Rune would
+        // land it at once; ask for the motion when the list gained rows at the top.
+        if s.reload_arrivals() {
+            tx.animated();
+            tx.scroll_to("list-scroll", 0.0, 0.0);
+        }
     });
     Ok(())
 }

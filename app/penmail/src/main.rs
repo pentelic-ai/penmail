@@ -303,6 +303,7 @@ fn poll(s: &mut AppState, _now: f64, tx: &mut Tx) -> bool {
     }
     changed |= ui::toast::expire(s, tx);
     changed |= motion::play_haptics(&mut s.fx, tx);
+    changed |= motion::expire_copied(s, tx);
     changed | poll_reader(s)
 }
 

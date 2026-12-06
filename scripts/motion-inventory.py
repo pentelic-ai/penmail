@@ -50,10 +50,10 @@ s("snz-clock snz-ring", "done", "snooze", "toolbar clock pops 1.12× (`ease-pop`
 s("dot-shrink udot-pop pop", "done", "u", "unread dot: read scales 1→0 on `--ease-out`; unread pops 0→1.18→1 on `--ease-pop` (`Sequence`, keyed by the action)")
 s("sender-dim subject-dim", "done", "u", "sender weight/colour and subject colour cross-fade over `--dur-row` (colour springs)")
 s("star-pop star-rays", "done", "s", "star: 0.84 press → 1.15 fill peak → 1 (`Sequence`); four rays scale .65→1.32 and fade; unstar 120 ms flat")
-s("kbd-tap kbd-hit j-tap k-tap", "todo", "key shortcuts", "keycaps sink 1 pt while pressed (`press_offset`), shortcut overlay")
+s("kbd-tap kbd-hit j-tap k-tap", "done", "key shortcuts", "these show a key being struck in the spec boards; in the app every keycap sinks 1 pt when pressed (`parts::kbd`). The onboarding shortcuts tour that animates keys by itself is package Onboarding's")
 s("rowin", "done", "rows arrive", "virtual list rows new in a commit (undo, new mail) rise 4 pt and fade over 240 ms (`motion::rise`) as the stack opens; never on scroll remounts or the first frame")
 s("jk-slide", "done", "j / k / click", "one selection plane glides between rows: a `matched` element in the selected row, `matched_in_place`, `--dur-row` spring")
-s("arrive-row arrive-flash", "todo", "new mail", "new rows enter from −10 pt (`rise(-10)`) with a 2 pt accent hairline that fades over 600 ms")
+s("arrive-row arrive-flash", "done", "new mail", "`AppState::reload_arrivals` marks rows a sync brought in at the top: they drop in from −10 pt under a 2 pt accent hairline that fades over 600 ms (`ARRIVE_FLASH`) and the list glides to the top. The sample plays it on F12")
 s("drag-lift dragfloat dropglow", "later", "drag to folder", "drag-and-drop of rows isn't built yet")
 
 # ── Reply and send (motion-03) ───────────────────────────────────────
@@ -89,10 +89,11 @@ s("warnin sumin bnrin qin heroin bargrow progin coachin panelin", "done", "banne
 # ── Micro-interactions (motion-05) ───────────────────────────────────
 s("btn-press", "done", "press", "`press_scale(0.98)` on every button, `--dur-fast` down and up")
 s("hov-1 hov-2 hov-3", "done", "hover", "`hover_motion_within` on the root: fills ease in 120 ms, out 180 ms")
-s("kbd-depress", "done", "keycap press", "`press_offset(0, 1)` with the bottom border thinning")
-s("tgl-track tgl-knob-move lbl-on lbl-off", "done", "toggle", "knob is an `offset` that springs 0↔14 pt over `--dur-row`; track colour cross-fades")
-s("chk-box chk-draw check-icon copy-icon", "done", "checkbox, copy", "box fill cross-fades and the tick draws on (`Transition::draw`); Copy → Copied icon morphs with scale .65 and holds 1.4 s")
-s("tick-1 tick-2", "done", "counts change", "`RollingText` odometer on unread and backfill counts (tabular numerals, no jitter)")
+s("kbd-depress", "done", "keycap press", "`parts::kbd`: a pressed keycap sinks 1 pt into its lip (`press_offset`)")
+s("tgl-track tgl-knob-move lbl-on lbl-off", "done", "toggle", "`parts::toggle`: the knob is an `offset` springing 0↔14 pt over `--dur-row`, the track's colour eases with it, a press dips it to .96; on/off labels beside a toggle are package E's to ease with `.motion(spring(ROW))`")
+s("chk-box chk-draw", "done", "checkbox", "the recovery-key checkbox: the box fill eases over `--dur-row` and the tick draws on (`motion::draw_on`)")
+s("check-icon copy-icon", "done", "copy", "`parts::copy_button` (sign-in link, recovery key): the copy glyph shrinks to .65 and fades as a tick pops in on `--ease-pop`, the label rolls to Copied, and it turns back after 1.4 s (`COPIED_HOLD`)")
+s("tick-1 tick-2", "done", "counts change", "`parts::rolling_number`: each digit rolls in its own clipped slot (up when the count grows, down when it shrinks); the list header and Unread chip counts use it. Package A/F can use it on the backfill counts")
 
 # ── Onboarding moments (motion-06) ───────────────────────────────────
 s("prov-ring-draw prov-logo-out prov-check-pop", "done", "account connected", "connected badge: ring draws on, provider glyph shrinks out, check pops 1.12× (`ease-pop`)")
@@ -109,7 +110,7 @@ s("wave-sent wave-mail wave-err h-pulse", "done", "haptics", "the waveforms illu
 # ── Spec boards, marketing, brand ────────────────────────────────────
 s("puck-out puck-inout puck-linear pop-loop tap-pulse bar-120 bar-180 bar-240 bar-320 bar-600 rm-default rm-reduced", "n/a", "spec board", "curve and duration demonstrations; the tokens they show are `motion::*`, and Reduce Motion is honoured")
 s("flow fadeUp fadeIn routePulse keyGlow", "n/a", "marketing", "pentelic.ai marketing pages, not the app")
-s("fadein fin fadeup", "done", "panels", "`motion::rise(4–6)` over 180–320 ms on search results and panels")
+s("fadein fin fadeup", "done", "panels", "`motion::rise(4–6)` / `pane_in` on settings panes, the empty list (`zero-in`) and the reader; search results (package D) use the same")
 s("bannerin bslide dropin", "n/a", "macOS", "macOS notification banners and the menu bar extra are drawn by the system")
 
 
@@ -124,6 +125,8 @@ thread-in thread-prev sb-width sb-inner pal-scrim scrimin pal-dialog palin sheet
 winin popin popup mpop
 send-lift send-toast-rise undo-toast-out ring-drain drain undo-composer-in undo-chip-in chk
 slot-roll dot-crossfade acct-hi-1 acct-hi-2 acct-hi-3 wave-sent wave-mail wave-err h-pulse
+tgl-track tgl-knob-move lbl-on lbl-off chk-box chk-draw check-icon copy-icon tick-1 tick-2
+kbd-depress kbd-tap kbd-hit j-tap k-tap arrive-row arrive-flash fadein fin fadeup
 """.split())
 
 

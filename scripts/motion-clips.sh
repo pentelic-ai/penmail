@@ -55,4 +55,8 @@ clip compose inbox 1.0 300,40,840,640 '[{"t":0.3,"type":"key","name":"c"}]'
 clip send inbox 2.0 260,40,920,860 '[{"t":0.3,"type":"key","name":"r"},{"t":0.9,"type":"key","name":"Enter","cmd":true}]'
 clip undo-send inbox 2.6 260,40,920,860 '[{"t":0.3,"type":"key","name":"r"},{"t":0.9,"type":"key","name":"Enter","cmd":true},{"t":1.7,"type":"key","name":"z"}]'
 clip from-roll reply-from 1.2 430,100,560,240 '[{"t":0.3,"type":"key","name":"2"}]'
+clip new-mail inbox 1.4 240,38,400,420 '[{"t":0.3,"type":"key","name":"F12"}]'
+clip unread-count inbox 1.6 240,38,400,120 '[{"t":0.3,"type":"key","name":"u"},{"t":0.9,"type":"key","name":"u"}]'
+clip toggle settings-privacy 1.4 880,200,440,80 '[{"t":0.3,"type":"tap","key":"crash-toggle"},{"t":0.9,"type":"tap","key":"crash-toggle"}]'
+clip copy encryption-setup 2.6 270,430,560,310 '[{"t":0.3,"type":"tap","key":"copy-key"},{"t":0.5,"type":"tap","key":"saved-check"}]'
 rm -rf "$TMP"

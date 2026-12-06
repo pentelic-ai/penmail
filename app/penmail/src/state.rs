@@ -541,6 +541,49 @@ impl AppState {
         self.load_selected_body(&store);
     }
 
+    /// Reloads the list after a sync and marks rows new above the old first one as arrivals
+    /// (they enter from −10 pt with a flash of accent hairline). Returns whether any arrived.
+    pub fn reload_arrivals(&mut self) -> bool {
+        if self.sample {
+            return self.sample_arrival();
+        }
+        let before = self.items.first().map(|i| i.meta.id.clone());
+        let had = self.items.len();
+        self.reload_from_store();
+        let Some(before) = before else { return false };
+        let new: Vec<MessageId> = self.items.iter().take_while(|i| i.meta.id != before).map(|i| i.meta.id.clone()).collect();
+        if new.is_empty() || had == 0 {
+            return false;
+        }
+        self.fx.next();
+        self.fx.exit = crate::motion::RowExit::Fade;
+        self.fx.arrived = new;
+        true
+    }
+
+    /// Sample runs: a new message lands at the top, as a sync would bring it (the `arrive`
+    /// scene plays it on F12 for recordings).
+    fn sample_arrival(&mut self) -> bool {
+        let Some(mut it) = self.sample_items.get(1).cloned() else { return false };
+        let n = self.items.len() as u32 + 1000;
+        it.meta.id = MessageId::imap(&it.meta.mailbox, 9, n);
+        it.meta.thread = pm_core::ThreadId::new(it.meta.id.as_str());
+        it.meta.date = crate::sample::now();
+        it.meta.from = Some(pm_core::Address::new(Some("Priya Shah"), "priya@harbor.example"));
+        it.meta.subject = "Signed contract attached".into();
+        it.meta.snippet = "Countersigned copy attached. Kick-off on the 14th works for us.".into();
+        it.meta.flags.seen = false;
+        let sel = self.selected.map(|k| k + 1);
+        self.items.insert(0, it.clone());
+        self.selected = sel;
+        self.unread += 1;
+        self.fx.next();
+        self.fx.unread_rose = true;
+        self.fx.exit = crate::motion::RowExit::Fade;
+        self.fx.arrived = vec![it.meta.id];
+        true
+    }
+
     pub fn body_loaded(&mut self, id: &MessageId) {
         if self.selected_item().is_some_and(|i| &i.meta.id == id) {
             self.body.id = None;
@@ -767,6 +810,7 @@ impl AppState {
     fn cue(&mut self, id: &MessageId, action: &pm_core::MailAction) {
         use crate::motion::RowExit;
         let n = self.fx.next();
+        self.fx.unread_rose = matches!(action, pm_core::MailAction::Seen { on: false });
         self.fx.exit = if action.moves() { RowExit::Slide } else { RowExit::Fade };
         match action {
             pm_core::MailAction::Flagged { on } => self.fx.star = Some((id.clone(), *on, n)),
