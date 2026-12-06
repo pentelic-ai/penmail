@@ -432,6 +432,12 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
         None => content,
     };
 
+    // A deploy alert (`inbox-09`) reads as structured metadata and the build log, not prose.
+    let content = match &s.reader.deploy_alert {
+        Some(alert) => deploy_alert_view(i, alert),
+        None => content,
+    };
+
     // Optional deployment meta footer (`reading-04`).
     let deploy_footer = s.reader.deploy_meta.as_ref().map(|(left, link_label, url)| {
         let url = url.clone();
@@ -524,6 +530,8 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
     let sending_here = s.sending_inline.as_ref().is_some_and(|si| si.source.as_ref() == Some(&m.id));
     let docked = if composing_inline || sending_here {
         Some(crate::ui::compose::inline_reply_slot(s, i))
+    } else if s.reader.deploy_alert.is_some() {
+        Some(automated_alert_bar(i))
     } else {
         match merged.and_then(|conv| super::panels::merged_reply_bar(s, i, conv)) {
             Some(bar) => Some(bar),
@@ -1620,5 +1628,96 @@ fn outbox_reader(s: &AppState, i: &Ink) -> El {
             .pb(24.0)
             .scroll(ScrollSpec { stick_bottom: false })
             .child(article),
+    )
+}
+
+/// `inbox-09`: Branch / Stage / Duration strip, the build-log excerpt, and the alert's actions.
+fn deploy_alert_view(i: &Ink, a: &crate::reader_state::DeployAlert) -> El {
+    use crate::reader_state::LogTone;
+    let mut strip = row().key("deploy-meta").w_full().mt(20.0).fill(i.bg).border(1.0, i.border);
+    let n = a.meta.len();
+    for (k, (lbl, val, warn)) in a.meta.iter().enumerate() {
+        let mut cell = col()
+            .grow(1.0)
+            .w(0.0)
+            .min_w(0.0)
+            .py(10.0)
+            .px(12.0)
+            .gap(3.0)
+            .child(label(lbl.clone(), i.muted))
+            .child(text(val.clone()).font(mono(size::XS)).color(if *warn { i.warning } else { i.ink }).truncate());
+        if k + 1 < n {
+            cell = cell.border_sides([0.0, 1.0, 0.0, 0.0], i.border);
+        }
+        strip = strip.child(cell);
+    }
+    let mut log = col().key("deploy-log").w_full().mt(14.0).py(14.0).px(16.0).fill(i.bg).border(1.0, i.border);
+    for (tone, line) in &a.log {
+        let font = mono(size::XS).lh(19.0);
+        let el_ = match tone {
+            LogTone::Pointer => {
+                let rest = line.strip_prefix('>').unwrap_or(line).to_owned();
+                row().child(text(">").font(font).color(i.danger)).child(text(rest).font(font).color(i.ink))
+            }
+            t => {
+                let c = match t {
+                    LogTone::Muted => i.muted,
+                    LogTone::Ink => i.ink,
+                    LogTone::Emphasis => i.emphasis,
+                    LogTone::Danger => i.danger,
+                    _ => i.icon,
+                };
+                text(line.clone()).font(font).color(c).selectable(true)
+            }
+        };
+        log = log.child(el_);
+    }
+    let url = a.logs_url.clone();
+    let actions = row()
+        .w_full()
+        .mt(20.0)
+        .gap(10.0)
+        .center_y()
+        .child(
+            button(i, "deploy-open-logs", "Open build logs", None, Tone::Ink, Size::Md)
+                .on_press_tx(move |_: &mut AppState, tx: &mut Tx| parts::open(tx, &url)),
+        )
+        .child(button(i, "deploy-retry", "Retry deploy", None, Tone::Ghost, Size::Md).on_press(|s: &mut AppState| {
+            s.notice = Some(("Retry requested from the deploy provider's dashboard".into(), false));
+        }))
+        .child(el().grow(1.0))
+        .child(text(a.count_note.clone()).font(mono(size::XS)).color(i.muted));
+    col().key("deploy-alert").w_full().child(strip).child(log).child(actions)
+}
+
+/// `inbox-09`: automated alerts can't be replied to; the docked slot offers triage instead.
+fn automated_alert_bar(i: &Ink) -> El {
+    let quiet = |key: &str, lbl: &str, k: &str| {
+        row()
+            .key(key.to_owned())
+            .role("button")
+            .label(lbl.to_owned())
+            .focusable(true)
+            .gap(6.0)
+            .center_y()
+            .hover_fill(i.hover)
+            .child(text(lbl.to_owned()).font(sans(size::SM, 400.0)).color(i.emphasis))
+            .child(kbd(i, k))
+    };
+    col().key("reader-docked-slot").w_full().items_center().px(32.0).pb(20.0).child(
+        row()
+            .key("automated-alert-bar")
+            .w_full()
+            .max_w(736.0)
+            .h(44.0)
+            .px(14.0)
+            .gap(12.0)
+            .center_y()
+            .fill(i.bg)
+            .border(1.0, i.border)
+            .child(text("Automated deploy alert · replies disabled").font(sans(size::SM, 400.0)).color(i.muted).grow(1.0))
+            .child(quiet("alert-archive", "Archive", "E").on_press(AppState::archive))
+            .child(el().w(1.0).h(14.0).fill(i.border))
+            .child(quiet("alert-snooze", "Snooze", "H").on_press(AppState::open_snooze)),
     )
 }

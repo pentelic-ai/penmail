@@ -446,8 +446,7 @@ fn scenes() -> &'static [Scene] {
             s.macos.notify = macos::notify::NotifyPrefs::sample();
         }),
         ("menubar", |s| {
-            sample::inbox(s);
-            scrub_sample_brands(s);
+            sample_inbox::states_08_needs_reply(s);
             s.macos.menubar.preview = true;
             s.macos.menubar.hovered_row = s.items.first().map(|it| it.meta.id.clone());
         }),
@@ -470,6 +469,18 @@ fn scenes() -> &'static [Scene] {
                 menu.submenu = Some(macos::menus::RowSubmenu::ReplyAs);
                 s.macos.context_menu = Some(menu);
             }
+        }),
+        ("drag-copying", |s| {
+            sample::inbox(s);
+            scrub_sample_brands(s);
+            let (src, dst) = (s.items[2].clone(), s.accounts[1].clone());
+            s.macos.copy_progress = Some(macos::drag::CopyProgress {
+                source_email: src.account_email.clone(),
+                source_color: src.account_color,
+                dest_label: format!("{} / Invoices", dst.label()),
+                dest_color: Some(dst.color),
+                done_text: format!("Copied to {} / Invoices & archived", dst.label()),
+            });
         }),
         ("drag-folder", |s| {
             sample::inbox(s);
@@ -557,6 +568,7 @@ fn scenes() -> &'static [Scene] {
             s.phase = Phase::Inbox;
         }),
         ("reading-01", sample::reading_01),
+        ("reading-02", sample_inbox::reading_02),
         ("reading-04", sample::reading_04),
         ("reading-05", sample::reading_05),
         ("reading-06", sample::reading_06),

@@ -2251,3 +2251,76 @@ fn error_cards_tls_disk_bounce_and_compose_failed_are_interactive() {
     click(&mut rt_c, "compose-reauth");
     assert!(rt_c.state.sys.reauth.is_some());
 }
+
+#[test]
+fn inbox_09_deploy_alert_card_and_triage_bar_replace_reply() {
+    let mut rt = rt(crate::sample_inbox::inbox_morning_briefing);
+    assert!(rt.find("deploy-meta").is_some());
+    assert!(rt.find("deploy-log").is_some());
+    assert!(rt.find("deploy-open-logs").is_some());
+    assert!(rt.find("automated-alert-bar").is_some());
+    // Automated alerts can't be replied to; the bar triages instead.
+    assert!(rt.find("docked-reply-trigger").is_none());
+    let before = rt.state.items.len();
+    click(&mut rt, "alert-archive");
+    assert_eq!(rt.state.items.len(), before - 1);
+}
+
+#[test]
+fn reading_02_offers_eight_identities_with_received_here() {
+    let rt = rt(crate::sample_inbox::reading_02);
+    let c = rt.state.compose.as_ref().expect("reply open");
+    assert_eq!(c.choices.len(), 8);
+    assert!(c.from_open);
+    assert_eq!(c.sender_email(), "billing@northwind.example");
+}
+
+#[test]
+fn states_08_menubar_counts_seven_needing_reply_across_four_mailboxes() {
+    let mut s = AppState::new();
+    crate::sample_inbox::states_08_needs_reply(&mut s);
+    let nr = s.needs_reply_items();
+    assert_eq!(nr.len(), 7);
+    let accts: std::collections::HashSet<_> = nr.iter().map(|it| it.meta.account.clone()).collect();
+    assert_eq!(accts.len(), 4);
+}
+
+#[test]
+fn cross_account_copy_shows_progress_until_ops_report() {
+    let mut rt = rt(crate::sample::inbox);
+    rt.update(|s, _| {
+        s.macos.copy_progress = Some(crate::macos::drag::CopyProgress {
+            source_email: "support@fernhill.example".into(),
+            source_color: 3,
+            dest_label: "billing@northwind / Invoices".into(),
+            dest_color: Some(1),
+            done_text: "Copied to billing@northwind / Invoices & archived".into(),
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("copy-progress").is_some());
+    // A transient failure keeps it; the finished copy swaps it for the undo toast.
+    rt.update(|s, _| {
+        s.ops_finished(vec![pm_sync::OpOutcome {
+            op: 1,
+            account: pm_core::AccountId::new("sample-0"),
+            result: Err("timeout".into()),
+            retrying: true,
+        }])
+    });
+    assert!(rt.state.macos.copy_progress.is_some());
+    rt.update(|s, _| s.ops_finished(vec![]));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.macos.copy_progress.is_none());
+    assert!(rt.state.fx.toast.as_ref().is_some_and(|t| t.text.starts_with("Copied to")));
+    assert!(rt.find("copy-progress").is_none());
+}
+
+#[test]
+fn states_04_replies_from_healthy_mailbox_while_outlook_needs_sign_in() {
+    let rt = rt(crate::system::scene_states_04);
+    assert!(!rt.state.sys.auth_expired.is_empty());
+    let c = rt.state.compose.as_ref().expect("inline reply open");
+    assert_eq!(c.surface, crate::compose::ComposeSurface::Inline);
+    assert_eq!(c.sender_email(), "support@fernhill.example");
+}

@@ -1031,6 +1031,16 @@ pub fn scene_states_04(s: &mut AppState) {
         detail: "Microsoft needs you to sign in again.".into(),
         dismissed: false,
     });
+    // Doop's states-04: replying to Mira from the healthy mailbox while Outlook waits on sign-in.
+    s.open_answer(DraftKind::Reply);
+    if let Some(c) = s.compose.as_mut() {
+        c.body = TextEdit::new(
+            "Hi Mira, I can see the export job stalled on page 311. I've restarted it and bumped it to the front of the queue",
+        )
+        .with_return_inserts_newline(true);
+        c.saved = Some(c.fingerprint());
+        c.saved_at = Some(now - 1);
+    }
 }
 
 /// Scene `states-05`: Errors & feedback 2x3 spec board (all 6 inline recovery cards).

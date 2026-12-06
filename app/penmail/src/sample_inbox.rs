@@ -1118,7 +1118,7 @@ pub fn inbox_morning_briefing(s: &mut AppState) {
             5,
             900,
             "Deploy bot",
-            "alerts@harbor.example",
+            "noreply@deploys.northwind.example",
             "Deployment failed on harbor-web (main)",
             "Build exited with code 1 in app/page.tsx:42.",
             local_ts(4, 9, 48, off),
@@ -1183,6 +1183,41 @@ pub fn inbox_morning_briefing(s: &mut AppState) {
         blocked_images: 0,
         earlier: vec![],
     };
+    // The reader shows it the way Doop's inbox-09 frame does: tags, Resend route, the structured alert.
+    s.reader.reset_for_message();
+    s.reader.auth = Some(pm_core::AuthResults::from_verdicts(Some("pass"), Some("pass"), Some("pass")));
+    s.reader.tags = vec![
+        crate::reader_state::ReaderTag { label: "Deploys & alerts".into(), dot: true },
+        crate::reader_state::ReaderTag { label: "Build failed".into(), dot: true },
+    ];
+    s.reader.route_provider_override = Some("Resend Inboxes".into());
+    s.reader.deploy_alert = Some(crate::reader_state::DeployAlert {
+        meta: vec![
+            ("Branch".into(), "main · a94f1c2".into(), false),
+            ("Stage".into(), "next build (exit 1)".into(), true),
+            ("Duration".into(), "41.8s · harbor-node-1".into(), false),
+        ],
+        log: deploy_log(),
+        logs_url: "https://deploys.northwind.example/harbor-web/builds/a94f1c2".into(),
+        count_note: "2 of 2 deploy alerts today".into(),
+    });
+}
+
+/// The `inbox-09` build-log excerpt: compile error with a line/column pointer.
+fn deploy_log() -> Vec<(crate::reader_state::LogTone, String)> {
+    use crate::reader_state::LogTone::*;
+    vec![
+        (Muted, "$ pnpm build".into()),
+        (Muted, "  ▲ Next.js 16.1.0 · Compiling app routes".into()),
+        (Danger, "Failed to compile.".into()),
+        (Ink, "./app/page.tsx:42:10".into()),
+        (Emphasis, "Type error: Property 'providerId' is missing in type 'AccountPillProps'".into()),
+        (Muted, "  41 | function AccountRow({ acct }: { acct: Account }) {".into()),
+        (Pointer, "> 42 |   return <AccountPill hue={acct.hue} address={acct.email} />".into()),
+        (Danger, "     |          ^".into()),
+        (Muted, "  43 | }".into()),
+        (Icon, "ELIFECYCLE  Command failed with exit code 1.".into()),
+    ]
 }
 
 /// Starred smart view scene.
@@ -1308,4 +1343,161 @@ pub fn compose_follow_up(s: &mut AppState) {
         ))
         .with_return_inserts_newline(true);
     }
+}
+
+/// Frame `reading-02-reply-identity`: Sam's invoice landed in billing@, the reply is open with the
+/// From picker showing all 8 sending identities (one per mailbox) and "Received here" on billing@.
+pub fn reading_02(s: &mut AppState) {
+    inbox_unified(s);
+    let off = s.snooze_offset();
+    let sam = mk_item(
+        &s.accounts,
+        1,
+        500,
+        "Sam Okafor",
+        "sam@oakline.example",
+        "Invoice INV-2291 question",
+        "Quick one before AP cuts the check this afternoon.",
+        local_ts(4, 9, 28, off),
+        true,
+        false,
+        2,
+        false,
+    );
+    s.items.insert(1, sam);
+    s.sample_items = s.items.clone();
+    s.inbox.row_tags.insert(
+        s.items[1].meta.id.clone(),
+        vec![
+            RowTag { label: "Needs reply".into(), tone: RowTagTone::Accent, dot: true },
+            RowTag { label: "Billing".into(), tone: RowTagTone::Default, dot: false },
+        ],
+    );
+    s.selected = Some(1);
+    let mut body = sam_invoice_body(&s.items[1], off, false);
+    body.text = Some(
+        "Hi team,\n\nQuick one before AP cuts the check this afternoon. The October retainer ($3,200) shows twice on INV-2291, bringing the total to $9,600 instead of $6,400.\n\nCan you send an updated PDF when you have a minute?\n\nSam"
+            .into(),
+    );
+    s.body = body;
+    s.open_answer(pm_core::DraftKind::Reply);
+    if let Some(c) = s.compose.as_mut() {
+        c.body = rune::TextEdit::new(
+            "Hi Sam,\n\nGood catch, that duplicate October line came from a retry on our invoice sync. I voided INV-2291 and attached the revised PDF for $6,400.00.",
+        )
+        .with_return_inserts_newline(true);
+        c.attachments = vec![pm_core::DraftAttachment {
+            path: String::new(),
+            filename: "INV-2291-R.pdf".into(),
+            content_type: "application/pdf".into(),
+            size: 155_648,
+        }];
+        c.saved = Some(c.fingerprint());
+        c.saved_at = Some(NOW - 1);
+        c.from_open = true;
+    }
+}
+
+/// Frame `states-08`: seven threads waiting on a reply across four mailboxes, for the menu bar
+/// extra (four shown, "3 more") and the Dock badge. Senders are fictional, on `.example` domains.
+pub fn states_08_needs_reply(s: &mut AppState) {
+    init_base(s, [9, 4, 0, 6, 3, 2, 0, 0]);
+    let off = s.snooze_offset();
+    type Spec = (usize, &'static str, &'static str, &'static str, &'static str, u8, u8, u8);
+    let specs: [Spec; 9] = [
+        (
+            3,
+            "Mira Santos",
+            "mira@lakeside.example",
+            "Can't export case to PDF",
+            "Every time I click Export on the Q3 report it spins.",
+            4,
+            9,
+            41,
+        ),
+        (
+            0,
+            "Jordan Lee · Brightwater Partners",
+            "jordan@brightwater.example",
+            "Re: Portal access for new team members",
+            "Two new team members start Monday, same role.",
+            4,
+            8,
+            47,
+        ),
+        (
+            5,
+            "Deploy bot",
+            "ops@harbor.example",
+            "Deployment failed on harbor-web (main)",
+            "Build exited with code 1 · can someone take a look?",
+            4,
+            8,
+            2,
+        ),
+        (
+            1,
+            "Sam Okafor",
+            "sam@oakline.example",
+            "Invoice INV-2291 question",
+            "Quick one before AP cuts the check this afternoon.",
+            3,
+            16,
+            22,
+        ),
+        (
+            3,
+            "Elena Rostova",
+            "elena@cedar.example",
+            "Bulk Bates numbering skips Exhibit C",
+            "Exhibit C restarts at 0001 after the merge.",
+            3,
+            14,
+            5,
+        ),
+        (
+            0,
+            "Tomas Herrera",
+            "tomas@sequoia.example",
+            "Q4 security review sign-off by Friday",
+            "Need your initials on the access review.",
+            3,
+            11,
+            30,
+        ),
+        (
+            1,
+            "Clara Lindqvist",
+            "clara@alder.example",
+            "Split December retainer across two POs",
+            "Finance wants PO-118 and PO-121 on separate lines.",
+            2,
+            16,
+            0,
+        ),
+        // Not waiting on you: a receipt and an automated notice.
+        (
+            1,
+            "Oakline Payouts",
+            "payouts@oakline.example",
+            "Your payout of $4,218.40 is on the way",
+            "Expected to arrive Monday, Dec 7.",
+            4,
+            9,
+            12,
+        ),
+        (0, "Codehost", "notifications@codehost.example", "[example/app] PR #8812 merged", "Merged into main by arivera.", 3, 17, 10),
+    ];
+    s.items = specs
+        .into_iter()
+        .enumerate()
+        .map(|(n, (acct, name, email, subj, snip, day, h, m))| {
+            mk_item(&s.accounts, acct, 600 - n as u32, name, email, subj, snip, local_ts(day, h, m, off), true, false, 1, false)
+        })
+        .collect();
+    s.items.sort_by_key(|it| std::cmp::Reverse(it.meta.date));
+    s.sample_items = s.items.clone();
+    s.inbox.needs_reply_count = 7;
+    s.selected = Some(0);
+    s.body = mira_body(&s.items[0], off);
 }
