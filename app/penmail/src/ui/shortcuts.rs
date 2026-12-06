@@ -125,8 +125,6 @@ pub fn sheet(_s: &AppState, i: &Ink) -> El {
                 .child(kbd(i, "esc"))
                 .child(text("close").font(mono(size::XS)).color(i.muted)),
         );
-    el().key("shortcuts-layer")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(rune::Color::BLACK.alpha(0.45))
-        .child(col().w_full().h_full().items_center().justify_center().child(panel))
+    crate::motion::scrim(el().key("shortcuts-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(rune::Color::BLACK.alpha(0.45)))
+        .child(col().w_full().h_full().items_center().justify_center().child(crate::motion::sheet_in(panel)))
 }

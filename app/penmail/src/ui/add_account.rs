@@ -703,5 +703,6 @@ pub fn sheet(s: &AppState, i: &Ink) -> El {
             },
             if s.add.form { "↵ connect · esc back" } else { "1-5 select · ↵ continue · esc cancel" },
         ));
-    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(panel)
+    // A full-window sheet: it rises in over the inbox (`panein`).
+    el().key("add-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(crate::motion::pane_in(panel))
 }

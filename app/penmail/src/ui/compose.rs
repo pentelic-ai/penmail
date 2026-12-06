@@ -401,16 +401,16 @@ pub fn window(s: &AppState, i: &Ink) -> El {
         .child(fields)
         .child(body)
         .child(bar);
-    let mut layer = el()
-        .key("compose-layer")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(rune::Color::BLACK.alpha(0.45))
-        .child(col().w_full().h_full().items_center().pt(72.0).child(panel));
+    // `winin`: the window rises 8 pt from 0.985 as the scrim fades in.
+    let mut layer = crate::motion::scrim(
+        el().key("compose-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(rune::Color::BLACK.alpha(0.45)),
+    )
+    .child(col().w_full().h_full().items_center().pt(72.0).child(crate::motion::window_in(panel)));
     if c.from_open {
-        layer = layer.child(from_menu(i, c));
+        layer = layer.child(crate::motion::menu_in(from_menu(i, c)));
     }
     if c.later_open {
-        layer = layer.child(later_menu(s, i));
+        layer = layer.child(crate::motion::menu_up(later_menu(s, i)));
     }
     layer
 }

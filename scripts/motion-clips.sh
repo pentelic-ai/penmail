@@ -1,6 +1,7 @@
 #!/bin/zsh
 # Records the key animations headless (Rune's virtual clock, sample data) into docs/motion/ as
-# GIFs, for comparing against the Doop motion frames. Needs ffmpeg.
+# MP4s (plus a GIF where it stays small), for comparing against the Doop motion frames. Needs
+# ffmpeg.
 #
 #   scripts/motion-clips.sh            # every clip
 #   scripts/motion-clips.sh archive    # one clip by name
@@ -21,10 +22,19 @@ clip() {
   env "$@" $APP --scene "$scene" --size 1440x900 --scale 2 --script "$TMP/$name.json" \
     --fps 60 --duration "$secs" --video "$TMP/$name.mp4" >/dev/null 2>&1
   local c=(${(s:,:)crop})
+  local vf="crop=$((c[3]*2)):$((c[4]*2)):$((c[1]*2)):$((c[2]*2)),scale=iw/2:-2:flags=lanczos"
+  # An MP4 for every clip (small; Quick Look and GitHub play it), and a GIF too when it stays
+  # small (flat UI with little full-frame fading).
+  ffmpeg -loglevel error -y -i "$TMP/$name.mp4" -vf "$vf" -c:v libx264 -crf 24 -preset slow -pix_fmt yuv420p -movflags +faststart -an "$OUT/$name.mp4"
   ffmpeg -loglevel error -y -i "$TMP/$name.mp4" \
-    -vf "crop=$((c[3]*2)):$((c[4]*2)):$((c[1]*2)):$((c[2]*2)),fps=30,scale=iw/2:-1:flags=lanczos,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=none" \
-    "$OUT/$name.gif"
-  echo "$OUT/$name.gif"
+    -vf "$vf,fps=30,split[a][b];[a]palettegen=max_colors=96:stats_mode=diff[p];[b][p]paletteuse=dither=none:diff_mode=rectangle" \
+    "$TMP/$name.gif"
+  if (( $(stat -f %z "$TMP/$name.gif") <= 600000 )); then
+    mv "$TMP/$name.gif" "$OUT/$name.gif"
+  else
+    rm -f "$OUT/$name.gif"
+  fi
+  echo "$OUT/$name.mp4"
 }
 
 ONLY=${1:-}
@@ -37,4 +47,9 @@ clip read-unread inbox 1.6 240,130,400,120 '[{"t":0.4,"type":"key","name":"u"},{
 clip snooze inbox 2.0 240,0,1100,400 '[{"t":0.3,"type":"key","name":"h"},{"t":0.9,"type":"key","name":"1"}]'
 clip jk inbox 1.8 240,130,400,420 '[{"t":0.3,"type":"key","name":"j"},{"t":0.7,"type":"key","name":"j"},{"t":1.1,"type":"key","name":"k"}]'
 clip archive-reduced inbox 1.6 240,38,560,520 '[{"t":0.4,"type":"key","name":"e"}]' PENMAIL_REDUCE_MOTION=1
+clip palette inbox 1.4 260,0,920,560 '[{"t":0.3,"type":"key","name":"k","cmd":true},{"t":0.95,"type":"key","name":"Escape"}]'
+clip palette-reduced inbox 1.4 260,0,920,560 '[{"t":0.3,"type":"key","name":"k","cmd":true},{"t":0.95,"type":"key","name":"Escape"}]' PENMAIL_REDUCE_MOTION=1
+clip sidebar inbox 1.8 0,0,900,300 '[{"t":0.3,"type":"tap","key":"toggle-sidebar"},{"t":1.1,"type":"tap","key":"toggle-sidebar"}]'
+clip thread inbox 1.4 640,38,800,360 '[{"t":0.3,"type":"key","name":"j"},{"t":0.8,"type":"key","name":"j"}]'
+clip compose inbox 1.0 300,40,840,640 '[{"t":0.3,"type":"key","name":"c"}]'
 rm -rf "$TMP"

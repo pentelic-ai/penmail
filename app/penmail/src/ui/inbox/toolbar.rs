@@ -47,15 +47,27 @@ pub(super) fn toolbar(s: &AppState, i: &Ink) -> El {
         .fill(i.bg)
         .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
         .window_drag()
-        .child(row().w(SIDEBAR_W).h_full().center_y().justify_end().pr(8.0).child(icon_button(
-            i,
-            "toggle-sidebar",
-            "Toggle sidebar",
-            &icons::SIDEBAR,
-        )))
+        // The toolbar's first column tracks the sidebar's width as it tucks away (`sb-width`).
         .child(
             row()
-                .w(LIST_W)
+                .key("toolbar-side")
+                .w(if s.sidebar_hidden { 76.0 } else { SIDEBAR_W })
+                .frame_motion(motion::spring(motion::PAGE))
+                .h_full()
+                .center_y()
+                .justify_end()
+                .pr(8.0)
+                .child(
+                    crate::ui::parts::icon_button_active(i, "toggle-sidebar", "Toggle sidebar", &icons::SIDEBAR, s.sidebar_hidden)
+                        .on_press(|s: &mut AppState| s.sidebar_hidden = !s.sidebar_hidden),
+                ),
+        )
+        .child(
+            row()
+                .key("toolbar-list")
+                // Keeps its right border over the list's while the sidebar tucks away.
+                .w(if s.sidebar_hidden { LIST_W - 76.0 } else { LIST_W })
+                .frame_motion(motion::spring(motion::PAGE))
                 .h_full()
                 .pl(16.0)
                 .pr(12.0)

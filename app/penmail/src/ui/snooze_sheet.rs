@@ -79,5 +79,5 @@ pub fn sheet(s: &AppState, i: &Ink) -> El {
             .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
             .child(text("Snoozes are kept on this Mac and come back unread.").font(sans(size::XS, 400.0)).color(i.muted).wrap()),
     );
-    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(list)
+    el().key("snooze-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(crate::motion::menu_in(list))
 }

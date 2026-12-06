@@ -106,8 +106,11 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
             .color(i.muted),
         )
     });
+    // `thread-in`: each message's article is its own keyed element, so opening another (J/K, a
+    // click) rises the new one 6 pt into place over `--dur-pane` while the old one fades out
+    // under it (`thread-prev`). The HTML webview follows the slot's drawn rect.
     let article = col()
-        .key("reader-article")
+        .key(format!("reader-article-{}", m.id.as_str()))
         .w_full()
         .max_w(680.0)
         .grow(1.0)
@@ -124,14 +127,23 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
         .child(head)
         .children(blocked)
         .child(content);
-    col()
-        .key("reader")
-        .grow(1.0)
-        .min_w(0.0)
-        .h_full()
-        .min_h(0.0)
-        .fill(i.surface)
-        .child(col().key("reader-scroll").w_full().grow(1.0).min_h(0.0).pt(28.0).px(40.0).pb(24.0).child(article))
+    col().key("reader").grow(1.0).min_w(0.0).h_full().min_h(0.0).fill(i.surface).child(
+        col()
+            .key("reader-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .pt(28.0)
+            .px(40.0)
+            .pb(24.0)
+            .child_exit(rune::Transition::opacity())
+            .child_exit_motion(crate::motion::out(crate::motion::FAST))
+            .child(
+                article
+                    .transition(crate::motion::rise(6.0))
+                    .transition_motion(crate::motion::out(crate::motion::PANE), crate::motion::out(crate::motion::FAST)),
+            ),
+    )
 }
 
 /// HTML mail is authored for white paper; the reader slot is white until the webview covers it.

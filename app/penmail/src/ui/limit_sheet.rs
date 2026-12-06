@@ -137,10 +137,8 @@ pub fn sheet(s: &AppState, i: &Ink) -> El {
         .child(top)
         .child(plus)
         .child(footer);
-    el().key("limit-layer")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(rune::Color::BLACK.alpha(0.55))
-        .child(col().w_full().h_full().items_center().pt(38.0).child(panel))
+    crate::motion::scrim(el().key("limit-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(rune::Color::BLACK.alpha(0.55)))
+        .child(col().w_full().h_full().items_center().pt(38.0).child(crate::motion::sheet_in(panel)))
 }
 
 /// "Sign out of Penmail?": what happens, then Cancel / Sign out.
@@ -195,8 +193,6 @@ pub fn sign_out_sheet(s: &AppState, i: &Ink) -> El {
                     },
                 )),
         );
-    el().key("sign-out-layer")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(rune::Color::BLACK.alpha(0.55))
-        .child(col().w_full().h_full().items_center().justify_center().child(panel))
+    crate::motion::scrim(el().key("sign-out-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(rune::Color::BLACK.alpha(0.55)))
+        .child(col().w_full().h_full().items_center().justify_center().child(crate::motion::sheet_in(panel)))
 }

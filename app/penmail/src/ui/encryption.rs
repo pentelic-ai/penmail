@@ -538,8 +538,6 @@ pub fn approval_sheet(s: &AppState, i: &Ink) -> El {
                 .child(button(i, "deny-device", "Deny", None, Tone::Ghost, Size::Md).on_press(answer(false)))
                 .child(if a.code.is_some() && !a.busy { approve } else { disabled(approve) }),
         );
-    el().key("approve-layer")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(rune::Color::BLACK.alpha(0.55))
-        .child(col().w_full().h_full().items_center().justify_center().child(panel))
+    crate::motion::scrim(el().key("approve-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(rune::Color::BLACK.alpha(0.55)))
+        .child(col().w_full().h_full().items_center().justify_center().child(crate::motion::sheet_in(panel)))
 }

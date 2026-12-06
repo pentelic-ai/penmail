@@ -57,9 +57,10 @@ s("arrive-row arrive-flash", "todo", "new mail", "new rows enter from −10 pt (
 s("drag-lift dragfloat dropglow", "later", "drag to folder", "drag-and-drop of rows isn't built yet")
 
 # ── Reply and send (motion-03) ───────────────────────────────────────
-s("winin", "done", "c / r / a / f", "compose window rises 8 pt from .985 and fades over 240 ms; scrim fades 200 ms")
+s("winin", "done", "c / r / a / f", "`motion::window_in`: compose rises 8 pt from .985 over 240 ms as the scrim fades 200 ms")
 s("cmp-grow cmp-extra", "done", "Cc toggle", "Cc/Bcc rows grow open in a growth column and fade in (`rise(4)`)")
-s("popin popup subin", "done", "From / send later / menus", "`motion::lift(-4, .985)` over 160 ms (popup: +6 pt)")
+s("popin popup", "done", "From / send later", "`motion::menu_in` (−4 pt) on the From menu, `motion::menu_up` (+6 pt) on send-later")
+s("subin", "todo", "palette submenu", "palette submenus are package D's; `lift` from −8 pt x over 200 ms, 60 ms after the palette")
 s("slot-roll sig-roll dot-crossfade acct-hi-1 acct-hi-2 acct-hi-3", "done", "picking From", "From address rolls in a 26 pt slot (`Transition::roll`), account dot colour cross-fades, option highlight springs; signature rolls with it")
 s("send-lift", "done", "send", "compose lifts −8 pt and fades out on send (exit `offset(0,-8)`)")
 s("send-toast-rise undo-toast-out", "done", "send / undo", "undo toast rises +8 pt in, drops +8 pt out")
@@ -69,16 +70,17 @@ s("chk", "done", "sent", "check icon draws on (`Transition::draw`) in the sent t
 s("sendpulse", "done", "sending", "send button label pulses while the SMTP job runs")
 
 # ── Panes and navigation (motion-04) ─────────────────────────────────
-s("thread-in thread-prev", "done", "open / j / k", "reader content swaps: new message rises 6 pt and fades in over 240 ms, old one cross-fades out (keyed by message)")
-s("sb-width sb-inner fm-sb fm-list fm-badge", "done", "toggle sidebar", "sidebar width springs 240→0 (`--dur-page`, `width_leads`), items slide −16 pt and fade; reader takes the space")
+s("thread-in thread-prev", "done", "open / j / k", "the reader's article is keyed by message: the new one rises 6 pt and fades in over 240 ms while the old one fades out in 120 ms; the HTML webview follows the slot")
+s("sb-width sb-inner", "done", "toggle sidebar", "sidebar width springs 240→0 (`spring(PAGE)`, `width_leads`, clipped so nothing re-wraps), items slide −16 pt and fade; the toolbar's columns track it and the list and reader take the room")
+s("fm-sb fm-list fm-badge", "later", "focus mode", "distraction-free reading (sidebar and list slide out, 680 pt column) is package B's reading mode; wire it with the same `spring(PAGE)` width springs")
 s("pal-scrim scrimin", "done", "⌘K, sheets", "scrim opacity 0→1 over 200 ms, out 120 ms")
 s("pal-dialog palin", "done", "⌘K", "palette `motion::lift(-6, .98)` over 160 ms from the top third, out 120 ms")
 s("sheetin", "done", "?, sheets", "`motion::lift(-8, .985)` over 240 ms")
-s("hudin", "done", "go to account", "`motion::lift(-6, .975)` 160 ms (used by the move/snooze menus)")
+s("hudin", "done", "menus", "`motion::menu_in`: move and snooze pickers lift −4 pt from .985 over 160 ms; package D's ⌘0–8 HUD uses `lift(-6, .975)`")
 s("panein", "done", "settings section", "settings page rises 4 pt and fades over 240 ms, keyed by section")
-s("cardin", "done", "cards", "`motion::lift(8, .99)` 240 ms on encryption and limit cards")
+s("cardin", "done", "sheets and cards", "`motion::sheet_in` on the limit, sign-out and device-approval sheets")
 s("tipin", "done", "tooltips", "Rune tooltips (`help`) fade and slide 4 pt")
-s("mpop", "done", "context menus", "native macOS menus animate themselves; anchored menus use `lift(-3, .98)` 160 ms")
+s("mpop", "done", "menus", "anchored menus `motion::menu_in`; native macOS context menus animate themselves (package G)")
 s("treein chipin", "done", "filter chips", "chip fill/border cross-fade; account rows rise 3 pt")
 s("dockin", "later", "bulk select / minimized drafts", "bulk selection and minimized drafts aren't built yet")
 s("warnin sumin bnrin qin heroin bargrow progin coachin panelin", "done", "banners", "banners and notices rise in (`rise(±3–6)`, 220–280 ms); offline banner uses `bnrin`")
@@ -117,6 +119,8 @@ stbp sync-glow qpulse progpulse mshpulse onb-arow-shimmer sk-sweep st-shimmer st
 nib-glow zero-in dotpulse btn-press hov-1 hov-2 hov-3
 arch-slide arch-collapse snz-collapse arch-toast toastin snz-fold snz-clock snz-ring dot-shrink udot-pop pop
 sender-dim subject-dim star-pop star-rays rowin jk-slide
+thread-in thread-prev sb-width sb-inner pal-scrim scrimin pal-dialog palin sheetin hudin panein cardin
+winin popin popup mpop
 """.split())
 
 
@@ -237,8 +241,10 @@ idle loop is the sync dot.
 
 ## Recordings
 
-`docs/motion/`: the sign-in loader, archive, star, snooze, send and undo, the palette, the
-sidebar, and the reduced-motion palette. Regenerate with `scripts/motion-clips.sh`.
+`docs/motion/*.mp4` (and a GIF where it stays small), recorded headless on Rune's virtual clock
+with sample data: `loader`, `archive`, `archive-undo`, `snooze`, `star`, `read-unread`, `jk`,
+`thread`, `palette`, `sidebar`, `compose`, and the reduced-motion variants (`*-reduced`).
+Regenerate with `scripts/motion-clips.sh [name]`.
 
 ## Every keyframe
 

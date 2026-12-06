@@ -71,5 +71,5 @@ pub fn sheet(s: &AppState, i: &Ink) -> El {
         }
         list = list.child(r);
     }
-    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(list)
+    el().key("move-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(crate::motion::menu_in(list))
 }
