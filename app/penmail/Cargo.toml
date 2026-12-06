@@ -25,6 +25,7 @@ pm-crypto.workspace = true
 pm-render.workspace = true
 pm-vault.workspace = true
 pm-rules.workspace = true
+pm-ai.workspace = true
 serde.workspace = true
 base64.workspace = true
 # `native-file-dialog`: the real macOS Save panel for "Save as file" (recovery key). Without it

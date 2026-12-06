@@ -108,11 +108,12 @@ pub enum Command {
     Unsnooze,
     Unsubscribe,
     SaveSearch,
+    ToggleSummary,
 }
 
 impl Command {
     /// Every command, for Settings > Keyboard and saved overrides (keyed by [`Command::id`]).
-    pub const ALL: [Command; 51] = [
+    pub const ALL: [Command; 52] = [
         Command::Archive,
         Command::Reply,
         Command::ReplyAll,
@@ -164,6 +165,7 @@ impl Command {
         Command::Unsnooze,
         Command::Unsubscribe,
         Command::SaveSearch,
+        Command::ToggleSummary,
     ];
 
     pub fn from_id(id: &str) -> Option<Self> {
@@ -223,6 +225,7 @@ impl Command {
             Command::Unsnooze => "unsnooze",
             Command::Unsubscribe => "unsubscribe",
             Command::SaveSearch => "save-search",
+            Command::ToggleSummary => "toggle-summary",
         }
     }
 
@@ -272,6 +275,7 @@ impl Command {
             Command::Unsnooze => "Unsnooze conversation",
             Command::Unsubscribe => "Unsubscribe sender",
             Command::SaveSearch => "Save search",
+            Command::ToggleSummary => "Toggle on-device summary",
         }
     }
 
@@ -321,6 +325,7 @@ impl Command {
             Command::Unsnooze => "Return a snoozed thread to All Inboxes",
             Command::Unsubscribe => "One-click List-Unsubscribe from the sender",
             Command::SaveSearch => "Save the active search query (Plus)",
+            Command::ToggleSummary => "Show or hide the on-device thread summary card",
         }
     }
 
@@ -361,7 +366,9 @@ impl Command {
             | Command::Unsubscribe => Category::Triage,
             Command::Compose | Command::Reply | Command::ReplyAll | Command::Forward => Category::Compose,
             Command::OpenAccountHud | Command::JumpAllInboxes | Command::JumpAccount(_) => Category::Accounts,
-            Command::OpenSettings | Command::AddMailbox | Command::ToggleShortcuts | Command::ToggleTheme => Category::Penmail,
+            Command::OpenSettings | Command::AddMailbox | Command::ToggleShortcuts | Command::ToggleTheme | Command::ToggleSummary => {
+                Category::Penmail
+            }
         }
     }
 
@@ -546,6 +553,7 @@ pub const DEFAULT_BINDINGS: &[Entry] = &[
     Entry::new(Command::Unsnooze, Binding::plain('H')),
     Entry::new(Command::Unsubscribe, Binding::plain('X')),
     Entry::new(Command::SaveSearch, Binding::cmd('s')),
+    Entry::new(Command::ToggleSummary, Binding::plain('S')),
 ];
 
 /// Superhuman-style preset: identical core triage with `h` snooze, `s` star, `g e` archive.
@@ -604,6 +612,7 @@ pub const SUPERHUMAN_BINDINGS: &[Entry] = &[
     Entry::new(Command::Unsnooze, Binding::plain('H')),
     Entry::new(Command::Unsubscribe, Binding::plain('X')),
     Entry::new(Command::SaveSearch, Binding::cmd('s')),
+    Entry::new(Command::ToggleSummary, Binding::plain('S')),
 ];
 
 /// Gmail-style preset: `b` snoozes, `g b` goes to Snoozed, `g a` goes to Archive.
@@ -662,6 +671,7 @@ pub const GMAIL_BINDINGS: &[Entry] = &[
     Entry::new(Command::Unsnooze, Binding::plain('H')),
     Entry::new(Command::Unsubscribe, Binding::plain('X')),
     Entry::new(Command::SaveSearch, Binding::cmd('s')),
+    Entry::new(Command::ToggleSummary, Binding::plain('S')),
 ];
 
 pub fn preset_entries(preset: Preset) -> &'static [Entry] {
@@ -952,6 +962,7 @@ pub fn execute(cmd: Command, s: &mut AppState, tx: &mut Tx) -> bool {
             }
             s.save_current_search();
         }
+        Command::ToggleSummary => return s.toggle_ai_summary(),
     }
     true
 }
@@ -1175,6 +1186,18 @@ pub fn handle_with(keymap: &Keymap, s: &mut AppState, ev: &KeyEvent, tx: &mut Tx
     }
     if let Some(cmd) = keymap.lookup(ev, Scope::Inbox) {
         return execute(cmd, s, tx);
+    }
+    if !ev.mods.cmd
+        && !ev.mods.ctrl
+        && !ev.mods.alt
+        && let Key::Text(t) = &ev.key
+    {
+        match t.as_str() {
+            "1" => return s.open_quick_reply(0),
+            "2" => return s.open_quick_reply(1),
+            "3" => return s.open_quick_reply(2),
+            _ => {}
+        }
     }
     if keymap.chord_prefix(ev, Scope::Inbox) == Some('g') {
         s.go_chord = true;

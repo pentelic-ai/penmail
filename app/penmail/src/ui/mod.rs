@@ -3,6 +3,7 @@
 
 pub mod account_hud;
 pub mod add_account;
+pub mod ai;
 pub mod cmd_parts;
 pub mod compose;
 pub mod encryption;

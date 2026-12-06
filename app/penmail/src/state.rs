@@ -393,6 +393,8 @@ pub struct AppState {
     pub prefs: crate::settings::Prefs,
     /// Active keyboard shortcut map (preset + custom overrides).
     pub keymap: crate::keys::Keymap,
+    /// On-device AI (Apple FoundationModels): thread summaries, quick replies, morning briefing.
+    pub ai: crate::ai::AiState,
 }
 
 impl AppState {
@@ -440,6 +442,7 @@ impl AppState {
             offline_dismissed: false,
             fx: crate::motion::Fx::default(),
             sample_sent: None,
+            ai: crate::ai::AiState::default(),
             confirm_sign_out: false,
             vault: crate::encryption::Vault::Unknown,
             settings: None,
@@ -997,6 +1000,10 @@ impl AppState {
         self.inbox.merged_reply_account = Some(item.meta.account.clone());
         let raw = store.body(&item.meta.id).ok().flatten();
         self.sync_reader_for_store(store, &item, raw.as_deref());
+        // Package I: summarize once the body is in (a no-op where on-device AI isn't available).
+        if raw.is_some() {
+            self.request_ai_summary_for_selected();
+        }
     }
 }
 

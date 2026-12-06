@@ -207,7 +207,9 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
             None => format!("{acct} / {name}{drag}"),
         }
     } else if let Some(it) = s.selected_item() {
-        if s.reader.blocked_trackers > 0 {
+        if s.ai.active() && s.ai.summary_open && s.ai.ready_summary(&it.meta.id).is_some() {
+            format!("{} · {} · on-device ready", s.folder_title(), it.account_email)
+        } else if s.reader.blocked_trackers > 0 {
             let n = s.reader.blocked_trackers;
             format!("{} · {} · {n} tracker{} blocked", s.folder_title(), it.account_email, if n == 1 { "" } else { "s" })
         } else if s.reader.forwarded_excerpt.is_some() {
@@ -250,6 +252,8 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
         "⌘\\ collapse sidebar · ⌘K commands"
     } else if s.folder == crate::state::Folder::AllInboxes && s.inbox.show_briefing && !s.inbox.briefing_dismissed {
         "J triage · D dismiss · ⌘K commands"
+    } else if s.selected_item().is_some_and(|it| s.ai.active() && s.ai.summary_open && s.ai.ready_summary(&it.meta.id).is_some()) {
+        "⇧S summary · 1-3 quick reply · ⌘K commands"
     } else if s.body.blocked_images > 0 && !s.remote_images_allowed() {
         "L load images · E archive · ⌘K commands"
     } else if s.reader.forwarded_excerpt.is_some() {

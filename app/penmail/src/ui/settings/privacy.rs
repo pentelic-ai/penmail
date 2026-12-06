@@ -195,15 +195,16 @@ pub(super) fn privacy(s: &AppState, i: &Ink) -> El {
             }),
         ))
         .child(set_row_dense(i, "Read receipts", "Ignore MDN headers and never confirm opens.", read_receipts))
-        .child(set_row_dense(
-            i,
-            "On-device AI summaries",
-            "Summarize threads and suggest replies locally on Apple silicon. Never leaves this Mac.",
-            toggle(i, "ai-summaries-toggle", "On-device AI summaries", priv_prefs.ai_summaries).on_press(|s: &mut AppState| {
-                s.prefs.privacy.ai_summaries = !s.prefs.privacy.ai_summaries;
-                persist_privacy(s);
-            }),
-        ));
+        // On-device AI (I): Apple FoundationModels only. Hidden entirely where this Mac can't run
+        // it (macOS < 26, Intel, or Apple Intelligence off): no nag.
+        .children(s.ai.availability.is_available().then(|| {
+            set_row_dense(
+                i,
+                "On-device AI summaries",
+                "Summarize threads, suggest quick replies and write a morning briefing on this Mac with Apple FoundationModels. Mail never leaves your Mac and is never used for training.",
+                toggle(i, "ai-summaries-toggle", "On-device AI summaries", priv_prefs.ai_summaries).on_press(AppState::toggle_ai_enabled),
+            )
+        }));
 
     // Local storage bar (10 GB cap).
     let stats = &st.loaded.storage;

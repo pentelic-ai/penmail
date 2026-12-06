@@ -227,6 +227,7 @@ pub(super) fn toolbar(s: &AppState, i: &Ink) -> El {
         .child(icon_button(i, "unread", "Mark unread", &icons::MAIL).on_press(AppState::toggle_read))
         .child(icon_button(i, "move", "Move to", &icons::FOLDER).on_press(AppState::open_move))
         .child(icon_button(i, "trash", "Delete", &icons::TRASH).on_press(AppState::delete))
+        .children(crate::ui::ai::toolbar_button(s, i))
         .child(el().w(1.0).h(16.0).mx(6.0).fill(i.border))
         .child(
             icon_button_active(i, "reading-mode", "Reading mode", &icons::BOOK_OPEN, s.reader.reading_mode.is_some())

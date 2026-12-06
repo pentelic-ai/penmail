@@ -297,6 +297,9 @@ async fn launch(ctx: Arc<Ctx>) {
     .ok()
     .flatten();
     let crash_opt_in = prefs.as_ref().is_some_and(|p| p.0);
+    // Apple FoundationModels: macOS 26+ Apple silicon with Apple Intelligence on. Checked on
+    // this Mac only (no network). Elsewhere every AI surface stays hidden.
+    let ai_avail = tokio::task::spawn_blocking(pm_ai::availability).await.unwrap_or(pm_ai::Availability::UnsupportedDevice);
     if let Some((crash, approve, appearance, density, preview, collapsed, merged, recent, saved, indexed, undo_secs, (app_prefs, keymap))) =
         prefs
     {
@@ -321,6 +324,12 @@ async fn launch(ctx: Arc<Ctx>) {
             s.undo_send_secs = undo_secs;
             s.prefs = app_prefs;
             s.set_keymap_loaded(keymap);
+            let ai_on = s.prefs.privacy.ai_summaries;
+            s.set_ai_status(ai_avail, ai_on);
+        });
+    } else {
+        ctx.handle.update(move |s, _| {
+            s.set_ai_status(ai_avail, true);
         });
     }
     // A crash report from the last run goes out only when the person opted in; it's deleted
@@ -365,6 +374,7 @@ async fn launch(ctx: Arc<Ctx>) {
                 s.phase = Phase::Inbox;
                 s.reload_from_store();
                 crate::onboarding::resume(s);
+                s.maybe_start_briefing();
             });
             for a in accounts {
                 spawn_account(&ctx, a);
@@ -1116,6 +1126,26 @@ pub fn delete_template(id: String) {
             let _ = s.delete_template(&id);
             crate::sync::kick();
         }
+    });
+}
+
+/// Runs on-device Apple FoundationModels thread summarization off the UI thread.
+pub fn summarize_thread(id: pm_core::MessageId, input: pm_ai::ThreadInput) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn_blocking(move || {
+        let res = pm_ai::default_provider().summarize_thread(&input);
+        c.handle.update(move |s, _| s.ai_summary_finished(id, res));
+    });
+}
+
+/// Runs on-device Apple FoundationModels morning briefing generation off the UI thread.
+pub fn generate_briefing(input: pm_ai::BriefingInput) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn_blocking(move || {
+        let res = pm_ai::default_provider().morning_briefing(&input);
+        c.handle.update(move |s, _| s.ai_briefing_finished(res));
     });
 }
 

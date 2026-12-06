@@ -15,6 +15,12 @@ fn main() {
     println!("cargo:rustc-env=PENMAIL_VERSION={version}");
 
     let macos = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "macos");
+    let aarch64 = std::env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|arch| arch == "aarch64");
+    if macos && aarch64 {
+        // Allows dev/test binaries built without MACOSX_DEPLOYMENT_TARGET=15.0 to resolve
+        // `@rpath/libswift_Concurrency.dylib` from macOS's system Swift runtime cache.
+        println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
+    }
     if let Ok(dir) = std::env::var("PENMAIL_SPARKLE_FRAMEWORKS")
         && macos
         && !dir.is_empty()
