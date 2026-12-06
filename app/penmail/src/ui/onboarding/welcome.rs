@@ -5,7 +5,7 @@
 //! Motion: the wires carry a travelling packet (`wireflow`, `pkt-travel`), rows stagger in
 //! 140 ms apart (`--dur-hero`), live dots pulse. Rune reduces it to the still composition.
 
-use rune::{El, LoopSpec, col, el, icon, row, text};
+use rune::{El, col, el, icon, row, text};
 
 use super::stagger;
 use crate::motion::{self, Enter};
@@ -35,6 +35,65 @@ const MAIL: [(&str, &str, &str, usize, bool); 6] = [
 ];
 
 const ROW_H: f32 = 52.0;
+const WIRES_W: f32 = 84.0;
+/// One wire's time in flight (`pkt-travel`, 3.6 s).
+const FLIGHT: f64 = 3.6;
+
+/// The wires between the mailboxes and the list, in the column's own points: from the middle of
+/// each mailbox row on the left to the middle of the list on the right.
+fn wire(k: usize, n: usize) -> Vec<[f32; 2]> {
+    let y0 = ROW_H * (k as f32 + 0.5);
+    let y1 = ROW_H * n as f32 / 2.0;
+    motion::bezier([0.0, y0], [WIRES_W * 0.41, y0], [WIRES_W * 0.61, y1], [WIRES_W - 2.0, y1], 32)
+}
+
+/// The convergence: hairlines, marching hue dashes, travelling envelopes and the hub port.
+fn convergence(i: &Ink) -> El {
+    let n = SOURCES.len();
+    let size = [WIRES_W, ROW_H * n as f32];
+    let mut base = rune::Shape::new();
+    for k in 0..n {
+        base = base.stroke(wire(k, n), 1.0, i.border_strong);
+    }
+    let hub = [WIRES_W - 2.0, ROW_H * n as f32 / 2.0];
+    let mut c = el().key("hero-convergence").size(size[0], size[1]).clip_soft(0.0).shape(base);
+    for (k, (_, _, hue)) in SOURCES.iter().enumerate() {
+        let pts = wire(k, n);
+        c = c.child(motion::marching_dashes(&pts, size, 5.0, 5.0, 6.25, 1.25, account_hue(*hue).alpha(0.75)).key(format!("wire-{k}")).pin(
+            Some(0.0),
+            Some(0.0),
+            None,
+            None,
+        ));
+    }
+    // Envelopes on four of the lanes, as the frame shows four in flight.
+    for (slot, k) in [0usize, 2, 3, 5].into_iter().enumerate() {
+        let pts = wire(k, n);
+        let at = [-7.0, ROW_H * (k as f32 + 0.5) - 5.5];
+        let beats = envelope_beats(k, &pts, at);
+        c = c.child(
+            row()
+                .key(format!("envelope-{k}"))
+                .pin(Some(at[0]), Some(at[1]), None, None)
+                .size(14.0, 11.0)
+                .center()
+                .fill(i.surface)
+                .border(1.0, account_hue(SOURCES[k].2))
+                .child(icon(&crate::icons::MAIL, 9.0).color(i.ink))
+                .sequence(rune::Sequence::new(beats).repeating().delay(slot as f64 * FLIGHT / 4.0)),
+        );
+    }
+    c.child(el().key("hero-hub").pin(Some(hub[0] - 3.0), Some(hub[1] - 3.0), None, None).size(6.0, 6.0).radius(3.0).fill(i.accent))
+}
+
+/// The travel beats for lane `k`, built once (the loop engine keeps `'static` beats).
+fn envelope_beats(k: usize, pts: &[[f32; 2]], at: [f32; 2]) -> &'static [rune::Beat] {
+    use std::sync::OnceLock;
+    static LANES: OnceLock<std::sync::Mutex<Vec<Option<&'static [rune::Beat]>>>> = OnceLock::new();
+    let lanes = LANES.get_or_init(|| std::sync::Mutex::new(vec![None; 8]));
+    let mut lanes = lanes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    lanes[k].get_or_insert_with(|| motion::travel_beats(pts, at, FLIGHT))
+}
 
 pub(super) fn view(s: &AppState, i: &Ink) -> (El, El) {
     let begin = parts::button(i, "onb-begin", "Get started", None, parts::Tone::Ink, parts::Size::Lg)
@@ -88,9 +147,10 @@ fn hero(i: &Ink) -> El {
             0.14,
         ));
     }
-    // The wires: one lane per mailbox into a single trunk, a packet travelling each.
-    let mut wires = col().key("hero-wires").w(84.0).border_sides([0.0, 1.0, 0.0, 0.0], i.border);
-    wires = wires.child(
+    // The wires (motion-06): a curved hairline from each mailbox converges on the unified list's
+    // middle; over each, its account hue in dashes marching inward (`flow-dash`), and an
+    // envelope travelling it (`pkt-travel`), the lanes staggered.
+    let wires = col().key("hero-wires").w(WIRES_W).border_sides([0.0, 1.0, 0.0, 0.0], i.border).child(
         row()
             .h(30.0)
             .w_full()
@@ -98,21 +158,7 @@ fn hero(i: &Ink) -> El {
             .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
             .child(icon(&crate::icons::CHEVRON_RIGHT, 12.0).color(i.icon)),
     );
-    for (k, (_, _, hue)) in SOURCES.iter().enumerate() {
-        let lane = row()
-            .h(ROW_H)
-            .w_full()
-            .center_y()
-            .child(el().w(42.0).h(1.0).fill(i.border_strong))
-            .child(el().w(1.0).h(ROW_H).fill(i.border))
-            .child(el().grow(1.0).h(1.0).fill(i.border));
-        let packet = el()
-            .pin(Some(0.0), Some(ROW_H / 2.0 - 1.5), None, None)
-            .size(10.0, 3.0)
-            .fill(account_hue(*hue))
-            .looping(LoopSpec { delay: k as f64 * 0.42, ..LoopSpec::slide(2.8, [0.0, 0.0], [7.4, 0.0]).easing(motion::EASE_IN_OUT) });
-        wires = wires.child(col().w_full().child(lane).child(packet).clip_soft(0.0));
-    }
+    let wires = wires.child(convergence(i));
     let mut right = col().key("hero-inbox").grow(1.0).min_w(0.0);
     right = right.child(head(i, "All inboxes", None).child(text("unified · auto-route replies").font(mono(size::XS)).color(i.muted)));
     for (k, (from, subject, time, via, unread)) in MAIL.iter().enumerate() {
@@ -164,6 +210,8 @@ fn hero(i: &Ink) -> El {
             .child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(2.0).fill(if hl { i.accent } else { account_hue(hue) }));
         right = right.child(stagger(r, k, 0.14));
     }
+    // `inbox-pulse`: the unified list's edge brightens toward ink as each envelope lands.
+    let right = motion::looped_shadow(right.key("hero-inbox-edge"), i.accent);
     row().key("hero").w_full().fill(i.surface).border(1.0, i.border).child(left).child(wires).child(right)
 }
 

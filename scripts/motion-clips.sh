@@ -19,7 +19,7 @@ clip() {
   shift 5
   [[ -n "${ONLY:-}" && "$ONLY" != "$name" ]] && return 0
   print -r -- "$script" > "$TMP/$name.json"
-  env "$@" $APP --scene "$scene" --size 1440x900 --scale 2 --script "$TMP/$name.json" \
+  env "$@" $APP --scene "$scene" --size 1440x900 --scale 2 --script "$TMP/$name.json" ${=${(M)@:#PENMAIL_CLIP_ARGS=*}#PENMAIL_CLIP_ARGS=} \
     --fps 60 --duration "$secs" --video "$TMP/$name.mp4" >/dev/null 2>&1
   local c=(${(s:,:)crop})
   local vf="crop=$((c[3]*2)):$((c[4]*2)):$((c[1]*2)):$((c[2]*2)),scale=iw/2:-2:flags=lanczos"
@@ -60,4 +60,7 @@ clip unread-count inbox 1.6 240,38,400,120 '[{"t":0.3,"type":"key","name":"u"},{
 clip toggle settings-privacy 1.4 880,200,440,80 '[{"t":0.3,"type":"tap","key":"crash-toggle"},{"t":0.9,"type":"tap","key":"crash-toggle"}]'
 clip copy encryption-setup 2.6 270,430,560,310 '[{"t":0.3,"type":"tap","key":"copy-key"},{"t":0.5,"type":"tap","key":"saved-check"}]'
 clip connected inbox 2.6 0,230,240,130 '[{"t":0.3,"type":"key","name":"F11"}]'
+clip onboarding-hero onboarding-welcome 4.0 250,290,940,370 '[]'
+clip onboarding-converge onboarding-accounts 1.6 300,240,840,300 '[]'
+clip onboarding-hero-light onboarding-welcome 4.0 250,290,940,370 '[]' PENMAIL_CLIP_ARGS="--theme light"
 rm -rf "$TMP"

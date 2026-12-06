@@ -15,13 +15,6 @@ use crate::state::AppState;
 use crate::theme::{Ink, mono, sans, size};
 use crate::ui::parts::{self, ProviderBadgeSize, Size, Tone, account_dot, button, kbd, label, provider_badge};
 
-/// `prov-check-pop`: the synced check pops 1.12× on `--ease-pop`, once.
-const CHECK_POP: &[Beat] = &[
-    Beat::new(0.0).scale(0.6).opacity(0.0),
-    Beat::new(0.22).scale(1.12).opacity(1.0).easing(motion::EASE_POP),
-    Beat::new(0.36).scale(1.0).easing(motion::EASE_OUT),
-];
-
 /// `routehop`: the routing arrow nudges right and back.
 const ROUTE_HOP: &[Beat] = &[
     Beat::new(0.0),
@@ -94,6 +87,7 @@ pub(super) fn view(s: &AppState, i: &Ink) -> (El, El) {
                 )
                 .child(summary),
         )
+        .child(converge_rail(s, i).mt(20.0))
         .child(list)
         .child(routing(s, i).mt(16.0))
         .child(footer(i, Some(back_button(i)), &note, cont));
@@ -108,7 +102,8 @@ fn account_row(i: &Ink, k: usize, a: &pm_core::Account, st: Sync) -> El {
         Sync::Synced { stored } => row()
             .gap(8.0)
             .center_y()
-            .child(motion::once(icon(&icons::CHECK, 14.0).color(i.success).key(format!("ok-{k}")), CHECK_POP))
+            // `prov-ring-draw` + `prov-check-pop`: the ring draws on and the tick pops 1.12×.
+            .child(motion::verified_badge(14.0, i.success, k as u64).key(format!("ok-{k}")))
             .child(text(format!("{} messages", onboarding::thousands(stored))).font(mono(size::XS)).color(i.muted)),
         Sync::Syncing { stored, server } => {
             let frac = server.filter(|n| *n > 0).map(|n| stored as f32 / n as f32).unwrap_or(0.0);
@@ -158,6 +153,32 @@ fn account_row(i: &Ink, k: usize, a: &pm_core::Account, st: Sync) -> El {
         .child(text(a.email.clone()).font(mono(size::SM)).color(i.ink))
         .child(text(onboarding::provider_name(a)).font(sans(size::SM, 400.0)).color(i.muted).grow(1.0).truncate())
         .child(right)
+}
+
+/// "8 mailbox hues → single horizontal axis" (motion-06 `conv-*`): every mailbox's dot starts on
+/// its own rail, off a hairline axis, and settles onto it with a 35 ms wave as the screen
+/// arrives; "All set" lands after them.
+fn converge_rail(s: &AppState, i: &Ink) -> El {
+    let n = s.accounts.len();
+    let mut dots = row().gap(34.0).center_y();
+    for (k, a) in s.accounts.iter().enumerate() {
+        dots = dots.child(
+            col().key(format!("conv-{k}")).size(14.0, 64.0).center().child(
+                parts::account_dot(a.color, 10.0)
+                    .key(format!("conv-dot-{k}"))
+                    .sequence(motion::converge(n, k))
+                    .motion_intent(rune::MotionIntent::STEP),
+            ),
+        );
+    }
+    row()
+        .key("converge-rail")
+        .w_full()
+        .h(64.0)
+        .center()
+        .child(el().pin(Some(18.0), Some(31.5), Some(52.0), None).h(1.0).fill(i.border_strong))
+        .child(text("y = 0").font(mono(size::XS)).color(i.muted).pin(None, Some(24.0), Some(8.0), None))
+        .child(dots)
 }
 
 /// "Automatic reply routing": received at → reply as, with the newest mailbox.
