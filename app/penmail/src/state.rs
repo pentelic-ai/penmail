@@ -593,10 +593,8 @@ impl AppState {
 
     /// Reloads the list, keeping `keep` selected when it's still there.
     fn reload_keep(&mut self, keep: Option<MessageId>) {
-        if let Some(k) = keep {
-            if let Some(n) = self.items.iter().position(|i| i.meta.id == k) {
-                self.selected = Some(n);
-            }
+        if let Some(n) = keep.and_then(|k| self.items.iter().position(|i| i.meta.id == k)) {
+            self.selected = Some(n);
         }
         self.reload_from_store();
     }
