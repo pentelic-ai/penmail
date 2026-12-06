@@ -253,6 +253,42 @@ fn triage_leaves_motion_cues_and_an_undo_toast() {
 }
 
 #[test]
+fn undo_send_rewinds_the_composer_and_taps() {
+    let mut rt = rt(crate::sample::inbox);
+    key(&mut rt, "r");
+    assert!(rt.state.compose.is_some());
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods { cmd: true, ..Mods::default() } });
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.state.compose.is_none() && rt.state.pending.is_some());
+    assert!(rt.find("undo-ring").is_some());
+    let _ = rt.take_haptics();
+    key(&mut rt, "z");
+    rt.frame(1.0 / 60.0);
+    let c = rt.state.compose.as_ref().expect("draft back");
+    assert!(c.restored.is_some());
+    assert_eq!(rt.take_haptics(), [crate::motion::haptic::UNDO_SEND]);
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    // The status slot shows the "draft restored" chip until the draft is edited.
+    let c = rt.state.compose.as_ref().unwrap();
+    assert_eq!(c.restored.as_deref(), Some(c.fingerprint().as_str()));
+    assert!(rt.find("compose-status").is_some());
+}
+
+#[test]
+fn snooze_and_from_steps_tap() {
+    let mut rt = rt(crate::sample::inbox);
+    let _ = rt.take_haptics();
+    key(&mut rt, "h");
+    key(&mut rt, "1");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.take_haptics(), [crate::motion::haptic::SNOOZE]);
+}
+
+#[test]
 fn move_picker_moves_with_a_number_key() {
     let mut rt = rt(crate::sample::inbox);
     let n = rt.state.items.len();

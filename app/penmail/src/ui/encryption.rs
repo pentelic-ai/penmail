@@ -472,8 +472,8 @@ pub fn unlock(s: &AppState, i: &Ink) -> El {
 
 // ───────────────────────────── approving another Mac ─────────────────────────────
 
-pub fn approval_sheet(s: &AppState, i: &Ink) -> El {
-    let Some(a) = &s.approval else { return el() };
+pub fn approval_sheet(s: &AppState, i: &Ink) -> [El; 2] {
+    let Some(a) = &s.approval else { return [el(), el()] };
     let answer = |approve: bool| {
         move |s: &mut AppState| {
             if let Some(a) = &mut s.approval {
@@ -538,6 +538,12 @@ pub fn approval_sheet(s: &AppState, i: &Ink) -> El {
                 .child(button(i, "deny-device", "Deny", None, Tone::Ghost, Size::Md).on_press(answer(false)))
                 .child(if a.code.is_some() && !a.busy { approve } else { disabled(approve) }),
         );
-    crate::motion::scrim(el().key("approve-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(rune::Color::BLACK.alpha(0.55)))
-        .child(col().w_full().h_full().items_center().justify_center().child(crate::motion::sheet_in(panel)))
+    crate::motion::overlay(
+        "approve-layer",
+        0.55,
+        |p| col().items_center().justify_center().child(p),
+        panel,
+        crate::motion::sheet_in,
+        (0.5, 0.5),
+    )
 }

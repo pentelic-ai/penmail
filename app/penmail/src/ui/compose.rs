@@ -10,6 +10,7 @@ use rune::{Align, El, Key, KeyEvent, Side, TextEdit, Tx, col, el, icon, row, tex
 
 use crate::compose::{Compose, Outcome, UNDO_SECS};
 use crate::icons;
+use crate::motion::Enter;
 use crate::state::AppState;
 use crate::theme::{Ink, mono, sans, size};
 use crate::ui::parts::{Size, Tone, account_dot, button, icon_button, kbd, label};
@@ -71,9 +72,29 @@ fn from_pill(i: &Ink, c: &Compose) -> El {
                 c.from_open = !c.from_open;
             }
         })
-        .child(account_dot(ch.color, 8.0))
-        .child(text(ch.address.email.clone()).font(mono(size::SM)).color(i.ink))
-        .child(icon(if c.from_open { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT }, 12.0).color(i.icon));
+        // `dot-crossfade`: the account dot's colour cross-fades to the new identity's hue.
+        .child(account_dot(ch.color, 8.0).key("from-dot").motion(crate::motion::spring(crate::motion::ROW)))
+        // `slot-roll`: the address rolls through a clipped slot, up when picking a later
+        // identity and down for an earlier one (`sig-roll` will follow it once signatures land).
+        .child(
+            row()
+                .key("from-slot")
+                .h(20.0)
+                .center_y()
+                .clip_soft(0.0)
+                .animate_layout()
+                .frame_motion(crate::motion::spring(crate::motion::ROW))
+                .child_exit(rune::Transition::roll(if c.from_dir < 0 { rune::Edge::Bottom } else { rune::Edge::Top }))
+                .child(
+                    text(ch.address.email.clone())
+                        .key(format!("from-{}", c.from))
+                        .font(mono(size::SM))
+                        .color(i.ink)
+                        .transition(rune::Transition::roll(if c.from_dir < 0 { rune::Edge::Top } else { rune::Edge::Bottom }))
+                        .transition_motion(crate::motion::out(crate::motion::ROW), crate::motion::out(crate::motion::ROW)),
+                ),
+        )
+        .child(icon(&icons::CHEVRON_RIGHT, 12.0).color(i.icon).icon_rotation(if c.from_open { std::f32::consts::FRAC_PI_2 } else { 0.0 }));
     if c.choices.len() < 2 {
         r = r.disabled(true);
     }
@@ -231,6 +252,10 @@ fn pick_from(s: &mut AppState, n: usize) {
     if let Some(c) = s.compose.as_mut()
         && n < c.choices.len()
     {
+        c.from_dir = (n as i32 - c.from as i32).signum() as i8;
+        if n != c.from {
+            s.fx.haptics.push(crate::motion::haptic::FROM_STEP);
+        }
         c.from = n;
         c.from_open = false;
     }
@@ -266,8 +291,8 @@ fn compose_key(s: &mut AppState, ev: &KeyEvent, _: &mut Tx) -> bool {
     false
 }
 
-pub fn window(s: &AppState, i: &Ink) -> El {
-    let Some(c) = &s.compose else { return el() };
+pub fn window(s: &AppState, i: &Ink) -> [El; 2] {
+    let Some(c) = &s.compose else { return [el(), el()] };
     let head = row()
         .key("compose-titlebar")
         .h(38.0)
@@ -354,6 +379,17 @@ pub fn window(s: &AppState, i: &Ink) -> El {
     let body = col().key("compose-body-scroll").w_full().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).child(body);
     let status = match (&c.error, c.saved_at) {
         (Some(e), _) => text(e.clone()).font(mono(size::XS)).color(i.danger).truncate(),
+        // `undo-chip-in`: undo send put the draft back.
+        (None, _) if c.restored.as_deref().is_some_and(|f| f == c.fingerprint()) => row()
+            .key("draft-restored")
+            .h(20.0)
+            .px(8.0)
+            .center_y()
+            .fill(i.accent_soft)
+            .border(1.0, i.accent)
+            .child(text("DRAFT RESTORED").font(mono(size::XS)).color(i.accent))
+            .enter(crate::motion::rise(4.0), crate::motion::ROW)
+            .enter_delay(0.16),
         (None, Some(_)) if !c.dirty() => text("draft saved on this Mac").font(mono(size::XS)).color(i.muted),
         _ => text("draft · not sent").font(mono(size::XS)).color(i.icon),
     };
@@ -401,31 +437,56 @@ pub fn window(s: &AppState, i: &Ink) -> El {
         .child(fields)
         .child(body)
         .child(bar);
-    // `winin`: the window rises 8 pt from 0.985 as the scrim fades in.
-    let mut layer = crate::motion::scrim(
-        el().key("compose-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(rune::Color::BLACK.alpha(0.45)),
-    )
-    .child(col().w_full().h_full().items_center().pt(72.0).child(crate::motion::window_in(panel)));
+    // `winin`: the window rises 8 pt from 0.985 as the scrim fades in; on send it lifts away
+    // 8 pt (`send-lift`) as the toast rises (`send-toast-rise`).
+    // Undo send rewinds the window back down from where it lifted (`undo-composer-in`).
+    let enter = if c.restored.is_some() { crate::motion::window_rewind } else { crate::motion::window_in };
+    let [scrim, mut layer] =
+        crate::motion::overlay("compose-layer", 0.45, |p| col().items_center().pt(72.0).child(p), panel, enter, (0.5, 0.42));
     if c.from_open {
         layer = layer.child(crate::motion::menu_in(from_menu(i, c)));
     }
     if c.later_open {
         layer = layer.child(crate::motion::menu_up(later_menu(s, i)));
     }
-    layer
+    [scrim, layer]
 }
 
-/// The undo-send toast (bottom centre) and the result of the last send.
+/// The undo-send toast (bottom centre) and the result of the last send, after the canvas
+/// `Toast` in "Motion · 03 Reply & send": it rises 8 pt as the compose window lifts away
+/// (`send-toast-rise`), the ring around the count drains with the undo window (`ring-drain`),
+/// and it drops 8 pt as it goes (`undo-toast-out`).
 pub fn toast(s: &AppState, i: &Ink) -> Option<El> {
     let shell = |key: &str, accent: rune::Color| {
-        row().key(key).role("status").h(44.0).px(16.0).gap(14.0).center_y().fill(i.surface).border(1.0, accent).shadow(
-            12.0,
-            32.0,
-            rune::Color::BLACK.alpha(0.45),
-        )
+        row()
+            .key(key)
+            .role("status")
+            .h(44.0)
+            .px(16.0)
+            .gap(14.0)
+            .center_y()
+            .fill(i.surface)
+            .border(1.0, accent)
+            .shadow(12.0, 32.0, rune::Color::BLACK.alpha(0.45))
+            .enter(crate::motion::rise(8.0), crate::motion::PANE)
     };
     let t = if let Some(p) = &s.pending {
         let left = (p.send_at - s.now_secs()).clamp(0, UNDO_SECS);
+        // The ring drains smoothly between the once-a-second updates: each second's arc eases
+        // to the next on a linear curve (`ring-drain`, `5s linear`).
+        let frac = left as f32 / UNDO_SECS as f32;
+        let ring = row()
+            .key("undo-ring")
+            .size(24.0, 24.0)
+            .center()
+            .child(crate::motion::ring(24.0, frac, i.border, i.accent).pin(Some(0.0), Some(0.0), None, None))
+            .child(
+                text(left.to_string())
+                    .key(format!("undo-left-{left}"))
+                    .font(mono(size::XS))
+                    .color(i.text)
+                    .enter(rune::Transition::roll(rune::Edge::Bottom), crate::motion::FAST),
+            );
         shell("undo-toast", i.border_strong)
             .label(format!("Sending as {}, undo within {left} seconds", p.from))
             .child(text(format!("Sending as {}", p.from)).font(sans(size::SM, 400.0)).color(i.emphasis))
@@ -439,24 +500,19 @@ pub fn toast(s: &AppState, i: &Ink) -> Option<El> {
                     .h(26.0)
                     .center_y()
                     .hover_fill(i.hover)
+                    .press_scale(0.96)
                     .on_press(|s: &mut AppState| {
                         s.undo_send();
                     })
                     .child(text("Undo send").font(sans(size::SM, 500.0)).color(i.accent)),
             )
-            .child(
-                row()
-                    .size(22.0, 22.0)
-                    .center()
-                    .radius(11.0)
-                    .border(1.0, i.border_strong)
-                    .child(text(left.to_string()).font(mono(size::XS)).color(i.text)),
-            )
+            .child(ring)
             .child(kbd(i, "Z"))
     } else {
         match s.outcome.as_ref()? {
+            // `chk`: the tick draws on as the sent toast lands.
             Outcome::Sent { from } => shell("sent-toast", i.border)
-                .child(icon(&icons::CHECK, 14.0).color(i.success))
+                .child(crate::motion::draw_on(icon(&icons::CHECK, 14.0).color(i.success).key("sent-check")))
                 .child(text(format!("Sent as {from}")).font(sans(size::SM, 400.0)).color(i.emphasis))
                 .child(icon_button(i, "toast-close", "Dismiss", &icons::CLOSE).on_press(|s: &mut AppState| s.outcome = None)),
             Outcome::Failed { from, error } => shell("failed-toast", i.danger)
@@ -466,5 +522,5 @@ pub fn toast(s: &AppState, i: &Ink) -> Option<El> {
                 .child(icon_button(i, "toast-close", "Dismiss", &icons::CLOSE).on_press(|s: &mut AppState| s.outcome = None)),
         }
     };
-    Some(el().pin(None, Some(0.0), Some(40.0), Some(0.0)).child(row().w_full().justify_center().child(t)))
+    Some(el().key("send-toast-layer").pin(Some(0.0), None, Some(0.0), Some(40.0)).child(row().w_full().justify_center().child(t)))
 }

@@ -330,6 +330,8 @@ pub struct AppState {
     pub fx: crate::motion::Fx,
     /// The sidebar is tucked away (toolbar toggle).
     pub sidebar_hidden: bool,
+    /// Sample runs: the last sent draft, which undo send hands back.
+    pub sample_sent: Option<Compose>,
 }
 
 impl AppState {
@@ -376,6 +378,7 @@ impl AppState {
             offline_dismissed: false,
             fx: crate::motion::Fx::default(),
             sidebar_hidden: false,
+            sample_sent: None,
             confirm_sign_out: false,
             vault: crate::encryption::Vault::Unknown,
             settings: None,
@@ -613,6 +616,7 @@ impl AppState {
         let n = self.fx.next();
         self.fx.exit = crate::motion::RowExit::Fold;
         self.fx.snooze = n;
+        self.fx.haptics.push(crate::motion::haptic::SNOOZE);
         self.toast(&format!("Snoozed until {when}"));
         if self.sample {
             self.undo.push(Undo::Sample { index: idx, item: Box::new(item), what: "Snoozed" });
@@ -987,6 +991,13 @@ impl AppState {
         self.compose = Some(Compose::from_draft(self.sender_choices(), d));
     }
 
+    /// Undo send handed the draft back: reopen it, rewinding into place (`undo-composer-in`).
+    fn restore_draft(&mut self, d: &pm_core::Draft) {
+        let mut c = Compose::from_draft(self.sender_choices(), d);
+        c.restored = Some(c.fingerprint());
+        self.compose = Some(c);
+    }
+
     /// Writes the draft to the store when it changed.
     pub fn save_draft(&mut self) {
         let now = self.now_secs();
@@ -1030,7 +1041,11 @@ impl AppState {
         let send_at = now + UNDO_SECS;
         self.pending = Some(Pending { draft: d.id.clone(), from: d.from.email.clone(), send_at });
         self.outcome = None;
-        self.compose = None;
+        let sent = self.compose.take();
+        if self.sample {
+            // Sample runs have no outbox to hand the draft back: keep it for undo.
+            self.sample_sent = sent;
+        }
         if !self.sample {
             crate::worker::queue_send(d, send_at);
         }
@@ -1078,8 +1093,13 @@ impl AppState {
         if self.now_secs() >= p.send_at + 2 {
             return false;
         }
+        self.fx.haptics.push(crate::motion::haptic::UNDO_SEND);
         if self.sample {
             self.pending = None;
+            if let Some(mut c) = self.sample_sent.take() {
+                c.restored = Some(c.fingerprint());
+                self.compose = Some(c);
+            }
             return true;
         }
         crate::worker::undo_send(p.draft);
@@ -1091,12 +1111,19 @@ impl AppState {
         if let Some(d) = draft {
             self.pending = None;
             if self.compose.is_none() {
-                self.reopen_draft(&d);
+                self.restore_draft(&d);
             }
         }
     }
 
     pub fn send_finished(&mut self, draft: &str, outcome: Outcome) {
+        match &outcome {
+            Outcome::Sent { .. } => self.fx.haptics.push(crate::motion::haptic::SENT),
+            Outcome::Failed { .. } => {
+                self.fx.haptics.push(crate::motion::haptic::ERROR);
+                self.fx.knock = true;
+            }
+        }
         if self.pending.as_ref().is_some_and(|p| p.draft == draft) {
             self.pending = None;
         }

@@ -58,16 +58,17 @@ s("drag-lift dragfloat dropglow", "later", "drag to folder", "drag-and-drop of r
 
 # ── Reply and send (motion-03) ───────────────────────────────────────
 s("winin", "done", "c / r / a / f", "`motion::window_in`: compose rises 8 pt from .985 over 240 ms as the scrim fades 200 ms")
-s("cmp-grow cmp-extra", "done", "Cc toggle", "Cc/Bcc rows grow open in a growth column and fade in (`rise(4)`)")
+s("cmp-grow cmp-extra", "todo", "quick reply", "the inline quick reply growing 50 → 126 pt is package C's docked reply; Cc/Bcc rows should `rise(4)`")
 s("popin popup", "done", "From / send later", "`motion::menu_in` (−4 pt) on the From menu, `motion::menu_up` (+6 pt) on send-later")
 s("subin", "todo", "palette submenu", "palette submenus are package D's; `lift` from −8 pt x over 200 ms, 60 ms after the palette")
-s("slot-roll sig-roll dot-crossfade acct-hi-1 acct-hi-2 acct-hi-3", "done", "picking From", "From address rolls in a 26 pt slot (`Transition::roll`), account dot colour cross-fades, option highlight springs; signature rolls with it")
-s("send-lift", "done", "send", "compose lifts −8 pt and fades out on send (exit `offset(0,-8)`)")
-s("send-toast-rise undo-toast-out", "done", "send / undo", "undo toast rises +8 pt in, drops +8 pt out")
-s("ring-drain drain", "done", "undo window", "undo ring drains as an arc (`shape_with` + `Shape::trimmed`), redrawn each second; count rolls")
-s("undo-composer-in undo-chip-in", "done", "undo send", "composer comes back from −8 pt; 'draft restored' chip rises 4 pt")
-s("chk", "done", "sent", "check icon draws on (`Transition::draw`) in the sent toast")
-s("sendpulse", "done", "sending", "send button label pulses while the SMTP job runs")
+s("slot-roll dot-crossfade acct-hi-1 acct-hi-2 acct-hi-3", "done", "picking From", "the From address rolls through a clipped slot (`Transition::roll`, up for a later identity, down for an earlier), the account dot's colour cross-fades, the option highlight eases; one trackpad detent per step")
+s("sig-roll", "later", "picking From", "signatures are package E/C's; roll the signature block in step with the From slot using the same `Transition::roll`")
+s("send-lift", "done", "send", "the compose window lifts 8 pt and fades as it sends (`motion::window_in`'s exit), its scrim fading with it")
+s("send-toast-rise undo-toast-out", "done", "send / undo", "the undo-send toast rises 8 pt in as the window lifts away, and drops 8 pt as it goes")
+s("ring-drain drain", "done", "undo window", "`motion::ring`: the arc round the count drains clockwise from 12 o'clock with the undo window; the count rolls each second")
+s("undo-composer-in undo-chip-in", "done", "undo send", "`motion::window_rewind`: the composer comes back down from −8 pt; the DRAFT RESTORED chip rises 4 pt and stays until the draft is edited")
+s("chk", "done", "sent", "`motion::draw_on`: the tick in the sent toast draws on")
+s("sendpulse", "todo", "sending", "package C's send-state machine: pulse the sending bar with `motion::looped(.., PULSE_CHECK)`")
 
 # ── Panes and navigation (motion-04) ─────────────────────────────────
 s("thread-in thread-prev", "done", "open / j / k", "the reader's article is keyed by message: the new one rises 6 pt and fades in over 240 ms while the old one fades out in 120 ms; the HTML webview follows the slot")
@@ -103,7 +104,7 @@ s("routehop", "later", "accounts added", "onboarding-06 isn't built yet")
 s("recpulse", "later", "shortcut recorder", "settings · keyboard isn't built yet")
 
 # ── Haptics and sound (motion-07) ────────────────────────────────────
-s("wave-sent wave-mail wave-err h-pulse", "n/a", "spec board", "waveform illustrations of the sounds; the haptics themselves are implemented (`Haptic::Selection` on send, `Impact(Light)` on snooze/undo/From step, `Impact(Medium)` ×2 on errors)")
+s("wave-sent wave-mail wave-err h-pulse", "done", "haptics", "the waveforms illustrate the haptics, now played through `motion::haptic`: sent `levelChange`, snooze and undo send `generic`, each From step `alignment`, an error a double `generic` 140 ms apart. Sounds stay off (opt-in in the frame; no sound setting yet). The archive swipe detent and drag lift wait for swipe and drag (package G)")
 
 # ── Spec boards, marketing, brand ────────────────────────────────────
 s("puck-out puck-inout puck-linear pop-loop tap-pulse bar-120 bar-180 bar-240 bar-320 bar-600 rm-default rm-reduced", "n/a", "spec board", "curve and duration demonstrations; the tokens they show are `motion::*`, and Reduce Motion is honoured")
@@ -121,6 +122,8 @@ arch-slide arch-collapse snz-collapse arch-toast toastin snz-fold snz-clock snz-
 sender-dim subject-dim star-pop star-rays rowin jk-slide
 thread-in thread-prev sb-width sb-inner pal-scrim scrimin pal-dialog palin sheetin hudin panein cardin
 winin popin popup mpop
+send-lift send-toast-rise undo-toast-out ring-drain drain undo-composer-in undo-chip-in chk
+slot-roll dot-crossfade acct-hi-1 acct-hi-2 acct-hi-3 wave-sent wave-mail wave-err h-pulse
 """.split())
 
 
