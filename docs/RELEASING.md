@@ -1,0 +1,176 @@
+# Releasing Penmail
+
+Every release is built, signed, notarized and published from Dylan's Mac. There is no hosted CI and there are no GitHub Actions (pentelic.ai `docs/BUILD.md`, "HARD RULE").
+
+```
+scripts/release.sh 0.1.0-beta.1 --channel beta            # a public beta
+scripts/release.sh 0.1.0                                  # a stable release
+scripts/release.sh 0.1.0 --draft                          # GitHub release stays a draft
+scripts/release.sh 0.1.0-beta.1 --channel beta --dry-run  # everything local: no tag, release or site branch
+```
+
+## What a release does
+
+`scripts/release.sh <version> [--channel beta|stable] [--draft] [--dry-run]` runs these steps in order:
+
+1. **Checks the tree:** clean, on `main`, equal to `origin/main`, and the tag `v<version>` is unused.
+2. **Reads the release notes** from the `## <version>` section of `CHANGELOG.md`, and stops if that section is missing.
+3. **Runs `scripts/check.sh --release --notarize`** with the summary in `.local-ci/`:
+   1. Rune pins, fmt, clippy and tests.
+   2. `scripts/bundle.sh --notarize`:
+      - a universal release build linked against Sparkle;
+      - `Info.plist` with:
+        - the version (`CFBundleShortVersionString` = `<version>`, `CFBundleVersion` = the commit count on `main`);
+        - the feed;
+        - the EdDSA public key;
+      - Sparkle embedded in `Contents/Frameworks`;
+      - inside-out Developer ID signing with the hardened runtime;
+      - notarization (`pentelic-notary`) and stapling.
+4. **Builds `build/release/<version>/Penmail-<version>.dmg`** with `scripts/make-dmg.sh`, then signs, notarizes and staples it. It then verifies the app and the DMG with `codesign --verify --deep --strict`, `spctl` and `stapler validate`.
+5. **Updates the appcast:**
+   1. Signs the DMG for Sparkle (`sign_update`, EdDSA).
+   2. Adds an item to the appcast with the Markdown notes embedded (`scripts/appcast.py`).
+   3. Signs the whole feed (`sign_update appcast.xml`), then verifies both signatures.
+6. **Creates the GitHub release** with `gh release create v<version> Penmail-<version>.dmg Penmail-<version>.dmg.sha256`. It's a prerelease on the beta channel, and a draft with `--draft`.
+7. **Commits the appcast** to a new branch `penmail/appcast-<version>` in the site repo (`/Users/dylan/DEV/pentelic.ai/site`, file `public/penmail/appcast.xml`) and pushes it. **It does not release the site.**
+
+### Making the update live
+
+Updates reach people when the site branch is merged and the site is released with `site/scripts/release.sh`. Order matters:
+
+1. Publish the GitHub release first. With `--draft`, publish the draft, because the appcast points at its download URL.
+2. Then merge and release the site.
+
+An appcast that names a DMG that isn't downloadable yet produces a failed update for everyone who checks in between.
+
+The site's download page switches on by itself once a GitHub release with a `.dmg` exists. It prefers the newest non-prerelease.
+
+## Version numbers
+
+- **`CFBundleShortVersionString`:** the human version, `0.1.0-beta.1` or `0.1.0`. A prerelease suffix must go on the beta channel.
+- **`CFBundleVersion`:** the build number Sparkle compares. It is `git rev-list --count HEAD` on `main`, so it always grows.
+  - Never release two versions from the same commit. The second would have the same build number, and `appcast.py` replaces an item with the same build.
+  - To re-release, merge a commit first, for example the CHANGELOG edit.
+- **Changing the version:** nothing is committed. `PENMAIL_VERSION` and `BUILD_NUMBER` reach `scripts/bundle.sh`, and `app/penmail/build.rs` stamps the version into the binary (the welcome screen and the cloud's `app_version`). The workspace `Cargo.toml` version is only the default for unreleased builds.
+
+## Channels and feeds
+
+| Feed | Who reads it |
+|---|---|
+| `https://pentelic.ai/penmail/appcast.xml` | Production builds (`ai.pentelic.penmail`), stable and beta |
+| `https://pentelic.ai/penmail/appcast-dev.xml` | The dev flavour (`ai.pentelic.penmail.dev`). Not published yet; dev builds report no feed when checking. |
+
+- **One feed for both channels.** Beta items carry `<sparkle:channel>beta</sparkle:channel>`.
+  - A build released with `--channel beta` has `PenmailUpdateChannel = beta` in its Info.plist, and its updater (`app/penmail/src/updater.rs`, `allowedChannelsForUpdater:`) also takes beta items.
+  - Stable builds only see stable items.
+  - Anyone can opt in with `defaults write ai.pentelic.penmail PenmailBetaUpdates -bool YES`.
+  - Beta users move to stable on their own as soon as a stable build is newer.
+- **Why a static, signed file in the site repo**, rather than the site generating the feed from GitHub releases:
+  - The appcast must be signed with the EdDSA private key (the app sets `SURequireSignedFeed`).
+  - That key must never live on a server. A dynamic route would need it, or would have to serve an unsigned feed that the app rejects.
+  - A static file also keeps working when GitHub's API is rate-limited.
+- **Item retention:** the appcast keeps the newest 20 items (`scripts/appcast.py`).
+
+## Sparkle
+
+- **Version:** Sparkle **2.10.1**, the official release tarball. It's pinned in `scripts/fetch-sparkle.sh` by version and SHA-256, which is the digest GitHub publishes for the asset.
+- **Cache:** the tarball is cached in `~/Library/Caches/penmail/sparkle/`, never in git. A wrong checksum deletes the download and stops the build.
+- **Bumping it:** change both lines in one PR, then do a dry run.
+- **Linking:**
+  - `scripts/bundle.sh` sets `PENMAIL_SPARKLE_FRAMEWORKS`. `build.rs` then links `-needed_framework Sparkle` with an rpath to `@executable_path/../Frameworks`.
+  - `cargo run` and the tests never link Sparkle. There, "Check for Updates…" is disabled.
+- **The updater:** `updater.rs` creates `SPUStandardUpdaterController` through objc2 when the app is ready, and "Check for Updates…" in the app menu (after About) calls `checkForUpdates:`.
+  - Penmail has no About window of its own; the standard About panel is AppKit's.
+- **Info.plist keys** (`bundle/Info.plist.in`):
+
+  | Key | Value |
+  |---|---|
+  | `SUFeedURL` | see "Channels and feeds" |
+  | `SUPublicEDKey` | `g8cJfTqMGYQ41MUNAvLgQ5Hw05erlsbCSacXjyiDpLQ=` |
+  | `SUEnableAutomaticChecks` | true (no first-run prompt) |
+  | `SUScheduledCheckInterval` | 86400 (daily) |
+  | `SUVerifyUpdateBeforeExtraction` | true |
+  | `SURequireSignedFeed` | true |
+  | `PenmailUpdateChannel` | `stable` or `beta` |
+
+- **Signing order** (`scripts/bundle.sh`): sign inside out, each with `--options runtime --timestamp`, and never with `--deep`:
+  1. `Installer.xpc`
+  2. `Downloader.xpc` (`--preserve-metadata=entitlements`)
+  3. `Autoupdate`
+  4. `Updater.app`
+  5. `Sparkle.framework`
+  6. the app, with its entitlements and provisioning profile
+
+## Keys and credentials
+
+| What | Where | Notes |
+|---|---|---|
+| Sparkle EdDSA private key | Login Keychain, item "Private key for signing Sparkle updates" (account `ed25519`), made by `generate_keys` | Used by default by `sign_update` / `generate_appcast` |
+| Its backup | `~/.config/pentelic/keys/sparkle_ed25519_private.key` (chmod 600) | Also keep an offline copy (1Password). **Never commit it.** |
+| Sparkle EdDSA public key | `SPARKLE_PUBLIC_KEY` in `scripts/bundle.sh` → `SUPublicEDKey` | Public, committed |
+| Developer ID Application cert | Login Keychain, "Developer ID Application: Dylan Johnston (P3299KUW6U)" | `IDENTITY` |
+| Notary credentials | Keychain profile `pentelic-notary` (`xcrun notarytool store-credentials`) | `NOTARY_PROFILE` |
+| Provisioning profile | `~/.config/pentelic/keys/Penmail_Developer_ID.provisionprofile` (expires 2044) | `PROVISIONING_PROFILE` |
+| GitHub | `gh auth status` | Needs `repo` on `pentelic-ai/penmail` and push to `pentelic-ai/pentelic.ai` |
+
+**Keychain prompts:**
+- The first time `sign_update` reads the Keychain key, macOS asks for permission. Choose "Always Allow".
+- In a non-interactive shell the prompt can't appear and `sign_update` waits. In that case run with `SPARKLE_KEY_FILE=~/.config/pentelic/keys/sparkle_ed25519_private.key`.
+
+**Restoring the key on a new Mac:**
+1. `$(scripts/fetch-sparkle.sh)/bin/generate_keys -f ~/.config/pentelic/keys/sparkle_ed25519_private.key`
+2. Check that `generate_keys -p` prints the public key above.
+
+## Recovery and rollback
+
+- **A bad release is out:**
+  1. Ship a fixed version with a higher build number; that's the normal way out. Sparkle never downgrades.
+  2. Meanwhile, stop the spread by removing the bad item from `public/penmail/appcast.xml`:
+     1. Delete the `<item>`.
+     2. Re-sign with `sign_update public/penmail/appcast.xml`.
+     3. Commit and release the site.
+     4. Mark the GitHub release as a prerelease or delete its asset.
+
+  People already on the bad build stay there until the fix ships.
+- **Rolling people back** means re-releasing the previous good code as a new version with a higher build number, for example 0.1.2 built from 0.1.0's commit plus a CHANGELOG commit.
+- **The site went out with a broken appcast:**
+  - Sparkle rejects a feed whose signature doesn't verify, and shows nothing. Nobody gets a bad update, and nobody gets any update.
+  - Fix: `git revert` in the site repo, re-sign, and release the site.
+- **A release failed halfway:** everything up to step 5 is local in `build/`, so just run it again.
+  - After step 6 (the GitHub release exists): delete it with `gh release delete v<version> --cleanup-tag -R pentelic-ai/penmail`, then re-run. Or finish by hand with the files in `build/release/<version>/`.
+  - After step 7: delete the site branch and re-run.
+- **Notarization failed:** `xcrun notarytool log <submission-id> --keychain-profile pentelic-notary` explains why. It's usually an unsigned nested binary or a missing `--timestamp`.
+- **Lost EdDSA private key:**
+  - Restore it from the backup or 1Password.
+  - If every copy is gone, see Sparkle's [key rotation](https://sparkle-project.org/documentation/#rotating-signing-keys):
+    1. Ship one update signed with the old key that carries the new `SUPublicEDKey`. That isn't possible without the old key.
+    2. So instead rely on the Developer ID fallback: with `SUVerifyUpdateBeforeExtraction`, Sparkle accepts an update whose new public key differs as long as the Apple code signature (same Team ID) verifies.
+  - The feed signature (`SURequireSignedFeed`) would then fail. Sparkle's `SUSignedFeedFailureExpirationInterval` (20 days by default) eventually lets updates through. A lost key means a slow rollout, not a dead app.
+- **Leaked EdDSA private key:**
+  - Treat it as urgent: anyone who controls the feed can then sign updates.
+  - Generate a new key with `generate_keys --account penmail-2`.
+  - Ship an update signed with the old key that carries the new public key, then retire the old one.
+
+## Testing an update locally
+
+This is the dry run that proved the pipeline (PR "Release pipeline"). It updates a build numbered 0 to the real DMG from a localhost appcast:
+
+```sh
+scripts/release.sh 0.1.0-beta.1 --channel beta --dry-run        # the real DMG + appcast in build/release/
+# An old build that reads a local feed and follows the beta channel:
+PENMAIL_VERSION=0.0.0 BUILD_NUMBER=0 UPDATE_CHANNEL=beta FEED_URL=http://127.0.0.1:8765/appcast.xml scripts/bundle.sh
+# A feed whose enclosure is served from the same folder:
+mkdir -p build/update-test && cp build/release/0.1.0-beta.1/Penmail-0.1.0-beta.1.dmg build/update-test/
+python3 scripts/appcast.py --appcast build/update-test/appcast.xml --version 0.1.0-beta.1 \
+  --build <the dry run's build> --channel beta --url http://127.0.0.1:8765/Penmail-0.1.0-beta.1.dmg \
+  --length <bytes> --ed-signature "$(…/sign_update -p build/update-test/Penmail-0.1.0-beta.1.dmg)" \
+  --notes build/release/0.1.0-beta.1/notes.md --link https://github.com/pentelic-ai/penmail
+…/sign_update build/update-test/appcast.xml
+(cd build/update-test && python3 -m http.server 8765 --bind 127.0.0.1)
+```
+
+Then:
+1. Copy the old `Penmail.app` somewhere writable and open it.
+2. Choose Penmail → Check for Updates… → Install Update.
+3. After the relaunch, `CFBundleVersion` is the new build.
+4. Afterwards, clear Sparkle's state: `defaults delete ai.pentelic.penmail` (keys `SU*`).

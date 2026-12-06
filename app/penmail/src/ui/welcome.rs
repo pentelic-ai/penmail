@@ -122,7 +122,7 @@ pub fn welcome(_s: &AppState, i: &Ink) -> El {
                 .child(link(i, "source", "Source on GitHub", SOURCE)),
         );
     let main = col().w_full().items_center().justify_center().px(48.0).pb(24.0).child(content);
-    let version = format!("v{} · macOS", env!("CARGO_PKG_VERSION"));
+    let version = format!("v{} · macOS", env!("PENMAIL_VERSION"));
     window(i, "Welcome", None, main, status_plain(i, "Open source · MIT · Your mail never touches our servers", &version))
 }
 

@@ -418,7 +418,7 @@ pub fn device_info() -> DeviceInfo {
         name: state::device_name(),
         model: sysctl("hw.model").unwrap_or_else(|| "Mac".into()),
         os: format!("macOS {}", sw_vers().unwrap_or_default()),
-        app_version: env!("CARGO_PKG_VERSION").into(),
+        app_version: env!("PENMAIL_VERSION").into(),
     }
 }
 
