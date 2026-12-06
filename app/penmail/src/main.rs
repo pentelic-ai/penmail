@@ -83,11 +83,8 @@ fn scenes() -> &'static [Scene] {
         ("undo", |s| {
             sample::inbox(s);
             s.clock_now = Some(sample::now());
-            s.pending = Some(compose::Pending {
-                draft: "sample".into(),
-                from: "support@fernhill.example".into(),
-                send_at: sample::now() + 7,
-            });
+            s.pending =
+                Some(compose::Pending { draft: "sample".into(), from: "support@fernhill.example".into(), send_at: sample::now() + 7 });
         }),
         ("send-failed", |s| {
             sample::inbox(s);
@@ -178,7 +175,11 @@ fn poll_reader(s: &mut AppState) -> bool {
     {
         // Show the selected message's HTML in the webview once per selection; hide the webview
         // under sheets and when there's no HTML to show.
-        let want = if s.phase == Phase::Inbox && s.sheet.is_none() && s.compose.is_none() { s.body.html.as_ref().and(s.body.id.clone()) } else { None };
+        let want = if s.phase == Phase::Inbox && s.sheet.is_none() && s.compose.is_none() {
+            s.body.html.as_ref().and(s.body.id.clone())
+        } else {
+            None
+        };
         pm_render::reader::set_visible(want.is_some());
         if want.is_some() && s.shown != want {
             if let Some(html) = &s.body.html {

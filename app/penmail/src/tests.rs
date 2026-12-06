@@ -1,4 +1,5 @@
 //! UI behaviour, run headless on Rune's `Runtime` with the sample inbox.
+#![allow(clippy::unwrap_used)]
 
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 

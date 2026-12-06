@@ -417,7 +417,7 @@ impl AppState {
     }
 
     /// Every address the person can send from.
-    pub fn from_choices(&self) -> Vec<FromChoice> {
+    pub fn sender_choices(&self) -> Vec<FromChoice> {
         if self.sample {
             return crate::compose::from_choices(&self.accounts, |_| Vec::new());
         }
@@ -433,7 +433,7 @@ impl AppState {
             Folder::Account(a) => Some(a.clone()),
             _ => self.selected_item().map(|i| i.meta.account.clone()),
         };
-        self.compose = Some(Compose::new_message(self.from_choices(), account.as_ref()));
+        self.compose = Some(Compose::new_message(self.sender_choices(), account.as_ref()));
     }
 
     /// Reply, reply-all or forward to the selected message.
@@ -449,11 +449,11 @@ impl AppState {
             crate::worker::ctx().and_then(|c| crate::worker::open_store(&c)).and_then(|s| s.reply_identity(&item.meta).ok().flatten())
         };
         let when = crate::ui::inbox::long_time(item.meta.date);
-        self.compose = Some(Compose::answer(kind, self.from_choices(), &item.meta, &body, identity.as_ref(), &when));
+        self.compose = Some(Compose::answer(kind, self.sender_choices(), &item.meta, &body, identity.as_ref(), &when));
     }
 
     pub fn reopen_draft(&mut self, d: &pm_core::Draft) {
-        self.compose = Some(Compose::from_draft(self.from_choices(), d));
+        self.compose = Some(Compose::from_draft(self.sender_choices(), d));
     }
 
     /// Writes the draft to the store when it changed.

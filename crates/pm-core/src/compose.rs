@@ -173,6 +173,7 @@ pub fn reply_recipients(m: &MessageMeta, own: &[&str]) -> Vec<Address> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::{AccountId, Flags, MailboxId, MessageId, ThreadId};
 
