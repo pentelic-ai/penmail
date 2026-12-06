@@ -215,7 +215,10 @@ pub fn view(s: &AppState, i: &Ink) -> El {
         )
         .child(row().px(20.0).child(label(format!("Settings · {}", st.section.title()), i.muted)));
     let main = col().grow(1.0).min_w(0.0).h_full().fill(i.surface).scroll(ScrollSpec { stick_bottom: false }).child(
-        col().w_full().items_center().py(28.0).px(40.0).child(body.max_w(if st.section == Section::Rules { 1040.0 } else { 880.0 })),
+        // `panein`: each section rises 4 pt and fades in over `--dur-pane` (keyed by section).
+        col().w_full().items_center().py(28.0).px(40.0).child(crate::motion::pane_in(
+            body.max_w(if st.section == Section::Rules { 1040.0 } else { 880.0 }).key(format!("settings-pane-{}", st.section.title())),
+        )),
     );
     let status = row()
         .h(24.0)

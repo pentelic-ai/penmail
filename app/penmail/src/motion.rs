@@ -94,6 +94,43 @@ impl Enter for El {
 /// Springs for overlays that may be retargeted (open then quickly closed).
 pub const PANE_PAIR: SpringPair = SpringPair::new(SPRING_PANE, Spring::new(PANE * 0.68 * 0.75, 0.0));
 
+// ───────────────────────────── overlays (motion-04) ─────────────────────────────
+
+/// A full-window scrim (`scrimin`, `pal-scrim`): fades in over 200 ms, out in 120 ms.
+pub fn scrim(e: El) -> El {
+    e.transition(Transition::opacity()).transition_motion(out(0.20), out(FAST))
+}
+
+/// The command palette (`palin`, `pal-dialog`): from −6 pt and 0.98 over 160 ms, out in 120 ms.
+pub fn palette_in(e: El) -> El {
+    e.transition(lift(-6.0, 0.98)).transition_motion(out(0.16), out(FAST))
+}
+
+/// Sheets and dialogs (`sheetin`, `cardin`): from −8 pt and 0.985 over `--dur-pane`.
+pub fn sheet_in(e: El) -> El {
+    e.enter(lift(-8.0, 0.985), PANE)
+}
+
+/// Anchored menus and pickers (`popin`, `hudin`, `mpop`): from −4 pt and 0.985 over 160 ms.
+pub fn menu_in(e: El) -> El {
+    e.enter(lift(-4.0, 0.985), 0.16)
+}
+
+/// A menu that opens upward from its anchor (`popup`): from +6 pt.
+pub fn menu_up(e: El) -> El {
+    e.enter(lift(6.0, 0.985), 0.18)
+}
+
+/// The compose window (`winin`): from +8 pt and 0.985 over `--dur-pane`.
+pub fn window_in(e: El) -> El {
+    e.enter(lift(8.0, 0.985), PANE)
+}
+
+/// Settings and full-window panes (`panein`): rises 4 pt and fades in over `--dur-pane`.
+pub fn pane_in(e: El) -> El {
+    e.enter(rise(4.0), PANE)
+}
+
 // ───────────────────────────── loops ─────────────────────────────
 
 /// `st-spin-cell`: `0%,100% .2 · 25% 1 · 55% .2` on `--ease-in-out`, sampled at 40 points so the

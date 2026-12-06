@@ -143,8 +143,8 @@ pub fn palette(s: &AppState, i: &Ink) -> El {
         )
         .child(list)
         .child(foot);
-    el().key("palette-layer")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(rune::Color::BLACK.alpha(0.35))
-        .child(col().w_full().h_full().items_center().pt(80.0).child(panel))
+    // `motion-04`: the scrim fades in as the palette settles from the top third, −6 pt and 0.98
+    // to rest in 160 ms; both leave 25 % faster.
+    crate::motion::scrim(el().key("palette-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(rune::Color::BLACK.alpha(0.35)))
+        .child(col().w_full().h_full().items_center().pt(80.0).child(crate::motion::palette_in(panel)))
 }

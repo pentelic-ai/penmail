@@ -4,6 +4,7 @@ use pm_core::MailboxRole;
 use rune::{El, TextCase, col, el, icon, row, text};
 
 use crate::icons;
+use crate::motion;
 use crate::state::{AppState, Folder};
 use crate::theme::{Ink, LABEL, mono, sans, size};
 use crate::ui::parts::{account_dot, avatar, label};
@@ -65,9 +66,7 @@ pub(super) fn sidebar(s: &AppState, i: &Ink) -> El {
         .child(text("New message").font(sans(size::SM, 500.0)).color(i.on_ink).grow(1.0))
         .child(text("C").font(mono(size::XS)).color(i.on_ink.alpha(0.6)));
     let mut nav = col()
-        .key("sidebar")
-        .role("navigation")
-        .label("Mailboxes")
+        .key("sidebar-items")
         .w(SIDEBAR_W)
         .h_full()
         .min_h(0.0)
@@ -146,7 +145,7 @@ pub(super) fn sidebar(s: &AppState, i: &Ink) -> El {
         None => ("Pentelic account".into(), "P".into()),
     };
     let plan = s.me.as_ref().map(|m| if m.is_plus() { "Plus" } else { "Free" }).unwrap_or("Free");
-    nav.child(el().grow(1.0)).child(
+    let nav = nav.child(el().grow(1.0)).child(
         row()
             .key("me")
             .mx(8.0)
@@ -180,5 +179,28 @@ pub(super) fn sidebar(s: &AppState, i: &Ink) -> El {
                     .child(icon(&icons::LOG_OUT, 14.0).color(i.icon))
                     .on_press(|s: &mut AppState| s.confirm_sign_out = true),
             ),
-    )
+    );
+    // `sb-width` / `sb-inner` (motion-04): the column springs 240 → 0 on `--dur-page`, width
+    // leading, while its items slide 16 pt left and fade; the list and reader take the room.
+    // The items keep their width, clipped, so nothing re-wraps on the way.
+    let hidden = s.sidebar_hidden;
+    col()
+        .key("sidebar")
+        .role("navigation")
+        .label("Mailboxes")
+        .w(if hidden { 0.0 } else { SIDEBAR_W })
+        .h_full()
+        .min_h(0.0)
+        .fill(i.bg)
+        .clip_soft(0.0)
+        .frame_motion(motion::spring(motion::PAGE))
+        .width_leads()
+        .child({
+            let nav = nav
+                .offset(if hidden { -16.0 } else { 0.0 }, 0.0)
+                .offset_motion(motion::in_out(motion::PAGE))
+                .opacity(if hidden { 0.0 } else { 1.0 })
+                .opacity_motion(motion::in_out(if hidden { motion::ROW } else { motion::PAGE }));
+            if hidden { nav.inert() } else { nav }
+        })
 }

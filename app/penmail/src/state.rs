@@ -328,6 +328,8 @@ pub struct AppState {
     /// One-shot motion cues from the latest triage action (row exits, star and dot pops, the
     /// undo toast).
     pub fx: crate::motion::Fx,
+    /// The sidebar is tucked away (toolbar toggle).
+    pub sidebar_hidden: bool,
 }
 
 impl AppState {
@@ -373,6 +375,7 @@ impl AppState {
             offline: None,
             offline_dismissed: false,
             fx: crate::motion::Fx::default(),
+            sidebar_hidden: false,
             confirm_sign_out: false,
             vault: crate::encryption::Vault::Unknown,
             settings: None,
