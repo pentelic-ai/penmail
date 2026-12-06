@@ -5,6 +5,7 @@ pub mod add_account;
 pub mod compose;
 pub mod inbox;
 pub mod move_sheet;
+pub mod palette;
 pub mod parts;
 pub mod welcome;
 
@@ -34,6 +35,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         }
         if let Some(t) = compose::toast(s, &i) {
             root = root.child(t);
+        }
+        if s.palette.is_some() {
+            root = root.child(palette::palette(s, &i));
         }
     }
     root

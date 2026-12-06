@@ -262,10 +262,55 @@ fn store_key_is_made_once_and_kept_in_the_keychain() {
 }
 
 #[test]
-fn fts_query_escapes() {
-    assert_eq!(fts_query("  export   pdf "), "\"export\"* \"pdf\"*");
-    assert_eq!(fts_query("a\"b OR"), "\"ab\"* \"OR\"*");
-    assert_eq!(fts_query(""), "");
+fn search_operators() {
+    use crate::query::parse;
+    let mut s = Store::open_in_memory().unwrap();
+    s.upsert_account(&account("a1", "support@fernhill.example")).unwrap();
+    s.upsert_mailbox(&inbox("a1")).unwrap();
+    let sent = Mailbox {
+        id: MailboxId::for_remote(&AccountId::new("a1"), "Sent"),
+        remote_name: "Sent".into(),
+        name: "Sent".into(),
+        role: MailboxRole::Sent,
+        ..inbox("a1")
+    };
+    s.upsert_mailbox(&sent).unwrap();
+    let mut a = msg("a1", 1, "Can't export report to PDF", "m1@x", &[], 10);
+    a.has_attachments = true;
+    let mut b = msg("a1", 2, "Invoice #1042 is ready", "m2@x", &[], 20);
+    b.from = Some(Address::new(Some("Billing"), "billing@harbor.example"));
+    b.flags.seen = true;
+    let mut c = msg("a1", 3, "Re: Portal access", "m3@x", &[], 30);
+    c.mailbox = sent.id.clone();
+    c.id = MessageId::imap(&sent.id, 7, 3);
+    c.from = Some(Address::new(Some("Fernhill Support"), "support@fernhill.example"));
+    c.to = vec![Address::new(Some("Jordan Lee"), "jordan@brightwater.example")];
+    c.flags.flagged = true;
+    s.upsert_messages(&mut [a, b, c]).unwrap();
+    let subj = |q: &str| s.search_query(&parse(q), 50).unwrap().into_iter().map(|i| i.meta.subject).collect::<Vec<_>>();
+    assert_eq!(subj("from:mira"), ["Can't export report to PDF"]);
+    assert_eq!(subj("from:billing@harbor.example"), ["Invoice #1042 is ready"]);
+    assert_eq!(subj("to:jordan"), ["Re: Portal access"]);
+    assert_eq!(subj("to:\"Jordan Lee\""), ["Re: Portal access"]);
+    assert_eq!(subj("subject:invoice"), ["Invoice #1042 is ready"]);
+    assert_eq!(subj("has:attachment"), ["Can't export report to PDF"]);
+    assert_eq!(subj("is:unread"), ["Re: Portal access", "Can't export report to PDF"]);
+    assert_eq!(subj("is:read"), ["Invoice #1042 is ready"]);
+    assert_eq!(subj("is:starred"), ["Re: Portal access"]);
+    assert_eq!(subj("in:sent"), ["Re: Portal access"]);
+    assert_eq!(subj("in:inbox -invoice"), ["Can't export report to PDF"]);
+    // Free words: subject, people, snippet; prefixes.
+    assert_eq!(subj("expo pdf"), ["Can't export report to PDF"]);
+    assert_eq!(subj("brightwater"), ["Re: Portal access"]);
+    assert!(subj("from:mira invoice").is_empty());
+    // FTS syntax is plain text.
+    assert!(subj("\"unbalanced OR NEAR(").is_empty());
+    assert!(subj("").is_empty());
+    // Body text and changes to recipients keep the index in step.
+    let id = s.search_query(&parse("invoice"), 1).unwrap()[0].meta.id.clone();
+    s.put_body(&id, b"x", "Due on the eighteenth of December").unwrap();
+    assert_eq!(subj("eighteenth"), ["Invoice #1042 is ready"]);
+    assert_eq!(subj("from:billing eighteenth"), ["Invoice #1042 is ready"]);
 }
 
 fn draft(id: &str) -> Draft {

@@ -14,6 +14,7 @@
 //! own and each sync worker writes on its own.
 
 mod migrations;
+pub mod query;
 
 use std::path::{Path, PathBuf};
 
@@ -628,21 +629,93 @@ impl Store {
         )?)
     }
 
-    /// Full-text search over headers, snippets and cached bodies. Every word must match, as a
-    /// prefix; FTS5 operators in the input are treated as plain text.
+    /// Full-text search over headers, snippets and cached bodies, with every word required (as a
+    /// prefix). FTS5 syntax in the input is treated as plain text.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<MessageMeta>> {
-        let q = fts_query(query);
+        Ok(self
+            .search_query(&query::Query { words: query.split_whitespace().map(str::to_owned).collect(), ..Default::default() }, limit)?
+            .into_iter()
+            .map(|i| i.meta)
+            .collect())
+    }
+
+    /// Runs a parsed [`query::Query`] over every account, newest first. Free words match
+    /// subject, people, snippet or body text; `from:` `to:` `subject:` match their fields;
+    /// `has:` `is:` `in:` filter. An empty query returns nothing.
+    pub fn search_query(&self, q: &query::Query, limit: usize) -> Result<Vec<ListItem>> {
         if q.is_empty() {
             return Ok(Vec::new());
         }
+        let mut conds: Vec<String> = vec!["(m.flags & 16) = 0".into(), "m.hidden_by IS NULL".into()];
+        let mut args: Vec<String> = Vec::new();
+        let arg = |v: String, args: &mut Vec<String>| {
+            args.push(v);
+            format!("?{}", args.len() + 1)
+        };
+        let either =
+            "SELECT rowid FROM messages_fts WHERE messages_fts MATCH {p} UNION SELECT rowid FROM bodies_fts WHERE bodies_fts MATCH {p}";
+        for w in &q.words {
+            if let Some(m) = query::word_match(w) {
+                let p = arg(m, &mut args);
+                conds.push(format!("m.rowid IN ({})", either.replace("{p}", &p)));
+            }
+        }
+        for w in &q.not_words {
+            if let Some(m) = query::word_match(w) {
+                let p = arg(m, &mut args);
+                conds.push(format!("m.rowid NOT IN ({})", either.replace("{p}", &p)));
+            }
+        }
+        if let Some(m) = query::field_match(q) {
+            let p = arg(m, &mut args);
+            conds.push(format!("m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH {p})"));
+        }
+        if let Some(h) = q.has_attachment {
+            conds.push(format!("m.has_attachments = {}", h as i32));
+        }
+        if let Some(u) = q.unread {
+            conds.push(format!("(m.flags & 1) = {}", if u { 0 } else { 1 }));
+        }
+        if let Some(st) = q.starred {
+            conds.push(format!("(m.flags & 2) = {}", if st { 2 } else { 0 }));
+        }
+        if let Some(f) = &q.folder {
+            let role = match f.as_str() {
+                "inbox" => "inbox",
+                "sent" => "sent",
+                "drafts" | "draft" => "drafts",
+                "archive" | "archived" => "archive",
+                "trash" | "deleted" => "trash",
+                "junk" | "spam" => "junk",
+                _ => "",
+            };
+            let p = arg(f.clone(), &mut args);
+            let r = arg(role.to_owned(), &mut args);
+            conds.push(format!("(mb.role = {r} OR lower(mb.remote_name) = {p} OR lower(mb.name) = {p})"));
+        }
         let sql = format!(
-            "SELECT {MSG_COLS} FROM messages m WHERE m.rowid IN (
-                 SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?1
-                 UNION SELECT rowid FROM bodies_fts WHERE bodies_fts MATCH ?1)
-             ORDER BY m.date DESC LIMIT ?2"
+            "SELECT {MSG_COLS}, a.color, a.email,
+                    (SELECT COUNT(*) FROM messages t WHERE t.thread_id = m.thread_id)
+             FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id JOIN accounts a ON a.id = m.account_id
+             WHERE {}
+             ORDER BY m.date DESC LIMIT ?1",
+            conds.join(" AND ")
         );
         let mut st = self.conn.prepare(&sql)?;
-        Ok(st.query_map(params![q, limit as i64], message_row)?.collect::<Result<_, _>>()?)
+        let limit = limit as i64;
+        let mut params: Vec<&dyn rusqlite::ToSql> = vec![&limit];
+        for a in &args {
+            params.push(a);
+        }
+        let rows = st.query_map(params.as_slice(), |r| {
+            Ok(ListItem {
+                meta: message_row(r)?,
+                account_color: r.get(MSG_N)?,
+                account_email: r.get(MSG_N + 1)?,
+                thread_count: r.get(MSG_N + 2)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     // ───────────────────────────── bodies ─────────────────────────────
@@ -1175,17 +1248,6 @@ fn resolve_thread(conn: &Connection, m: &MessageMeta) -> rusqlite::Result<Thread
 fn body_rel_path(id: &MessageId) -> String {
     let h: String = pm_crypto::sha256(id.as_str().as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
     format!("{}/{}.eml.pmv", &h[..2], &h[2..])
-}
-
-/// Turns what a person typed into a safe FTS5 query: each word quoted, as a prefix.
-fn fts_query(input: &str) -> String {
-    input
-        .split_whitespace()
-        .map(|w| w.chars().filter(|c| *c != '"').collect::<String>())
-        .filter(|w| !w.is_empty())
-        .map(|w| format!("\"{w}\"*"))
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 #[cfg(test)]

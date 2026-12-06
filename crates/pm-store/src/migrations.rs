@@ -161,4 +161,42 @@ ALTER TABLE mailboxes ADD COLUMN backfill_done INTEGER NOT NULL DEFAULT 0;
 -- A provider's opaque delta token (Microsoft Graph deltaLink, Resend cursor).
 ALTER TABLE mailboxes ADD COLUMN sync_token TEXT;
 "#,
+    // 5: search over recipients too: the header index gains To/Cc (as "name email" text).
+    r#"
+DROP TRIGGER messages_ai;
+DROP TRIGGER messages_ad;
+DROP TRIGGER messages_au;
+DROP TABLE messages_fts;
+CREATE VIRTUAL TABLE messages_fts USING fts5 (
+    subject, from_name, from_email, to_text, snippet,
+    content = '',
+    contentless_delete = 1,
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN
+    INSERT INTO messages_fts (rowid, subject, from_name, from_email, to_text, snippet)
+    VALUES (new.rowid, new.subject, new.from_name, new.from_email,
+            (SELECT group_concat(coalesce(json_extract(value, '$.name'), '') || ' ' || json_extract(value, '$.email'), ' ')
+             FROM (SELECT value FROM json_each(new.to_json) UNION ALL SELECT value FROM json_each(new.cc_json))),
+            new.snippet);
+END;
+CREATE TRIGGER messages_ad AFTER DELETE ON messages BEGIN
+    DELETE FROM messages_fts WHERE rowid = old.rowid;
+    DELETE FROM bodies_fts WHERE rowid = old.rowid;
+END;
+CREATE TRIGGER messages_au AFTER UPDATE OF subject, from_name, from_email, to_json, cc_json, snippet ON messages BEGIN
+    DELETE FROM messages_fts WHERE rowid = old.rowid;
+    INSERT INTO messages_fts (rowid, subject, from_name, from_email, to_text, snippet)
+    VALUES (new.rowid, new.subject, new.from_name, new.from_email,
+            (SELECT group_concat(coalesce(json_extract(value, '$.name'), '') || ' ' || json_extract(value, '$.email'), ' ')
+             FROM (SELECT value FROM json_each(new.to_json) UNION ALL SELECT value FROM json_each(new.cc_json))),
+            new.snippet);
+END;
+INSERT INTO messages_fts (rowid, subject, from_name, from_email, to_text, snippet)
+    SELECT rowid, subject, from_name, from_email,
+           (SELECT group_concat(coalesce(json_extract(value, '$.name'), '') || ' ' || json_extract(value, '$.email'), ' ')
+            FROM (SELECT value FROM json_each(to_json) UNION ALL SELECT value FROM json_each(cc_json))),
+           snippet
+    FROM messages;
+"#,
 ];

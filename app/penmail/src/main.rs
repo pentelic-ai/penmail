@@ -9,6 +9,7 @@
 
 mod compose;
 mod icons;
+mod palette;
 mod sample;
 mod state;
 mod theme;
@@ -107,6 +108,18 @@ fn scenes() -> &'static [Scene] {
             sample::inbox(s);
             s.coverage = pm_store::Coverage { stored: 1240, server: Some(3812), complete: false };
         }),
+        ("search", |s| {
+            sample::inbox(s);
+            s.search_for("from:mira has:attachment export");
+        }),
+        ("palette", |s| {
+            sample::inbox(s);
+            s.palette = Some(palette::Palette::new());
+        }),
+        ("palette-filtered", |s| {
+            sample::inbox(s);
+            s.palette = Some(palette::Palette { input: rune::TextEdit::new("arch"), selected: 0 });
+        }),
         ("empty", |s| {
             s.sample = true;
             s.phase = Phase::Inbox;
@@ -125,12 +138,25 @@ fn on_open_url(s: &mut AppState, url: &str, _: &mut Tx) {
     worker::finish_sign_in(attempt, url.to_owned());
 }
 
-fn on_key(s: &mut AppState, ev: &rune::KeyEvent, _: &mut Tx) -> bool {
+fn on_key(s: &mut AppState, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if s.phase == Phase::Welcome && ev.key == rune::Key::Enter && !ev.mods.cmd {
         return false;
     }
-    if s.phase != Phase::Inbox || s.sheet.is_some() || s.compose.is_some() {
+    if s.phase != Phase::Inbox || s.sheet.is_some() || s.compose.is_some() || s.palette.is_some() {
         return false;
+    }
+    if ev.is_command('k') {
+        s.palette = Some(palette::Palette::new());
+        tx.focus("palette-input", false);
+        return true;
+    }
+    if ev.is_command('f') || (ev.key == rune::Key::Text("/".into()) && !ev.mods.cmd) {
+        tx.focus("search", true);
+        return true;
+    }
+    if ev.key == rune::Key::Escape && s.searching() {
+        s.close_search();
+        return true;
     }
     if ev.is_command('n') {
         s.open_new_message();
@@ -178,6 +204,16 @@ const AUTOSAVE: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn poll(s: &mut AppState, _now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
+    // Live search: run the field's query when it changes.
+    let typed = s.search.text.trim();
+    let current = match &s.folder {
+        state::Folder::Search(q) => q.as_str(),
+        _ => "",
+    };
+    if typed != current {
+        s.run_search();
+        changed = true;
+    }
     // The undo countdown ticks once a second while a send is pending.
     if let Some(p) = &s.pending {
         let left = p.send_at - s.now_secs();
@@ -276,6 +312,13 @@ fn dump_store(keyfile: &str) -> std::process::ExitCode {
                 "{} {:<8} stored={} server={:?} complete={} unread={} uidnext={:?} modseq={:?}",
                 a.email, m.remote_name, c.stored, c.server, c.complete, m.unread, st.uid_next, st.highest_modseq
             );
+        }
+    }
+    if let Ok(q) = std::env::var("PENMAIL_DUMP_QUERY") {
+        let hits = store.search_query(&pm_store::query::parse(&q), 50).unwrap_or_default();
+        println!("search {q:?}: {} hit(s)", hits.len());
+        for h in hits {
+            println!("  {} | {}", h.meta.from.map(|f| f.email).unwrap_or_default(), h.meta.subject);
         }
     }
     std::process::ExitCode::SUCCESS

@@ -250,3 +250,62 @@ fn toolbar_buttons_act() {
     click(&mut rt, "archive");
     assert_eq!(rt.state.items.len(), n - 2);
 }
+
+#[test]
+fn slash_focuses_search_and_typing_filters_live() {
+    let mut rt = rt(crate::sample::inbox);
+    let all = rt.state.items.len();
+    key(&mut rt, "/");
+    for ch in "from:jordan".chars() {
+        rt.key(KeyEvent { key: Key::Text(ch.to_string()), mods: Mods::default() });
+    }
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.searching());
+    assert_eq!(rt.state.items.len(), 1);
+    assert_eq!(rt.state.items[0].meta.from.as_ref().map(|f| f.email.as_str()), Some("jordan@brightwater.example"));
+    // Escape clears and returns to the inbox.
+    press(&mut rt, Key::Escape);
+    assert!(!rt.state.searching());
+    assert_eq!(rt.state.items.len(), all);
+    // Operators on the sample inbox.
+    rt.state.search_for("is:unread has:attachment");
+    assert_eq!(rt.state.items.len(), 1);
+    rt.state.search_for("nothing-matches-this");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.items.is_empty());
+    assert!(rt.find("list").is_some());
+}
+
+#[test]
+fn cmd_k_runs_commands_by_name() {
+    let mut rt = rt(crate::sample::inbox);
+    let n = rt.state.items.len();
+    rt.key(cmd('k'));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.palette.is_some());
+    assert!(rt.find("palette").is_some());
+    for ch in "archive conv".chars() {
+        rt.key(KeyEvent { key: Key::Text(ch.to_string()), mods: Mods::default() });
+    }
+    rt.frame(1.0 / 60.0);
+    press(&mut rt, Key::Enter);
+    assert!(rt.state.palette.is_none());
+    assert_eq!(rt.state.items.len(), n - 1, "archived");
+    // An operator query becomes a search.
+    rt.key(cmd('k'));
+    rt.frame(1.0 / 60.0);
+    for ch in "from:stripe".chars() {
+        rt.key(KeyEvent { key: Key::Text(ch.to_string()), mods: Mods::default() });
+    }
+    rt.frame(1.0 / 60.0);
+    press(&mut rt, Key::Enter);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.searching());
+    assert_eq!(rt.state.items.len(), 1);
+    // Escape closes the palette without doing anything.
+    rt.key(cmd('k'));
+    rt.frame(1.0 / 60.0);
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.palette.is_none());
+}
