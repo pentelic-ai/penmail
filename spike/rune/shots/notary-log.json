@@ -1,0 +1,37 @@
+{
+  "logFormatVersion": 1,
+  "jobId": "d9d0c91b-2d25-46a8-9d53-bc74955b2145",
+  "status": "Accepted",
+  "statusSummary": "Ready for distribution",
+  "statusCode": 0,
+  "archiveFilename": "Penmail Spike.zip",
+  "uploadDate": "2026-12-06T00:15:28.528Z",
+  "sha256": "b0a88bb31a7a82b762ca4134f13db53921e52301f95b634b35e259a2932d9398",
+  "ticketContents": [
+    {
+      "path": "Penmail Spike.zip/Penmail Spike.app",
+      "digestAlgorithm": "SHA-256",
+      "cdhash": "35dfca2218f2f35d1e05076c2706dac5e40be0a6",
+      "arch": "x86_64"
+    },
+    {
+      "path": "Penmail Spike.zip/Penmail Spike.app",
+      "digestAlgorithm": "SHA-256",
+      "cdhash": "c29692feb3df68574abd5be250018c55d185f8bf",
+      "arch": "arm64"
+    },
+    {
+      "path": "Penmail Spike.zip/Penmail Spike.app/Contents/MacOS/penmail-spike",
+      "digestAlgorithm": "SHA-256",
+      "cdhash": "35dfca2218f2f35d1e05076c2706dac5e40be0a6",
+      "arch": "x86_64"
+    },
+    {
+      "path": "Penmail Spike.zip/Penmail Spike.app/Contents/MacOS/penmail-spike",
+      "digestAlgorithm": "SHA-256",
+      "cdhash": "c29692feb3df68574abd5be250018c55d185f8bf",
+      "arch": "arm64"
+    }
+  ],
+  "issues": null
+}

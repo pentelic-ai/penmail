@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Hardened runtime with no exceptions: no JIT, no unsigned executable memory, no library
+     validation opt-out, no DYLD env vars. WKWebView runs its JavaScriptCore in WebKit's own
+     XPC processes, so the host app needs no com.apple.security.cs.allow-jit. -->
+<plist version="1.0">
+<dict>
+</dict>
+</plist>

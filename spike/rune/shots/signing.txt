@@ -1,0 +1,40 @@
+$ codesign --verify --deep --strict --verbose=2 'build/Penmail Spike.app'
+build/Penmail Spike.app: valid on disk
+build/Penmail Spike.app: satisfies its Designated Requirement
+
+$ codesign -dvv 'build/Penmail Spike.app'
+Identifier=ai.pentelic.penmail.spike
+Format=app bundle with Mach-O universal (x86_64 arm64)
+CodeDirectory v=20500 size=86533 flags=0x10000(runtime) hashes=2693+7 location=embedded
+Authority=Developer ID Application: Dylan Johnston (P3299KUW6U)
+Authority=Developer ID Certification Authority
+Authority=Apple Root CA
+Timestamp=Dec 5, 2026 at 7:15:22 PM
+Notarization Ticket=stapled
+TeamIdentifier=P3299KUW6U
+Runtime Version=27.0.0
+
+$ spctl -a -vv -t exec 'build/Penmail Spike.app'
+build/Penmail Spike.app: accepted
+source=Notarized Developer ID
+origin=Developer ID Application: Dylan Johnston (P3299KUW6U)
+
+$ xcrun stapler validate 'build/Penmail Spike.app'
+Processing: /Users/dylan/DEV/penmail/app/spike/rune/build/Penmail Spike.app
+The validate action worked!
+
+$ xcrun notarytool info d9d0c91b-2d25-46a8-9d53-bc74955b2145 --keychain-profile pentelic-notary
+Successfully received submission info
+  createdDate: 2026-12-06T00:15:25.253Z
+  id: d9d0c91b-2d25-46a8-9d53-bc74955b2145
+  name: Penmail Spike.zip
+  status: Accepted
+
+$ ls -la build; du -sh 'build/Penmail Spike.app'
+total 73840
+drwxr-xr-x@  4 dylan  staff       128 Dec  5 19:15 .
+drwxr-xr-x@ 15 dylan  staff       480 Dec  5 19:15 ..
+drwxr-xr-x@  3 dylan  staff        96 Dec  5 19:15 Penmail Spike.app
+-rw-r--r--@  1 dylan  staff  36938244 Dec  5 19:15 Penmail Spike.zip
+ 87M	build/Penmail Spike.app
+Architectures in the fat file: build/Penmail Spike.app/Contents/MacOS/penmail-spike are: x86_64 arm64 

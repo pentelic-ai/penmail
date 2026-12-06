@@ -99,9 +99,17 @@ pub fn mailbox(n: usize) -> Vec<Msg> {
         let time = if i < 60 {
             format!("{:02}:{:02}", minutes.rem_euclid(24 * 60) / 60, minutes.rem_euclid(60))
         } else {
-            let day = 4 - (i as i64 / 60);
-            let (m, d) = if day > 0 { (12, day) } else { (11, 30 + day.rem_euclid(30).max(1) - 30 + 30) };
-            format!("{:02}/{:02}", d.clamp(1, 31), m)
+            // Walk back from 4 Dec 2026, about 60 messages a day.
+            const DAYS: [i64; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+            let (mut d, mut m, mut y) = (4i64, 12usize, 2026);
+            for _ in 0..(i / 60) {
+                d -= 1;
+                if d == 0 {
+                    m = if m == 1 { y -= 1; 12 } else { m - 1 };
+                    d = DAYS[m - 1];
+                }
+            }
+            if y == 2026 { format!("{d:02}/{m:02}") } else { format!("{d:02}/{m:02}/{}", y % 100) }
         };
         out.push(Msg {
             id: format!("m{i}"),

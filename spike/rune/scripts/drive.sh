@@ -8,6 +8,7 @@
 #   scripts/drive.sh key "tab"                       # press a key in the Mail window (background)
 set -e
 PID=$(pgrep -f 'penmail-spike' | head -1)
+OUT=$2; [[ "$OUT" = /* ]] || OUT="$PWD/$OUT"
 WIN=$(cua-driver call list_windows "{\"pid\":$PID}" | python3 -c "import json,sys;print([w['window_id'] for w in json.load(sys.stdin)['windows'] if w['title']=='${WINDOW_TITLE:-Penmail Spike}'][0])")
 case "$1" in
   pick)
@@ -19,7 +20,7 @@ if (!rows.length) return \"no row\";
 await app.click(rows[0].element_token);
 return rows[0].label;'''))")}" ;;
   shot)
-    cua-driver call get_window_state "{\"pid\":$PID,\"window_id\":$WIN,\"screenshot_out_file\":\"$PWD/$2\",\"max_elements\":1}" | python3 -c "import json,sys;d=json.load(sys.stdin);print(d.get('screenshot_file_path'), d.get('window_bounds'))" ;;
+    cua-driver call get_window_state "{\"pid\":$PID,\"window_id\":$WIN,\"screenshot_out_file\":\"$OUT\",\"max_elements\":1}" | python3 -c "import json,sys;d=json.load(sys.stdin);print(d.get('screenshot_file_path'), d.get('window_bounds'))" ;;
   tree)
     cua-driver call get_window_state "{\"pid\":$PID,\"window_id\":$WIN,\"include_screenshot\":false,\"max_elements\":800,\"max_depth\":60${2:+,\"query\":\"$2\"}}" | python3 -c "import json,sys;print(json.load(sys.stdin)['tree_markdown'])" ;;
   key)
