@@ -1,0 +1,9 @@
+{"events": [
+  {"t": 0.20, "type": "scroll", "key": "list-scroll", "dy": -3000, "dur": 0.15, "fling": true},
+  {"t": 1.60, "type": "scroll", "key": "list-scroll", "dy": -6000, "dur": 0.15, "fling": true},
+  {"t": 3.00, "type": "scroll", "key": "list-scroll", "dy": 5000, "dur": 0.15, "fling": true},
+  {"t": 4.40, "type": "scroll", "key": "list-scroll", "dy": -9000, "dur": 0.12, "fling": true},
+  {"t": 5.80, "type": "key", "name": "j"},
+  {"t": 5.85, "type": "key", "name": "j"},
+  {"t": 5.90, "type": "key", "name": "k"}
+]}

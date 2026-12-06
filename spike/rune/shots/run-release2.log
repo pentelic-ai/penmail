@@ -1,0 +1,6 @@
+reader: content rule list installed (all remote loads blocked)
+perf: fling: display 240 Hz; frame CPU (update+encode) p50 0.21 ms p95 0.28 ms max 1.06 ms over 73 frames; present interval p50 8.33 ms p95 12.50 ms max 12.50 ms over 69 intervals, 63 longer than 1.5x budget (4.17 ms); 2 rest gaps excluded
+perf: fling: display 240 Hz; frame CPU (update+encode) p50 0.35 ms p95 0.46 ms max 1.49 ms over 83 frames; present interval p50 8.33 ms p95 12.50 ms max 12.50 ms over 81 intervals, 68 longer than 1.5x budget (4.17 ms); 0 rest gaps excluded
+reader: blocked navigation WKNavigationType(-1) to https://login.attacker.example/frame
+reader: blocked navigation WKNavigationType(-1) to http://127.0.0.1:8765/beacon/iframe
+reader: blocked navigation WKNavigationType(-1) to https://phish.attacker.example/refresh

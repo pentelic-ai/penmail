@@ -1,0 +1,5 @@
+headless release, 120 Hz virtual clock, 1280x800 @2x, 10,000 rows
+frames with cpu: 900; scrolling frames: 603; max scroll offset 36387 pt (= row 505)
+all frames   cpu p50 0.177 ms  p95 0.838 ms  max 18.780 ms
+scroll frames cpu p50 0.200 ms  p95 0.804 ms  max 1.645 ms
+over 8.33 ms budget: 0

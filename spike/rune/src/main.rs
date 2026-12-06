@@ -424,6 +424,20 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             start_fling(s, tx);
             return true;
         }
+        // `M` toggles a plain meter (no programmatic scroll): start it, scroll by hand / wheel,
+        // press `M` again for p50/p95 of what was drawn meanwhile.
+        #[cfg(target_os = "macos")]
+        if let Key::Text(t) = &ev.key
+            && (t == "m" || t == "M")
+        {
+            if s.perf_line.as_deref() == Some("metering…") {
+                s.perf_line = Some(perf::stop().replacen("fling:", "hand scroll:", 1));
+            } else {
+                perf::start();
+                s.perf_line = Some("metering…".into());
+            }
+            return true;
+        }
         // Nothing focused (e.g. after the webview handed focus back): arrows re-enter the list.
         if matches!(ev.key, Key::Down | Key::Up) || matches!(&ev.key, Key::Text(t) if t == "j" || t == "k") {
             return list_key(s, ev, tx);
@@ -432,8 +446,10 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     false
 }
 
-/// Fling benchmark: 12 programmatic glides top→bottom→top through all 10,000 rows, each one
-/// a 720,000-pt scroll on a spring, timing every presented frame.
+/// Fling benchmark: 12 programmatic glides alternating to the bottom and top of the 10,000
+/// rows (each a spring toward a 720,000-pt-away target, retargeted every 0.6 s while still
+/// moving, so rows stream through the window at thousands of points per frame), timing every
+/// presented frame.
 fn start_fling(s: &mut State, tx: &mut Tx) {
     #[cfg(target_os = "macos")]
     perf::start();
@@ -463,7 +479,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     if let Some(f) = &mut s.fling {
         let total = s.msgs.len() as f32 * ROW_H;
-        let leg_secs = 0.9;
+        // Legs overlap the spring (0.85 s) so the list never rests mid-benchmark.
+        let leg_secs = 0.6;
         let leg = ((now - f.started) / leg_secs) as u32;
         let target = 12u32.saturating_sub(f.remaining);
         if leg >= target {
