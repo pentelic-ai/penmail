@@ -224,7 +224,9 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
     }
 
     // Slot for Package I (`reading-07` on-device AI summary card).
-    let summary_slot = summary_card_slot(s.reader.summary_slot.as_ref(), i);
+    // Package I's on-device summary (`reading-07`) where FoundationModels is available; B's
+    // fixture slot otherwise (sample scenes). Absent when neither has one.
+    let summary_slot = crate::ui::ai::summary_card(s, i).or_else(|| summary_card_slot(s.reader.summary_slot.as_ref(), i));
 
     // Privacy bar (`reading-06`): shown whenever content remote images are blocked.
     let privacy_bar = (s.body.blocked_images > 0 && !s.remote_images_allowed()).then(|| {
@@ -485,7 +487,10 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
         }
     };
 
-    col().key("reader").grow(1.0).min_w(0.0).h_full().min_h(0.0).fill(i.surface).child(scroll_pane).children(docked)
+    // Quick replies (`reading-07`, keys 1-3) sit above the docked reply bar while composing isn't.
+    let quick_replies = if composing_inline { None } else { crate::ui::ai::quick_replies(s, i) };
+
+    col().key("reader").grow(1.0).min_w(0.0).h_full().min_h(0.0).fill(i.surface).child(scroll_pane).children(quick_replies).children(docked)
 }
 
 /// Slot for Package I (`reading-07` on-device AI summary card). Renders nothing when `None`

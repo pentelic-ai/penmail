@@ -289,6 +289,16 @@ lucide!(
 );
 lucide!(CHEVRON_LEFT, "pm-chevron-left", r#"<path d="m15 18-6-6 6-6"/>"#);
 lucide!(MAC_MINI, "pm-mac-mini", r#"<rect width="20" height="8" x="2" y="8"/><path d="M6 12h.01"/>"#);
+lucide!(
+    ALIGN_LEFT,
+    "pm-align-left",
+    r#"<line x1="21" y1="6" x2="3" y2="6"/><line x1="15" y1="12" x2="3" y2="12"/><line x1="17" y1="18" x2="3" y2="18"/>"#
+);
+lucide!(
+    CPU,
+    "pm-cpu",
+    r#"<rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 2v2M15 2v2M9 20v2M15 20v2M2 9h2M2 15h2M20 9h2M20 15h2"/>"#
+);
 
 /// The Penmail mark (brand kit `mark.svg`): pocket at full ink, flap at 70%, lip at 20%.
 pub static MARK: Icon = Icon {

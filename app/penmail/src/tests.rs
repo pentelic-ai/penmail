@@ -1738,7 +1738,8 @@ fn settings_keyboard_presets_recording_conflicts_and_live_dispatch() {
 
 #[test]
 fn settings_privacy_undo_window_ai_toggle_compact_and_no_developer_section() {
-    let mut rt = rt(|s| crate::sample::settings(s, crate::settings::Section::Privacy));
+    // A Mac that can run Apple FoundationModels (the AI row is hidden everywhere else).
+    let mut rt = rt(crate::ai::sample_settings_privacy_ai);
     // Default undo window is 10 s (lead decision 2), AI summaries is ON (lead decision 1).
     assert_eq!(i64::from(rt.state.undo_send_secs), 10);
     assert!(rt.state.prefs.privacy.ai_summaries);
@@ -1803,4 +1804,145 @@ fn settings_account_devices_and_filter_deltas() {
     type_into(&mut rt, "settings-filter", "superhuman");
     let hits = crate::settings::filter_hits("superhuman");
     assert!(hits.iter().any(|(sec, _)| *sec == crate::settings::Section::Keyboard));
+}
+
+#[test]
+fn ai_features_are_hidden_when_unavailable() {
+    for avail in [
+        pm_ai::Availability::UnsupportedDevice,
+        pm_ai::Availability::AppleIntelligenceDisabled,
+        pm_ai::Availability::ModelNotReady,
+        pm_ai::Availability::Unavailable,
+    ] {
+        let mut s = AppState::new();
+        crate::ai::sample_reading_summary(&mut s);
+        s.ai.availability = avail;
+        s.inbox.show_briefing = true;
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
+        rt.on_key = Some(crate::on_key);
+        rt.poll = Some(crate::poll);
+        rt.frame(0.0);
+        assert!(rt.find("toggle-summary").is_none(), "{avail:?}");
+        assert!(rt.find("ai-summary-toggle").is_none(), "{avail:?}");
+        assert!(rt.find("ai-quick-replies").is_none(), "{avail:?}");
+        // A's briefing card can still show its deterministic counts; I's paragraph never does.
+        assert!(rt.find("briefing-ai-slot").is_none(), "{avail:?}");
+        // Quick-reply keys and Shift+S are ignored when unavailable.
+        key(&mut rt, "1");
+        assert!(rt.state.compose.is_none());
+        key(&mut rt, "S");
+        assert!(rt.find("ai-summary-toggle").is_none());
+        // Settings -> Privacy hides the toggle with no nag.
+        rt.state.open_settings(crate::settings::Section::Privacy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("ai-summaries-toggle").is_none(), "{avail:?}");
+    }
+}
+
+#[test]
+fn ai_summary_card_collapses_toggles_and_quick_reply_opens_compose() {
+    let mut rt = rt(crate::ai::sample_reading_summary);
+    assert!(rt.find("toggle-summary").is_some());
+    assert!(rt.find("ai-summary-toggle").is_some());
+    assert!(rt.find("ai-summary-bullets").is_some());
+    assert!(rt.find("ai-quick-reply-1").is_some());
+    assert!(rt.find("ai-quick-reply-2").is_some());
+    assert!(rt.find("ai-quick-reply-3").is_some());
+
+    // Clicking the header strip collapses and re-expands the summary bullets.
+    click(&mut rt, "ai-summary-toggle");
+    assert!(rt.state.ai.summary_collapsed);
+    assert!(rt.find("ai-summary-bullets").is_none());
+    click(&mut rt, "ai-summary-toggle");
+    assert!(!rt.state.ai.summary_collapsed);
+    assert!(rt.find("ai-summary-bullets").is_some());
+
+    // Clicking quick-reply chip 2 opens reply compose pre-filled with that chip's text.
+    click(&mut rt, "ai-quick-reply-2");
+    let c = rt.state.compose.as_ref().expect("compose opened from chip 2");
+    assert_eq!(c.kind, pm_core::DraftKind::Reply);
+    assert!(c.body.text.starts_with("Sending bundle manually now\n\n"), "body: {:?}", c.body.text);
+    assert_eq!(c.choice().unwrap().address.email, "support@fernhill.example");
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.compose.is_none());
+
+    // Pressing `1` inserts the first quick reply into compose.
+    key(&mut rt, "1");
+    let c = rt.state.compose.as_ref().expect("compose opened from key 1");
+    assert!(c.body.text.starts_with("Restarted job, link in 5m\n\n"), "body: {:?}", c.body.text);
+    press(&mut rt, Key::Escape);
+
+    // Lowercase `s` still stars the message; uppercase `S` toggles the summary card.
+    key(&mut rt, "s");
+    assert!(rt.state.items[0].meta.flags.flagged);
+    key(&mut rt, "S");
+    assert!(!rt.state.ai.summary_open);
+    assert!(rt.find("ai-summary-toggle").is_none());
+    assert!(rt.find("ai-quick-replies").is_none());
+    click(&mut rt, "toggle-summary");
+    assert!(rt.state.ai.summary_open);
+    assert!(rt.find("ai-summary-toggle").is_some());
+}
+
+#[test]
+fn ai_morning_briefing_renders_triages_and_dismisses() {
+    let mut rt = rt(crate::ai::sample_morning_briefing);
+    // One briefing card (A's), with I's on-device paragraph in its slot.
+    assert!(rt.find("briefing-ai-slot").is_some());
+    assert!(rt.find("ai-morning-briefing").is_none(), "no second briefing card");
+    assert!(rt.find("briefing-triage").is_some());
+
+    // Pressing d dismisses the briefing cleanly (paragraph included).
+    key(&mut rt, "d");
+    assert!(rt.state.inbox.briefing_dismissed);
+    assert!(rt.find("briefing-ai-slot").is_none());
+}
+
+#[test]
+fn ai_privacy_toggle_disables_summaries_and_hides_when_unsupported() {
+    // Unsupported Mac: Settings -> Privacy has no AI toggle.
+    let rt_off = rt(|s| crate::sample::settings(s, crate::settings::Section::Privacy));
+    assert!(rt_off.find("ai-summaries-toggle").is_none());
+
+    // Supported Mac: toggle is visible and ON by default; flipping off hides AI surfaces.
+    let mut rt = rt(crate::ai::sample_settings_privacy_ai);
+    assert!(rt.state.ai.enabled && rt.state.prefs.privacy.ai_summaries);
+    assert!(rt.find("ai-summaries-toggle").is_some());
+    click(&mut rt, "ai-summaries-toggle");
+    assert!(!rt.state.ai.enabled);
+    // One pref: the Privacy toggle and the AI state agree.
+    assert!(!rt.state.prefs.privacy.ai_summaries);
+    assert!(!rt.state.ai.active());
+    // Close Settings and verify summary UI stays hidden while disabled.
+    click(&mut rt, "settings-back");
+    assert!(rt.find("toggle-summary").is_none());
+    assert!(rt.find("ai-summary-toggle").is_none());
+}
+
+#[test]
+fn ai_mock_provider_end_to_end_flows_into_app_state() {
+    use pm_ai::AiProvider;
+
+    let provider = pm_ai::MockProvider::available();
+    let mut s = AppState::new();
+    crate::sample::inbox(&mut s);
+    s.ai.availability = provider.availability();
+    s.ai.enabled = true;
+    s.ai.summary_open = true;
+    s.inbox.show_briefing = true;
+
+    let item = s.selected_item().cloned().unwrap();
+    let thread_in = crate::ai::build_thread_input(&item, &s.body);
+    let summary = provider.summarize_thread(&thread_in);
+    s.ai_summary_finished(item.meta.id.clone(), summary);
+
+    let briefing_in = crate::ai::build_briefing_input(&s);
+    let briefing = provider.morning_briefing(&briefing_in);
+    s.ai_briefing_finished(briefing);
+
+    let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
+    rt.frame(0.0);
+    assert!(rt.find("ai-summary-bullets").is_some());
+    assert!(rt.find("ai-quick-reply-1").is_some());
+    assert!(rt.find("briefing-ai-slot").is_some());
 }

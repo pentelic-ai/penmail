@@ -19,6 +19,7 @@ SCENES=(
   inbox-sidebar-tree inbox-collapsed-rail inbox-morning-briefing inbox-starred inbox-follow-ups compose-follow-up
   search-suggest search-no-results go-to-account triage
   settings-accounts settings-account-detail settings-identities settings-signatures settings-appearance settings-keyboard
+  reading-summary morning-briefing settings-privacy-ai
   compose-autocomplete compose-markdown compose-schedule compose-templates compose-send-states compose-focus compose-drafts reply-sending
 )
 for scene in "${SCENES[@]}"; do

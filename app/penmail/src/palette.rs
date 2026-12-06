@@ -76,6 +76,8 @@ pub enum Cmd {
     ToggleAttachmentsFilter,
     ClearFilters,
     OpenSubmenu(SubmenuKind),
+    ToggleSummary,
+    ToggleBriefing,
 }
 
 /// Leading glyph category for `ui/palette.rs`.
@@ -712,6 +714,29 @@ pub fn commands(s: &AppState) -> Vec<Item> {
         false,
         Cmd::ToggleTheme,
     );
+    if s.ai.active() {
+        add(
+            "View",
+            if s.ai.summary_open { "Hide on-device summary" } else { "Show on-device summary" },
+            "Generated on this Mac".into(),
+            String::new(),
+            "⇧S",
+            RowIcon::Layers,
+            false,
+            Cmd::ToggleSummary,
+        );
+    }
+    let briefing_on = s.inbox.show_briefing && !s.inbox.briefing_dismissed;
+    add(
+        "View",
+        if briefing_on { "Dismiss morning briefing" } else { "Show morning briefing" },
+        "Today's counts across mailboxes".into(),
+        String::new(),
+        "D",
+        RowIcon::Inbox,
+        false,
+        Cmd::ToggleBriefing,
+    );
     v
 }
 
@@ -1027,6 +1052,10 @@ pub fn run(s: &mut AppState, cmd: Cmd, tx: &mut Tx) {
         Cmd::TogglePreview => s.toggle_preview(),
         Cmd::ToggleMerged => s.toggle_merged_mode(),
         Cmd::ToggleBulk => s.toggle_bulk_mode(),
+        Cmd::ToggleSummary => {
+            s.toggle_ai_summary();
+        }
+        Cmd::ToggleBriefing => s.toggle_briefing(),
     }
 }
 

@@ -84,7 +84,9 @@ s("tipin", "done", "tooltips", "Rune tooltips (`help`) fade and slide 4 pt")
 s("mpop", "done", "menus", "anchored menus `motion::menu_in`; native macOS context menus animate themselves (package G)")
 s("treein chipin", "done", "filter chips", "chip fill/border cross-fade; account rows rise 3 pt")
 s("dockin", "done", "bulk select / minimized drafts", "the floating bulk action bar rises 8 pt and fades in over `--dur-row` (`motion::rise(8)`); minimized draft pills (`ui::compose::docked_pills`) rise 10 pt and fade over 220 ms")
-s("warnin sumin bnrin qin heroin bargrow progin coachin panelin", "done", "banners", "banners and notices rise in (`rise(±3–6)`, 220–280 ms); offline banner uses `bnrin`")
+s("warnin bnrin qin progin coachin panelin", "done", "banners", "banners and notices rise in (`rise(±3–6)`, 220–280 ms); offline banner uses `bnrin`")
+s("sumin", "done", "thread summary", "`ui::ai::summary_card` (I, on-device): drops 3 pt and fades over `--dur-pane` (`motion::rise(-3.0)`)")
+s("heroin bargrow", "done", "morning briefing", "`ui::inbox::briefing::card` (A): the card drops in from −6 pt over 280 ms; each account's bar springs to its width; I's on-device paragraph rises 4 pt into its slot")
 
 # ── Micro-interactions (motion-05) ───────────────────────────────────
 s("btn-press", "done", "press", "`press_scale(0.98)` on every button, `--dur-fast` down and up")
@@ -136,6 +138,7 @@ flow-dash inbox-pulse conv-settled-up conv-settled-dn conv-mid-up conv-mid-dn co
 chipin dockin popin treein tipin heroin bargrow sb-width
 winin popin popup chk drain dockin sendpulse warnin toastin fadein cmp-grow cmp-extra
 recpulse
+sumin
 """.split())
 
 

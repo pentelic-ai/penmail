@@ -100,24 +100,6 @@ pub(super) fn card(s: &AppState, i: &Ink) -> El {
                 ),
         );
 
-    // Explicit slot for Package I's on-device Apple FoundationModels summary (hidden when None).
-    if let Some(ai_text) = &b.ai_summary {
-        headline = headline.child(
-            row()
-                .key("briefing-ai-slot")
-                .w_full()
-                .mt(8.0)
-                .py(6.0)
-                .px(8.0)
-                .gap(6.0)
-                .items_start()
-                .fill(i.subtle)
-                .border(1.0, i.border)
-                .child(icon(&icons::SPARKLES, 12.0).color(i.accent).mt(2.0))
-                .child(text(ai_text.clone()).font(sans(size::XS, 400.0).lh(16.0)).color(i.emphasis).grow(1.0).wrap()),
-        );
-    }
-
     // 2x3 per-account mini bars grid (`bar-grow`).
     if !b.bars.is_empty() {
         let mut grid = col().w_full().mt(9.0).pt(8.0).gap(8.0).border_sides([1.0, 0.0, 0.0, 0.0], i.border);
@@ -178,6 +160,29 @@ pub(super) fn card(s: &AppState, i: &Ink) -> El {
             grid = grid.child(r);
         }
         headline = headline.child(grid);
+    }
+
+    // Package I's on-device paragraph (Apple FoundationModels), between the bars and the footer
+    // so the deterministic counts never move when it lands. Absent where AI isn't available.
+    if let Some(ai_text) = &b.ai_summary {
+        headline = headline.child(
+            col()
+                .key("briefing-ai-slot")
+                .w_full()
+                .mt(9.0)
+                .pt(8.0)
+                .gap(4.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
+                .enter(motion::rise(4.0), motion::PANE)
+                .child(
+                    row()
+                        .gap(5.0)
+                        .center_y()
+                        .child(icon(&icons::CPU, 12.0).color(i.muted))
+                        .child(text("Generated on this Mac").font(mono(size::XS)).color(i.muted)),
+                )
+                .child(text(ai_text.clone()).font(sans(size::XS, 400.0).lh(17.0)).color(i.emphasis).wrap()),
+        );
     }
 
     // Card triage shortcut footer.

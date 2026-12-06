@@ -8,6 +8,7 @@
 //! Headless runs use sample data and never touch the network or the Keychain.
 
 mod account;
+mod ai;
 mod cmd_scenes;
 mod compose;
 mod crash;
@@ -506,6 +507,9 @@ fn scenes() -> &'static [Scene] {
         ("onboarding-first-sync", onboarding::samples::first_sync),
         ("onboarding-first-inbox", onboarding::samples::first_inbox),
         ("inbox-zero", onboarding::samples::inbox_zero),
+        ("reading-summary", ai::sample_reading_summary),
+        ("morning-briefing", ai::sample_morning_briefing),
+        ("settings-privacy-ai", ai::sample_settings_privacy_ai),
     ]
 }
 
