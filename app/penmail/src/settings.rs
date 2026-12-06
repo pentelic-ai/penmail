@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use pm_cloud::Device;
-use pm_core::{Account, AccountId, Identity};
+use pm_core::{Account, AccountId, Identity, ProviderKind};
 use serde::{Deserialize, Serialize};
 
 use crate::keys::{Command, Keymap, SavedKeymap};
@@ -699,6 +699,86 @@ pub struct PortableSignatures {
     pub above_quoted_text: bool,
 }
 
+/// Non-secret mailbox connection metadata exported in `penmail.json`.
+/// Never contains passwords, OAuth tokens, or API keys.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortableMailbox {
+    pub provider: ProviderKind,
+    pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imap_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imap_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imap_security: Option<pm_core::Security>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smtp_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smtp_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smtp_security: Option<pm_core::Security>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+}
+
+impl PortableMailbox {
+    pub fn from_account(a: &Account) -> Self {
+        let im = a.imap.as_ref();
+        Self {
+            provider: a.provider,
+            address: a.email.clone(),
+            display_name: a.display_name.clone(),
+            aliases: a.aliases.clone(),
+            imap_host: im.map(|s| s.imap.host.clone()),
+            imap_port: im.map(|s| s.imap.port),
+            imap_security: im.map(|s| s.imap.security),
+            smtp_host: im.map(|s| s.smtp.host.clone()),
+            smtp_port: im.map(|s| s.smtp.port),
+            smtp_security: im.map(|s| s.smtp.security),
+            username: im.map(|s| s.username.clone()),
+        }
+    }
+
+    pub fn to_imap_settings(&self) -> Option<pm_core::ImapSettings> {
+        if self.provider != ProviderKind::Imap {
+            return None;
+        }
+        let mut s = pm_core::ImapSettings::guess(&self.address)?;
+        if let Some(h) = &self.imap_host
+            && !h.trim().is_empty()
+        {
+            s.imap.host = h.trim().to_owned();
+        }
+        if let Some(p) = self.imap_port {
+            s.imap.port = p;
+        }
+        if let Some(sec) = self.imap_security {
+            s.imap.security = sec;
+        }
+        if let Some(h) = &self.smtp_host
+            && !h.trim().is_empty()
+        {
+            s.smtp.host = h.trim().to_owned();
+        }
+        if let Some(p) = self.smtp_port {
+            s.smtp.port = p;
+        }
+        if let Some(sec) = self.smtp_security {
+            s.smtp.security = sec;
+        }
+        if let Some(u) = &self.username
+            && !u.trim().is_empty()
+        {
+            s.username = u.trim().to_owned();
+        }
+        Some(s)
+    }
+}
+
 /// Plain-JSON settings export/import (`penmail.json`). Never contains passwords, OAuth tokens,
 /// API keys, or local developer endpoints.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -721,6 +801,9 @@ pub struct PortableConfig {
     pub signatures: PortableSignatures,
     #[serde(default)]
     pub accounts: BTreeMap<String, AccountPrefs>,
+    /// Optional non-secret mailbox server settings so a new Mac can prefill reconnect forms.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mailboxes: Vec<PortableMailbox>,
 }
 
 impl PortableConfig {
@@ -749,7 +832,14 @@ impl PortableConfig {
                 above_quoted_text: prefs.sig_above_quote,
             },
             accounts: prefs.account_prefs.clone(),
+            mailboxes: Vec::new(),
         }
+    }
+
+    /// Attaches non-secret mailbox connection metadata from `accounts` for export.
+    pub fn with_accounts(mut self, accounts: &[Account]) -> Self {
+        self.mailboxes = accounts.iter().map(PortableMailbox::from_account).collect();
+        self
     }
 
     pub fn to_pretty_json(&self) -> String {
@@ -1188,6 +1278,40 @@ mod tests {
         assert!(!prefs2.privacy.ai_summaries);
         assert_eq!(km2.preset(), Preset::Gmail);
         assert_eq!(km2.bindings_for(Command::Archive), vec![Binding::plain('y')]);
+
+        // Export with non-secret mailboxes round-trips without secrets and preserves server info.
+        let sample_accounts = vec![
+            Account {
+                id: AccountId::new("a1"),
+                provider: ProviderKind::Imap,
+                email: "me@alexrivera.example".into(),
+                display_name: Some("Alex Personal".into()),
+                color: 6,
+                imap: Some(pm_core::ImapSettings {
+                    imap: pm_core::Endpoint::new("imap.fastmail.com", 993, pm_core::Security::Tls),
+                    smtp: pm_core::Endpoint::new("smtp.fastmail.com", 465, pm_core::Security::Tls),
+                    username: "me@alexrivera.example".into(),
+                }),
+                aliases: vec![],
+            },
+            Account {
+                id: AccountId::new("a2"),
+                provider: ProviderKind::Resend,
+                email: "hello@harbor.example".into(),
+                display_name: Some("Harbor".into()),
+                color: 4,
+                imap: None,
+                aliases: vec!["alerts@harbor.example".into()],
+            },
+        ];
+        let with_mb = PortableConfig::from_prefs(&prefs, &km, core).with_accounts(&sample_accounts);
+        let mb_json = with_mb.to_pretty_json();
+        assert!(!mb_json.contains("password") && !mb_json.contains("token") && !mb_json.contains("api_key"));
+        assert!(mb_json.contains("\"imap.fastmail.com\""));
+        let parsed_mb: PortableConfig = serde_json::from_str(&mb_json).unwrap();
+        assert_eq!(parsed_mb.mailboxes.len(), 2);
+        assert_eq!(parsed_mb.mailboxes[0].imap_port, Some(993));
+        assert_eq!(parsed_mb.mailboxes[1].aliases, vec!["alerts@harbor.example"]);
     }
 
     #[test]

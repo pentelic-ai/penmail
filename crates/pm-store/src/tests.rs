@@ -1094,3 +1094,117 @@ fn outbox_defer_requeue_contacts_and_cache_trim() {
     assert_eq!(s.draft("f1").unwrap().unwrap().state, DraftState::Queued);
     assert_eq!(s.draft("f1").unwrap().unwrap().error, None);
 }
+
+#[test]
+fn inbox_zero_stats_archived_today_and_median_reply() {
+    let mut s = Store::open_in_memory().unwrap();
+    let acc = account("a1", "alex@northwind.example");
+    s.upsert_account(&acc).unwrap();
+    let inb = inbox("a1");
+    let sent_mb = Mailbox {
+        id: MailboxId::for_remote(&acc.id, "Sent"),
+        account: acc.id.clone(),
+        remote_name: "Sent".into(),
+        name: "Sent".into(),
+        role: MailboxRole::Sent,
+        uid_validity: None,
+        unread: 0,
+        total: 0,
+    };
+    let arch_mb = Mailbox {
+        id: MailboxId::for_remote(&acc.id, "Archive"),
+        account: acc.id.clone(),
+        remote_name: "Archive".into(),
+        name: "Archive".into(),
+        role: MailboxRole::Archive,
+        uid_validity: None,
+        unread: 0,
+        total: 0,
+    };
+    s.upsert_mailbox(&inb).unwrap();
+    s.upsert_mailbox(&sent_mb).unwrap();
+    s.upsert_mailbox(&arch_mb).unwrap();
+
+    // Empty store has 0 archived and no median reply data.
+    let midnight = 1_796_342_400; // Dec 4 2026 00:00 UTC
+    assert_eq!(s.archived_today(midnight).unwrap(), 0);
+    assert_eq!(s.median_reply_secs(midnight - 30 * 86_400).unwrap(), None);
+
+    // Seed 5 inbox messages for archive testing.
+    let m1 = msg("a1", 1, "One", "m1@lakeside.example", &[], midnight - 100);
+    let m2 = msg("a1", 2, "Two", "m2@lakeside.example", &[], midnight + 60);
+    let m3 = msg("a1", 3, "Three", "m3@lakeside.example", &[], midnight + 120);
+    let m4 = msg("a1", 4, "Four", "m4@lakeside.example", &[], midnight + 180);
+    let m5 = msg("a1", 5, "Five", "m5@lakeside.example", &[], midnight + 240);
+    s.upsert_messages(&mut [m1.clone(), m2.clone(), m3.clone(), m4.clone(), m5.clone()]).unwrap();
+
+    // Yesterday's archive should not count today.
+    s.apply_action(&m1.id, &MailAction::MoveToRole { role: MailboxRole::Archive }, midnight - 10).unwrap();
+    // Today's archive via MoveToRole counts.
+    s.apply_action(&m2.id, &MailAction::MoveToRole { role: MailboxRole::Archive }, midnight + 500).unwrap();
+    // Today's archive via MoveTo specific Archive folder counts.
+    s.apply_action(&m3.id, &MailAction::MoveTo { mailbox: arch_mb.id.clone() }, midnight + 600).unwrap();
+    // Pending archive that gets undone (cancelled) does not count.
+    let op4 = s.apply_action(&m4.id, &MailAction::MoveToRole { role: MailboxRole::Archive }, midnight + 700).unwrap();
+    s.undo_op(op4, midnight + 705).unwrap();
+    // Completed archive that gets undone (restored) does not count.
+    let op5 = s.apply_action(&m5.id, &MailAction::MoveToRole { role: MailboxRole::Archive }, midnight + 800).unwrap();
+    s.finish_op(op5, Some("Archive")).unwrap();
+    s.undo_op(op5, midnight + 810).unwrap();
+    assert_eq!(s.archived_today(midnight).unwrap(), 2);
+
+    // Seed 3 threads with known reply times: 300s (5m), 840s (14m), 3600s (60m), plus an old
+    // thread outside 30 days and a brand-new sent email with no received message.
+    let mk_sent = |uid: u32, mid: &str, irt: Option<&str>, date: i64| -> MessageMeta {
+        let mut m = MessageMeta {
+            id: MessageId::imap(&sent_mb.id, 1, uid),
+            account: acc.id.clone(),
+            mailbox: sent_mb.id.clone(),
+            uid,
+            remote_id: None,
+            thread: ThreadId::new(mid),
+            message_id: Some(mid.into()),
+            in_reply_to: irt.map(str::to_owned),
+            references: irt.map(|x| vec![x.to_owned()]).unwrap_or_default(),
+            from: Some(Address::new(Some("Alex"), "alex@northwind.example")),
+            to: vec![Address::new(Some("Mira"), "mira@lakeside.example")],
+            cc: vec![],
+            subject: "Re".into(),
+            snippet: String::new(),
+            date,
+            flags: Flags { seen: true, ..Flags::default() },
+            size: 100,
+            has_attachments: false,
+        };
+        m.from = Some(Address::new(Some("Alex"), "alex@northwind.example"));
+        m
+    };
+
+    // Thread A: received at t, reply at t+300, follow-up sent at t+900 (follow-up ignored).
+    let r_a = msg("a1", 10, "A", "ra@lakeside.example", &[], midnight + 1000);
+    let s_a1 = mk_sent(101, "sa1@northwind.example", Some("ra@lakeside.example"), midnight + 1300);
+    let s_a2 = mk_sent(102, "sa2@northwind.example", Some("sa1@northwind.example"), midnight + 1900);
+    // Thread B: received at t, reply at t+840.
+    let r_b = msg("a1", 11, "B", "rb@lakeside.example", &[], midnight + 2000);
+    let s_b = mk_sent(103, "sb@northwind.example", Some("rb@lakeside.example"), midnight + 2840);
+    // Thread C: received at t, reply at t+3600.
+    let r_c = msg("a1", 12, "C", "rc@lakeside.example", &[], midnight + 3000);
+    let s_c = mk_sent(104, "sc@northwind.example", Some("rc@lakeside.example"), midnight + 6600);
+    // Thread D: older than 30 days (ignored).
+    let r_d = msg("a1", 13, "D", "rd@lakeside.example", &[], midnight - 40 * 86_400);
+    let s_d = mk_sent(105, "sd@northwind.example", Some("rd@lakeside.example"), midnight - 40 * 86_400 + 10);
+    // Standalone sent email with no received message (ignored).
+    let s_solo = mk_sent(106, "solo@northwind.example", None, midnight + 4000);
+
+    let mut batch = [r_a, s_a1, s_a2, r_b, s_b, r_c, s_c, r_d, s_d, s_solo];
+    // Ensure received messages have an external sender.
+    for m in &mut batch {
+        if m.mailbox == inb.id {
+            m.from = Some(Address::new(Some("Mira"), "mira@lakeside.example"));
+        }
+    }
+    s.upsert_messages(&mut batch).unwrap();
+
+    // Median of [300, 840, 3600] is 840s (14m).
+    assert_eq!(s.median_reply_secs(midnight - 30 * 86_400).unwrap(), Some(840));
+}

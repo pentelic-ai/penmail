@@ -113,9 +113,88 @@ impl ProviderChoice {
     pub fn password_hint(self) -> &'static str {
         match self {
             Self::ICloud => "Make one at account.apple.com › Sign-In and Security › App-Specific Passwords",
-            Self::Fastmail => "Make one under Fastmail Settings › Privacy & Security › App passwords",
+            Self::Fastmail => "Generate an IMAP app password under Fastmail Settings › Privacy & Security",
             _ => "Use an app password if your provider offers one",
         }
+    }
+}
+
+/// Whether the IMAP log card is displaying autodiscovery or a credentialed connection test.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LogMode {
+    #[default]
+    Discover,
+    Test,
+}
+
+/// Live state for IMAP autodiscovery and "Test connection" (`onboarding-04`).
+#[derive(Clone, Debug, Default)]
+pub struct ImapDiscoverState {
+    pub for_email: String,
+    pub pending_email: String,
+    pub pending_since: Option<f64>,
+    pub seq: u64,
+    pub running: bool,
+    pub mode: LogMode,
+    pub mx_hint: Option<String>,
+    pub provider_name: Option<String>,
+    pub steps: Vec<pm_sync::discover::Step>,
+    pub tls_verified: bool,
+    pub test_ok: bool,
+    pub elapsed_ms: Option<u64>,
+    pub manual_override: bool,
+}
+
+/// One toggleable receiving/sending address on a verified Resend domain (`onboarding-05`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResendAddress {
+    pub email: String,
+    pub note: String,
+    pub hue: u8,
+    pub enabled: bool,
+}
+
+/// One Resend domain card with its verification status, addresses, and DNS records.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResendDomainCard {
+    pub domain: pm_sync::resend::Domain,
+    pub addresses: Vec<ResendAddress>,
+    pub checking_dns: bool,
+    pub show_records: bool,
+    pub dns_error: Option<String>,
+}
+
+/// Live state for Resend domain listing, address toggles, and DNS checks (`onboarding-05`).
+#[derive(Clone, Debug, Default)]
+pub struct ResendSetupState {
+    /// SHA-256 fingerprint of the API key currently fetched (never holds the raw key).
+    pub fetched_key_hash: Option<[u8; 32]>,
+    pub pending_key_hash: Option<[u8; 32]>,
+    pub pending_since: Option<f64>,
+    pub seq: u64,
+    pub loading: bool,
+    pub verified: bool,
+    pub permissions_hint: Option<String>,
+    pub synced_label: Option<String>,
+    pub domains: Vec<ResendDomainCard>,
+    pub error: Option<String>,
+    pub adding_for: Option<String>,
+    pub new_addr: TextEdit,
+}
+
+impl ResendSetupState {
+    /// Total number of addresses listed across all domains.
+    pub fn total_addresses(&self) -> usize {
+        self.domains.iter().map(|d| d.addresses.len()).sum()
+    }
+
+    /// Enabled inbound/sending addresses across verified domains, in display order.
+    pub fn enabled_addresses(&self) -> Vec<String> {
+        self.domains
+            .iter()
+            .filter(|d| d.domain.is_verified())
+            .flat_map(|d| d.addresses.iter().filter(|a| a.enabled).map(|a| a.email.clone()))
+            .collect()
     }
 }
 
@@ -131,13 +210,19 @@ pub struct AddAccount {
     pub imap_port: TextEdit,
     pub smtp_host: TextEdit,
     pub smtp_port: TextEdit,
+    pub username: TextEdit,
+    pub imap_security: Option<Security>,
+    pub smtp_security: Option<Security>,
+    pub display_name: Option<String>,
     pub advanced: bool,
     pub busy: bool,
     pub error: Option<String>,
     /// The Microsoft sign-in URL while the browser is open (to copy if it didn't open).
     pub oauth_url: Option<String>,
-    /// Resend: more receiving addresses on the domain, comma-separated.
+    /// Resend: more receiving addresses on the domain, comma-separated (legacy/reconnect seed).
     pub aliases: TextEdit,
+    pub discover: ImapDiscoverState,
+    pub resend: ResendSetupState,
 }
 
 impl Default for AddAccount {
@@ -146,16 +231,22 @@ impl Default for AddAccount {
             choice: ProviderChoice::Microsoft,
             form: false,
             email: TextEdit::new(""),
-            password: TextEdit::new(""),
+            password: TextEdit::new("").secure(),
             imap_host: TextEdit::new(""),
             imap_port: TextEdit::new("993"),
             smtp_host: TextEdit::new(""),
             smtp_port: TextEdit::new("465"),
+            username: TextEdit::new(""),
+            imap_security: None,
+            smtp_security: None,
+            display_name: None,
             advanced: false,
             busy: false,
             error: None,
             oauth_url: None,
             aliases: TextEdit::new(""),
+            discover: ImapDiscoverState::default(),
+            resend: ResendSetupState::default(),
         }
     }
 }
@@ -183,7 +274,9 @@ impl AddAccount {
         }
         if let Ok(p) = self.imap_port.text.trim().parse::<u16>() {
             s.imap.port = p;
-            s.imap.security = if p == 143 { Security::StartTls } else { Security::Tls };
+            s.imap.security = self.imap_security.unwrap_or(if p == 143 { Security::StartTls } else { Security::Tls });
+        } else if let Some(sec) = self.imap_security {
+            s.imap.security = sec;
         }
         let host = self.smtp_host.text.trim();
         if !host.is_empty() {
@@ -191,7 +284,13 @@ impl AddAccount {
         }
         if let Ok(p) = self.smtp_port.text.trim().parse::<u16>() {
             s.smtp.port = p;
-            s.smtp.security = if p == 465 { Security::Tls } else { Security::StartTls };
+            s.smtp.security = self.smtp_security.unwrap_or(if p == 465 { Security::Tls } else { Security::StartTls });
+        } else if let Some(sec) = self.smtp_security {
+            s.smtp.security = sec;
+        }
+        let user = self.username.text.trim();
+        if !user.is_empty() {
+            s.username = user.to_owned();
         }
         // The dev (staging) build talks plaintext to local test servers on loopback (GreenMail,
         // Dovecot); production never does.
@@ -215,8 +314,10 @@ impl AddAccount {
         if let Some((imap, smtp)) = self.choice.default_servers() {
             self.imap_host = TextEdit::new(imap.host);
             self.imap_port = TextEdit::new(imap.port.to_string());
+            self.imap_security = Some(imap.security);
             self.smtp_host = TextEdit::new(smtp.host);
             self.smtp_port = TextEdit::new(smtp.port.to_string());
+            self.smtp_security = Some(smtp.security);
         }
     }
 }

@@ -55,7 +55,7 @@ fn convergence(i: &Ink) -> El {
     for k in 0..n {
         base = base.stroke(wire(k, n), 1.0, i.border_strong);
     }
-    let hub = [WIRES_W - 2.0, ROW_H * n as f32 / 2.0];
+    let hub = [WIRES_W - 4.0, ROW_H * n as f32 / 2.0];
     let mut c = el().key("hero-convergence").size(size[0], size[1]).clip_soft(0.0).shape(base);
     for (k, (_, _, hue)) in SOURCES.iter().enumerate() {
         let pts = wire(k, n);
@@ -99,6 +99,8 @@ pub(super) fn view(s: &AppState, i: &Ink) -> (El, El) {
     let begin = parts::button(i, "onb-begin", "Get started", None, parts::Tone::Ink, parts::Size::Lg)
         .default_button()
         .on_press(|s: &mut AppState| onboarding::go(s, Step::Providers));
+    let import_btn = parts::button(i, "onb-import", "I have a config file", None, parts::Tone::Ghost, parts::Size::Lg)
+        .on_press_tx(|_s: &mut AppState, tx| onboarding::open_config_file(tx));
     let reconnecting = !onboarding::to_reconnect(s).is_empty();
     let sub = if reconnecting {
         "Your setup arrived from your other Mac. Reconnect its mailboxes once on this Mac and everything is where you left it."
@@ -113,7 +115,7 @@ pub(super) fn view(s: &AppState, i: &Ink) -> (El, El) {
         .child(text("Every inbox. One window.").font(mono(size::XL).tracking(-0.4)).color(i.emphasis).mt(18.0))
         .child(text(sub).font(sans(size::MD, 400.0)).color(i.muted).mt(10.0))
         .child(hero(i).mt(36.0))
-        .child(row().mt(32.0).gap(12.0).child(begin))
+        .child(row().mt(32.0).gap(12.0).child(begin).child(import_btn))
         .child(
             row()
                 .mt(14.0)
@@ -121,7 +123,9 @@ pub(super) fn view(s: &AppState, i: &Ink) -> (El, El) {
                 .center_y()
                 .child(text("Press").font(mono(size::XS)).color(i.muted))
                 .child(kbd(i, "↵"))
-                .child(text("to begin · about two minutes").font(mono(size::XS)).color(i.muted)),
+                .child(text("to begin ·").font(mono(size::XS)).color(i.muted))
+                .child(kbd(i, "⌘ I"))
+                .child(text("import config").font(mono(size::XS)).color(i.muted)),
         );
     let version = format!("v{} · macOS", env!("PENMAIL_VERSION"));
     (body, parts::status_plain(i, "Open source · MIT · Your mail never touches our servers", &version))
@@ -156,7 +160,7 @@ fn hero(i: &Ink) -> El {
             .w_full()
             .center()
             .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
-            .child(icon(&crate::icons::CHEVRON_RIGHT, 12.0).color(i.icon)),
+            .child(icon(&crate::icons::ARROW_RIGHT, 13.0).color(i.icon)),
     );
     let wires = wires.child(convergence(i));
     let mut right = col().key("hero-inbox").grow(1.0).min_w(0.0);
@@ -169,11 +173,9 @@ fn hero(i: &Ink) -> El {
             .w_full()
             .pl(14.0)
             .pr(14.0)
-            .gap(10.0)
             .center_y()
             .fill(if hl { i.accent_soft } else { rune::Color::TRANSPARENT })
             .border_sides([0.0, 0.0, if k + 1 < MAIL.len() { 1.0 } else { 0.0 }, 2.0], i.border)
-            .child(el().size(6.0, 6.0).radius(3.0).fill(if *unread { i.accent } else { rune::Color::TRANSPARENT }))
             .child(
                 col()
                     .grow(1.0)
@@ -182,12 +184,16 @@ fn hero(i: &Ink) -> El {
                     .child(
                         row()
                             .w_full()
+                            .gap(8.0)
+                            .center_y()
+                            .child(el().size(6.0, 6.0).radius(3.0).fill(if *unread { i.accent } else { rune::Color::TRANSPARENT }))
                             .child(text(*from).font(sans(size::SM, if *unread { 600.0 } else { 400.0 })).color(i.ink).grow(1.0).truncate())
                             .child(text(*time).font(mono(size::XS)).color(i.muted)),
                     )
                     .child(
                         row()
                             .w_full()
+                            .pl(14.0)
                             .gap(8.0)
                             .center_y()
                             .child(

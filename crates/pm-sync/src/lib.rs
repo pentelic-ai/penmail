@@ -14,6 +14,7 @@
 //! Credentials are read from the Keychain ([`pm_crypto::keychain`]) by the account's
 //! [`pm_core::Account::credential_service`]; they are never stored in the database.
 
+pub mod discover;
 pub mod disk;
 pub mod dsn;
 #[doc(hidden)]

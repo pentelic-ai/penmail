@@ -293,12 +293,10 @@ pub fn zero(s: &AppState, i: &Ink) -> El {
             format!("Every message across {kinds} is filed or answered."),
         )
     };
-    let mut c = col()
-        .key(format!("zero-{}", n.min(1)))
+    let mut body_col = col()
         .grow(1.0)
-        .min_w(0.0)
-        .h_full()
-        .fill(i.surface)
+        .w_full()
+        .min_h(0.0)
         .items_center()
         .justify_center()
         .px(48.0)
@@ -306,14 +304,16 @@ pub fn zero(s: &AppState, i: &Ink) -> El {
         .child(rise(text(title).font(mono(size::XXL).tracking(-0.48)).color(i.ink).mt(28.0), 1.0))
         .child(rise(text(body).font(sans(size::MD, 400.0).lh(21.0)).color(i.muted).max_w(480.0).wrap().align(Align::Center).mt(10.0), 2.0));
     if n == 0 {
-        c = c.child(rise(
+        body_col = body_col.child(rise(
             button(i, "empty-add", "Add a mailbox", Some("⌘⇧N"), Tone::Ink, Size::Md).mt(24.0).on_press(AppState::open_add_account),
             3.0,
         ));
     } else {
-        c = c.child(rise(stats(s, i).mt(24.0), 3.0));
+        if let Some(bar) = stats(s, i) {
+            body_col = body_col.child(rise(bar.mt(24.0), 3.0));
+        }
         if !s.onboarding.zero.next.is_empty() {
-            c = c.child(rise(next_up(s, i).mt(32.0), 4.0));
+            body_col = body_col.child(rise(next_up(s, i).mt(32.0), 4.0));
         }
     }
     let km = onboarding::keymap(s);
@@ -324,14 +324,51 @@ pub fn zero(s: &AppState, i: &Ink) -> El {
         (Command::GoSnoozed, "Snoozed"),
         (Command::OpenPalette, "Command palette"),
     ] {
-        let caps = if cmd == Command::OpenPalette { vec!["⌘".to_owned(), "K".to_owned()] } else { onboarding::caps(&km, cmd) };
+        let caps = if cmd == Command::OpenPalette { vec!["⌘ K".to_owned()] } else { onboarding::caps(&km, cmd) };
         let mut k = row().gap(3.0);
         for cap in caps {
             k = k.child(kbd(i, &cap));
         }
-        hints = hints.child(row().gap(8.0).center_y().child(k).child(text(what).font(sans(size::SM, 400.0)).color(i.text)));
+        hints = hints.child(row().gap(8.0).center_y().child(k).child(text(what).font(sans(size::XS, 400.0)).color(i.muted)));
     }
-    c.child(rise(hints, 5.0))
+    body_col = body_col.child(rise(hints, 5.0));
+
+    let mut outer =
+        col().key(format!("zero-{}", n.min(1))).grow(1.0).min_w(0.0).h_full().fill(i.surface).border_sides([0.0, 0.0, 0.0, 1.0], i.border);
+    if n > 0 {
+        let mut dots = row().gap(7.0).center_y();
+        for a in &s.accounts {
+            dots = dots.child(account_dot(a.color, 6.0));
+        }
+        let header =
+            row()
+                .key("zero-header")
+                .w_full()
+                .py(12.0)
+                .px(16.0)
+                .gap(20.0)
+                .center_y()
+                .fill(i.surface)
+                .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+                .child(
+                    row().gap(12.0).center_y().child(text("All Inboxes").font(mono(size::XL).tracking(-0.4)).color(i.ink)).child(
+                        text(format!("0 unread · {n} account{}", if n == 1 { "" } else { "s" })).font(mono(size::XS)).color(i.muted),
+                    ),
+                )
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(parts::chip(i, "All", None, false, true))
+                        .child(parts::chip(i, "Unread", None, false, false))
+                        .child(parts::chip(i, "Needs reply", None, false, false))
+                        .child(parts::chip(i, "Attachments", None, false, false)),
+                )
+                .child(el().grow(1.0))
+                .child(row().gap(10.0).center_y().child(label("Mailboxes", i.muted)).child(dots));
+        outer = outer.child(header);
+    }
+    outer.child(body_col)
 }
 
 fn providers(s: &AppState) -> String {
@@ -358,7 +395,13 @@ fn illustration(i: &Ink) -> El {
             // The drawing is 260×140 inside a square 260 pt icon box, centred: lift it 60 pt.
             .child(rune::icon(art(i), 260.0).pin(Some(0.0), Some(-60.0), None, None))
             .child(motion::looped(el().pin(Some(169.0), Some(113.0), None, None).size(3.0, 3.0).fill(i.accent), NIB))
-            .child(text("00").font(pixel(size::XL4)).color(i.border_strong).opacity(0.72).pin(None, Some(4.0), Some(16.0), None)),
+            .child(
+                text("00")
+                    .font(pixel(size::XL4))
+                    .color(if i.is_dark() { i.border_strong } else { i.muted })
+                    .opacity(if i.is_dark() { 0.72 } else { 0.45 })
+                    .pin(None, Some(4.0), Some(16.0), None),
+            ),
     )
 }
 
@@ -383,33 +426,67 @@ fn art(i: &Ink) -> &'static rune::Icon {
     icon
 }
 
-fn stats(s: &AppState, i: &Ink) -> El {
+fn stats(s: &AppState, i: &Ink) -> Option<El> {
     let z = &s.onboarding.zero;
-    let n = s.accounts.len();
+    let archived = z.archived_today.filter(|&n| n > 0);
+    let has_snoozed = z.snoozed > 0;
+    let avg_reply = z.avg_reply_secs.filter(|&secs| secs > 0);
+    if archived.is_none() && !has_snoozed && avg_reply.is_none() {
+        return None;
+    }
     let num = |v: String| text(v).font(mono(size::XS)).color(i.ink);
     let t = |v: &str| text(v.to_owned()).font(mono(size::XS)).color(i.muted);
-    row()
+
+    let mut bar = row()
         .key("zero-stats")
         .py(10.0)
         .px(16.0)
-        .gap(8.0)
+        .gap(14.0)
         .center_y()
         .fill(i.subtle)
         .border(1.0, i.border)
-        .child(parts::dot(i.success, None).mr(6.0))
-        .child(num(n.to_string()))
-        .child(t(if n == 1 { "mailbox synced" } else { "mailboxes synced" }))
-        .child(t("·"))
-        .child(num(z.snoozed.to_string()))
-        .child(t("snoozed"))
-        .child(el().w(1.0).h(14.0).fill(i.border).mx(6.0))
-        .child(t("unread"))
-        .child(num(s.unread.to_string()))
+        .child(parts::dot(i.success, None));
+
+    let has_left = archived.is_some() || has_snoozed;
+    if has_left {
+        let mut left = row().gap(5.0).center_y();
+        if let Some(n) = archived {
+            left = left.child(num(onboarding::thousands(n))).child(t("archived today"));
+        }
+        if archived.is_some() && has_snoozed {
+            left = left.child(t("·"));
+        }
+        if has_snoozed {
+            let phrase = z
+                .next
+                .first()
+                .and_then(|u| onboarding::snoozed_until_phrase(u.until, s.now_secs(), s.snooze_offset()))
+                .map(|p| format!("snoozed {p}"))
+                .unwrap_or_else(|| "snoozed".into());
+            left = left.child(num(z.snoozed.to_string())).child(t(&phrase));
+        }
+        bar = bar.child(left);
+    }
+
+    if let Some(secs) = avg_reply {
+        if has_left {
+            bar = bar.child(el().w(1.0).h(14.0).fill(i.border));
+        }
+        bar = bar.child(row().gap(6.0).center_y().child(t("avg reply")).child(num(onboarding::format_reply_duration(secs))));
+    }
+
+    Some(bar)
 }
 
 fn next_up(s: &AppState, i: &Ink) -> El {
     let z = &s.onboarding.zero;
     let now = s.now_secs();
+    let header_title = z
+        .next
+        .first()
+        .and_then(|u| onboarding::snoozed_until_phrase(u.until, now, s.snooze_offset()))
+        .map(|p| format!("Next up · Snoozed {p}"))
+        .unwrap_or_else(|| "Next up · Snoozed".into());
     let mut card = col().key("zero-next").w(540.0).fill(i.bg).border(1.0, i.border).child(
         row()
             .w_full()
@@ -418,7 +495,7 @@ fn next_up(s: &AppState, i: &Ink) -> El {
             .justify_between()
             .fill(i.subtle)
             .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
-            .child(label("Next up · Snoozed", i.muted))
+            .child(label(header_title, i.muted))
             .child(text(format!("{} thread{}", z.snoozed, if z.snoozed == 1 { "" } else { "s" })).font(mono(size::XS)).color(i.muted)),
     );
     for (k, u) in z.next.iter().enumerate() {
@@ -432,8 +509,8 @@ fn next_up(s: &AppState, i: &Ink) -> El {
                 .center_y()
                 .border_sides([if k > 0 { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0], i.border)
                 .child(account_dot(u.color, 6.0))
-                .child(text(u.from.clone()).font(sans(size::SM, 400.0)).color(i.ink).w(110.0).truncate())
-                .child(text(u.subject.clone()).font(sans(size::SM, 400.0)).color(i.text).grow(1.0).truncate())
+                .child(text(u.from.clone()).font(sans(size::SM, 400.0)).color(i.emphasis).w(110.0).truncate())
+                .child(text(u.subject.clone()).font(sans(size::SM, 400.0)).color(i.muted).grow(1.0).truncate())
                 .child(text(when).font(mono(size::XS)).color(i.muted)),
         );
     }

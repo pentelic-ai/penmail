@@ -1758,6 +1758,99 @@ impl Store {
     pub fn delete_template(&self, id: &str) -> Result<bool> {
         Ok(self.conn.execute("DELETE FROM templates WHERE id = ?1", [id])? > 0)
     }
+
+    // ───────────────────────────── inbox-zero local stats ─────────────────────────────
+
+    /// Number of messages archived on or after `since` (typically local midnight), excluding
+    /// cancelled, failed, or subsequently restored archive ops. Computed locally only.
+    pub fn archived_today(&self, since: i64) -> Result<u32> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM ops o
+             WHERE o.kind = 'move'
+               AND o.state NOT IN ('cancelled', 'failed')
+               AND o.created_at >= ?1
+               AND (
+                    (json_extract(o.action, '$.kind') = 'move_to_role' AND json_extract(o.action, '$.role') = 'archive')
+                 OR (json_extract(o.action, '$.kind') = 'move_to'
+                     AND EXISTS (SELECT 1 FROM mailboxes mb WHERE mb.id = json_extract(o.action, '$.mailbox') AND mb.role = 'archive'))
+               )
+               AND NOT EXISTS (
+                    SELECT 1 FROM ops r
+                    WHERE r.message_id = o.message_id
+                      AND r.kind = 'restore'
+                      AND r.state NOT IN ('cancelled', 'failed')
+                      AND r.id > o.id
+               )",
+            [since],
+            |r| r.get(0),
+        )?;
+        Ok(n.max(0) as u32)
+    }
+
+    /// Median elapsed seconds between a received message and the user's reply in the same thread
+    /// for replies sent on or after `since` (e.g. last 30 days). Returns `None` when there is no
+    /// reply data yet. Computed strictly on-device.
+    pub fn median_reply_secs(&self, since: i64) -> Result<Option<i64>> {
+        let mut own = std::collections::HashSet::<String>::new();
+        {
+            let mut st = self.conn.prepare("SELECT lower(email) FROM accounts UNION SELECT lower(email) FROM identities")?;
+            for r in st.query_map([], |r| r.get::<_, String>(0))? {
+                own.insert(r?);
+            }
+        }
+        let sent: Vec<(String, String, i64)> = {
+            let mut st = self.conn.prepare(
+                "SELECT s.id, s.thread_id, s.date
+                 FROM messages s
+                 JOIN mailboxes mb ON mb.id = s.mailbox_id
+                 WHERE mb.role = 'sent'
+                   AND s.hidden_by IS NULL
+                   AND (s.flags & 16) = 0
+                   AND s.date >= ?1",
+            )?;
+            st.query_map([since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?
+        };
+        if sent.is_empty() {
+            return Ok(None);
+        }
+        let mut prev_st = self.conn.prepare(
+            "SELECT mb.role, m.from_email, m.date
+             FROM messages m
+             JOIN mailboxes mb ON mb.id = m.mailbox_id
+             WHERE m.thread_id = ?1
+               AND m.id != ?2
+               AND m.date < ?3
+               AND m.hidden_by IS NULL
+               AND (m.flags & 16) = 0
+               AND mb.role NOT IN ('drafts', 'trash', 'junk')
+             ORDER BY m.date DESC
+             LIMIT 1",
+        )?;
+        let mut deltas = Vec::new();
+        for (id, thread_id, sent_date) in sent {
+            let prev: Option<(String, Option<String>, i64)> =
+                prev_st.query_row(params![thread_id, id, sent_date], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+            if let Some((role, from_email, recv_date)) = prev {
+                if role == "sent" {
+                    continue;
+                }
+                if from_email.as_deref().is_some_and(|e| own.contains(&e.trim().to_ascii_lowercase())) {
+                    continue;
+                }
+                let delta = sent_date - recv_date;
+                if delta > 0 {
+                    deltas.push(delta);
+                }
+            }
+        }
+        if deltas.is_empty() {
+            return Ok(None);
+        }
+        deltas.sort_unstable();
+        let mid = deltas.len() / 2;
+        let median = if deltas.len() % 2 == 1 { deltas[mid] } else { (deltas[mid - 1] + deltas[mid]) / 2 };
+        Ok(Some(median))
+    }
 }
 
 fn record_contact_tx(tx: &rusqlite::Transaction<'_>, account: &AccountId, addr: &Address, date: i64, record_hour: bool) -> Result<()> {

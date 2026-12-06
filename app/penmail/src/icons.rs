@@ -317,6 +317,12 @@ pub static POINTER: Icon = Icon {
     view: 24.0,
     body: r#"<path fill="currentColor" stroke="currentColor" stroke-width="1" stroke-linejoin="round" d="m4 4 7 17 2.5-6.5L20 12 4 4z"/>"#,
 };
+lucide!(EYE, "pm-eye", r#"<path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/>"#);
+lucide!(
+    EYE_OFF,
+    "pm-eye-off",
+    r#"<path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/>"#
+);
 
 /// The Penmail mark (brand kit `mark.svg`): pocket at full ink, flap at 70%, lip at 20%.
 pub static MARK: Icon = Icon {
@@ -419,5 +425,15 @@ mod tests {
             assert!(names.insert(ic.name), "duplicate icon name {}", ic.name);
             assert!(ic.body.contains(r#"stroke-width="1.5""#), "{}", ic.name);
         }
+    }
+
+    #[test]
+    fn eye_icons_are_valid_lucide_glyphs() {
+        for ic in [&EYE, &EYE_OFF] {
+            assert_eq!(ic.view, 24.0);
+            assert!(ic.name.starts_with("pm-eye"));
+            assert!(ic.body.contains(r#"stroke-width="1.5""#));
+        }
+        assert_ne!(EYE.name, EYE_OFF.name);
     }
 }

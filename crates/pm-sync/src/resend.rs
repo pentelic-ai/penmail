@@ -50,6 +50,166 @@ struct List {
     data: Vec<Email>,
 }
 
+/// Verification status of a Resend domain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DomainStatus {
+    NotStarted,
+    Pending,
+    Verified,
+    PartiallyVerified,
+    PartiallyFailed,
+    Failed,
+    TemporaryFailure,
+    Unknown(String),
+}
+
+impl DomainStatus {
+    pub fn is_verified(&self) -> bool {
+        matches!(self, Self::Verified)
+    }
+
+    pub fn is_failed(&self) -> bool {
+        matches!(self, Self::Failed | Self::PartiallyFailed | Self::TemporaryFailure)
+    }
+
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Verified => "Verified",
+            Self::Pending | Self::NotStarted => "Pending DNS",
+            Self::PartiallyVerified => "Partially verified",
+            Self::PartiallyFailed => "Partially failed",
+            Self::Failed => "Verification failed",
+            Self::TemporaryFailure => "Temporary failure",
+            Self::Unknown(s) => s.as_str(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for DomainStatus {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Ok(match s.as_str() {
+            "not_started" => Self::NotStarted,
+            "pending" => Self::Pending,
+            "verified" => Self::Verified,
+            "partially_verified" => Self::PartiallyVerified,
+            "partially_failed" => Self::PartiallyFailed,
+            "failed" => Self::Failed,
+            "temporary_failure" => Self::TemporaryFailure,
+            _ => Self::Unknown(s),
+        })
+    }
+}
+
+/// Sending and receiving capabilities on a Resend domain.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct DomainCapabilities {
+    #[serde(default)]
+    pub sending: String,
+    #[serde(default)]
+    pub receiving: String,
+}
+
+impl DomainCapabilities {
+    pub fn sending_enabled(&self) -> bool {
+        self.sending.eq_ignore_ascii_case("enabled")
+    }
+
+    pub fn receiving_enabled(&self) -> bool {
+        self.receiving.eq_ignore_ascii_case("enabled")
+    }
+}
+
+/// One DNS record reported by `GET /domains/{id}`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct DomainRecord {
+    #[serde(default)]
+    pub record: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub ttl: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub priority: Option<u16>,
+}
+
+impl DomainRecord {
+    pub fn is_verified(&self) -> bool {
+        self.status.eq_ignore_ascii_case("verified")
+    }
+
+    pub fn is_failed(&self) -> bool {
+        self.status.eq_ignore_ascii_case("failed") || self.status.eq_ignore_ascii_case("temporary_failure")
+    }
+}
+
+/// A domain on the user's Resend account (`GET /domains` / `GET /domains/{id}`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Domain {
+    pub id: String,
+    pub name: String,
+    pub status: DomainStatus,
+    #[serde(default)]
+    pub region: String,
+    #[serde(default)]
+    pub capabilities: DomainCapabilities,
+    #[serde(default)]
+    pub records: Vec<DomainRecord>,
+}
+
+impl Domain {
+    pub fn is_verified(&self) -> bool {
+        self.status.is_verified()
+    }
+
+    /// Short verified badge text, e.g. `"Verified · MX & DKIM"`.
+    pub fn verified_label(&self) -> String {
+        let has_mx =
+            self.records.iter().any(|r| r.kind.eq_ignore_ascii_case("MX") && r.is_verified()) || self.capabilities.receiving_enabled();
+        let has_dkim =
+            self.records.iter().any(|r| r.record.eq_ignore_ascii_case("DKIM") && r.is_verified()) || self.capabilities.sending_enabled();
+        match (has_mx, has_dkim) {
+            (true, true) => "Verified · MX & DKIM".into(),
+            (true, false) => "Verified · MX".into(),
+            (false, true) => "Verified · DKIM".into(),
+            (false, false) => "Verified".into(),
+        }
+    }
+
+    /// Short explanation shown beside an unverified domain.
+    pub fn pending_reason(&self) -> &'static str {
+        let mx_missing = self
+            .records
+            .iter()
+            .any(|r| (r.kind.eq_ignore_ascii_case("MX") || r.record.eq_ignore_ascii_case("Receiving")) && !r.is_verified());
+        if mx_missing {
+            return "MX record not detected";
+        }
+        let dkim_missing = self.records.iter().any(|r| r.record.eq_ignore_ascii_case("DKIM") && !r.is_verified());
+        if dkim_missing {
+            return "DKIM record not detected";
+        }
+        if !self.capabilities.receiving_enabled() && self.records.is_empty() {
+            return "MX record not detected";
+        }
+        "DNS verification pending"
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct DomainList {
+    #[serde(default)]
+    has_more: bool,
+    #[serde(default)]
+    data: Vec<Domain>,
+}
+
 #[derive(Debug, Deserialize)]
 struct Email {
     id: String,
@@ -130,6 +290,71 @@ impl ResendProvider {
             }
             return check(res).await;
         }
+    }
+
+    async fn post_empty(&self, path_and_query: &str) -> Result<reqwest::Response> {
+        let mut tries = 0;
+        loop {
+            let res = self
+                .http
+                .post(format!("{}{path_and_query}", self.base))
+                .bearer_auth(self.key.as_str())
+                .send()
+                .await
+                .map_err(|e| Error::Other(format!("network: {e}")))?;
+            if res.status().as_u16() == 429 && tries < 4 {
+                tries += 1;
+                let wait = res.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(1u64);
+                tokio::time::sleep(std::time::Duration::from_secs(wait.min(30))).await;
+                continue;
+            }
+            return check(res).await;
+        }
+    }
+
+    /// Lists every domain on the Resend account (`GET /domains`).
+    pub async fn list_domains(&self) -> Result<Vec<Domain>> {
+        let mut out = Vec::new();
+        let mut cursor = String::new();
+        for _ in 0..20 {
+            let path = if cursor.is_empty() { "/domains?limit=100".to_owned() } else { format!("/domains?limit=100&after={cursor}") };
+            let page: DomainList = self.get(&path).await?.json().await.map_err(|e| Error::Other(format!("Resend: {e}")))?;
+            let last = page.data.last().map(|d| d.id.clone());
+            out.extend(page.data);
+            match last {
+                Some(id) if page.has_more => cursor = id,
+                _ => break,
+            }
+        }
+        Ok(out)
+    }
+
+    /// Fetches a single domain including its per-record DNS verification status (`GET /domains/{id}`).
+    pub async fn get_domain(&self, id: &str) -> Result<Domain> {
+        self.get(&format!("/domains/{id}")).await?.json().await.map_err(|e| Error::Other(format!("Resend: {e}")))
+    }
+
+    /// Triggers DNS verification (`POST /domains/{id}/verify`), then re-fetches the domain's status and records.
+    pub async fn verify_domain(&self, id: &str) -> Result<Domain> {
+        let _ = self.post_empty(&format!("/domains/{id}/verify")).await?;
+        self.get_domain(id).await
+    }
+
+    /// Discovers recipient addresses seen in recent received mail (`GET /emails/receiving?limit=50`).
+    pub async fn receiving_addresses(&self) -> Result<Vec<String>> {
+        let l: List = self.get("/emails/receiving?limit=50").await?.json().await.map_err(|e| Error::Other(format!("Resend: {e}")))?;
+        let mut out = Vec::new();
+        for email in &l.data {
+            for raw in &email.to {
+                if let Some(a) = address(raw) {
+                    let lower = a.email.to_ascii_lowercase();
+                    if !out.contains(&lower) {
+                        out.push(lower);
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn mailbox_id(&self, remote: &str) -> MailboxId {

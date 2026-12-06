@@ -615,7 +615,7 @@ pub const CONNECTED_DOT: &[Beat] =
     &[Beat::new(0.0), Beat::new(0.16).scale(0.0).easing(EASE_OUT), Beat::new(1.76).scale(0.0), Beat::new(2.0).scale(1.0).easing(EASE_POP)];
 
 /// `prov-check-pop` held: the tick pops 1.12× and stays.
-const VERIFIED_POP: &[Beat] = &[
+pub const VERIFIED_POP: &[Beat] = &[
     Beat::new(0.0).scale(0.92).opacity(0.0),
     Beat::new(0.10).scale(0.92).opacity(1.0).easing(EASE_OUT),
     Beat::new(0.42).scale(1.12).easing(EASE_POP),

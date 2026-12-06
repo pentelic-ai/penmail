@@ -205,8 +205,9 @@ pub(super) fn toolbar(s: &AppState, i: &Ink) -> El {
             )
     };
 
+    let zero_mode = crate::onboarding::zero_visible(s) && !s.accounts.is_empty();
     let snooze_active = s.folder == Folder::Snoozed || s.sheet == Some(crate::state::Sheet::Snooze);
-    let thread_label = reader_context_label(s);
+    let thread_label = if zero_mode { "All Inboxes · 0 messages".into() } else { reader_context_label(s) };
 
     let bulk_on = !s.inbox.bulk_selected.is_empty();
     let mut right_bar = row()
@@ -220,36 +221,52 @@ pub(super) fn toolbar(s: &AppState, i: &Ink) -> El {
         .center_y()
         .border_sides([0.0, 0.0, 0.0, 1.0], i.border)
         .child(label(thread_label, i.muted).key("tb-ctx-label").grow(1.0).truncate());
-    if !bulk_on {
+    if zero_mode {
         right_bar = right_bar
-            .child(icon_button(i, "reply", "Reply", &icons::REPLY).on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::Reply)))
+            .child(icon_button(i, "sync-all", "Sync all", &icons::REFRESH).on_press(|s: &mut AppState| {
+                if !s.sample {
+                    crate::worker::sync_all_accounts();
+                }
+            }))
+            .child(el().w(1.0).h(16.0).mx(6.0).fill(i.border))
             .child(
-                icon_button(i, "reply-all", "Reply all", &icons::REPLY_ALL)
-                    .on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::ReplyAll)),
+                icon_button_active(i, "reader-overflow", "More actions", &icons::ELLIPSIS, s.reader.overflow_open)
+                    .on_press(|s: &mut AppState| s.reader.overflow_open = !s.reader.overflow_open),
+            );
+    } else {
+        if !bulk_on {
+            right_bar = right_bar
+                .child(
+                    icon_button(i, "reply", "Reply", &icons::REPLY).on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::Reply)),
+                )
+                .child(
+                    icon_button(i, "reply-all", "Reply all", &icons::REPLY_ALL)
+                        .on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::ReplyAll)),
+                )
+                .child(
+                    icon_button(i, "forward", "Forward", &icons::FORWARD)
+                        .on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::Forward)),
+                )
+                .child(el().key("tb-div").w(1.0).h(16.0).mx(6.0).fill(i.border));
+        }
+        right_bar = right_bar
+            .child(icon_button(i, "archive", "Archive", &icons::ARCHIVE).on_press(AppState::archive))
+            .child(snooze_button(s, i, snooze_active))
+            .child(star_button(s, i))
+            .child(icon_button(i, "unread", "Mark unread", &icons::MAIL).on_press(AppState::toggle_read))
+            .child(icon_button(i, "move", "Move to", &icons::FOLDER).on_press(AppState::open_move))
+            .child(icon_button(i, "trash", "Delete", &icons::TRASH).on_press(AppState::delete))
+            .children(crate::ui::ai::toolbar_button(s, i))
+            .child(el().w(1.0).h(16.0).mx(6.0).fill(i.border))
+            .child(
+                icon_button_active(i, "reading-mode", "Reading mode", &icons::BOOK_OPEN, s.reader.reading_mode.is_some())
+                    .on_press(AppState::toggle_reading_mode),
             )
             .child(
-                icon_button(i, "forward", "Forward", &icons::FORWARD)
-                    .on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::Forward)),
-            )
-            .child(el().key("tb-div").w(1.0).h(16.0).mx(6.0).fill(i.border));
+                icon_button_active(i, "reader-overflow", "More message actions", &icons::ELLIPSIS, s.reader.overflow_open)
+                    .on_press(|s: &mut AppState| s.reader.overflow_open = !s.reader.overflow_open),
+            );
     }
-    right_bar = right_bar
-        .child(icon_button(i, "archive", "Archive", &icons::ARCHIVE).on_press(AppState::archive))
-        .child(snooze_button(s, i, snooze_active))
-        .child(star_button(s, i))
-        .child(icon_button(i, "unread", "Mark unread", &icons::MAIL).on_press(AppState::toggle_read))
-        .child(icon_button(i, "move", "Move to", &icons::FOLDER).on_press(AppState::open_move))
-        .child(icon_button(i, "trash", "Delete", &icons::TRASH).on_press(AppState::delete))
-        .children(crate::ui::ai::toolbar_button(s, i))
-        .child(el().w(1.0).h(16.0).mx(6.0).fill(i.border))
-        .child(
-            icon_button_active(i, "reading-mode", "Reading mode", &icons::BOOK_OPEN, s.reader.reading_mode.is_some())
-                .on_press(AppState::toggle_reading_mode),
-        )
-        .child(
-            icon_button_active(i, "reader-overflow", "More message actions", &icons::ELLIPSIS, s.reader.overflow_open)
-                .on_press(|s: &mut AppState| s.reader.overflow_open = !s.reader.overflow_open),
-        );
 
     row()
         .key("toolbar")
