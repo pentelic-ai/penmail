@@ -18,6 +18,7 @@ mod theme;
 mod ui;
 #[cfg(target_os = "macos")]
 mod updater;
+mod vault;
 mod worker;
 
 use rune::{App, AppSpec, Tx};
