@@ -12,6 +12,9 @@ default-run = "penmail"
 [features]
 # The staging flavour: bundle id ai.pentelic.penmail.dev, penmail-dev://, api-staging.pentelic.ai.
 dev = ["pm-cloud/staging"]
+# Rune's headless tooling (`--script`, `--trace`, `--video`) in an optimised build, for perf
+# checks: `cargo build --release -p penmail --features tooling`. Never shipped.
+tooling = ["rune/tooling"]
 
 [dependencies]
 pm-core.workspace = true

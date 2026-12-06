@@ -325,6 +325,9 @@ pub struct AppState {
     pub confirm_sign_out: bool,
     /// The offline banner was dismissed for this launch.
     pub offline_dismissed: bool,
+    /// One-shot motion cues from the latest triage action (row exits, star and dot pops, the
+    /// undo toast).
+    pub fx: crate::motion::Fx,
 }
 
 impl AppState {
@@ -369,6 +372,7 @@ impl AppState {
             limit: None,
             offline: None,
             offline_dismissed: false,
+            fx: crate::motion::Fx::default(),
             confirm_sign_out: false,
             vault: crate::encryption::Vault::Unknown,
             settings: None,
@@ -471,6 +475,15 @@ impl AppState {
             .collect()
     }
 
+    /// The `n`th visible item: O(1) with no chip filter on, so a 10k-row list doesn't rebuild
+    /// `visible()` once per row.
+    pub fn visible_at(&self, n: usize) -> Option<usize> {
+        if !self.unread_only && !self.attachments_only {
+            return (n < self.items.len()).then_some(n);
+        }
+        self.visible().get(n).copied()
+    }
+
     pub fn folder_title(&self) -> String {
         match &self.folder {
             Folder::AllInboxes => "All Inboxes".into(),
@@ -484,6 +497,7 @@ impl AppState {
     }
 
     pub fn set_folder(&mut self, f: Folder) {
+        self.fx.exit = crate::motion::RowExit::Fade;
         self.folder = f;
         self.selected = None;
         self.body = Body::default();
@@ -593,6 +607,10 @@ impl AppState {
         let Some(idx) = self.selected else { return };
         let Some(item) = self.items.get(idx).cloned() else { return };
         let when = crate::snooze::until_label(until, self.now_secs(), self.snooze_offset());
+        let n = self.fx.next();
+        self.fx.exit = crate::motion::RowExit::Fold;
+        self.fx.snooze = n;
+        self.toast(&format!("Snoozed until {when}"));
         if self.sample {
             self.undo.push(Undo::Sample { index: idx, item: Box::new(item), what: "Snoozed" });
             self.items.remove(idx);
@@ -704,6 +722,7 @@ impl AppState {
         let Some(idx) = self.selected else { return };
         let Some(item) = self.items.get(idx).cloned() else { return };
         let what = action.describe();
+        self.cue(&item.meta.id, &action);
         if self.sample {
             self.undo.push(Undo::Sample { index: idx, item: Box::new(item.clone()), what });
             if action.moves() {
@@ -735,6 +754,33 @@ impl AppState {
             }
             Err(e) => self.notice = Some((format!("Couldn't do that: {e}"), true)),
         }
+    }
+
+    /// Leaves the motion cues for `action` on `id`: how the row leaves, what pops, the toast.
+    fn cue(&mut self, id: &MessageId, action: &pm_core::MailAction) {
+        use crate::motion::RowExit;
+        let n = self.fx.next();
+        self.fx.exit = if action.moves() { RowExit::Slide } else { RowExit::Fade };
+        match action {
+            pm_core::MailAction::Flagged { on } => self.fx.star = Some((id.clone(), *on, n)),
+            pm_core::MailAction::Seen { on } => self.fx.read = Some((id.clone(), !*on, n)),
+            _ => {}
+        }
+        if action.moves() {
+            let who = self.selected_item().and_then(|it| it.meta.from.as_ref()).map(|f| f.display().to_owned()).unwrap_or_default();
+            let what = action.describe();
+            self.toast(&if who.is_empty() { what.to_owned() } else { format!("{what} · {who}") });
+        }
+    }
+
+    /// Shows the undo toast for a triage action.
+    pub fn toast(&mut self, what: &str) {
+        self.fx.toast = Some(crate::motion::Toast {
+            text: what.to_owned(),
+            until: self.now_secs() + crate::motion::TOAST_SECS,
+            shown: crate::motion::TOAST_SECS,
+            seq: self.fx.seq,
+        });
     }
 
     fn after_remove(&mut self, idx: usize) {
@@ -819,6 +865,9 @@ impl AppState {
             return self.undo_send();
         }
         let Some(u) = self.undo.pop() else { return false };
+        self.fx.next();
+        self.fx.exit = crate::motion::RowExit::Fade;
+        self.fx.toast = None;
         match u {
             Undo::Sample { index, item, what } => {
                 let index = index.min(self.items.len());

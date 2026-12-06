@@ -3,6 +3,7 @@
 use rune::{El, Key, KeyEvent, Tx, el, icon, row};
 
 use crate::icons;
+use crate::motion;
 use crate::state::AppState;
 use crate::theme::{Ink, sans, size};
 use crate::ui::parts::{icon_button, kbd, label};
@@ -88,7 +89,7 @@ pub(super) fn toolbar(s: &AppState, i: &Ink) -> El {
                 )
                 .child(el().w(1.0).h(16.0).mx(6.0).fill(i.border))
                 .child(icon_button(i, "archive", "Archive", &icons::ARCHIVE).on_press(AppState::archive))
-                .child(icon_button(i, "snooze", "Snooze", &icons::CLOCK).on_press(AppState::open_snooze))
+                .child(snooze_button(s, i))
                 .child(star_button(s, i))
                 .child(icon_button(i, "unread", "Mark unread", &icons::MAIL).on_press(AppState::toggle_read))
                 .child(icon_button(i, "move", "Move to", &icons::FOLDER).on_press(AppState::open_move))
@@ -107,7 +108,37 @@ fn star_button(s: &AppState, i: &Ink) -> El {
         .center()
         .hover_fill(i.hover)
         .on_press(AppState::toggle_star)
-        .child(icon(&icons::STAR, 16.0).color(if on { i.warning } else { i.muted }))
+        .press_scale(0.94)
+        .press_motion(motion::out(motion::FAST), motion::out(motion::FAST))
+        .child(star_glyph(s, i, on))
+}
+
+/// The toolbar star: pops with its rays when starred (`star-pop`), settles flat when unstarred.
+fn star_glyph(s: &AppState, i: &Ink, on: bool) -> El {
+    let fx = s.selected_item().and_then(|it| s.fx.star_for(&it.meta.id));
+    match fx {
+        Some((true, n)) if on => super::row::star(i, 16.0, Some(n)),
+        Some((false, n)) => motion::once(el().key(format!("unstar-{n}")).child(icon(&icons::STAR, 16.0).color(i.muted)), motion::STAR_OFF),
+        _ => icon(&icons::STAR, 16.0).color(if on { i.warning } else { i.muted }),
+    }
+}
+
+/// The toolbar clock: pops 1.12× with a ring as a snoozed row arrives (`snz-clock`, `snz-ring`).
+fn snooze_button(s: &AppState, i: &Ink) -> El {
+    let b = icon_button(i, "snooze", "Snooze", &icons::CLOCK).on_press(AppState::open_snooze);
+    let n = s.fx.snooze;
+    if n == 0 {
+        return b;
+    }
+    let ring = el()
+        .key(format!("snooze-ring-{n}"))
+        .pin(Some(2.0), Some(2.0), Some(2.0), Some(2.0))
+        .radius(12.0)
+        .border(1.0, i.accent)
+        .sequence(rune::Sequence::new(motion::CLOCK_RING));
+    // The pop plays on a wrapper keyed by the snooze, so the button keeps the key the picker
+    // anchors to.
+    motion::once(el().key(format!("snooze-pop-{n}")).child(b.child(ring)), motion::CLOCK_POP).motion_intent(rune::MotionIntent::BOUNCE)
 }
 
 /// Keys in the search field: every edit searches (live); Escape clears and goes back; Return or

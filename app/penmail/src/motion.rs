@@ -199,6 +199,110 @@ pub fn progress_sweep() -> LoopSpec {
     LoopSpec::slide(1.35, [-1.1, 0.0], [3.4, 0.0]).easing(EASE_IN_OUT)
 }
 
+// ───────────────────────────── triage (motion-02) ─────────────────────────────
+
+/// How rows removed by the latest action leave the list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RowExit {
+    /// Not a triage action (a folder change, a reload): rows fade.
+    #[default]
+    Fade,
+    /// Archive, delete, move (`arch-slide`): 24 pt to the left, fading, over `--dur-row`.
+    Slide,
+    /// Snooze (`snz-fold`): folds up toward the toolbar clock.
+    Fold,
+}
+
+/// The undo toast after a triage action (`arch-toast`, canvas `Toast`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Toast {
+    pub text: String,
+    /// UI-clock second it leaves at.
+    pub until: i64,
+    /// Seconds left when the view last drew it.
+    pub shown: i64,
+    /// The action it belongs to (keys its entrance).
+    pub seq: u64,
+}
+
+/// One-shot motion cues the latest action left for the view: which row pops what. Each carries
+/// the sequence number of the action, so the element keyed by it replays when a new one comes.
+#[derive(Clone, Debug, Default)]
+pub struct Fx {
+    pub seq: u64,
+    pub exit: RowExit,
+    /// (message, starred now, seq): the star pops in or settles out.
+    pub star: Option<(pm_core::MessageId, bool, u64)>,
+    /// (message, unread now, seq): the unread dot pops in or shrinks away.
+    pub read: Option<(pm_core::MessageId, bool, u64)>,
+    /// Seq of the last snooze: the toolbar clock pops as the row arrives.
+    pub snooze: u64,
+    pub toast: Option<Toast>,
+}
+
+impl Fx {
+    pub fn next(&mut self) -> u64 {
+        self.seq += 1;
+        self.seq
+    }
+    /// The seq to key `id`'s star with when it just changed.
+    pub fn star_for(&self, id: &pm_core::MessageId) -> Option<(bool, u64)> {
+        self.star.as_ref().filter(|(m, ..)| m == id).map(|(_, on, n)| (*on, *n))
+    }
+    pub fn read_for(&self, id: &pm_core::MessageId) -> Option<(bool, u64)> {
+        self.read.as_ref().filter(|(m, ..)| m == id).map(|(_, on, n)| (*on, *n))
+    }
+}
+
+/// How long the undo toast stays.
+pub const TOAST_SECS: i64 = 5;
+
+/// The transition and curve for rows leaving under `exit`.
+pub fn row_exit(exit: RowExit) -> Option<(Transition, Anim)> {
+    match exit {
+        RowExit::Fade => None,
+        RowExit::Slide => Some((Transition::offset(-24.0, 0.0), out(ROW).into())),
+        // Up and right toward the clock, shrinking from its top-right corner. Rune keeps exit
+        // scale at or above 0.9 (the canvas folds to .16 inside a demo card).
+        RowExit::Fold => {
+            Some((Transition::offset(48.0, -42.0).combined(Transition::scale_anchor(0.9, rune::Vec2::new(0.92, 0.14))), out(0.36).into()))
+        }
+    }
+}
+
+/// `star-pop`: a 0.84 press, a 1.15 fill peak on `--ease-pop`, then rest.
+pub const STAR_ON: &[Beat] = &[
+    Beat::new(0.0),
+    Beat::new(0.09).scale(0.84).easing(EASE_OUT),
+    Beat::new(0.27).scale(1.15).easing(EASE_POP),
+    Beat::new(0.42).scale(1.0).easing(EASE_OUT),
+];
+/// Unstar: 120 ms flat, no bounce.
+pub const STAR_OFF: &[Beat] = &[Beat::new(0.0), Beat::new(0.06).scale(0.92).easing(EASE_OUT), Beat::new(0.12).scale(1.0).easing(EASE_OUT)];
+/// `star-rays`: four ticks burst from .65 to 1.32 as the star peaks, then fade.
+pub const STAR_RAYS: &[Beat] = &[
+    Beat::new(0.0).opacity(0.0).scale(0.65),
+    Beat::new(0.12).opacity(0.0).scale(0.65),
+    Beat::new(0.30).opacity(1.0).scale(1.12).easing(EASE_OUT),
+    Beat::new(0.57).opacity(0.0).scale(1.32).easing(EASE_OUT),
+];
+/// `dot-shrink`: read, the dot scales 1 → 0 on `--ease-out`.
+pub const DOT_OUT: &[Beat] = &[Beat::new(0.0), Beat::new(ROW as f64).scale(0.0).opacity(0.0).easing(EASE_OUT)];
+/// `udot-pop`: unread, 0 → 1.18 → 1.
+pub const DOT_IN: &[Beat] = &[
+    Beat::new(0.0).scale(0.0).opacity(0.0),
+    Beat::new(0.16).scale(1.18).opacity(1.0).easing(EASE_POP),
+    Beat::new(0.30).scale(1.0).easing(EASE_OUT),
+];
+/// `snz-clock`: the clock pops 1.12× as the snoozed row arrives.
+pub const CLOCK_POP: &[Beat] = &[Beat::new(0.0), Beat::new(0.14).scale(1.12).easing(EASE_POP), Beat::new(0.40).scale(1.0).easing(EASE_OUT)];
+/// `snz-ring`: a ring scales out from the clock and fades.
+pub const CLOCK_RING: &[Beat] = &[
+    Beat::new(0.0).opacity(0.0).scale(0.88),
+    Beat::new(0.14).opacity(0.85).scale(1.18).easing(EASE_OUT),
+    Beat::new(0.42).opacity(0.0).scale(1.4).easing(EASE_OUT),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;

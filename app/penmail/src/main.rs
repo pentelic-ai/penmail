@@ -228,6 +228,7 @@ fn scenes() -> &'static [Scene] {
             sample::settings(s, settings::Section::Rules);
             s.limit = Some(account::Limit::Rules { used: 10, limit: 10 });
         }),
+        ("inbox-10k", |s| sample::big_inbox(s, 10_000)),
         ("first-sync", |s| {
             sample::inbox(s);
             s.items.clear();
@@ -300,6 +301,7 @@ fn poll(s: &mut AppState, _now: f64, tx: &mut Tx) -> bool {
             tx.wake_after_key(rune::WakeKey::new(2), AUTOSAVE);
         }
     }
+    changed |= ui::toast::expire(s, tx);
     changed | poll_reader(s)
 }
 
