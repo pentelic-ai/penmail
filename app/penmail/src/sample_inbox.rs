@@ -728,6 +728,8 @@ pub fn inbox_snoozed(s: &mut AppState) {
     }
     s.inbox.scheduled_drafts = vec![
         Draft {
+            markdown: false,
+            attachments: Vec::new(),
             id: "sched-1".into(),
             account: s.accounts[0].id.clone(),
             kind: DraftKind::New,
@@ -746,6 +748,8 @@ pub fn inbox_snoozed(s: &mut AppState) {
             updated_at: NOW - 600,
         },
         Draft {
+            markdown: false,
+            attachments: Vec::new(),
             id: "sched-2".into(),
             account: s.accounts[1].id.clone(),
             kind: DraftKind::New,

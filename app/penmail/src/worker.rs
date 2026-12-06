@@ -285,13 +285,14 @@ async fn launch(ctx: Arc<Ctx>) {
             crate::search::load_recent(&s),
             crate::search::load_saved(&s),
             s.indexed_message_count().unwrap_or(0),
+            crate::compose::parse_undo_secs(s.kv(crate::account::keys::UNDO_SEND_SECS).ok().flatten().as_deref()),
         ))
     })
     .await
     .ok()
     .flatten();
     let crash_opt_in = prefs.as_ref().is_some_and(|p| p.0);
-    if let Some((crash, approve, appearance, density, preview, collapsed, merged, recent, saved, indexed)) = prefs {
+    if let Some((crash, approve, appearance, density, preview, collapsed, merged, recent, saved, indexed, undo_secs)) = prefs {
         let saved_appearance = if crate::theme::cli_appearance().is_none() { appearance } else { None };
         if let Some(a) = saved_appearance {
             ctx.handle.set_color_scheme(a.color_scheme());
@@ -310,6 +311,7 @@ async fn launch(ctx: Arc<Ctx>) {
             s.search_ui.recent = recent;
             s.search_ui.saved = saved;
             s.search_ui.indexed_total = indexed;
+            s.undo_send_secs = undo_secs;
         });
     }
     // A crash report from the last run goes out only when the person opted in; it's deleted
@@ -607,6 +609,43 @@ pub fn save_folder_order(account: AccountId, order: Vec<pm_core::MailboxId>) {
     ctx.rt.spawn_blocking(move || {
         if let Some(s) = open_store(&c) {
             let _ = s.set_folder_order(&account, &order);
+        }
+    });
+}
+
+/// Persists the undo-send delay preference (`Off`/`5`/`10`/`20`/`30` s).
+#[allow(dead_code)]
+pub fn set_undo_send_secs(secs: u16) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    let val = secs.to_string();
+    ctx.rt.spawn_blocking(move || {
+        if let Some(s) = open_store(&c) {
+            let _ = s.set_kv(crate::account::keys::UNDO_SEND_SECS, &val);
+        }
+    });
+}
+
+/// Saves a compose template locally and marks the encrypted vault dirty so other Macs receive it.
+pub fn save_template(tpl: pm_core::Template) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn_blocking(move || {
+        if let Some(s) = open_store(&c) {
+            let _ = s.put_template(&tpl);
+            crate::sync::kick();
+        }
+    });
+}
+
+/// Deletes a compose template locally and marks the encrypted vault dirty.
+pub fn delete_template(id: String) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn_blocking(move || {
+        if let Some(s) = open_store(&c) {
+            let _ = s.delete_template(&id);
+            crate::sync::kick();
         }
     });
 }
@@ -1208,23 +1247,29 @@ pub fn schedule_send(d: pm_core::Draft, at: i64) {
         let c2 = c.clone();
         let id = d.id.clone();
         let account = d.account.clone();
-        let saved = tokio::task::spawn_blocking(move || {
+        let (account, undo_secs) = match tokio::task::spawn_blocking(move || {
             let store = open_store(&c2)?;
             store.save_draft(&d).ok()?;
             store.schedule_draft(&d.id, at, crate::compose::now()).ok()?;
-            store.account(&account).ok()
+            let undo = crate::compose::parse_undo_secs(store.kv(crate::account::keys::UNDO_SEND_SECS).ok().flatten().as_deref());
+            Some((store.account(&account).ok()?, undo))
         })
         .await
         .ok()
-        .flatten();
-        let Some(account) = saved else { return };
+        .flatten()
+        {
+            Some(pair) => pair,
+            None => return,
+        };
         c.outbox.notify_one();
         let holds = pm_sync::provider_for(&account, &c.secrets).is_ok_and(|p| p.schedules());
-        if !holds || at - crate::compose::now() <= crate::compose::UNDO_SECS {
+        if !holds || at - crate::compose::now() <= i64::from(undo_secs) {
             return;
         }
         // The undo window first; a cancel in it takes the draft back before anything leaves.
-        tokio::time::sleep(Duration::from_secs(crate::compose::UNDO_SECS as u64)).await;
+        if undo_secs > 0 {
+            tokio::time::sleep(Duration::from_secs(u64::from(undo_secs))).await;
+        }
         let c2 = c.clone();
         let id2 = id.clone();
         let claimed = tokio::task::spawn_blocking(move || open_store(&c2)?.claim_scheduled(&id2).ok().flatten()).await.ok().flatten();
@@ -1250,7 +1295,16 @@ async fn hand_over(ctx: &Arc<Ctx>, d: pm_core::Draft, at: i64) {
     let id = d.id.clone();
     match res {
         Ok(_) => {
-            let _ = tokio::task::spawn_blocking(move || open_store(&c).map(|s| s.delete_draft(&id))).await;
+            let acct = d.account.clone();
+            let recipients = draft_recipients(&d);
+            let now = crate::compose::now();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(mut s) = open_store(&c) {
+                    let _ = s.record_contacts_sent(&acct, &recipients, now);
+                    let _ = s.delete_draft(&id);
+                }
+            })
+            .await;
         }
         Err(e) => {
             let msg = e.to_string();
@@ -1320,7 +1374,16 @@ async fn send_now(ctx: &Arc<Ctx>, d: pm_core::Draft) {
     match result {
         Ok(account) => {
             let id = d.id.clone();
-            let _ = tokio::task::spawn_blocking(move || open_store(&c).map(|s| s.delete_draft(&id))).await;
+            let acct = d.account.clone();
+            let recipients = draft_recipients(&d);
+            let now = crate::compose::now();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(mut s) = open_store(&c) {
+                    let _ = s.record_contacts_sent(&acct, &recipients, now);
+                    let _ = s.delete_draft(&id);
+                }
+            })
+            .await;
             ctx.handle.update(move |s, _| s.send_finished(&d.id, crate::compose::Outcome::Sent { from }));
             // Pick up the Sent copy.
             spawn_sync_once(ctx, account);
@@ -1332,6 +1395,16 @@ async fn send_now(ctx: &Arc<Ctx>, d: pm_core::Draft) {
             ctx.handle.update(move |s, _| s.send_finished(&d.id, crate::compose::Outcome::Failed { from, error: msg }));
         }
     }
+}
+
+fn draft_recipients(d: &pm_core::Draft) -> Vec<pm_core::Address> {
+    let mut out = Vec::new();
+    for raw in [&d.to, &d.cc, &d.bcc] {
+        if let Ok(list) = pm_core::compose::parse_addresses(raw) {
+            out.extend(list);
+        }
+    }
+    out
 }
 
 fn spawn_sync_once(ctx: &Arc<Ctx>, account: Account) {

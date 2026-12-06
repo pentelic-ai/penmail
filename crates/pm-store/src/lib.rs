@@ -20,8 +20,8 @@ pub mod views;
 use std::path::{Path, PathBuf};
 
 use pm_core::{
-    Account, AccountId, Address, Attachment, Draft, DraftKind, DraftState, Flags, Identity, ImapSettings, MailAction, Mailbox, MailboxId,
-    MailboxRole, MessageId, MessageMeta, ProviderKind, ThreadId,
+    Account, AccountId, Address, Attachment, Contact, Draft, DraftAttachment, DraftKind, DraftState, Flags, Identity, ImapSettings,
+    MailAction, Mailbox, MailboxId, MailboxRole, MessageId, MessageMeta, ProviderKind, Template, ThreadId,
 };
 use pm_crypto::VaultKey;
 use pm_crypto::keychain::{Scope, SecretStore};
@@ -607,6 +607,12 @@ impl Store {
                     m.has_attachments,
                 ],
             )?;
+            if let Some(from) = &m.from {
+                record_contact_tx(&tx, &m.account, from, m.date, true)?;
+            }
+            for addr in m.to.iter().chain(&m.cc) {
+                record_contact_tx(&tx, &m.account, addr, m.date, false)?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -1356,11 +1362,11 @@ impl Store {
     pub fn save_draft(&self, d: &Draft) -> Result<()> {
         self.conn.execute(
             "INSERT INTO drafts (id, account_id, kind, from_name, from_email, to_list, cc_list, bcc_list, subject, body,
-                                 in_reply_to, refs, source_id, state, send_at, error, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                                 markdown, attachments_json, in_reply_to, refs, source_id, state, send_at, error, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
              ON CONFLICT(id) DO UPDATE SET account_id = ?2, kind = ?3, from_name = ?4, from_email = ?5, to_list = ?6,
-                 cc_list = ?7, bcc_list = ?8, subject = ?9, body = ?10, in_reply_to = ?11, refs = ?12, source_id = ?13,
-                 state = ?14, send_at = ?15, error = ?16, updated_at = ?17",
+                 cc_list = ?7, bcc_list = ?8, subject = ?9, body = ?10, markdown = ?11, attachments_json = ?12,
+                 in_reply_to = ?13, refs = ?14, source_id = ?15, state = ?16, send_at = ?17, error = ?18, updated_at = ?19",
             params![
                 d.id,
                 d.account.as_str(),
@@ -1372,6 +1378,8 @@ impl Store {
                 d.bcc,
                 d.subject,
                 d.body,
+                d.markdown,
+                serde_json::to_string(&d.attachments)?,
                 d.in_reply_to,
                 serde_json::to_string(&d.references)?,
                 d.source.as_ref().map(|s| s.as_str().to_owned()),
@@ -1526,6 +1534,144 @@ impl Store {
             .or(ids.first())
             .cloned())
     }
+
+    // ───────────────────────────── local contacts index ─────────────────────────────
+
+    /// Records sent recipients in the local contacts index so autocomplete ranks them first.
+    pub fn record_contacts_sent(&mut self, account: &AccountId, addrs: &[Address], now: i64) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for addr in addrs {
+            record_contact_tx(&tx, account, addr, now, false)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Searches local contacts by name or address, ranked by recency and message count per account.
+    /// Excludes the user's own connected account addresses.
+    pub fn search_contacts(&self, query: &str, limit: usize) -> Result<Vec<Contact>> {
+        let q = query.trim().to_ascii_lowercase();
+        let pat = format!("%{q}%");
+        let mut st = self.conn.prepare(
+            "SELECT c.account_id, c.email, c.name, c.last_seen, c.msg_count, c.hour_hist
+             FROM contacts c
+             WHERE (?1 = '' OR lower(c.email) LIKE ?2 OR lower(coalesce(c.name, '')) LIKE ?2)
+               AND NOT EXISTS (SELECT 1 FROM accounts a WHERE lower(a.email) = c.email)
+             ORDER BY c.last_seen DESC, c.msg_count DESC
+             LIMIT ?3",
+        )?;
+        let rows = st.query_map(params![q, pat, limit as i64], contact_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// All recent local contacts across accounts (excluding own addresses), newest first.
+    pub fn contacts(&self, limit: usize) -> Result<Vec<Contact>> {
+        self.search_contacts("", limit)
+    }
+
+    /// The account most recently used to correspond with `domain` (e.g. `brightwater.example`).
+    pub fn last_account_for_domain(&self, domain: &str) -> Result<Option<AccountId>> {
+        let suffix = format!("%@{}", domain.trim().to_ascii_lowercase());
+        Ok(self
+            .conn
+            .query_row("SELECT account_id FROM contacts WHERE email LIKE ?1 ORDER BY last_seen DESC LIMIT 1", [suffix], |r| {
+                Ok(AccountId::new(r.get::<_, String>(0)?))
+            })
+            .optional()?)
+    }
+
+    /// Typical UTC hour (0..23) when `email` sends mail, derived strictly from local headers.
+    pub fn contact_typical_hour(&self, email: &str) -> Result<Option<u8>> {
+        let addr = email.trim().to_ascii_lowercase();
+        let mut st = self.conn.prepare("SELECT hour_hist FROM contacts WHERE email = ?1")?;
+        let mut combined = [0u32; 24];
+        let mut total = 0u32;
+        for hist_json in st.query_map([addr], |r| r.get::<_, String>(0))? {
+            if let Ok(vec) = serde_json::from_str::<Vec<u32>>(&hist_json?) {
+                for (h, &cnt) in vec.iter().take(24).enumerate() {
+                    combined[h] = combined[h].saturating_add(cnt);
+                    total = total.saturating_add(cnt);
+                }
+            }
+        }
+        if total == 0 {
+            return Ok(None);
+        }
+        let best = combined.iter().enumerate().max_by_key(|&(_, &c)| c).map(|(h, _)| h as u8);
+        Ok(best)
+    }
+
+    // ───────────────────────────── templates (Plus, vault-synced) ─────────────────────────────
+
+    /// Every saved template, ordered by shortcut then title.
+    pub fn templates(&self) -> Result<Vec<Template>> {
+        let mut st = self.conn.prepare("SELECT id, title, shortcut, body, updated_at FROM templates ORDER BY shortcut, title, id")?;
+        let rows = st.query_map([], |r| {
+            Ok(Template { id: r.get(0)?, title: r.get(1)?, shortcut: r.get(2)?, body: r.get(3)?, updated_at: r.get(4)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn put_template(&self, t: &Template) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO templates (id, title, shortcut, body, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET title = ?2, shortcut = ?3, body = ?4, updated_at = ?5",
+            params![t.id, t.title, t.shortcut, t.body, t.updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_template(&self, id: &str) -> Result<bool> {
+        Ok(self.conn.execute("DELETE FROM templates WHERE id = ?1", [id])? > 0)
+    }
+}
+
+fn record_contact_tx(tx: &rusqlite::Transaction<'_>, account: &AccountId, addr: &Address, date: i64, record_hour: bool) -> Result<()> {
+    let email = addr.email.trim().to_ascii_lowercase();
+    if email.is_empty() || !email.contains('@') {
+        return Ok(());
+    }
+    let name = addr.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
+    let existing_hist: Option<String> = tx
+        .query_row("SELECT hour_hist FROM contacts WHERE account_id = ?1 AND email = ?2", params![account.as_str(), &email], |r| r.get(0))
+        .optional()?;
+    let hist_json = if record_hour && date > 0 {
+        let mut hist = existing_hist.as_deref().and_then(|s| serde_json::from_str::<Vec<u32>>(s).ok()).unwrap_or_default();
+        if hist.len() < 24 {
+            hist.resize(24, 0);
+        }
+        let hour = (date.rem_euclid(86_400) / 3600) as usize;
+        hist[hour] = hist[hour].saturating_add(1);
+        serde_json::to_string(&hist)?
+    } else {
+        existing_hist.unwrap_or_else(|| "[]".into())
+    };
+    tx.execute(
+        "INSERT INTO contacts (account_id, email, name, last_seen, msg_count, hour_hist)
+         VALUES (?1, ?2, ?3, ?4, 1, ?5)
+         ON CONFLICT(account_id, email) DO UPDATE SET
+             name = COALESCE(?3, contacts.name),
+             last_seen = MAX(contacts.last_seen, ?4),
+             msg_count = contacts.msg_count + 1,
+             hour_hist = ?5",
+        params![account.as_str(), email, name, date, hist_json],
+    )?;
+    Ok(())
+}
+
+fn contact_row(r: &Row<'_>) -> rusqlite::Result<Contact> {
+    let hist_str: String = r.get(5)?;
+    let typical_hour = serde_json::from_str::<Vec<u32>>(&hist_str)
+        .ok()
+        .and_then(|v| v.iter().enumerate().filter(|&(_, &c)| c > 0).max_by_key(|&(_, &c)| c).map(|(h, _)| h as u8));
+    Ok(Contact {
+        account: AccountId::new(r.get::<_, String>(0)?),
+        email: r.get(1)?,
+        name: r.get(2)?,
+        last_seen: r.get(3)?,
+        msg_count: r.get(4)?,
+        typical_hour,
+    })
 }
 
 fn op_kind(a: &MailAction) -> &'static str {
@@ -1564,7 +1710,7 @@ fn op_row(r: &Row<'_>) -> rusqlite::Result<Op> {
 }
 
 const DRAFT_COLS: &str = "id, account_id, kind, from_name, from_email, to_list, cc_list, bcc_list, subject, body,
-     in_reply_to, refs, source_id, state, send_at, error, updated_at";
+     markdown, attachments_json, in_reply_to, refs, source_id, state, send_at, error, updated_at";
 
 fn draft_row(r: &Row<'_>) -> rusqlite::Result<Draft> {
     Ok(Draft {
@@ -1577,13 +1723,15 @@ fn draft_row(r: &Row<'_>) -> rusqlite::Result<Draft> {
         bcc: r.get(7)?,
         subject: r.get(8)?,
         body: r.get(9)?,
-        in_reply_to: r.get(10)?,
-        references: json_col(r, 11)?,
-        source: r.get::<_, Option<String>>(12)?.map(MessageId::new),
-        state: DraftState::parse(&r.get::<_, String>(13)?),
-        send_at: r.get(14)?,
-        error: r.get(15)?,
-        updated_at: r.get(16)?,
+        markdown: r.get(10)?,
+        attachments: json_col::<Vec<DraftAttachment>>(r, 11)?,
+        in_reply_to: r.get(12)?,
+        references: json_col(r, 13)?,
+        source: r.get::<_, Option<String>>(14)?.map(MessageId::new),
+        state: DraftState::parse(&r.get::<_, String>(15)?),
+        send_at: r.get(16)?,
+        error: r.get(17)?,
+        updated_at: r.get(18)?,
     })
 }
 

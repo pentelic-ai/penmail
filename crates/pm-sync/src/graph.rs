@@ -388,14 +388,34 @@ pub fn send_body(msg: &Outgoing) -> Value {
     if let Some(irt) = &msg.in_reply_to {
         headers.push(json!({"name": "x-penmail-in-reply-to", "value": format!("<{irt}>")}));
     }
+    use base64::Engine;
+    let body = match &msg.html {
+        Some(html) => json!({"contentType": "HTML", "content": html}),
+        None => json!({"contentType": "Text", "content": msg.text}),
+    };
     let mut m = json!({
         "subject": msg.subject,
-        "body": {"contentType": "Text", "content": msg.text},
+        "body": body,
         "from": {"emailAddress": {"name": msg.from.name.clone().unwrap_or_default(), "address": msg.from.email}},
         "toRecipients": recipients(&msg.to),
         "ccRecipients": recipients(&msg.cc),
         "bccRecipients": recipients(&msg.bcc),
     });
+    if !msg.attachments.is_empty() {
+        m["attachments"] = Value::Array(
+            msg.attachments
+                .iter()
+                .map(|a| {
+                    json!({
+                        "@odata.type": "#microsoft.graph.fileAttachment",
+                        "name": a.filename,
+                        "contentType": a.content_type,
+                        "contentBytes": base64::engine::general_purpose::STANDARD.encode(&a.data),
+                    })
+                })
+                .collect(),
+        );
+    }
     if !headers.is_empty() {
         m["internetMessageHeaders"] = Value::Array(headers);
     }

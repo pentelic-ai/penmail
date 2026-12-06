@@ -200,6 +200,8 @@ async fn send_through_the_api_with_threading_headers() {
         bcc: vec![Address::new(None, "audit@harbor.example")],
         subject: "Re: Invoice #1042 question".into(),
         text: "Monthly. The annual plan is on the pricing page.".into(),
+        html: None,
+        attachments: vec![],
         in_reply_to: Some("inv-q-1@oakline.example".into()),
         references: vec!["inv-q-1@oakline.example".into()],
         send_at: None,
@@ -254,6 +256,8 @@ fn send_later_uses_scheduled_at() {
         bcc: vec![],
         subject: "Monday".into(),
         text: "See you then.".into(),
+        html: None,
+        attachments: vec![],
         in_reply_to: None,
         references: vec![],
         send_at: None,
@@ -261,6 +265,17 @@ fn send_later_uses_scheduled_at() {
     assert!(super::send_body(&out).get("scheduled_at").is_none());
     out.send_at = Some(1_796_461_200); // Sat 5 Dec 2026 09:00 UTC
     assert_eq!(super::send_body(&out)["scheduled_at"], "2026-12-05T09:00:00Z");
+
+    out.html = Some("<p>HTML</p>".into());
+    out.attachments.push(pm_core::OutgoingAttachment {
+        filename: "memo.pdf".into(),
+        content_type: "application/pdf".into(),
+        data: b"pdf".to_vec(),
+    });
+    let b = super::send_body(&out);
+    assert_eq!(b["html"], "<p>HTML</p>");
+    assert_eq!(b["attachments"][0]["filename"], "memo.pdf");
+    assert_eq!(b["attachments"][0]["content"], "cGRm");
 }
 
 #[tokio::test]

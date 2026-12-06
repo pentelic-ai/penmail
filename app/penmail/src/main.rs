@@ -95,19 +95,181 @@ fn scenes() -> &'static [Scene] {
         }),
         ("compose", |s| {
             sample::inbox(s);
+            s.clock_now = Some(sample::now());
             s.open_new_message();
             if let Some(c) = s.compose.as_mut() {
-                c.to = rune::TextEdit::new("Jordan Lee <jordan@brightwater.example>, Casey Reyes <casey@brightwater.example>");
+                c.from_hint = Some("Last used with brightwater.example".into());
+                c.add_chip(compose::RecipientField::To, pm_core::Address::new(Some("Jordan Lee"), "jordan@brightwater.example"));
+                c.add_chip(compose::RecipientField::To, pm_core::Address::new(Some("Casey Reyes"), "casey@brightwater.example"));
+                c.highlighted_chip = Some((compose::RecipientField::To, 0));
+                c.show_cc = true;
+                c.add_chip(compose::RecipientField::Cc, pm_core::Address::new(Some("Northwind Ops"), "ops@northwind.example"));
                 c.subject = rune::TextEdit::new("Portal access ready for Monday's new hires");
                 c.body = rune::TextEdit::new(format!(
-                    "Hi Jordan,\n\nBoth new hire accounts are set up with the same permissions as Casey. Their sign-in links are live now and will ask for MFA on first sign-in Monday morning.\n\nLet me know if either of them also needs billing access.{}",
+                    "Hi Jordan,\n\nBoth new hire accounts are provisioned and mirrored to Casey's permission group in the Brightwater client portal. Their onboarding links are active now and will prompt for hardware or authenticator MFA on first sign-in Monday morning.\n\nI attached the quick-start guide and MFA checklist so you can hand both over at orientation. Let me know if either of them also needs billing-view access before the board review wraps up.{}",
                     c.body.text
                 ))
                 .with_return_inserts_newline(true);
+                c.attachments = vec![
+                    pm_core::DraftAttachment {
+                        path: String::new(),
+                        filename: "brightwater-quickstart.pdf".into(),
+                        content_type: "application/pdf".into(),
+                        size: 421_888,
+                    },
+                    pm_core::DraftAttachment {
+                        path: String::new(),
+                        filename: "mfa-setup-checklist.pdf".into(),
+                        content_type: "application/pdf".into(),
+                        size: 131_072,
+                    },
+                ];
+                c.saved = Some(c.fingerprint());
+                c.saved_at = Some(sample::now() - 2);
             }
+        }),
+        ("compose-autocomplete", |s| {
+            sample::inbox(s);
+            s.clock_now = Some(sample::now());
+            s.open_new_message();
+            if let Some(c) = s.compose.as_mut() {
+                c.set_from(1.min(c.choices.len().saturating_sub(1)), false);
+                c.to = rune::TextEdit::new("j");
+                c.update_autocomplete(compose::RecipientField::To, &s.contacts, &s.accounts);
+            }
+        }),
+        ("compose-markdown", |s| {
+            sample::inbox(s);
+            s.clock_now = Some(sample::now());
+            if let Some(a) = s.accounts.get_mut(2) {
+                a.provider = pm_core::ProviderKind::Resend;
+                a.email = "hello@harbor.example".into();
+                a.display_name = Some("Harbor OSS".into());
+            }
+            s.open_new_message();
+            if let Some(c) = s.compose.as_mut() {
+                c.set_from(2.min(c.choices.len().saturating_sub(1)), true);
+                c.markdown = true;
+                c.live_preview = true;
+                c.add_chip(compose::RecipientField::To, pm_core::Address::new(Some("Mira Santos"), "mira@lakeside.example"));
+                c.add_chip(compose::RecipientField::To, pm_core::Address::new(Some("Theo Marsh"), "theo@oakline.example"));
+                c.subject = rune::TextEdit::new("Penmail v0.4 inbound webhook schema & reply routing");
+                c.body = rune::TextEdit::new(
+                    "## Webhook payload update\n\nWe shipped the Resend inbound handler in `v0.4.2`. Reply routing now inspects `Delivered-To` before falling back to contact history.\n\n```json\n{\n  \"event\": \"email.received\",\n  \"route\": \"hello@harbor.example\",\n  \"reply_as\": \"hello@harbor.example\",\n  \"dkim\": \"pass\"\n}\n```\n\n- Tested across IMAP, M365, and Resend\n- Verifies `SPF/DKIM` headers in route bar\n\n> Staging webhook is live at [hooks.harbor.example/v1](https://hooks.harbor.example/v1)",
+                )
+                .with_return_inserts_newline(true);
+                c.saved = Some(c.fingerprint());
+                c.saved_at = Some(sample::now() - 4);
+            }
+        }),
+        ("compose-schedule", |s| {
+            sample::inbox(s);
+            s.sample_me();
+            if let Some(me) = &mut s.me {
+                me.plan = "plus".into();
+            }
+            s.clock_now = Some(sample::now());
+            s.open_new_message();
+            if let Some(c) = s.compose.as_mut() {
+                c.from_hint = Some("Last used with brightwater.example".into());
+                c.add_chip(compose::RecipientField::To, pm_core::Address::new(Some("Jordan Lee"), "jordan@brightwater.example"));
+                c.subject = rune::TextEdit::new("Portal access ready for Monday's new hires");
+                c.body = rune::TextEdit::new(
+                    "Hi Jordan,\n\nBoth new hire accounts are provisioned and mirrored to Casey's permission group in the Brightwater client portal. Their onboarding links are active now and will prompt for MFA on first sign-in Monday morning.\n\nLet me know if either of them also needs billing-view access before the board review wraps up.",
+                )
+                .with_return_inserts_newline(true);
+                c.attachments = vec![pm_core::DraftAttachment {
+                    path: String::new(),
+                    filename: "brightwater-quickstart.pdf".into(),
+                    content_type: "application/pdf".into(),
+                    size: 421_888,
+                }];
+                let est = time::UtcOffset::from_hms(-5, 0, 0).unwrap_or(time::UtcOffset::UTC);
+                c.refresh_schedule(sample::now(), est, &s.contacts);
+                c.later_open = true;
+                c.saved = Some(c.fingerprint());
+                c.saved_at = Some(sample::now() - 2);
+            }
+        }),
+        ("compose-templates", |s| {
+            sample::inbox(s);
+            s.sample_me();
+            if let Some(me) = &mut s.me {
+                me.plan = "plus".into();
+            }
+            s.clock_now = Some(sample::now());
+            s.open_new_message();
+            if let Some(c) = s.compose.as_mut() {
+                c.from_hint = Some("Last used with lakeside.example".into());
+                c.add_chip(compose::RecipientField::To, pm_core::Address::new(Some("Mira Santos"), "mira@lakeside.example"));
+                c.subject = rune::TextEdit::new("Re: Can't export report to PDF");
+                c.body = rune::TextEdit::new("Hi Mira,\n;").with_return_inserts_newline(true);
+                c.saved = Some(c.fingerprint());
+                c.saved_at = Some(sample::now() - 1);
+            }
+            s.open_templates(Some(9));
+        }),
+        ("compose-send-states", |s| {
+            sample::inbox(s);
+            s.clock_now = Some(sample::now());
+            s.compose_spec_board = true;
+        }),
+        ("compose-focus", |s| {
+            sample::inbox(s);
+            s.clock_now = Some(sample::now());
+            s.open_new_message();
+            if let Some(c) = s.compose.as_mut() {
+                c.set_from(1.min(c.choices.len().saturating_sub(1)), true);
+                c.surface = compose::ComposeSurface::Focus;
+                c.from_hint = Some("Matched to thread · INV-2291".into());
+                c.add_chip(compose::RecipientField::To, pm_core::Address::new(Some("Sam Okafor"), "sam@oakline.example"));
+                c.subject = rune::TextEdit::new("Invoice INV-2291 and October retainer credit");
+                c.body = rune::TextEdit::new(
+                    "Hi Sam,\n\nGood catch on INV-2291. When we moved your Q4 retainer from annual auto-renew to monthly invoicing, the October line item billed once under the legacy subscription and a second time on the new schedule.\n\nI voided the duplicate charge and issued a credit memo for $1,850.00 against the open balance. The revised statement is attached below, and Stripe will apply the adjustment automatically before Monday's settlement window.\n\nNothing needed on your end unless your accounting team wants a separate PO reference on the November cycle. Happy to jump on a quick call Thursday if anything still looks off.",
+                )
+                .with_return_inserts_newline(true);
+                c.attachments = vec![
+                    pm_core::DraftAttachment {
+                        path: String::new(),
+                        filename: "INV-2291-corrected.pdf".into(),
+                        content_type: "application/pdf".into(),
+                        size: 188_416,
+                    },
+                    pm_core::DraftAttachment {
+                        path: String::new(),
+                        filename: "credit-memo-1850.pdf".into(),
+                        content_type: "application/pdf".into(),
+                        size: 98_304,
+                    },
+                ];
+                c.saved = Some(c.fingerprint());
+                c.saved_at = Some(sample::now() - 3);
+            }
+        }),
+        ("compose-drafts", |s| {
+            sample::inbox(s);
+            s.clock_now = Some(sample::now());
+            s.open_new_message();
+            if let Some(c) = s.compose.as_mut() {
+                c.subject = rune::TextEdit::new("Portal access ready for Monday's new hires");
+                c.body = rune::TextEdit::new("Hi Jordan, setting up access now...").with_return_inserts_newline(true);
+                // Keep unsaved (dirty = true) so first pill shows amber top border & unsaved indicator.
+            }
+            if let Some(first) = s.compose.take() {
+                s.docked_drafts.push(first);
+            }
+            s.open_new_message();
+            if let Some(c) = s.compose.as_mut() {
+                c.set_from(2.min(c.choices.len().saturating_sub(1)), true);
+                c.subject = rune::TextEdit::new("Penmail v0.4 webhook schema");
+                c.saved = Some(c.fingerprint());
+                c.saved_at = Some(sample::now() - 5);
+            }
+            s.minimize_compose();
         }),
         ("reply", |s| {
             sample::inbox(s);
+            s.clock_now = Some(sample::now());
             s.open_answer(pm_core::DraftKind::Reply);
             if let Some(c) = s.compose.as_mut() {
                 c.body = rune::TextEdit::new(format!(
@@ -119,22 +281,71 @@ fn scenes() -> &'static [Scene] {
         }),
         ("reply-from", |s| {
             sample::inbox(s);
-            s.select(2);
-            s.open_answer(pm_core::DraftKind::ReplyAll);
+            s.clock_now = Some(sample::now());
+            s.select(6);
+            s.open_answer(pm_core::DraftKind::Reply);
             if let Some(c) = s.compose.as_mut() {
+                c.body = rune::TextEdit::new(
+                    "Hi Theo,\n\nGood catch, the hosting line is monthly rather than annual. I attached the revised invoice PDF for October.",
+                )
+                .with_return_inserts_newline(true);
+                c.attachments = vec![pm_core::DraftAttachment {
+                    path: String::new(),
+                    filename: "INV-1042-R.pdf".into(),
+                    content_type: "application/pdf".into(),
+                    size: 155_648,
+                }];
+                c.saved = Some(c.fingerprint());
+                c.saved_at = Some(sample::now() - 1);
                 c.from_open = true;
             }
         }),
+        ("reply-sending", |s| {
+            sample::inbox(s);
+            s.clock_now = Some(sample::now());
+            s.select(6);
+            s.open_answer(pm_core::DraftKind::Reply);
+            if let Some(c) = s.compose.as_mut() {
+                c.body = rune::TextEdit::new(
+                    "Hi Theo,\n\nGood catch, the hosting line is monthly rather than annual. I attached the revised invoice PDF for October.",
+                )
+                .with_return_inserts_newline(true);
+                c.attachments = vec![pm_core::DraftAttachment {
+                    path: String::new(),
+                    filename: "INV-1042-R.pdf".into(),
+                    content_type: "application/pdf".into(),
+                    size: 155_648,
+                }];
+            }
+            s.send_compose();
+        }),
         ("forward", |s| {
             sample::inbox(s);
-            s.select(6);
+            s.clock_now = Some(sample::now());
+            s.select(3);
             s.open_answer(pm_core::DraftKind::Forward);
+            if let Some(c) = s.compose.as_mut() {
+                // Switch to a different mailbox than alerts@harbor.example to demonstrate the cross-account amber warning.
+                c.set_from(1.min(c.choices.len().saturating_sub(1)), true);
+                c.add_chip(compose::RecipientField::To, pm_core::Address::new(Some("Alex Rivera"), "alex@northwind.example"));
+                c.body = rune::TextEdit::new(
+                    "Alex, looks like the MailboxId type guard missed the undefined case on line 42 after last night's merge. Mind patching and re-running main?",
+                )
+                .with_return_inserts_newline(true);
+                c.saved = Some(c.fingerprint());
+                c.saved_at = Some(sample::now() - 1);
+            }
         }),
         ("undo", |s| {
             sample::inbox(s);
             s.clock_now = Some(sample::now());
-            s.pending =
-                Some(compose::Pending { draft: "sample".into(), from: "support@fernhill.example".into(), send_at: sample::now() + 7 });
+            s.pending = Some(compose::Pending {
+                draft: "sample".into(),
+                from: "support@fernhill.example".into(),
+                send_at: sample::now() + 7,
+                duration: compose::UNDO_SECS,
+                source: None,
+            });
         }),
         ("send-failed", |s| {
             sample::inbox(s);
@@ -322,6 +533,9 @@ fn poll(s: &mut AppState, _now: f64, tx: &mut Tx) -> bool {
         }
         changed = true;
     }
+    if ui::compose::sync_autocomplete(s) {
+        changed = true;
+    }
     if s.compose.as_ref().is_some_and(compose::Compose::dirty) {
         let last = s.compose.as_ref().and_then(|c| c.saved_at).unwrap_or(0);
         if s.now_secs() - last >= AUTOSAVE.as_secs() as i64 {
@@ -348,10 +562,11 @@ fn poll_reader(s: &mut AppState) -> bool {
     {
         // Show the selected message's HTML in the webview once per selection; hide the webview
         // under sheets and when there's no HTML to show.
+        let compose_blocks_reader = s.compose.as_ref().is_some_and(|c| c.surface != compose::ComposeSurface::Inline && !c.window_detached);
         let want = if s.phase == Phase::Inbox
             && !onboarding::covers_reader(s)
             && s.sheet.is_none()
-            && s.compose.is_none()
+            && !compose_blocks_reader
             && s.limit.is_none()
             && !s.confirm_sign_out
             && !s.vault.needs_screen()

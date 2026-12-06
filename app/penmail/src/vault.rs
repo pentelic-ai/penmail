@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use pm_core::{Account, AccountId, Identity, ImapSettings, ProviderKind};
+use pm_core::{Account, AccountId, Identity, ImapSettings, ProviderKind, Template};
 use pm_store::Store;
 use pm_vault::{Doc, Snapshot, collections as C};
 use serde_json::{Map, Value, json};
@@ -105,6 +105,19 @@ pub fn snapshot(store: &Store) -> pm_store::Result<BTreeMap<&'static str, Snapsh
         }
     }
     out.insert(SAVED_SEARCHES_COLLECTION, saved_searches);
+    let mut templates = Snapshot::new();
+    for t in store.templates()? {
+        templates.insert(
+            t.id.clone(),
+            obj(json!({
+                "title": t.title,
+                "shortcut": t.shortcut,
+                "body": t.body,
+                "updated_at": t.updated_at,
+            })),
+        );
+    }
+    out.insert(C::TEMPLATES, templates);
     Ok(out)
 }
 
@@ -240,6 +253,18 @@ pub fn apply_remote(store: &Store, before: &Doc, after: &Doc, now: i64) -> pm_st
         store.delete_kv(&format!("{}{id}", keys::SAVED_SEARCH))?;
         applied.changes += 1;
     }
+
+    let (changed, removed) = Doc::diff(&before.live(C::TEMPLATES), &after.live(C::TEMPLATES));
+    for (id, m) in &changed {
+        let (Some(title), Some(shortcut), Some(body)) = (s(m, "title"), s(m, "shortcut"), s(m, "body")) else { continue };
+        let updated_at = m.get("updated_at").and_then(Value::as_i64).unwrap_or(now);
+        store.put_template(&Template { id: id.clone(), title, shortcut, body, updated_at })?;
+        applied.changes += 1;
+    }
+    for id in &removed {
+        store.delete_template(id)?;
+        applied.changes += 1;
+    }
     Ok(applied)
 }
 
@@ -323,6 +348,14 @@ mod tests {
         .unwrap();
         s.put_snooze("m1@lakeside.example", &a.id, 5000, 1).unwrap();
         s.put_rule("r1", r#"{"name":"Receipts","enabled":true}"#, 0, 1).unwrap();
+        s.put_template(&pm_core::Template {
+            id: "tpl-followup".into(),
+            title: "Follow-up after demo".into(),
+            shortcut: ";followup".into(),
+            body: "Hi {{first_name}}, checking in on {{topic}}.".into(),
+            updated_at: 1000,
+        })
+        .unwrap();
         set_setting(&s, "density", &json!("compact")).unwrap();
         s.set_kv("pref.crash_reports", "true").unwrap();
         s.set_kv("pref.recent_searches", r#"[{"query":"from:stripe","hits":5}]"#).unwrap();
@@ -351,6 +384,8 @@ mod tests {
         assert_eq!(b.identities(&acct.id).unwrap()[0].signature.as_deref(), Some("— Fernhill"));
         assert_eq!(b.snoozes().unwrap(), vec![("m1@lakeside.example".into(), acct.id.clone(), 5000)]);
         assert_eq!(b.rules().unwrap()[0].0, "r1");
+        assert_eq!(b.templates().unwrap().len(), 1);
+        assert_eq!(b.templates().unwrap()[0].shortcut, ";followup");
         assert_eq!(setting(&b, "density"), Some(json!("compact")));
         assert_eq!(b.kv("pref.crash_reports").unwrap(), None);
         assert_eq!(b.kv("pref.recent_searches").unwrap(), None, "recent searches stay device-only");

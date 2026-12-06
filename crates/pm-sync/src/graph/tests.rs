@@ -238,6 +238,8 @@ async fn send_mail_body_and_token_retry() {
         bcc: vec![Address::new(None, "audit@fernhill.example")],
         subject: "Re: Can't export report to PDF".into(),
         text: "Restarted the export job.".into(),
+        html: None,
+        attachments: vec![],
         in_reply_to: Some("q3-3@lakeside.example".into()),
         references: vec!["q3-3@lakeside.example".into()],
         send_at: None,
@@ -494,6 +496,8 @@ fn send_later_sets_the_deferred_send_time() {
         bcc: vec![],
         subject: "Monday".into(),
         text: "See you then.".into(),
+        html: None,
+        attachments: vec![],
         in_reply_to: None,
         references: vec![],
         send_at: None,
@@ -505,6 +509,17 @@ fn send_later_sets_the_deferred_send_time() {
         json!([{ "id": "SystemTime 0x3FEF", "value": "2026-12-05T09:00:00Z" }]),
         "PidTagDeferredSendTime: Exchange holds it in the Outbox until then"
     );
+
+    out.html = Some("<p>HTML</p>".into());
+    out.attachments.push(pm_core::OutgoingAttachment {
+        filename: "memo.pdf".into(),
+        content_type: "application/pdf".into(),
+        data: b"pdf".to_vec(),
+    });
+    let b = send_body(&out);
+    assert_eq!(b["message"]["body"]["contentType"], "HTML");
+    assert_eq!(b["message"]["attachments"][0]["name"], "memo.pdf");
+    assert_eq!(b["message"]["attachments"][0]["contentBytes"], "cGRm");
 }
 
 #[tokio::test]

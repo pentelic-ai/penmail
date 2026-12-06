@@ -118,7 +118,7 @@ fn r_replies_from_the_address_the_thread_landed_on() {
     let c = rt.state.compose.as_ref().expect("compose open");
     assert_eq!(c.kind, pm_core::DraftKind::Reply);
     assert_eq!(c.choice().unwrap().address.email, "support@fernhill.example");
-    assert!(c.to.text.contains("jordan@brightwater.example"));
+    assert!(c.to_addresses_string().contains("jordan@brightwater.example"));
     assert!(c.subject.text.starts_with("Re: "));
     // The From picker: 2 switches to the second identity.
     click(&mut rt, "compose-from");
@@ -1316,4 +1316,258 @@ fn shortcuts_sheet_filters_and_toggles_gmail_keymap() {
     // Gmail keymap is now active: `b` opens snooze.
     key(&mut rt, "b");
     assert_eq!(rt.state.sheet, Some(Sheet::Snooze));
+}
+
+#[test]
+fn compose_chips_autocomplete_and_from_autoswitch() {
+    let mut rt = rt(|s| {
+        crate::sample::inbox(s);
+        s.clock_now = Some(crate::sample::now());
+    });
+    key(&mut rt, "c");
+    if let Some(c) = rt.state.compose.as_mut() {
+        c.set_from(1, false); // billing@northwind.example, unpinned
+    }
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    type_into(&mut rt, "compose-to", "mira");
+    assert!(rt.find("compose-autocomplete").is_some(), "autocomplete opens while typing");
+    click(&mut rt, "ac-row-0");
+    let c = rt.state.compose.as_ref().unwrap();
+    assert_eq!(c.to_chips.len(), 1);
+    assert_eq!(c.to_chips[0].address.email, "mira@lakeside.example");
+    assert!(c.to_chips[0].external, "external domain tagged EXT");
+    assert_eq!(c.sender_email(), "support@fernhill.example", "auto-switched From to last account used with Mira");
+    assert!(rt.find("rec-to-0").is_some());
+    click(&mut rt, "rec-rm-to-0");
+    assert!(rt.state.compose.as_ref().unwrap().to_chips.is_empty());
+}
+
+#[test]
+fn compose_format_bar_and_markdown_split_toggle() {
+    let mut rt = rt(crate::sample::inbox);
+    key(&mut rt, "c");
+    if let Some(c) = rt.state.compose.as_mut() {
+        c.body = rune::TextEdit::new("hello world").with_return_inserts_newline(true);
+        c.body.anchor = 0;
+        c.body.focus = 5;
+    }
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "fmt-bold");
+    assert!(rt.state.compose.as_ref().unwrap().body.text.starts_with("**hello**"));
+    click(&mut rt, "compose-md-toggle");
+    assert!(rt.state.compose.as_ref().unwrap().markdown);
+    assert!(rt.find("compose-live-preview").is_some());
+    click(&mut rt, "compose-live-preview");
+    assert!(!rt.state.compose.as_ref().unwrap().live_preview);
+}
+
+#[test]
+fn compose_attachments_add_and_remove() {
+    let mut rt = rt(crate::sample::inbox);
+    key(&mut rt, "c");
+    let dir = std::env::temp_dir().join(format!("penmail-att-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("brief.txt");
+    std::fs::write(&path, b"hello attachment").unwrap();
+    let err = rt.state.compose.as_mut().unwrap().add_files(std::slice::from_ref(&path));
+    assert!(err.is_none(), "{err:?}");
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("att-0").is_some());
+    click(&mut rt, "att-rm-0");
+    assert!(rt.state.compose.as_ref().unwrap().attachments.is_empty());
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir(&dir);
+}
+
+#[test]
+fn compose_templates_plus_gate_autofill_and_tab_jump() {
+    let mut rt = rt(|s| {
+        crate::sample::inbox(s);
+        s.sample_me();
+        s.clock_now = Some(crate::sample::now());
+    });
+    key(&mut rt, "c");
+    if let Some(c) = rt.state.compose.as_mut() {
+        c.add_chip(crate::compose::RecipientField::To, pm_core::Address::new(Some("Mira Santos"), "mira@lakeside.example"));
+    }
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    // Free plan sees calm upsell for Templates.
+    click(&mut rt, "compose-templates-btn");
+    assert!(matches!(rt.state.limit, Some(crate::account::Limit::Feature { name: "Templates and snippets", .. })));
+    rt.state.limit = None;
+    rt.state.me.as_mut().unwrap().plan = "plus".into();
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "compose-templates-btn");
+    assert!(rt.find("compose-templates").is_some());
+    click(&mut rt, "tpl-insert-btn");
+    let c = rt.state.compose.as_ref().unwrap();
+    assert!(!c.templates.open);
+    assert!(c.body.text.contains("Hi Mira,"), "auto-filled recipient first_name");
+    assert_eq!(&c.body.text[c.body.anchor..c.body.focus], "{{matter_name}}");
+    click(&mut rt, "compose-body");
+    if let Some(c) = rt.state.compose.as_mut() {
+        c.body.anchor = 0;
+        c.body.focus = 0;
+    }
+    press(&mut rt, Key::Tab);
+    let c = rt.state.compose.as_ref().unwrap();
+    assert_eq!(&c.body.text[c.body.anchor..c.body.focus], "{{matter_name}}");
+    press(&mut rt, Key::Tab);
+    let c = rt.state.compose.as_ref().unwrap();
+    assert_eq!(&c.body.text[c.body.anchor..c.body.focus], "{{eta_minutes}}");
+}
+
+#[test]
+fn compose_schedule_calendar_navigates_and_schedules() {
+    let mut rt = rt(|s| {
+        crate::sample::inbox(s);
+        s.sample_me();
+        s.me.as_mut().unwrap().plan = "plus".into();
+        s.clock_now = Some(crate::sample::now());
+    });
+    key(&mut rt, "c");
+    if let Some(c) = rt.state.compose.as_mut() {
+        c.add_chip(crate::compose::RecipientField::To, pm_core::Address::new(Some("Jordan Lee"), "jordan@brightwater.example"));
+    }
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "compose-later");
+    assert!(rt.find("compose-later-menu").is_some());
+    let start_month = rt.state.compose.as_ref().unwrap().schedule.month;
+    click(&mut rt, "cal-next");
+    assert_ne!(rt.state.compose.as_ref().unwrap().schedule.month, start_month);
+    click(&mut rt, "cal-prev");
+    assert_eq!(rt.state.compose.as_ref().unwrap().schedule.month, start_month);
+    click(&mut rt, "cal-pm");
+    assert!(rt.state.compose.as_ref().unwrap().schedule.pm);
+    click(&mut rt, "cal-submit");
+    assert!(rt.state.compose.is_none());
+    assert!(rt.state.notice.as_ref().is_some_and(|(n, _)| n.starts_with("Scheduled for ")));
+}
+
+#[test]
+fn compose_undo_send_pref_and_offline_queue() {
+    let mut rt = rt(|s| {
+        crate::sample::inbox(s);
+        s.clock_now = Some(crate::sample::now());
+    });
+    assert_eq!(rt.state.undo_send_secs, 10, "lead decision 2: 10s default");
+
+    // 20s undo pref.
+    rt.state.set_undo_send_secs(20);
+    key(&mut rt, "c");
+    type_into(&mut rt, "compose-to", "jordan@brightwater.example");
+    click(&mut rt, "compose-send");
+    let p = rt.state.pending.clone().expect("pending with 20s window");
+    assert_eq!(p.send_at, crate::sample::now() + 20);
+    assert_eq!(p.duration, 20);
+
+    // 0s (Off): sends immediately without undo window.
+    rt.state.pending = None;
+    rt.state.set_undo_send_secs(0);
+    key(&mut rt, "c");
+    type_into(&mut rt, "compose-to", "jordan@brightwater.example");
+    click(&mut rt, "compose-send");
+    assert!(rt.state.pending.is_none());
+    assert!(matches!(rt.state.outcome, Some(crate::compose::Outcome::Sent { .. })));
+
+    // Offline queueing: opens in OfflineQueued state and queues to Outbox.
+    rt.state.offline = Some((2, 28));
+    key(&mut rt, "c");
+    assert_eq!(rt.state.compose.as_ref().unwrap().send_state, crate::compose::SendState::OfflineQueued);
+    type_into(&mut rt, "compose-to", "jordan@brightwater.example");
+    click(&mut rt, "compose-send");
+    assert!(rt.state.compose.is_none());
+    assert!(rt.state.notice.as_ref().is_some_and(|(n, _)| n.contains("Outbox")));
+}
+
+#[test]
+fn compose_focus_mode_and_minimized_draft_pills() {
+    let mut rt = rt(crate::sample::inbox);
+    key(&mut rt, "c");
+    type_into(&mut rt, "compose-subject", "Board update");
+    click(&mut rt, "compose-focus-btn");
+    assert_eq!(rt.state.compose.as_ref().unwrap().surface, crate::compose::ComposeSurface::Focus);
+    assert!(rt.find("compose-focus").is_some());
+    // Escape in Focus mode minimizes to a docked draft pill.
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.compose.is_none());
+    assert_eq!(rt.state.docked_drafts.len(), 1);
+    assert!(rt.find("draft-pill-0").is_some());
+    // Clicking the pill restores the draft.
+    click(&mut rt, "draft-pill-0");
+    assert!(rt.state.docked_drafts.is_empty());
+    assert_eq!(rt.state.compose.as_ref().unwrap().subject.text, "Board update");
+    // Minimizing again and clicking the pill's close button dismisses it.
+    click(&mut rt, "compose-min-btn");
+    assert_eq!(rt.state.docked_drafts.len(), 1);
+    click(&mut rt, "draft-pill-close-0");
+    assert!(rt.state.docked_drafts.is_empty());
+}
+
+#[test]
+fn inline_reply_switch_kind_and_cross_account_mismatch_fix() {
+    let mut rt = rt(|s| {
+        crate::sample::inbox(s);
+        s.clock_now = Some(crate::sample::now());
+        s.select(3); // Deploy bot alert on alerts@harbor.example
+    });
+    key(&mut rt, "f");
+    let c = rt.state.compose.as_ref().expect("inline forward open");
+    assert_eq!(c.surface, crate::compose::ComposeSurface::Inline);
+    assert_eq!(c.kind, pm_core::DraftKind::Forward);
+    // Switch From to a different mailbox -> amber mismatch warning appears.
+    rt.state.compose.as_mut().unwrap().set_from(1, true);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("inline-mismatch-warn").is_some());
+    // One-click fix restores alerts@harbor.example.
+    click(&mut rt, "inline-mismatch-fix");
+    assert_eq!(rt.state.compose.as_ref().unwrap().sender_email(), "alerts@harbor.example");
+    assert!(rt.find("inline-mismatch-warn").is_none());
+    // Switching inline tab to Reply works in place.
+    click(&mut rt, "inline-tab-reply");
+    assert_eq!(rt.state.compose.as_ref().unwrap().kind, pm_core::DraftKind::Reply);
+}
+
+#[test]
+fn compose_failed_state_offers_retry_and_reauth() {
+    let mut rt = rt(|s| {
+        crate::sample::inbox(s);
+        s.clock_now = Some(crate::sample::now());
+    });
+    let acct = rt.state.accounts[1].clone();
+    let d = pm_core::Draft {
+        id: "d-fail".into(),
+        account: acct.id.clone(),
+        kind: pm_core::DraftKind::New,
+        from: pm_core::Address::new(acct.display_name.as_deref(), acct.email.clone()),
+        to: "jordan@brightwater.example".into(),
+        cc: String::new(),
+        bcc: String::new(),
+        subject: "Invoice".into(),
+        body: "Hello".into(),
+        markdown: false,
+        attachments: Vec::new(),
+        in_reply_to: None,
+        references: Vec::new(),
+        source: None,
+        state: pm_core::DraftState::Failed,
+        send_at: None,
+        error: Some("SMTP: 535 authentication failed".into()),
+        updated_at: crate::sample::now(),
+    };
+    rt.state.reopen_draft(&d);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("compose-reauth").is_some());
+    assert!(rt.find("compose-retry").is_some());
+    click(&mut rt, "compose-retry");
+    assert!(rt.state.compose.is_none());
+    assert!(rt.state.pending.is_some());
 }

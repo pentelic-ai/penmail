@@ -473,7 +473,7 @@ fn collapsed_rail(s: &AppState, i: &Ink) -> El {
         .center()
         .fill(i.ink)
         .press_scale(0.96)
-        .on_press(AppState::open_new_message)
+        .on_press_tx(AppState::open_new_message_tx)
         .child(icon(&icons::PLUS, 16.0).color(i.on_ink));
 
     let ic_for = |glyph: &'static rune::Icon, active: bool| icon(glyph, 16.0).color(if active { i.accent } else { i.icon });
@@ -704,7 +704,7 @@ pub(super) fn sidebar(s: &AppState, i: &Ink) -> El {
         .center_y()
         .fill(i.ink)
         .press_scale(0.98)
-        .on_press(AppState::open_new_message)
+        .on_press_tx(AppState::open_new_message_tx)
         .child(icon(&icons::PLUS, 16.0).color(i.on_ink))
         .child(text("New message").font(sans(size::SM, 500.0)).color(i.on_ink).grow(1.0))
         .child(text("C").font(mono(size::XS)).color(i.on_ink.alpha(0.6)));
@@ -761,7 +761,7 @@ pub(super) fn sidebar(s: &AppState, i: &Ink) -> El {
             "f-drafts".into(),
             lead(&icons::FILE, is(&Folder::Role(MailboxRole::Drafts))),
             "Drafts",
-            Some(s.inbox.drafts_count),
+            Some(s.inbox.drafts_count.max(s.docked_drafts.len() as u32)),
             is(&Folder::Role(MailboxRole::Drafts)),
             Folder::Role(MailboxRole::Drafts),
         ))

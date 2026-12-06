@@ -27,6 +27,8 @@ pub mod keys {
     pub const MERGED_CONVERSATIONS: &str = "pref.merged_conversations";
     /// Local recent searches (device-only, never synced to the vault).
     pub const RECENT_SEARCHES: &str = "pref.recent_searches";
+    /// Undo-send delay in seconds: 0 (Off), 5, 10 (default), 20, or 30. Exposed in Settings (E).
+    pub const UNDO_SEND_SECS: &str = "pref.undo_send_secs";
 }
 
 /// `/me` as last seen, and when.
@@ -130,6 +132,10 @@ pub mod features {
     pub const SAVED_SEARCHES: (&str, &str) = (
         "Saved searches",
         "Pin complex queries and smart folders across every mailbox, synced privately in your encrypted vault with Penmail Plus.",
+    );
+    pub const TEMPLATES: (&str, &str) = (
+        "Templates and snippets",
+        "Insert reusable responses with ; shortcuts and auto-filled recipient variables. Penmail Plus adds templates, send later, follow-up reminders and smart folders across your mailboxes.",
     );
 }
 
