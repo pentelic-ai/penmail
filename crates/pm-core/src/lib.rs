@@ -355,12 +355,15 @@ pub enum MailAction {
     /// Undo of a move that already reached the server: find the message (by Message-ID) in the
     /// folder it was moved to and move it back to `to`.
     Restore { to: MailboxId },
+    /// Cross-account move: copy raw RFC 5322 source into another account's folder (IMAP APPEND
+    /// or Graph create), then archive the source message in this account.
+    CopyThenArchive { target_account: AccountId, target_mailbox: MailboxId, target_remote_name: String },
 }
 
 impl MailAction {
     /// Whether the message leaves its folder.
     pub const fn moves(&self) -> bool {
-        matches!(self, Self::MoveToRole { .. } | Self::MoveTo { .. } | Self::Expunge | Self::Restore { .. })
+        matches!(self, Self::MoveToRole { .. } | Self::MoveTo { .. } | Self::Expunge | Self::Restore { .. } | Self::CopyThenArchive { .. })
     }
 
     /// The flags after applying this action to `f` (moves leave them alone).
@@ -393,7 +396,7 @@ impl MailAction {
             Self::MoveToRole { role: MailboxRole::Archive } => "Archived",
             Self::MoveToRole { role: MailboxRole::Trash } => "Moved to Trash",
             Self::MoveToRole { role: MailboxRole::Inbox } => "Moved to Inbox",
-            Self::MoveToRole { .. } | Self::MoveTo { .. } => "Moved",
+            Self::MoveToRole { .. } | Self::MoveTo { .. } | Self::CopyThenArchive { .. } => "Moved",
             Self::Expunge => "Deleted",
             Self::Restore { .. } => "Restored",
         }

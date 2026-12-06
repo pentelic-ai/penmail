@@ -724,10 +724,12 @@ fn plain_body(s: &AppState, i: &Ink, msg_id: &MessageId, raw_text: &str) -> El {
     let blocks = parse_plain_blocks(&visible);
     let compact = !s.reader.inline_previews.is_empty() || s.reader.invite.is_some();
     let mut c = col().key("reader-text").w_full().gap(if compact { 8.0 } else { 12.0 });
+    let mut para_idx = 0usize;
     for block in blocks {
         match block {
             PlainBlock::Paragraph(spans) => {
-                c = c.child(render_paragraph(i, &spans, compact));
+                para_idx += 1;
+                c = c.child(with_link_menu(render_paragraph(i, &spans, compact), &spans, para_idx, msg_id));
             }
             PlainBlock::Quote { text: q, .. } => {
                 c = c.child(
@@ -787,6 +789,35 @@ fn plain_body(s: &AppState, i: &Ink, msg_id: &MessageId, raw_text: &str) -> El {
         }
     }
     c
+}
+
+/// G's reader context menu: right-click a paragraph for the link under the pointer (or its first
+/// link) — Open, Copy link, Compose to — or the message menu when it has none.
+fn with_link_menu(el_: El, spans: &[InlineSpan], idx: usize, msg_id: &MessageId) -> El {
+    let body: String = spans
+        .iter()
+        .map(|sp| match sp {
+            InlineSpan::Text(t) | InlineSpan::Code(t) => t.as_str(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let key = format!("reader-para-{idx}");
+    let key_hit = key.clone();
+    let id_hit = msg_id.clone();
+    el_.key(key).on_secondary_press(move |_s: &mut AppState, p, tx| {
+        let text_copy = body.clone();
+        let id_copy = id_hit.clone();
+        let pos = [p.x, p.y];
+        tx.text_offset_at(key_hit.clone(), p.x, p.y, move |s: &mut AppState, offset, _| {
+            let url = offset
+                .and_then(|off| crate::macos::menus::extract_url_at(&text_copy, off))
+                .or_else(|| crate::macos::menus::first_url_in(&text_copy));
+            s.macos.context_menu = Some(match url {
+                Some(u) => crate::macos::menus::ContextMenu::open_reader_link(pos, u, Some(id_copy)),
+                None => crate::macos::menus::ContextMenu::open_reader_body(pos, id_copy),
+            });
+        });
+    })
 }
 
 fn render_paragraph(i: &Ink, spans: &[InlineSpan], compact: bool) -> El {

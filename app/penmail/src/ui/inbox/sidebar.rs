@@ -16,6 +16,8 @@ use crate::ui::parts::{self, TagTone, account_dot, avatar, icon_button, kbd, lab
 use super::{RAIL_W, SIDEBAR_W};
 
 pub(super) fn side_item(i: &Ink, key: String, lead: El, label_text: &str, count: Option<u32>, active: bool, folder: Folder) -> El {
+    let f_ctx = folder.clone();
+    let lbl_ctx = label_text.to_owned();
     let mut r = row()
         .key(key)
         .role("listitem")
@@ -30,6 +32,9 @@ pub(super) fn side_item(i: &Ink, key: String, lead: El, label_text: &str, count:
         .fill(if active { i.accent_soft } else { Color::TRANSPARENT })
         .hover_fill(if active { i.accent_soft } else { i.hover })
         .on_press(move |s: &mut AppState| s.set_folder(folder.clone()))
+        .on_secondary_press(move |s: &mut AppState, p, _| {
+            s.macos.context_menu = Some(crate::macos::menus::ContextMenu::open_sidebar_smart([p.x, p.y], f_ctx.clone(), lbl_ctx.clone()));
+        })
         .child(row().w(16.0).center().child(lead))
         .child(text(label_text).font(sans(size::SM, 400.0)).color(if active { i.ink } else { i.text }).grow(1.0).truncate());
     if let Some(n) = count.filter(|n| *n > 0) {
@@ -187,6 +192,7 @@ fn account_row(s: &AppState, i: &Ink, a: &Account, tree_mode: bool) -> El {
         if let Some(n) = count {
             r = r.child(text(n.to_string()).font(mono(size::XS)).color(if active { i.accent } else { i.muted }));
         }
+        let r = account_drop_and_menu(r, s, i, a);
         return if dimmed { r.opacity(0.5) } else { r };
     }
 
@@ -230,7 +236,19 @@ fn account_row(s: &AppState, i: &Ink, a: &Account, tree_mode: bool) -> El {
     if let Some(n) = count {
         r = r.child(text(n.to_string()).font(mono(size::XS)).color(if active { i.accent } else { i.muted }));
     }
+    let r = account_drop_and_menu(r, s, i, a);
     if dimmed { r.opacity(0.5) } else { r }
+}
+
+/// G on an account row: right-click opens the account menu; during a message drag the row it's
+/// over lights up as the drop target (`states-09`) and expands after 400 ms.
+fn account_drop_and_menu(r: El, s: &AppState, i: &Ink, a: &Account) -> El {
+    let id_ctx = a.id.clone();
+    let drop = s.macos.drag.row.as_ref().and_then(|d| d.target.as_ref()).is_some_and(|t| t.matches_account(&a.id));
+    let r = r.on_secondary_press(move |s: &mut AppState, p, _| {
+        s.macos.context_menu = Some(crate::macos::menus::ContextMenu::open_sidebar_account([p.x, p.y], id_ctx.clone()));
+    });
+    if drop { r.fill(i.accent_soft).border(1.0, i.accent).child(text("Move").font(mono(size::XS)).color(i.accent)) } else { r }
 }
 
 fn drop_line(i: &Ink) -> El {
@@ -249,7 +267,8 @@ fn tree_item(s: &AppState, i: &Ink, a: &Account, node: &TreeNode, idx: usize) ->
     let active = matches!(&s.folder, Folder::Mailbox { mailbox, .. } if mailbox == &mb.id);
     let dragging = s.inbox.dragging_folder.as_ref().is_some_and(|(_, id)| id == &mb.id);
     let hovered = s.inbox.hover_tree_folder.as_ref() == Some(&mb.id);
-    let drop_target = s.inbox.drop_target_folder.as_ref() == Some(&mb.id);
+    let g_drop = s.macos.drag.row.as_ref().and_then(|d| d.target.as_ref()).is_some_and(|t| t.matches_folder(&a.id, &mb.id));
+    let drop_target = s.inbox.drop_target_folder.as_ref() == Some(&mb.id) || g_drop;
     let pl = if node.indent >= 2 { 42.0 } else { 28.0 };
 
     let provider_label = match a.provider {
@@ -299,7 +318,8 @@ fn tree_item(s: &AppState, i: &Ink, a: &Account, node: &TreeNode, idx: usize) ->
     if dragging {
         r = r.border(1.0, i.accent).shadow(10.0, 24.0, i.shadow);
     } else if drop_target {
-        r = r.border(1.0, i.accent);
+        // `dropglow` (states-09): the folder under a dragged message pulses gently.
+        r = motion::looped(r.border(1.0, i.accent), motion::DROP_GLOW);
     } else {
         r = r.border_sides([0.0, 0.0, 0.0, 2.0], if active { i.accent } else { Color::TRANSPARENT });
     }
@@ -338,9 +358,19 @@ fn tree_item(s: &AppState, i: &Ink, a: &Account, node: &TreeNode, idx: usize) ->
         );
     }
 
-    if mb.unread > 0 {
+    if g_drop {
+        // `states-09`: the folder under a dragged message shows where it will land.
+        r = r.child(row().h(18.0).px(6.0).center().fill(i.accent).child(text("Move").font(mono(size::XS)).color(i.on_accent)));
+    } else if mb.unread > 0 {
         r = r.child(text(mb.unread.to_string()).font(mono(size::XS)).color(if active { i.accent } else { i.muted }));
     }
+
+    // G: right-click a folder for Open / Sync.
+    let (ctx_acct, ctx_mb, ctx_name) = (a.id.clone(), mb.id.clone(), mb.name.clone());
+    r = r.on_secondary_press(move |s: &mut AppState, p, _| {
+        s.macos.context_menu =
+            Some(crate::macos::menus::ContextMenu::open_sidebar_folder([p.x, p.y], ctx_acct.clone(), ctx_mb.clone(), ctx_name.clone()));
+    });
 
     if node.draggable {
         let drag_acct = a.id.clone();

@@ -9,6 +9,7 @@ mod appearance;
 mod devices;
 mod identities;
 mod keyboard;
+mod notifications;
 mod plan;
 mod privacy;
 mod rules;
@@ -201,17 +202,24 @@ fn sidebar(s: &AppState, i: &Ink) -> El {
         }
     }
 
-    // Preferences group (Notifications belongs to package G, shown inactive here)
-    let notif_match = !filtering || "notifications quiet hours vip sound banners".contains(&query.to_lowercase());
-    let pref_any = show(Section::Appearance) || notif_match || show(Section::Keyboard);
+    // Preferences group
+    let pref_any = show(Section::Appearance) || show(Section::Notifications) || show(Section::Keyboard);
     if pref_any {
         items = items.child(nav_head(i, "Preferences", None));
         if show(Section::Appearance) {
             items =
                 items.child(nav_item(i, s, Some(Section::Appearance), Section::Appearance.nav_key(), &icons::MONITOR, "Appearance", None));
         }
-        if notif_match {
-            items = items.child(nav_item(i, s, None, "set-notifications", &icons::BELL, "Notifications", None));
+        if show(Section::Notifications) {
+            items = items.child(nav_item(
+                i,
+                s,
+                Some(Section::Notifications),
+                Section::Notifications.nav_key(),
+                &icons::BELL,
+                "Notifications",
+                None,
+            ));
         }
         if show(Section::Keyboard) {
             items = items.child(nav_item(
@@ -802,6 +810,17 @@ fn status_copy(s: &AppState, i: &Ink) -> (Color, String, String, &'static str) {
             let total = format_bytes(st.loaded.storage.total_bytes());
             (i.success, format!("{} · {total} local · undo {}s", sync_word(s), s.undo_send_secs), center, "Esc inbox · ⌘F filter")
         }
+        Section::Notifications if s.macos.notify.quiet_hours_enabled => (
+            i.success,
+            format!(
+                "{} · quiet hours {}–{}",
+                sync_word(s),
+                crate::macos::notify::format_hhmm(s.macos.notify.quiet_start_mins),
+                crate::macos::notify::format_hhmm(s.macos.notify.quiet_end_mins),
+            ),
+            center,
+            "Esc inbox · ⌘F filter",
+        ),
         Section::Rules => {
             let at = st.loaded.rules.iter().filter(|r| r.placement.at_provider()).count();
             let att = st.loaded.rules.iter().filter(|r| r.needs_attention()).count();
@@ -837,6 +856,7 @@ pub fn view(s: &AppState, i: &Ink) -> El {
         Section::Appearance => appearance::appearance(s, i),
         Section::Keyboard => keyboard::keyboard(s, i),
         Section::Privacy => privacy::privacy(s, i),
+        Section::Notifications => notifications::notifications(s, i),
         Section::Account => account::account(s, i),
         Section::Devices => devices::devices(s, i),
         Section::Plan => plan::plan(s, i),
@@ -946,7 +966,12 @@ pub fn view(s: &AppState, i: &Ink) -> El {
     let content = col().w_full().max_w(max_w).child(filter_banner(s, i)).child(body);
     let main = col().grow(1.0).min_w(0.0).h_full().fill(i.surface).scroll(ScrollSpec { stick_bottom: false }).child(
         // `panein`: each section rises 4 pt and fades in over `--dur-pane` (keyed by section).
-        col().w_full().items_center().py(22.0).px(40.0).child(crate::motion::pane_in(content.key(pane_key))),
+        col()
+            .w_full()
+            .items_center()
+            .py(if st.section == Section::Notifications { 16.0 } else { 22.0 })
+            .px(40.0)
+            .child(crate::motion::pane_in(content.key(pane_key))),
     );
 
     let (dot_color, left_text, center_text, right_text) = status_copy(s, i);

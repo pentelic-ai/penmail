@@ -439,6 +439,71 @@ fn scenes() -> &'static [Scene] {
         ("settings-plan", |s| sample::settings(s, settings::Section::Plan)),
         ("settings-rules", |s| sample::settings(s, settings::Section::Rules)),
         ("settings-privacy", |s| sample::settings(s, settings::Section::Privacy)),
+        ("settings-notifications", |s| {
+            sample::settings(s, settings::Section::Notifications);
+            s.accounts = sample_eight_accounts();
+            s.macos.notify = macos::notify::NotifyPrefs::sample();
+        }),
+        ("menubar", |s| {
+            sample::inbox(s);
+            scrub_sample_brands(s);
+            s.macos.menubar.preview = true;
+            s.macos.menubar.hovered_row = s.items.first().map(|it| it.meta.id.clone());
+        }),
+        ("context-menu", |s| {
+            sample::inbox(s);
+            scrub_sample_brands(s);
+            let mut extra = sample_eight_accounts();
+            // Keep sample-0..2 accounts consistent with item account_ids so matched highlight hits support@fernhill.example.
+            for (idx, existing) in s.accounts.iter().enumerate() {
+                if let Some(slot) = extra.iter_mut().find(|a| a.email == existing.email) {
+                    slot.id = existing.id.clone();
+                    slot.color = existing.color;
+                } else if let Some(slot) = extra.get_mut(idx) {
+                    slot.id = existing.id.clone();
+                }
+            }
+            s.accounts = extra;
+            if let Some(id) = s.items.first().map(|it| it.meta.id.clone()) {
+                let mut menu = macos::menus::ContextMenu::open_row([332.0, 210.0], id);
+                menu.submenu = Some(macos::menus::RowSubmenu::ReplyAs);
+                s.macos.context_menu = Some(menu);
+            }
+        }),
+        ("drag-folder", |s| {
+            sample::inbox(s);
+            scrub_sample_brands(s);
+            let target_acct = s.accounts.get(1).cloned().or_else(|| s.accounts.first().cloned());
+            if let Some(acct) = target_acct {
+                s.expand_account(&acct.id);
+                let invoices = s.account_folders(&acct.id).into_iter().find(|m| m.name == "Invoices");
+                // Pick Jordan Lee (sample-0, support@fernhill.example, mid-list row) for true cross-account drag onto sample-1/Invoices.
+                let dragged = s.items.get(2).or_else(|| s.items.first()).cloned();
+                if let (Some(mb), Some(it)) = (invoices, dragged) {
+                    let sender = it.meta.from.as_ref().map(|f| f.display().to_owned()).unwrap_or_else(|| "Jordan Lee".into());
+                    let subject = it.meta.subject.clone();
+                    s.macos.drag.row = Some(macos::drag::RowDrag {
+                        message_id: it.meta.id.clone(),
+                        source_email: it.account_email.clone(),
+                        source_color: it.account_color,
+                        sender,
+                        subject,
+                        thread_count: it.thread_count.max(1),
+                        pointer: [164.0, 386.0],
+                        target: Some(macos::drag::DropTarget::Mailbox {
+                            account_id: acct.id.clone(),
+                            account_label: acct.email.clone(),
+                            account_color: acct.color,
+                            mailbox_id: mb.id,
+                            mailbox_name: mb.name,
+                            remote_name: mb.remote_name,
+                            role: mb.role,
+                        }),
+                        hover_collapsed: None,
+                    });
+                }
+            }
+        }),
         ("rules-new", |s| {
             sample::settings(s, settings::Section::Rules);
             if let Some(st) = &mut s.settings {
@@ -513,11 +578,81 @@ fn scenes() -> &'static [Scene] {
     ]
 }
 
-/// The sign-in callback (`penmail://auth/callback?…`, staging `penmail-dev://`), delivered by
-/// Rune's `kAEGetURL` Apple Event handler.
+/// Replaces real brand display names in Package G scenes with fictional `.example` entities.
+fn scrub_sample_brands(s: &mut AppState) {
+    for it in s.items.iter_mut().chain(s.sample_items.iter_mut()) {
+        if let Some(from) = it.meta.from.as_mut() {
+            match from.name.as_deref() {
+                Some("Stripe") => {
+                    from.name = Some("Oakline Payouts".into());
+                    from.email = "payouts@oakline.example".into();
+                }
+                Some("Resend") => {
+                    from.name = Some("Harbor Mail".into());
+                    from.email = "hello@harbor.example".into();
+                }
+                Some("GitHub") => {
+                    from.name = Some("Codehost".into());
+                    from.email = "notifications@codehost.example".into();
+                }
+                Some("Cloudflare") => {
+                    from.name = Some("EdgeDNS".into());
+                    from.email = "noreply@edgedns.example".into();
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Eight fictional `.example` accounts matching `settings-04` and `states-09` sample scenes.
+fn sample_eight_accounts() -> Vec<pm_core::Account> {
+    use pm_core::{Account, AccountId, Endpoint, ImapSettings, ProviderKind, Security};
+    let specs: &[(&str, &str, ProviderKind, u8)] = &[
+        ("northwind.example", "alex@northwind.example", ProviderKind::Imap, 0),
+        ("billing@northwind", "billing@northwind.example", ProviderKind::Imap, 1),
+        ("Outlook · personal", "alex.rivera@outlook.example", ProviderKind::Graph, 2),
+        ("Fernhill support", "support@fernhill.example", ProviderKind::Imap, 3),
+        ("hello@harbor.example", "hello@harbor.example", ProviderKind::Resend, 4),
+        ("alerts@harbor.example", "alerts@harbor.example", ProviderKind::Resend, 5),
+        ("me@alexrivera.example", "me@alexrivera.example", ProviderKind::Imap, 6),
+        ("iCloud", "alex@icloud.example", ProviderKind::Imap, 7),
+    ];
+    specs
+        .iter()
+        .enumerate()
+        .map(|(idx, (name, email, provider, color))| Account {
+            id: AccountId::new(format!("sample-notif-{idx}")),
+            provider: *provider,
+            email: (*email).into(),
+            display_name: Some((*name).into()),
+            color: *color,
+            imap: (*provider == ProviderKind::Imap).then(|| ImapSettings {
+                imap: Endpoint::new("imap.example", 993, Security::Tls),
+                smtp: Endpoint::new("smtp.example", 465, Security::Tls),
+                username: (*email).into(),
+            }),
+            aliases: vec![],
+        })
+        .collect()
+}
+
+/// Handles `mailto:` URLs (RFC 6068), `penmail://message/<id>` deep links, and the sign-in
+/// callback (`penmail://auth/callback?…`, staging `penmail-dev://`), delivered by Rune's
+/// `kAEGetURL` Apple Event handler.
 fn on_open_url(s: &mut AppState, url: &str, _: &mut Tx) {
-    let Some(attempt) = s.sign_in.clone() else { return };
+    if let Some(draft) = macos::services::parse_mailto(url) {
+        s.open_mailto(&draft);
+        return;
+    }
     let scheme = pm_cloud::Flavor::current().url_scheme();
+    if let Some(msg_id) = macos::services::parse_message_link(url, scheme) {
+        s.settings = None;
+        s.phase = Phase::Inbox;
+        s.select_message_id(&msg_id);
+        return;
+    }
+    let Some(attempt) = s.sign_in.clone() else { return };
     if !url.starts_with(&format!("{scheme}://auth/callback")) {
         return;
     }
@@ -525,8 +660,13 @@ fn on_open_url(s: &mut AppState, url: &str, _: &mut Tx) {
 }
 
 fn on_key(s: &mut AppState, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    if ui::context_menu::handle_key(s, ev, tx) {
+        return true;
+    }
     keys::handle(s, ev, tx)
 }
+
+static MAIN_HANDLE: std::sync::OnceLock<rune::AppHandle<AppState>> = std::sync::OnceLock::new();
 
 /// Autosave: a changed draft is written at most every two seconds.
 const AUTOSAVE: std::time::Duration = std::time::Duration::from_secs(2);
@@ -570,7 +710,24 @@ fn poll(s: &mut AppState, _now: f64, tx: &mut Tx) -> bool {
     changed |= motion::play_haptics(&mut s.fx, tx);
     changed |= motion::expire_copied(s, tx);
     changed |= onboarding::poll(s, _now, tx);
+    changed |= macos::drag::poll_auto_expand(s, tx);
+    sync_macos_chrome(s);
     changed | poll_reader(s)
+}
+
+fn sync_macos_chrome(s: &mut AppState) {
+    let has_err = !s.sync_errors.is_empty();
+    let needs_reply = s.needs_reply_items().len() as u32;
+    let badge = macos::dock::compute(s.macos.notify.dock_badge_mode, Some(needs_reply), s.unread, has_err);
+    let badge_label = badge.label();
+    if s.macos.last_dock_badge.as_ref() != Some(&badge_label) {
+        s.macos.last_dock_badge = Some(badge_label);
+        macos::dock::apply(badge);
+    }
+    macos::tray::update_title(s, needs_reply, has_err);
+    if let Some(handle) = MAIN_HANDLE.get() {
+        macos::menus::sync_menus(handle, s);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -600,6 +757,9 @@ fn poll_reader(s: &mut AppState) -> bool {
             && s.account_hud.is_none()
             && s.palette.is_none()
             && !s.shortcuts
+            && s.macos.context_menu.is_none()
+            && s.macos.drag.row.is_none()
+            && !s.macos.menubar.preview
         {
             s.body.html.as_ref().and(s.body.id.clone())
         } else {
@@ -712,26 +872,67 @@ fn main() -> std::process::ExitCode {
     };
     let mut app = App::new(spec)
         .chrome(rune::Chrome { full_size_content: true, traffic_lights: Some((16.0, 13.0)), drag_regions: true })
+        .standard_menus()
+        .keep_running()
+        .on_close(|s, tx| {
+            if !s.macos.notify.keep_menu_bar_running {
+                tx.quit();
+            }
+        })
+        .global_shortcut("cmd+shift+m", |s, _| macos::tray::toggle_popover_from_state(s))
         .on_open_url(on_open_url);
     if let Some(appearance) = theme::cli_appearance() {
         app = app.color_scheme(appearance.color_scheme());
     }
-    #[cfg(target_os = "macos")]
-    {
-        // The app menu, right after About Penmail.
-        app = app.menu_item(
-            rune::MenuItem::new("Check for Updates…", |_, _| updater::check()).id("check-for-updates").enabled(updater::linked()),
-        );
+    for item in macos::menus::build_app_menus(&keys::Keymap::default(), &macos::menus::MenuSignature::default()) {
+        app = app.menu_item(item);
     }
+    let popover = app.shared_window(
+        rune::SharedWindowSpec::new(
+            "menubar-popover",
+            "Penmail",
+            (macos::tray::POPOVER_W, macos::tray::POPOVER_H),
+            ui::menubar::window_view,
+        )
+        .configured_options(rune::WindowOptions::launcher_panel())
+        .fit_content_height()
+        .keep_running()
+        .on_focus(|s, focused, _| {
+            if !focused && s.macos.menubar.open {
+                macos::tray::hide_popover(s);
+            }
+        })
+        .on_key(|s, ev, _| {
+            if ev.key == rune::Key::Escape && s.macos.menubar.open {
+                macos::tray::hide_popover(s);
+                return true;
+            }
+            false
+        }),
+    );
     // `--scene NAME` in a debug build opens a live window on sample data (e.g. to check a native
     // dialog): no sync worker, no Keychain, no network.
     let sample_scene = cfg!(debug_assertions) && std::env::args().any(|a| a == "--scene");
-    if !rune::is_headless() && !sample_scene {
-        let handle = app.handle();
+    let handle_ready = app.handle();
+    let _ = MAIN_HANDLE.set(handle_ready.clone());
+    if !rune::is_headless() {
+        let popover_ready = popover.clone();
         app = app.on_ready(move |_| {
+            macos::notify::install(handle_ready.clone());
+            macos::services::install_services_provider(handle_ready.clone());
+            macos::tray::start(handle_ready.clone(), popover_ready.clone());
             #[cfg(target_os = "macos")]
-            updater::start();
-            worker::start(handle.clone());
+            {
+                let h_ctx = handle_ready.clone();
+                pm_render::reader::install_context_menu_handler(move |action| {
+                    h_ctx.update(move |s, tx| macos::menus::handle_reader_menu_action(s, action, tx));
+                });
+            }
+            if !sample_scene {
+                #[cfg(target_os = "macos")]
+                updater::start();
+                worker::start(handle_ready.clone());
+            }
         });
     }
     #[cfg(target_os = "macos")]
@@ -747,6 +948,7 @@ fn main() -> std::process::ExitCode {
         });
         app = app
             .on_window(|w| {
+                macos::dock::set_window(Some(w.clone()));
                 let _ = w.with_raw_handle(|h| {
                     if let rune::raw_window_handle::RawWindowHandle::AppKit(a) = h.as_raw() {
                         pm_render::reader::attach(a.ns_view.as_ptr());
@@ -754,6 +956,7 @@ fn main() -> std::process::ExitCode {
                 });
             })
             .on_window_released(|_| {
+                macos::dock::set_window(None);
                 pm_render::reader::detach();
                 macos::quicklook::cleanup_temp();
             })

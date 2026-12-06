@@ -373,6 +373,12 @@ pub trait Provider: Send + Sync {
     /// result is the folder it landed in. Every op must be safe to repeat: a crash between the
     /// server's OK and the log's update replays it.
     async fn apply(&self, ops: &[pm_store::Op]) -> Vec<Result<Applied>>;
+
+    /// Copies a raw RFC 5322 message into `mailbox` (cross-account drag-and-drop: copy into the
+    /// target account before archiving the source).
+    async fn append_raw(&self, _mailbox: &str, _raw: &[u8], _seen: bool) -> Result<()> {
+        Err(Error::Unsupported("Copying messages into this account"))
+    }
 }
 
 /// What applying one op did.

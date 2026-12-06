@@ -234,6 +234,21 @@ fn on_row_click(id: pm_core::MessageId, vis_pos: usize) -> impl Fn(&mut AppState
     }
 }
 
+/// G's row interactions (`states-09`, context menus): right-click opens the row menu, and a
+/// drag past the slop carries the message to a sidebar folder.
+fn with_row_gestures(r: El, id: &pm_core::MessageId) -> El {
+    let id_ctx = id.clone();
+    let id_drag = id.clone();
+    r.on_secondary_press(move |s: &mut AppState, p, _| {
+        if let Some(n) = s.items.iter().position(|it| it.meta.id == id_ctx) {
+            s.select(n);
+        }
+        s.macos.context_menu = Some(crate::macos::menus::ContextMenu::open_row([p.x, p.y], id_ctx.clone()));
+    })
+    .on_drag(move |s: &mut AppState, d, tx| crate::macos::drag::handle_row_drag(id_drag.clone(), s, d, tx))
+    .drag_threshold(crate::macos::drag::DRAG_START_SLOP)
+}
+
 /// Compact single-line row (`inbox-02-compact-needs-reply.html`, `26 pt` tall).
 fn compact_row(s: &AppState, i: &Ink, vis_pos: usize, idx: usize) -> El {
     let it = &s.items[idx];
@@ -285,7 +300,7 @@ fn compact_row(s: &AppState, i: &Ink, vis_pos: usize, idx: usize) -> El {
     if on {
         r = r.child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(2.0).fill(i.accent));
     }
-    r
+    with_row_gestures(r, &m.id)
 }
 
 /// Bulk-select row (`inbox-04-bulk-select.html`, `InbBulkRow`) with checkbox and Shift-click range border.
@@ -545,7 +560,7 @@ fn standard_row(s: &AppState, i: &Ink, vis_pos: usize, idx: usize) -> El {
     } else {
         r = r.child(el().key("rule").pin(Some(0.0), Some(0.0), None, Some(0.0)).w(2.0).fill(account_hue(it.account_color)));
     }
-    r
+    with_row_gestures(r, &m.id)
 }
 
 /// One message row in the list: the group header slot (`day`, zero-height when this row opens
@@ -573,15 +588,21 @@ pub(super) fn msg_row(s: &AppState, i: &Ink, vis: &[usize], vis_pos: usize, idx:
     let star_fx = s.fx.star_for(&m.id);
     let read_fx = s.fx.read_for(&m.id);
     let arrived = s.fx.arrived.contains(&m.id).then_some(s.fx.seq);
+    let dragging = s.macos.drag.is_dragging_message(&m.id);
     let version = (
         (s.selected == Some(idx), m.unread(), m.flags.bits(), s.replied_ids.contains(&m.id), it.thread_count, vis_pos, i.is_dark()),
-        (star_fx, read_fx, arrived),
+        (star_fx, read_fx, arrived, dragging),
         (s.inbox.density, s.inbox.show_preview, s.inbox.group_by, bulk, checked, range),
         (&s.folder, merged, s.inbox.row_tags.get(&m.id), s.inbox.snoozed_until.get(&m.id)),
         (group.clone(), header),
     );
     memo(m.id.as_str(), version, || {
-        let row_el = if bulk {
+        let row_el = if dragging {
+            // G's drag (`states-09`): the picked-up row leaves a ghosted slot behind.
+            let from = m.from.as_ref().map(|f| f.display().to_owned()).unwrap_or_else(|| "(no sender)".into());
+            let subject = if m.subject.is_empty() { "(no subject)".to_owned() } else { m.subject.clone() };
+            crate::ui::drag::ghost_row(i, &from, &subject, &it.account_email, row_height_for(s))
+        } else if bulk {
             bulk_row(s, i, vis, vis_pos, idx)
         } else if s.inbox.density == Density::Compact {
             compact_row(s, i, vis_pos, idx)

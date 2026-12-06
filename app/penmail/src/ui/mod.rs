@@ -6,9 +6,12 @@ pub mod add_account;
 pub mod ai;
 pub mod cmd_parts;
 pub mod compose;
+pub mod context_menu;
+pub mod drag;
 pub mod encryption;
 pub mod inbox;
 pub mod limit_sheet;
+pub mod menubar;
 pub mod move_sheet;
 pub mod onboarding;
 pub mod palette;
@@ -39,6 +42,16 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let i = Ink::for_dark(s.effective_dark(system_dark));
     if s.compose_spec_board {
         return col().key("root").w_full().h_full().fill(i.bg).child(compose::send_states_board(s, &i));
+    }
+    if s.macos.menubar.preview {
+        let (hover_in, hover_out) = (crate::motion::out(crate::motion::FAST), crate::motion::out(crate::motion::ROW));
+        return col()
+            .key("root")
+            .w_full()
+            .h_full()
+            .fill(i.bg)
+            .hover_motion_within(hover_in, hover_out)
+            .child(menubar::preview_screen(s, &i));
     }
     let screen = match s.phase {
         Phase::Loading => parts::window(&i, "Penmail", None, col().grow(1.0), parts::status_plain(&i, "", "")),
@@ -106,6 +119,12 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     }
     if s.confirm_sign_out {
         root = root.children(limit_sheet::sign_out_sheet(s, &i));
+    }
+    if let Some(menu) = context_menu::view(s, &i) {
+        root = root.child(menu);
+    }
+    if let Some(drag_el) = drag::overlay(s, &i) {
+        root = root.child(drag_el);
     }
     root
 }

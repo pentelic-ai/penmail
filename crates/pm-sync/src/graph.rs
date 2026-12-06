@@ -548,6 +548,25 @@ impl Provider for GraphProvider {
         }
         out
     }
+
+    async fn append_raw(&self, mailbox: &str, raw: &[u8], seen: bool) -> Result<()> {
+        let parsed = crate::parse::body(raw);
+        let msg = mail_parser::MessageParser::default().parse(raw);
+        let subject = msg.as_ref().and_then(|m| m.subject()).unwrap_or_default();
+        let (content_type, content) = match parsed.html {
+            Some(html) => ("HTML", html),
+            None => ("Text", parsed.text),
+        };
+        let payload = json!({
+            "subject": subject,
+            "isRead": seen,
+            "body": { "contentType": content_type, "content": content },
+        });
+        let path = format!("/me/mailFolders/{mailbox}/messages");
+        let res = self.call(reqwest::Method::POST, &path, Some(&payload)).await?;
+        check(res).await?;
+        Ok(())
+    }
 }
 
 /// Inbox rules (`MailboxSettings.ReadWrite`): Penmail's rules as Outlook's own.
@@ -619,6 +638,7 @@ impl GraphProvider {
                 let dest = well_known_name(*role).ok_or_else(|| Error::Other(format!("no {} folder", role.as_str())))?;
                 (reqwest::Method::POST, format!("{path}/move"), Some(json!({"destinationId": dest})))
             }
+            A::CopyThenArchive { .. } => (reqwest::Method::POST, format!("{path}/move"), Some(json!({"destinationId": "archive"}))),
             A::MoveTo { mailbox } | A::Restore { to: mailbox } => {
                 let dest =
                     mailbox.as_str().strip_prefix(self.account.as_str()).and_then(|s| s.strip_prefix('/')).unwrap_or(mailbox.as_str());
