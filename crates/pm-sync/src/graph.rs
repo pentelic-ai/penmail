@@ -235,9 +235,12 @@ impl GraphProvider {
             match res.status().as_u16() {
                 401 if !forced => forced = true,
                 429 | 503 if throttled < 3 => {
+                    let wait = crate::parse_retry_after(res.headers(), 2);
+                    if res.status().as_u16() == 429 && wait > 5 {
+                        return Ok(res);
+                    }
                     throttled += 1;
-                    let wait = res.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(2u64);
-                    tokio::time::sleep(std::time::Duration::from_secs(wait.min(30))).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(wait.min(5))).await;
                 }
                 _ => return Ok(res),
             }
@@ -361,11 +364,18 @@ async fn check(res: reqwest::Response) -> Result<reqwest::Response> {
     if status.is_success() {
         return Ok(res);
     }
+    let retry_after = crate::parse_retry_after(res.headers(), 30);
     let body: Value = res.json().await.unwrap_or(Value::Null);
     let code = body["error"]["code"].as_str().unwrap_or("").to_owned();
     let msg = body["error"]["message"].as_str().unwrap_or("").to_owned();
     Err(match status.as_u16() {
         401 | 403 => Error::Login(format!("Microsoft refused access ({code})")),
+        429 => Error::RateLimited {
+            provider: "Microsoft Graph".into(),
+            host: "graph.microsoft.com".into(),
+            retry_after_secs: retry_after,
+            detail: if msg.is_empty() { "Microsoft Graph rate limit reached".into() } else { msg },
+        },
         404 => Error::Other(format!("Graph: not found ({code})")),
         s if s >= 500 => Error::Other(format!("Graph: HTTP {s} {code}")),
         s => Error::Other(format!("Graph: HTTP {s} {code}: {msg}")),
@@ -536,7 +546,7 @@ impl Provider for GraphProvider {
 
     async fn send(&self, msg: &Outgoing) -> Result<String> {
         let res = self.call(reqwest::Method::POST, "/me/sendMail", Some(&send_body(msg))).await?;
-        check(res).await.map_err(|e| Error::Smtp(e.to_string()))?;
+        check(res).await?;
         // Graph assigns the Message-ID; the Sent Items copy arrives with the next delta.
         Ok(String::new())
     }

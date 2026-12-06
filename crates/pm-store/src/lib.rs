@@ -1101,6 +1101,37 @@ impl Store {
         Ok(list.iter().any(|allowed| allowed == &addr || (!domain.is_empty() && allowed == domain)))
     }
 
+    /// Evicts encrypted raw message files older than `cutoff_unix` from the local body cache while
+    /// keeping message headers, snippets, and search indexes intact. Returns `(evicted, bytes_freed)`.
+    pub fn trim_cached_bodies(&self, cutoff_unix: i64) -> Result<(usize, u64)> {
+        let Some(dir) = &self.bodies else {
+            return Ok((0, 0));
+        };
+        let mut st = self.conn.prepare("SELECT id, body_path FROM messages WHERE date < ?1 AND body_path IS NOT NULL")?;
+        let rows: Vec<(String, String)> =
+            st.query_map([cutoff_unix], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<_, _>>()?;
+        let mut count = 0usize;
+        let mut bytes = 0u64;
+        for (id, rel) in rows {
+            let p = dir.join(&rel);
+            if let Ok(meta) = std::fs::metadata(&p) {
+                bytes = bytes.saturating_add(meta.len());
+                let _ = std::fs::remove_file(&p);
+                count += 1;
+            }
+            self.conn.execute("UPDATE messages SET body_path = NULL WHERE id = ?1", [id])?;
+        }
+        Ok((count, bytes))
+    }
+
+    /// Distinct sender email addresses from stored mail, newest first, for bounce contact suggestions.
+    pub fn known_contact_emails(&self, limit: usize) -> Result<Vec<String>> {
+        let mut st = self.conn.prepare(
+            "SELECT DISTINCT lower(from_email) FROM messages WHERE from_email IS NOT NULL AND from_email != '' ORDER BY date DESC LIMIT ?1",
+        )?;
+        Ok(st.query_map([limit as i64], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?)
+    }
+
     // ───────────────────────────── mail actions (the op log) ─────────────────────────────
 
     /// Applies an action to the local store at once and records it in the op log for the
@@ -1557,6 +1588,29 @@ impl Store {
     pub fn fail_draft(&self, id: &str, error: &str) -> Result<()> {
         self.conn.execute("UPDATE drafts SET state = 'failed', send_at = NULL, error = ?2 WHERE id = ?1", params![id, error])?;
         Ok(())
+    }
+
+    /// Every draft waiting in the Outbox (queued, sending, failed, or scheduled), newest first.
+    pub fn outbox_drafts(&self) -> Result<Vec<Draft>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {DRAFT_COLS} FROM drafts WHERE state IN ('queued', 'sending', 'failed', 'scheduled') ORDER BY updated_at DESC"
+        ))?;
+        Ok(st.query_map([], draft_row)?.collect::<Result<_, _>>()?)
+    }
+
+    /// Re-queues a sending or failed draft for automatic retry at `send_at` (offline or HTTP 429).
+    pub fn defer_draft(&self, id: &str, send_at: i64, reason: Option<&str>) -> Result<()> {
+        self.conn.execute("UPDATE drafts SET state = 'queued', send_at = ?2, error = ?3 WHERE id = ?1", params![id, send_at, reason])?;
+        Ok(())
+    }
+
+    /// Re-queues every failed or queued draft for `account` so Outbox auto-retries once credentials
+    /// update or a rate-limit window clears.
+    pub fn requeue_account_drafts(&self, account: &AccountId, send_at: i64) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE drafts SET state = 'queued', send_at = ?2, error = NULL WHERE account_id = ?1 AND state IN ('failed', 'queued')",
+            params![account.as_str(), send_at],
+        )?)
     }
 
     /// After a crash mid-send, a `sending` draft may or may not have gone out. It becomes a failed

@@ -4,6 +4,7 @@
 pub mod account_hud;
 pub mod add_account;
 pub mod ai;
+pub mod banners;
 pub mod cmd_parts;
 pub mod compose;
 pub mod context_menu;
@@ -21,6 +22,7 @@ pub mod reading_mode;
 pub mod search;
 pub mod settings;
 pub mod shortcuts;
+pub mod skeleton;
 pub mod snooze_sheet;
 pub mod toast;
 pub mod triage;
@@ -53,24 +55,33 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .hover_motion_within(hover_in, hover_out)
             .child(menubar::preview_screen(s, &i));
     }
-    let screen = match s.phase {
-        Phase::Loading => parts::window(&i, "Penmail", None, col().grow(1.0), parts::status_plain(&i, "", "")),
-        Phase::Welcome => welcome::welcome(s, &i),
-        Phase::Waiting => welcome::waiting(s, &i),
-        Phase::Inbox if matches!(s.vault, crate::encryption::Vault::Setup(_)) => encryption::setup(s, &i),
-        Phase::Inbox if matches!(s.vault, crate::encryption::Vault::Unlock(_)) => encryption::unlock(s, &i),
-        Phase::Inbox if s.onboarding.screen() => onboarding::view(s, &i),
-        Phase::Inbox if s.settings.is_some() => settings::view(s, &i),
-        Phase::Inbox if s.reader.reading_mode.is_some() => reading_mode::view(s, &i),
-        Phase::Inbox if s.triage.is_some() => triage::view(s, &i),
-        Phase::Inbox if s.search_ui.open && (!s.searching() || !s.items.is_empty()) => search::workspace(s, &i),
-        Phase::Inbox => inbox::inbox(s, cx, &i),
+    let screen = if let Some(board) = s.sys.board {
+        // F's spec boards (`states-05`, `states-06`).
+        match board {
+            crate::system::BoardView::Errors => banners::errors_board(s, &i),
+            crate::system::BoardView::Loading => skeleton::loading_board(s, &i),
+        }
+    } else {
+        match s.phase {
+            Phase::Loading => parts::window(&i, "Penmail", None, col().grow(1.0), parts::status_plain(&i, "", "")),
+            Phase::Welcome => welcome::welcome(s, &i),
+            Phase::Waiting => welcome::waiting(s, &i),
+            Phase::Inbox if matches!(s.vault, crate::encryption::Vault::Setup(_)) => encryption::setup(s, &i),
+            Phase::Inbox if matches!(s.vault, crate::encryption::Vault::Unlock(_)) => encryption::unlock(s, &i),
+            Phase::Inbox if s.onboarding.screen() => onboarding::view(s, &i),
+            Phase::Inbox if s.settings.is_some() => settings::view(s, &i),
+            Phase::Inbox if s.reader.reading_mode.is_some() => reading_mode::view(s, &i),
+            Phase::Inbox if s.triage.is_some() => triage::view(s, &i),
+            Phase::Inbox if s.search_ui.open && (!s.searching() || !s.items.is_empty()) => search::workspace(s, &i),
+            Phase::Inbox => inbox::inbox(s, cx, &i),
+        }
     };
     // Hover fills and colours ease in over `--dur-fast` and out a little slower (motion-05).
     let (hover_in, hover_out) = (crate::motion::out(crate::motion::FAST), crate::motion::out(crate::motion::ROW));
     let mut root = col().key("root").w_full().h_full().fill(i.bg).hover_motion_within(hover_in, hover_out).child(screen);
     // The recovery key and unlock screens come first; sheets wait behind them.
-    let inbox = s.phase == Phase::Inbox && !s.vault.needs_screen() && s.settings.is_none() && !s.onboarding.screen();
+    let inbox =
+        s.phase == Phase::Inbox && s.sys.board.is_none() && !s.vault.needs_screen() && s.settings.is_none() && !s.onboarding.screen();
     // Add mailbox also opens over Settings → Accounts (E).
     if s.phase == Phase::Inbox && !s.vault.needs_screen() && !s.onboarding.screen() && s.sheet == Some(Sheet::AddAccount) {
         root = root.child(add_account::sheet(s, &i));
@@ -109,6 +120,12 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         }
         if let Some(card) = onboarding::first_inbox::coach(s, &i) {
             root = root.child(card);
+        }
+        if s.sys.reauth.is_some() {
+            root = root.children(banners::reauth_sheet(s, &i));
+        }
+        if s.sys.cert_inspect.is_some() {
+            root = root.children(banners::cert_inspect_sheet(s, &i));
         }
     }
     if s.phase == Phase::Inbox && !s.vault.needs_screen() && s.approval.is_some() {

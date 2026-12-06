@@ -87,6 +87,8 @@ pub enum Command {
     GoSent,
     GoDrafts,
     GoArchive,
+    GoOutbox,
+    SyncAll,
     ToggleTheme,
     ToggleReadingMode,
     ToggleExpandThread,
@@ -113,7 +115,7 @@ pub enum Command {
 
 impl Command {
     /// Every command, for Settings > Keyboard and saved overrides (keyed by [`Command::id`]).
-    pub const ALL: [Command; 52] = [
+    pub const ALL: [Command; 54] = [
         Command::Archive,
         Command::Reply,
         Command::ReplyAll,
@@ -166,6 +168,8 @@ impl Command {
         Command::Unsubscribe,
         Command::SaveSearch,
         Command::ToggleSummary,
+        Command::GoOutbox,
+        Command::SyncAll,
     ];
 
     pub fn from_id(id: &str) -> Option<Self> {
@@ -198,6 +202,8 @@ impl Command {
             Command::GoSent => "go-sent",
             Command::GoDrafts => "go-drafts",
             Command::GoArchive => "go-archive",
+            Command::GoOutbox => "go-outbox",
+            Command::SyncAll => "sync-all",
             Command::ToggleTheme => "toggle-theme",
             Command::ToggleReadingMode => "toggle-reading-mode",
             Command::ToggleExpandThread => "toggle-expand-thread",
@@ -255,6 +261,8 @@ impl Command {
             Command::GoSent => "Go to Sent",
             Command::GoDrafts => "Go to Drafts",
             Command::GoArchive => "Go to Archive",
+            Command::GoOutbox => "Go to Outbox",
+            Command::SyncAll => "Check all accounts",
             Command::ToggleTheme => "Toggle light / dark theme",
             Command::ToggleReadingMode => "Reading mode",
             Command::ToggleExpandThread => "Expand or collapse thread",
@@ -305,6 +313,8 @@ impl Command {
             Command::GoSent => "Switch to Sent",
             Command::GoDrafts => "Switch to Drafts",
             Command::GoArchive => "Switch to Archive",
+            Command::GoOutbox => "Switch to Outbox",
+            Command::SyncAll => "Check every connected account for new mail",
             Command::ToggleTheme => "Switch between Dark and Light appearance live",
             Command::ToggleReadingMode => "Toggle distraction-free Newsreader reading mode",
             Command::ToggleExpandThread => "Expand or collapse earlier messages in this thread",
@@ -351,7 +361,8 @@ impl Command {
             | Command::GoStarred
             | Command::GoFollowUps
             | Command::ToggleMerged
-            | Command::SaveSearch => Category::Navigation,
+            | Command::SaveSearch
+            | Command::GoOutbox => Category::Navigation,
             Command::Archive
             | Command::Delete
             | Command::ToggleStar
@@ -366,9 +377,12 @@ impl Command {
             | Command::Unsubscribe => Category::Triage,
             Command::Compose | Command::Reply | Command::ReplyAll | Command::Forward => Category::Compose,
             Command::OpenAccountHud | Command::JumpAllInboxes | Command::JumpAccount(_) => Category::Accounts,
-            Command::OpenSettings | Command::AddMailbox | Command::ToggleShortcuts | Command::ToggleTheme | Command::ToggleSummary => {
-                Category::Penmail
-            }
+            Command::OpenSettings
+            | Command::AddMailbox
+            | Command::ToggleShortcuts
+            | Command::SyncAll
+            | Command::ToggleTheme
+            | Command::ToggleSummary => Category::Penmail,
         }
     }
 
@@ -526,6 +540,8 @@ pub const DEFAULT_BINDINGS: &[Entry] = &[
     Entry::new(Command::GoSent, Binding::chord('g', 't')),
     Entry::new(Command::GoDrafts, Binding::chord('g', 'd')),
     Entry::new(Command::GoArchive, Binding::chord('g', 'a')),
+    Entry::new(Command::GoOutbox, Binding::chord('g', 'o')),
+    Entry::new(Command::SyncAll, Binding::cmd('r')),
     Entry::new(Command::ToggleTheme, Binding::cmd_shift('l')),
     Entry::new(Command::ToggleReadingMode, Binding::cmd_shift('r')),
     Entry::new(Command::ToggleExpandThread, Binding::plain('o')),
@@ -585,6 +601,8 @@ pub const SUPERHUMAN_BINDINGS: &[Entry] = &[
     Entry::new(Command::GoSent, Binding::chord('g', 't')),
     Entry::new(Command::GoDrafts, Binding::chord('g', 'd')),
     Entry::new(Command::GoArchive, Binding::chord('g', 'e')),
+    Entry::new(Command::GoOutbox, Binding::chord('g', 'o')),
+    Entry::new(Command::SyncAll, Binding::cmd('r')),
     Entry::new(Command::ToggleTheme, Binding::cmd_shift('l')),
     Entry::new(Command::ToggleReadingMode, Binding::cmd_shift('r')),
     Entry::new(Command::ToggleExpandThread, Binding::plain('o')),
@@ -644,6 +662,8 @@ pub const GMAIL_BINDINGS: &[Entry] = &[
     Entry::new(Command::GoSent, Binding::chord('g', 't')),
     Entry::new(Command::GoDrafts, Binding::chord('g', 'd')),
     Entry::new(Command::GoArchive, Binding::chord('g', 'a')),
+    Entry::new(Command::GoOutbox, Binding::chord('g', 'o')),
+    Entry::new(Command::SyncAll, Binding::cmd('r')),
     Entry::new(Command::ToggleTheme, Binding::cmd_shift('l')),
     Entry::new(Command::ToggleReadingMode, Binding::cmd_shift('r')),
     Entry::new(Command::ToggleExpandThread, Binding::plain('o')),
@@ -910,6 +930,8 @@ pub fn execute(cmd: Command, s: &mut AppState, tx: &mut Tx) -> bool {
         Command::GoSent => go(s, Folder::Role(MailboxRole::Sent)),
         Command::GoDrafts => go(s, Folder::Role(MailboxRole::Drafts)),
         Command::GoArchive => go(s, Folder::Role(MailboxRole::Archive)),
+        Command::GoOutbox => go(s, Folder::Outbox),
+        Command::SyncAll => s.start_check_all(),
         Command::ToggleTheme => s.toggle_theme(tx),
         Command::ToggleReadingMode => s.toggle_reading_mode(),
         Command::ToggleExpandThread => s.toggle_expand_thread(),
@@ -1010,7 +1032,7 @@ pub fn handle_with(keymap: &Keymap, s: &mut AppState, ev: &KeyEvent, tx: &mut Tx
     if s.settings.is_some() {
         return false;
     }
-    if s.phase != Phase::Inbox || s.sheet.is_some() || s.palette.is_some() {
+    if s.phase != Phase::Inbox || s.sheet.is_some() || s.palette.is_some() || s.sys.reauth.is_some() || s.sys.cert_inspect.is_some() {
         return false;
     }
     if s.compose.is_some() {

@@ -172,10 +172,7 @@ pub fn build_app_menus(keymap: &Keymap, sig: &MenuSignature) -> Vec<MenuItem<App
     items.push(MenuItem::with_action("Archive", run_cmd(Command::GoArchive)).id("mailbox-archive").menu("Mailbox").enabled(inbox));
     items.push(MenuItem::separator().menu("Mailbox"));
     items.push(with_key(
-        MenuItem::new("Sync All Mailboxes", |s: &mut AppState, _| s.sync_all_accounts())
-            .id("mailbox-sync-all")
-            .menu("Mailbox")
-            .enabled(inbox),
+        MenuItem::with_action("Sync All Mailboxes", run_cmd(Command::SyncAll)).id("mailbox-sync-all").menu("Mailbox").enabled(inbox),
         accel("cmd+r"),
     ));
     items.push(

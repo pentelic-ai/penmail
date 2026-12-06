@@ -240,12 +240,14 @@ pub enum Folder {
     SmartView(pm_store::SmartView),
     /// Search results for a query (as typed).
     Search(String),
+    /// Outgoing messages queued, sending, failed, or scheduled locally.
+    Outbox,
 }
 
 impl Folder {
     pub fn filter(&self) -> ListFilter {
         match self {
-            Folder::AllInboxes | Folder::Search(_) => ListFilter::AllInboxes,
+            Folder::AllInboxes | Folder::Search(_) | Folder::Outbox => ListFilter::AllInboxes,
             Folder::NeedsReply => ListFilter::NeedsReply,
             Folder::Snoozed => ListFilter::Snoozed,
             Folder::Starred => ListFilter::Starred,
@@ -397,6 +399,8 @@ pub struct AppState {
     pub ai: crate::ai::AiState,
     /// macOS integration state (notifications, Dock badge, menu bar extra, context menus, drag-and-drop).
     pub macos: crate::macos::MacosState,
+    /// System states: offline reachability, Outbox, auth-expired, error cards, check-all, skeletons.
+    pub sys: crate::system::SystemState,
 }
 
 impl AppState {
@@ -445,6 +449,7 @@ impl AppState {
             fx: crate::motion::Fx::default(),
             sample_sent: None,
             ai: crate::ai::AiState::default(),
+            sys: crate::system::SystemState::default(),
             confirm_sign_out: false,
             vault: crate::encryption::Vault::Unknown,
             settings: None,
@@ -749,6 +754,7 @@ impl AppState {
             Folder::SmartView(sv) => sv.title().into(),
             Folder::Search(_) => "Search".into(),
             Folder::Snoozed => "Snoozed".into(),
+            Folder::Outbox => "Outbox".into(),
         }
     }
 
@@ -801,6 +807,9 @@ impl AppState {
                     self.items = self.sample_items.iter().filter(|it| pm_store::matches_smart_view(*sv, it, &own)).cloned().collect();
                 }
                 Folder::Search(_) => {}
+                Folder::Outbox => {
+                    self.sys.outbox_selected = (!self.sys.outbox.is_empty()).then_some(0);
+                }
                 Folder::AllInboxes | Folder::Role(_) => {
                     self.items = self.sample_items.clone();
                 }
@@ -910,10 +919,20 @@ impl AppState {
             self.sort_items_for_grouping();
         }
         self.unread = store.unread_inbox_count().unwrap_or(0);
+        self.sys.outbox = store.outbox_drafts().unwrap_or_default();
+        if self.folder == Folder::Outbox {
+            self.sys.outbox_selected =
+                self.sys.outbox_selected.filter(|&n| n < self.sys.outbox.len()).or((!self.sys.outbox.is_empty()).then_some(0));
+        }
         self.snoozed_items = store.snoozed_with_until(10).unwrap_or_default();
         self.search_ui.indexed_total = store.indexed_message_count().unwrap_or(0);
         self.search_ui.saved = crate::search::load_saved(&store);
         self.coverage = store.coverage_by_role(MailboxRole::Inbox).unwrap_or_default();
+        self.sys.outbox = store.outbox_drafts().unwrap_or_default();
+        if self.folder == Folder::Outbox {
+            self.sys.outbox_selected =
+                self.sys.outbox_selected.filter(|&n| n < self.sys.outbox.len()).or((!self.sys.outbox.is_empty()).then_some(0));
+        }
         self.selected =
             keep.and_then(|id| self.items.iter().position(|i| i.meta.id == id)).or(if self.items.is_empty() { None } else { Some(0) });
         self.contacts = store.contacts(200).unwrap_or_default();
@@ -1003,6 +1022,17 @@ impl AppState {
         self.inbox.merged_reply_account = Some(item.meta.account.clone());
         let raw = store.body(&item.meta.id).ok().flatten();
         self.sync_reader_for_store(store, &item, raw.as_deref());
+        // F: the reading-pane skeleton waits for a cold body (`states-06`); a bounce reads as a card.
+        match raw.as_deref() {
+            Some(bytes) => {
+                self.sys.finish_body_load();
+                self.check_bounce_for_raw(&item.meta.id, bytes, Some(store));
+            }
+            None => {
+                self.sys.begin_body_load();
+                self.sys.bounce = None;
+            }
+        }
         // Package I: summarize once the body is in (a no-op where on-device AI isn't available).
         if raw.is_some() {
             self.request_ai_summary_for_selected();
@@ -1693,6 +1723,7 @@ impl AppState {
         }
         c.refresh_schedule(self.now_secs(), self.snooze_offset(), &self.contacts);
         self.compose = Some(c);
+        self.sync_compose_offline_state();
     }
 
     /// Opens Compose in a separate native macOS window in live desktop mode (lead decision 5),
@@ -1749,6 +1780,7 @@ impl AppState {
         c.refresh_from_hint(&self.contacts);
         self.sending_inline = None;
         self.compose = Some(c);
+        self.sync_compose_offline_state();
     }
 
     pub fn reopen_draft(&mut self, d: &pm_core::Draft) {
@@ -1756,6 +1788,7 @@ impl AppState {
         c.refresh_schedule(self.now_secs(), self.snooze_offset(), &self.contacts);
         c.refresh_from_hint(&self.contacts);
         self.compose = Some(c);
+        self.sync_compose_offline_state();
     }
 
     /// Spawns or focuses the separate native compose window when running live on desktop.
@@ -1961,6 +1994,11 @@ impl AppState {
     /// ⌘Return: validates recipients & attachments, handles scheduled/offline states, then queues
     /// the message for the configured undo delay (default 10 s) and closes compose.
     pub fn send_compose(&mut self) {
+        // F: the Mac has no network, so the draft goes straight to the Outbox (`states-03`).
+        if !self.sys.network_online {
+            self.queue_offline_send();
+            return;
+        }
         let now = self.now_secs();
         let scheduled_at = match self.compose.as_ref().map(|c| &c.send_state) {
             Some(crate::compose::SendState::Scheduled { at }) => Some(*at),
@@ -2070,8 +2108,10 @@ impl AppState {
 
     /// Opens the mailbox settings / re-auth sheet for a failed compose send (`compose-06`).
     pub fn reauth_compose_account(&mut self) {
-        self.minimize_compose();
-        self.open_settings(crate::settings::Section::Account);
+        // F's reconnect sheet for the draft's sending account (`states-04`), over the composer.
+        if let Some(id) = self.compose.as_ref().and_then(|c| c.choice()).map(|ch| ch.account.clone()) {
+            self.open_reauth(&id);
+        }
     }
 
     /// Whether the account behind the open draft can hold mail itself (so it goes out with the

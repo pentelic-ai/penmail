@@ -64,6 +64,7 @@ pub enum Cmd {
     OpenSnoozed(MessageId),
     Search(String),
     AddMailbox,
+    SyncAll,
     Shortcuts,
     ToggleTheme,
     ToggleSidebar,
@@ -464,6 +465,18 @@ pub fn commands(s: &AppState) -> Vec<Item> {
         false,
         Cmd::GoNeedsReply,
     );
+    if !s.sys.network_online || s.sys.outbox_count() > 0 {
+        add(
+            "Commands",
+            "Go to Outbox",
+            "Queued, failed and scheduled sends".into(),
+            format!("{} queued", s.sys.outbox_count()),
+            "G O",
+            RowIcon::ArrowRight,
+            false,
+            Cmd::Go(Folder::Outbox),
+        );
+    }
     add(
         "Commands",
         "Go to Sent",
@@ -557,6 +570,16 @@ pub fn commands(s: &AppState) -> Vec<Item> {
         RowIcon::Plus,
         false,
         Cmd::AddMailbox,
+    );
+    add(
+        "Penmail",
+        "Check all accounts",
+        format!("Sync {} accounts now", s.accounts.len()),
+        String::new(),
+        "⌘R",
+        RowIcon::RotateCcw,
+        false,
+        Cmd::SyncAll,
     );
     add(
         "Penmail",
@@ -1034,6 +1057,7 @@ pub fn run(s: &mut AppState, cmd: Cmd, tx: &mut Tx) {
             }
         }
         Cmd::AddMailbox => s.open_add_account(),
+        Cmd::SyncAll => s.start_check_all(),
         Cmd::Shortcuts => {
             s.shortcuts = true;
             s.shortcuts_filter = TextEdit::new("");

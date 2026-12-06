@@ -45,9 +45,22 @@ pub(super) fn side_item(i: &Ink, key: String, lead: El, label_text: &str, count:
 
 fn section_accounts(s: &AppState, i: &Ink) -> El {
     let filtering = !s.inbox.account_filter.is_empty();
-    let count_text =
-        if filtering { format!("{} / {}", s.inbox.account_filter.len(), s.accounts.len()) } else { s.accounts.len().to_string() };
-    let count_color = if filtering { i.accent } else { i.icon };
+    let paused = s.sys.paused_or_expired_count();
+    let count_text = if filtering {
+        format!("{} / {}", s.inbox.account_filter.len(), s.accounts.len())
+    } else if paused > 0 {
+        // F (`states-04`): mailboxes waiting on sign-in, a certificate or a rate limit.
+        format!("{paused} paused")
+    } else {
+        s.accounts.len().to_string()
+    };
+    let count_color = if filtering {
+        i.accent
+    } else if paused > 0 {
+        i.warning
+    } else {
+        i.icon
+    };
     let add_btn = row()
         .key("add-account")
         .role("button")
@@ -249,6 +262,62 @@ fn account_drop_and_menu(r: El, s: &AppState, i: &Ink, a: &Account) -> El {
         s.macos.context_menu = Some(crate::macos::menus::ContextMenu::open_sidebar_account([p.x, p.y], id_ctx.clone()));
     });
     if drop { r.fill(i.accent_soft).border(1.0, i.accent).child(text("Move").font(mono(size::XS)).color(i.accent)) } else { r }
+}
+
+/// F (`states-04`): a mailbox that needs sign-in, has a changed certificate, is rate-limited or
+/// paused shows a 42 pt row with the reason under its name; clicking it opens the reconnect sheet.
+fn account_warning_row(s: &AppState, i: &Ink, a: &Account) -> Option<El> {
+    let auth_issue = s.sys.auth_issue_for(&a.id);
+    let tls_issue = s.sys.tls_issue_for(&a.id);
+    let rate_issue = s.sys.rate_limits.iter().find(|r| r.account == a.id);
+    let is_paused = s.sys.paused_accounts.contains(&a.id);
+    if auth_issue.is_none() && tls_issue.is_none() && rate_issue.is_none() && !is_paused {
+        return None;
+    }
+    let (sub, tone, ic) = if auth_issue.is_some() {
+        ("sign in required", i.warning, &icons::ALERT_TRIANGLE)
+    } else if tls_issue.is_some() {
+        ("certificate changed", i.danger, &icons::SHIELD_ALERT)
+    } else if rate_issue.is_some() {
+        ("rate-limited", i.warning, &icons::CLOCK)
+    } else {
+        ("sync paused", i.warning, &icons::ALERT_TRIANGLE)
+    };
+    let aid = a.id.clone();
+    let is_auth = auth_issue.is_some();
+    Some(
+        row()
+            .key(format!("f-acct-{}", a.id))
+            .role("listitem")
+            .label(format!("{}, {sub}", a.label()))
+            .focusable(true)
+            .h(42.0)
+            .mx(8.0)
+            .pl(10.0)
+            .pr(12.0)
+            .gap(10.0)
+            .center_y()
+            .fill(crate::theme::srgb_mix(i.bg, tone, 0.08))
+            .hover_fill(crate::theme::srgb_mix(i.bg, tone, 0.14))
+            .border_sides([0.0, 0.0, 0.0, 2.0], tone)
+            .on_press(move |s: &mut AppState| {
+                if is_auth {
+                    s.open_reauth(&aid);
+                } else {
+                    s.set_folder(Folder::Account(aid.clone()));
+                }
+            })
+            .child(row().w(16.0).center().child(account_dot(a.color, 8.0)))
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(1.0)
+                    .child(text(a.label().to_owned()).font(sans(size::SM, 400.0)).color(i.ink).truncate())
+                    .child(text(sub).font(mono(size::XS)).color(tone).truncate()),
+            )
+            .child(icon(ic, 15.0).color(tone)),
+    )
 }
 
 fn drop_line(i: &Ink) -> El {
@@ -767,7 +836,31 @@ pub(super) fn sidebar(s: &AppState, i: &Ink) -> El {
             Some(s.inbox.snoozed_count),
             is(&Folder::Snoozed),
             Folder::Snoozed,
-        ))
+        ));
+    if !s.sys.network_online || s.sys.outbox_count() > 0 || is(&Folder::Outbox) {
+        let outbox_active = is(&Folder::Outbox);
+        let outbox_count = s.sys.outbox_count() as u32;
+        let outbox_row = row()
+            .key("f-outbox")
+            .role("listitem")
+            .label("Outbox")
+            .focusable(true)
+            .focus_selected(outbox_active)
+            .h(30.0)
+            .mx(8.0)
+            .px(12.0)
+            .gap(10.0)
+            .center_y()
+            .fill(if outbox_active { i.accent_soft } else { rune::Color::TRANSPARENT })
+            .hover_fill(if outbox_active { i.accent_soft } else { i.hover })
+            .border_sides([0.0, 0.0, 0.0, 2.0], if outbox_active { i.accent } else { rune::Color::TRANSPARENT })
+            .on_press(|s: &mut AppState| s.set_folder(Folder::Outbox))
+            .child(row().w(16.0).center().child(icon(&icons::UPLOAD, 16.0).color(i.warning)))
+            .child(text("Outbox").font(sans(size::SM, 400.0)).color(if outbox_active { i.ink } else { i.text }).grow(1.0).truncate())
+            .children((outbox_count > 0).then(|| text(outbox_count.to_string()).font(mono(size::XS)).color(i.warning)));
+        items = items.child(outbox_row);
+    }
+    items = items
         .child(side_item(
             i,
             "f-starred".into(),
@@ -800,6 +893,10 @@ pub(super) fn sidebar(s: &AppState, i: &Ink) -> El {
     let tree_mode = !s.inbox.expanded_accounts.is_empty();
 
     for a in &s.accounts {
+        if let Some(warn) = account_warning_row(s, i, a) {
+            items = items.child(warn);
+            continue;
+        }
         items = items.child(account_row(s, i, a, tree_mode));
         if s.inbox.expanded_accounts.contains(&a.id) {
             let ord = s.inbox.folder_orders.get(&a.id).map(Vec::as_slice).unwrap_or(&[]);

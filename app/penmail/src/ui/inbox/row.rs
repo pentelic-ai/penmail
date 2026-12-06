@@ -589,9 +589,10 @@ pub(super) fn msg_row(s: &AppState, i: &Ink, vis: &[usize], vis_pos: usize, idx:
     let read_fx = s.fx.read_for(&m.id);
     let arrived = s.fx.arrived.contains(&m.id).then_some(s.fx.seq);
     let dragging = s.macos.drag.is_dragging_message(&m.id);
+    let queued = s.sys.queued_reply_for(&m.id).is_some();
     let version = (
         (s.selected == Some(idx), m.unread(), m.flags.bits(), s.replied_ids.contains(&m.id), it.thread_count, vis_pos, i.is_dark()),
-        (star_fx, read_fx, arrived, dragging),
+        (star_fx, read_fx, arrived, dragging, queued),
         (s.inbox.density, s.inbox.show_preview, s.inbox.group_by, bulk, checked, range),
         (&s.folder, merged, s.inbox.row_tags.get(&m.id), s.inbox.snoozed_until.get(&m.id)),
         (group.clone(), header),

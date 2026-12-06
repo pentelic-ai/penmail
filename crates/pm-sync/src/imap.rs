@@ -78,6 +78,8 @@ pub struct ImapProvider {
     password: zeroize::Zeroizing<String>,
     /// Capabilities to ignore even when the server offers them (tests of the fallbacks).
     without: Caps,
+    /// Optional Keychain-pinned SHA-256 certificate fingerprint for the IMAP host.
+    pinned_sha256: Option<String>,
 }
 
 impl std::fmt::Debug for ImapProvider {
@@ -96,7 +98,13 @@ async fn timed<T>(what: &str, fut: impl std::future::Future<Output = Result<T>>)
 
 impl ImapProvider {
     pub fn new(account: AccountId, settings: ImapSettings, password: String) -> Self {
-        Self { account, settings, password: zeroize::Zeroizing::new(password), without: Caps::default() }
+        Self { account, settings, password: zeroize::Zeroizing::new(password), without: Caps::default(), pinned_sha256: None }
+    }
+
+    /// Sets an optional Keychain-pinned SHA-256 fingerprint for this IMAP host.
+    pub fn with_pinned_sha256(mut self, sha256: Option<String>) -> Self {
+        self.pinned_sha256 = sha256;
+        self
     }
 
     /// Ignores the capabilities set in `caps` (to exercise the fallbacks against servers that
@@ -119,14 +127,14 @@ impl ImapProvider {
             .map_err(|source| Error::Connect { host: host.clone(), source })?;
         match ep.security {
             Security::Plain => Ok(Stream::Plain(tcp)),
-            Security::Tls => Ok(Stream::Tls(Box::new(tls_wrap(&host, tcp).await?))),
+            Security::Tls => Ok(Stream::Tls(Box::new(tls_wrap(&host, ep.port, tcp, self.pinned_sha256.as_deref(), false).await?))),
             Security::StartTls => {
                 // Read the greeting, ask for STARTTLS, then hand the socket to TLS.
                 let mut client = Client::new(tcp);
                 client.read_response().await.map_err(|e| Error::Imap(e.to_string()))?;
                 client.run_command_and_check_ok("STARTTLS", None).await.map_err(imap_err)?;
                 let tcp = client.into_inner();
-                Ok(Stream::Tls(Box::new(tls_wrap(&host, tcp).await?)))
+                Ok(Stream::Tls(Box::new(tls_wrap(&host, ep.port, tcp, self.pinned_sha256.as_deref(), true).await?)))
             }
         }
     }
@@ -209,15 +217,59 @@ fn remote_name(id: &MailboxId, account: &AccountId) -> String {
     id.as_str().strip_prefix(account.as_str()).and_then(|s| s.strip_prefix('/')).unwrap_or(id.as_str()).to_owned()
 }
 
-async fn tls_wrap(host: &str, tcp: TcpStream) -> Result<TlsStream<TcpStream>> {
+async fn tls_wrap(host: &str, port: u16, tcp: TcpStream, pinned_sha256: Option<&str>, starttls: bool) -> Result<TlsStream<TcpStream>> {
     let connector = native_tls::TlsConnector::builder()
         .min_protocol_version(Some(native_tls::Protocol::Tlsv12))
         .build()
         .map_err(|e| Error::Tls { host: host.to_owned(), detail: e.to_string() })?;
-    tokio_native_tls::TlsConnector::from(connector)
-        .connect(host, tcp)
-        .await
-        .map_err(|e| Error::Tls { host: host.to_owned(), detail: e.to_string() })
+    match tokio_native_tls::TlsConnector::from(connector).connect(host, tcp).await {
+        Ok(stream) => {
+            if let Some(expected) = pinned_sha256
+                && let Ok(Some(cert)) = stream.get_ref().peer_certificate()
+                && let Ok(der) = cert.to_der()
+            {
+                crate::tls::verify_peer_der(host, port, &der, Some(expected), true)?;
+            }
+            Ok(stream)
+        }
+        Err(first_err) => {
+            // Reconnect once purely to read the peer's DER certificate for SHA-256 verification.
+            // Never sends IMAP LOGIN or credentials unless the presented SHA-256 matches the Keychain pin.
+            let probe_tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port)))
+                .await
+                .map_err(|_| Error::Tls { host: host.to_owned(), detail: first_err.to_string() })?
+                .map_err(|_| Error::Tls { host: host.to_owned(), detail: first_err.to_string() })?;
+            let probe_tcp = if starttls {
+                let mut client = Client::new(probe_tcp);
+                client.read_response().await.map_err(|_| Error::Tls { host: host.to_owned(), detail: first_err.to_string() })?;
+                client
+                    .run_command_and_check_ok("STARTTLS", None)
+                    .await
+                    .map_err(|_| Error::Tls { host: host.to_owned(), detail: first_err.to_string() })?;
+                client.into_inner()
+            } else {
+                probe_tcp
+            };
+            let probe_conn = native_tls::TlsConnector::builder()
+                .min_protocol_version(Some(native_tls::Protocol::Tlsv12))
+                .danger_accept_invalid_certs(true)
+                .build()
+                .map_err(|_| Error::Tls { host: host.to_owned(), detail: first_err.to_string() })?;
+            let probe_stream = tokio_native_tls::TlsConnector::from(probe_conn)
+                .connect(host, probe_tcp)
+                .await
+                .map_err(|_| Error::Tls { host: host.to_owned(), detail: first_err.to_string() })?;
+            let der = probe_stream
+                .get_ref()
+                .peer_certificate()
+                .ok()
+                .flatten()
+                .and_then(|c| c.to_der().ok())
+                .ok_or_else(|| Error::Tls { host: host.to_owned(), detail: first_err.to_string() })?;
+            crate::tls::verify_peer_der(host, port, &der, pinned_sha256, false)?;
+            Ok(probe_stream)
+        }
+    }
 }
 
 /// Maps LIST attributes (RFC 6154 SPECIAL-USE) and common names to a role.
@@ -986,7 +1038,21 @@ pub mod smtp {
             .credentials(Credentials::new(settings.username.clone(), password.to_owned()))
             .timeout(Some(std::time::Duration::from_secs(60)))
             .build();
-        transport.send(message).await.map_err(|e| Error::Smtp(e.to_string()))?;
+        transport.send(message).await.map_err(|e| {
+            let msg = e.to_string();
+            let lc = msg.to_ascii_lowercase();
+            let code = e.status().map(|c| {
+                let s = c.severity as u16;
+                let cat = c.category as u16;
+                let det = c.detail as u16;
+                s * 100 + cat * 10 + det
+            });
+            if code == Some(535) || lc.contains("535") || lc.contains("5.7.8") || lc.contains("authentication") {
+                Error::SmtpAuth { host: ep.host.clone(), port: ep.port, code: code.or(Some(535)), response: msg }
+            } else {
+                Error::Smtp(msg)
+            }
+        })?;
         Ok(())
     }
 }

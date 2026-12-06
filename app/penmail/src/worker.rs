@@ -115,6 +115,10 @@ pub fn start(handle: AppHandle<AppState>) {
     ctx.rt.spawn(async move { crate::sync::sync_loop(c).await });
     let c = ctx.clone();
     ctx.rt.spawn(async move { crate::sync::watch_pairings(c).await });
+    let c = ctx.clone();
+    ctx.rt.spawn(async move { reachability_monitor(c).await });
+    let c = ctx.clone();
+    ctx.rt.spawn(async move { disk_monitor(c).await });
 }
 
 pub fn kick_snoozes() {
@@ -1700,9 +1704,18 @@ pub fn spawn_account(ctx: &Arc<Ctx>, account: Account) {
                     if !exists {
                         return;
                     }
-                    let (id, msg) = (account.id.clone(), e.to_string());
-                    c.handle.update(move |s, _| s.sync_error(&id, msg));
-                    tokio::time::sleep(backoff).await;
+                    let pause = matches!(e.classify(), pm_sync::ErrorKind::Auth { .. } | pm_sync::ErrorKind::TlsCertChanged { .. });
+                    let retry_wait = match e.classify() {
+                        pm_sync::ErrorKind::RateLimited { retry_after_secs, .. } => Duration::from_secs(retry_after_secs.max(5)),
+                        _ => backoff,
+                    };
+                    let acct = account.clone();
+                    c.handle.update(move |s, _| s.record_sync_error(&acct, &e));
+                    if pause {
+                        // Stop hammering the server until the user reconnects or trusts the cert.
+                        return;
+                    }
+                    tokio::time::sleep(retry_wait).await;
                     backoff = (backoff * 2).min(Duration::from_secs(300));
                     continue;
                 }
@@ -1733,7 +1746,8 @@ fn imap_provider(c: &Ctx, account: &Account) -> Option<pm_sync::imap::ImapProvid
     let settings = account.imap.clone()?;
     let secret = c.secrets.get(&account.credential_service(), &settings.username, Scope::Device).ok()??;
     let password = String::from_utf8(secret.to_vec()).ok()?;
-    Some(pm_sync::imap::ImapProvider::new(account.id.clone(), settings, password))
+    let pinned = pm_sync::tls::pinned_fingerprint(c.secrets.as_ref(), &settings.imap.host, settings.imap.port);
+    Some(pm_sync::imap::ImapProvider::new(account.id.clone(), settings, password).with_pinned_sha256(pinned))
 }
 
 /// Folders kept in sync (the rest are fetched when opened).
@@ -1792,9 +1806,12 @@ async fn sync_once(c: &Arc<Ctx>, account: &Account) -> Result<(), pm_sync::Error
         kick_ops();
     }
     let notify_email = account.email.clone();
+    let done_id = account.id.clone();
     c.handle.update(move |s, tx| {
         s.last_sync = Some(std::time::SystemTime::now());
-        s.syncing_accounts.clear();
+        s.syncing_accounts.remove(&done_id);
+        s.clear_account_errors(&done_id);
+        s.finish_check_all_account(&done_id);
         // New mail glides in (`arrive-row`): a sync commit has no input behind it, so Rune would
         // land it at once; ask for the motion when the list gained rows at the top.
         if s.reload_arrivals() {
@@ -2089,10 +2106,53 @@ async fn send_now(ctx: &Arc<Ctx>, d: pm_core::Draft) {
             spawn_sync_once(ctx, account);
         }
         Err(e) => {
-            let (id, msg) = (d.id.clone(), e.to_string());
-            let m2 = msg.clone();
-            let _ = tokio::task::spawn_blocking(move || open_store(&c).map(|s| s.fail_draft(&id, &m2))).await;
-            ctx.handle.update(move |s, _| s.send_finished(&d.id, crate::compose::Outcome::Failed { from, error: msg }));
+            let id = d.id.clone();
+            let now = crate::compose::now();
+            match e.classify() {
+                pm_sync::ErrorKind::Network => {
+                    let retry_at = now + 15;
+                    let _ =
+                        tokio::task::spawn_blocking(move || open_store(&c).map(|s| s.defer_draft(&id, retry_at, Some("offline")))).await;
+                    ctx.handle.update(|s, _| {
+                        s.set_network_online(false);
+                        s.sys.offline_toast = Some("Reply queued · sends when you reconnect".into());
+                        s.reload_from_store();
+                    });
+                }
+                pm_sync::ErrorKind::RateLimited { retry_after_secs, .. } => {
+                    let retry_at = now + retry_after_secs as i64;
+                    let msg = e.to_string();
+                    let m2 = msg.clone();
+                    let _ = tokio::task::spawn_blocking(move || open_store(&c).map(|s| s.defer_draft(&id, retry_at, Some(&m2)))).await;
+                    let c2 = ctx.clone();
+                    let aid = d.account.clone();
+                    let account =
+                        tokio::task::spawn_blocking(move || open_store(&c2).and_then(|s| s.account(&aid).ok())).await.ok().flatten();
+                    ctx.handle.update(move |s, _| {
+                        if let Some(a) = account.as_ref() {
+                            s.record_sync_error(a, &e);
+                        }
+                        s.reload_from_store();
+                    });
+                }
+                _ => {
+                    let msg = e.to_string();
+                    let m2 = msg.clone();
+                    let _ = tokio::task::spawn_blocking(move || open_store(&c).map(|s| s.fail_draft(&id, &m2))).await;
+                    let c2 = ctx.clone();
+                    let aid = d.account.clone();
+                    let account =
+                        tokio::task::spawn_blocking(move || open_store(&c2).and_then(|s| s.account(&aid).ok())).await.ok().flatten();
+                    let recipient = d.to.clone();
+                    ctx.handle.update(move |s, _| {
+                        if let Some(a) = account.as_ref() {
+                            s.record_send_failure(&d.id, a, &recipient, &e);
+                        } else {
+                            s.send_finished(&d.id, crate::compose::Outcome::Failed { from, error: msg });
+                        }
+                    });
+                }
+            }
         }
     }
 }
@@ -2110,7 +2170,247 @@ fn draft_recipients(d: &pm_core::Draft) -> Vec<pm_core::Address> {
 fn spawn_sync_once(ctx: &Arc<Ctx>, account: Account) {
     let c = ctx.clone();
     ctx.rt.spawn(async move {
-        let _ = sync_once(&c, &account).await;
+        if let Err(e) = sync_once(&c, &account).await {
+            let acct = account.clone();
+            c.handle.update(move |s, _| s.record_sync_error(&acct, &e));
+        }
+    });
+}
+
+// ───────────────────────────── system states (Package F) ─────────────────────────────
+
+/// Polls macOS SystemConfiguration reachability (`scutil -r 1.1.1.1`) and flushes queued Outbox
+/// drafts and pending ops automatically on reconnect.
+async fn reachability_monitor(ctx: Arc<Ctx>) {
+    let mut was_online = true;
+    loop {
+        let online = tokio::task::spawn_blocking(|| {
+            #[cfg(target_os = "macos")]
+            {
+                let Ok(out) = std::process::Command::new("/usr/sbin/scutil").args(["-r", "1.1.1.1"]).output() else {
+                    return true;
+                };
+                crate::system::parse_scutil_reachability(&String::from_utf8_lossy(&out.stdout))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                true
+            }
+        })
+        .await
+        .unwrap_or(true);
+        if online != was_online {
+            was_online = online;
+            ctx.handle.update(move |s, _| s.set_network_online(online));
+            if online {
+                ctx.outbox.notify_one();
+                ctx.ops.notify_one();
+                check_all_accounts();
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+/// Checks local volume free space and Penmail body cache size periodically.
+async fn disk_monitor(ctx: Arc<Ctx>) {
+    loop {
+        let dir = ctx.data_dir.clone();
+        let status = tokio::task::spawn_blocking(move || pm_sync::disk::check_disk(&dir)).await.ok().flatten();
+        if let Some(st) = status {
+            ctx.handle.update(move |s, _| {
+                s.sys.disk = Some(st);
+            });
+        }
+        tokio::time::sleep(Duration::from_secs(300)).await;
+    }
+}
+
+/// ⌘R: runs a concurrent sync pass across every stored mailbox.
+pub fn check_all_accounts() {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let c2 = c.clone();
+        let accounts = tokio::task::spawn_blocking(move || open_store(&c2).and_then(|s| s.accounts().ok()).unwrap_or_default())
+            .await
+            .unwrap_or_default();
+        for account in accounts {
+            spawn_sync_once(&c, account);
+        }
+    });
+}
+
+/// Microsoft Graph PKCE re-authentication for an existing account (prefills `login_hint`).
+pub fn reauth_microsoft(account: Account) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let res: Result<(), String> = async {
+            use pm_sync::graph::oauth;
+            let lb = oauth::Loopback::bind().await.map_err(|e| e.to_string())?;
+            let attempt = oauth::Attempt::new(&lb.redirect_uri, Some(&account.email)).map_err(|e| e.to_string())?;
+            let url = attempt.url.clone();
+            c.handle.update(move |s, tx| {
+                if let Some(r) = s.sys.reauth.as_mut() {
+                    r.oauth_url = Some(url.clone());
+                }
+                crate::ui::parts::open(tx, &url);
+            });
+            let query = lb.wait(Duration::from_secs(600)).await.map_err(|e| e.to_string())?;
+            let code = attempt.accept(&query).map_err(|e| e.to_string())?;
+            let http = reqwest::Client::new();
+            let tokens = oauth::exchange(&http, &oauth::token_url(), &attempt, &code).await.map_err(|e| e.to_string())?;
+            let refresh = tokens.refresh.ok_or("Microsoft didn't return a refresh token")?;
+            c.secrets.set(&account.credential_service(), &account.email, refresh.as_bytes(), Scope::Device).map_err(|e| e.to_string())?;
+            let c2 = c.clone();
+            let aid = account.id.clone();
+            let now = crate::compose::now();
+            let _ = tokio::task::spawn_blocking(move || open_store(&c2).map(|s| s.requeue_account_drafts(&aid, now))).await;
+            Ok(())
+        }
+        .await;
+        match res {
+            Ok(()) => {
+                let id = account.id.clone();
+                c.handle.update(move |s, _| s.reauth_succeeded(&id));
+                c.outbox.notify_one();
+                spawn_account(&c, account);
+            }
+            Err(msg) => c.handle.update(move |s, _| s.reauth_failed(msg)),
+        }
+    });
+}
+
+/// IMAP app-password re-entry: verifies against the server before updating the Keychain, then
+/// auto-retries failed Outbox drafts and resumes syncing.
+pub fn reauth_imap(account: Account, password: String) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let res: Result<(), String> = async {
+            let settings = account.imap.clone().ok_or("This account has no IMAP settings")?;
+            let pinned = pm_sync::tls::pinned_fingerprint(c.secrets.as_ref(), &settings.imap.host, settings.imap.port);
+            let probe = pm_sync::imap::ImapProvider::new(account.id.clone(), settings.clone(), password.clone()).with_pinned_sha256(pinned);
+            pm_sync::Provider::verify(&probe).await.map_err(|e| e.to_string())?;
+            c.secrets
+                .set(&account.credential_service(), &settings.username, password.as_bytes(), Scope::Device)
+                .map_err(|e| e.to_string())?;
+            let c2 = c.clone();
+            let aid = account.id.clone();
+            let now = crate::compose::now();
+            let _ = tokio::task::spawn_blocking(move || open_store(&c2).map(|s| s.requeue_account_drafts(&aid, now))).await;
+            Ok(())
+        }
+        .await;
+        match res {
+            Ok(()) => {
+                let id = account.id.clone();
+                c.handle.update(move |s, _| s.reauth_succeeded(&id));
+                c.outbox.notify_one();
+                spawn_account(&c, account);
+            }
+            Err(msg) => c.handle.update(move |s, _| s.reauth_failed(msg)),
+        }
+    });
+}
+
+/// Resend API key re-entry: verifies the new key before saving to Keychain and retrying Outbox.
+pub fn reauth_resend(account: Account, key: String) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let res: Result<(), String> = async {
+            let mut addresses = vec![account.email.clone()];
+            addresses.extend(account.aliases.iter().cloned());
+            let probe = pm_sync::resend::ResendProvider::new(account.id.clone(), key.clone(), addresses, reqwest::Client::new());
+            pm_sync::Provider::verify(&probe).await.map_err(|e| e.to_string())?;
+            c.secrets.set(&account.credential_service(), &account.email, key.as_bytes(), Scope::Device).map_err(|e| e.to_string())?;
+            let c2 = c.clone();
+            let aid = account.id.clone();
+            let now = crate::compose::now();
+            let _ = tokio::task::spawn_blocking(move || open_store(&c2).map(|s| s.requeue_account_drafts(&aid, now))).await;
+            Ok(())
+        }
+        .await;
+        match res {
+            Ok(()) => {
+                let id = account.id.clone();
+                c.handle.update(move |s, _| s.reauth_succeeded(&id));
+                c.outbox.notify_one();
+                spawn_account(&c, account);
+            }
+            Err(msg) => c.handle.update(move |s, _| s.reauth_failed(msg)),
+        }
+    });
+}
+
+/// Pins a trusted SHA-256 certificate fingerprint in the macOS Keychain and resumes account sync.
+pub fn trust_tls_fingerprint(account: Account, host: String, port: u16, sha256: String) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let saved = pm_sync::tls::trust_fingerprint(c.secrets.as_ref(), &host, port, &sha256);
+        match saved {
+            Ok(()) => {
+                let h = host.clone();
+                c.handle.update(move |s, _| {
+                    s.notice = Some((format!("Trusted certificate for {h} · resuming sync"), false));
+                });
+                spawn_account(&c, account);
+            }
+            Err(e) => {
+                let msg = format!("Couldn't save certificate pin: {e}");
+                c.handle.update(move |s, _| s.notice = Some((msg, true)));
+            }
+        }
+    });
+}
+
+/// Re-queues drafts for `account` immediately (e.g. clicking "Retry now" on HTTP 429 banner).
+pub fn retry_outbox_now(account: AccountId) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let c2 = c.clone();
+        let now = crate::compose::now();
+        let _ = tokio::task::spawn_blocking(move || open_store(&c2).map(|s| s.requeue_account_drafts(&account, now))).await;
+        c.outbox.notify_one();
+    });
+}
+
+/// Unqueues a queued Outbox draft back to `draft` state so the user can edit it.
+pub fn unqueue_for_edit(id: String) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn_blocking(move || {
+        if let Some(store) = open_store(&c) {
+            let _ = store.unqueue_draft(&id);
+        }
+    });
+}
+
+/// Evicts cached message bodies older than `days` from disk and refreshes disk usage.
+pub fn trim_cache(days: u64) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let c2 = c.clone();
+        let cutoff = crate::compose::now() - (days as i64) * 86_400;
+        let (evicted, freed, status) = tokio::task::spawn_blocking(move || {
+            let (n, bytes) = open_store(&c2).and_then(|s| s.trim_cached_bodies(cutoff).ok()).unwrap_or((0, 0));
+            let disk = pm_sync::disk::check_disk(&c2.data_dir);
+            (n, bytes, disk)
+        })
+        .await
+        .unwrap_or((0, 0, None));
+        c.handle.update(move |s, _| {
+            if let Some(d) = status {
+                s.sys.disk = Some(d);
+            }
+            s.sys.disk_dismissed = true;
+            s.notice = Some((format!("Trimmed {evicted} cached messages ({} freed)", pm_sync::disk::format_bytes(freed)), false));
+        });
     });
 }
 

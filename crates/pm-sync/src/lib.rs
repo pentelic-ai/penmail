@@ -14,10 +14,13 @@
 //! Credentials are read from the Keychain ([`pm_crypto::keychain`]) by the account's
 //! [`pm_core::Account::credential_service`]; they are never stored in the database.
 
+pub mod disk;
+pub mod dsn;
 pub mod graph;
 pub mod imap;
 pub mod parse;
 pub mod resend;
+pub mod tls;
 
 use async_trait::async_trait;
 use pm_core::{Account, Mailbox, MessageMeta};
@@ -29,8 +32,16 @@ pub enum Error {
     Connect { host: String, source: std::io::Error },
     #[error("TLS with {host} failed: {detail}")]
     Tls { host: String, detail: String },
+    #[error("certificate changed on {host}:{port} ({presented_sha256})")]
+    TlsCertChanged { host: String, port: u16, presented_sha256: String, pinned_sha256: Option<String>, self_signed: bool, detail: String },
     #[error("the server refused the password for {0}")]
     Login(String),
+    #[error("SMTP auth failed on {host}:{port}: {response}")]
+    SmtpAuth { host: String, port: u16, code: Option<u16>, response: String },
+    #[error("{provider} paused requests for {retry_after_secs}s (HTTP 429)")]
+    RateLimited { provider: String, host: String, retry_after_secs: u64, detail: String },
+    #[error("local disk is {percent_used}% full ({available_bytes} bytes free)")]
+    DiskFull { available_bytes: u64, total_bytes: u64, percent_used: u8 },
     #[error("no password saved for this mailbox")]
     NoCredentials,
     #[error("IMAP: {0}")]
@@ -59,9 +70,13 @@ impl From<Error> for pm_core::Error {
     fn from(e: Error) -> Self {
         match e {
             Error::Login(s) => pm_core::Error::Auth(s),
+            Error::SmtpAuth { response, .. } => pm_core::Error::Auth(response),
             Error::NoCredentials => pm_core::Error::Auth(e.to_string()),
             Error::Unsupported(s) => pm_core::Error::Unsupported(s),
-            Error::Connect { .. } | Error::Tls { .. } | Error::Timeout(_) => pm_core::Error::Network(e.to_string()),
+            Error::Connect { .. } | Error::Tls { .. } | Error::TlsCertChanged { .. } | Error::Timeout(_) | Error::RateLimited { .. } => {
+                pm_core::Error::Network(e.to_string())
+            }
+            Error::DiskFull { .. } => pm_core::Error::Storage(e.to_string()),
             other => pm_core::Error::Other(other.to_string()),
         }
     }
@@ -391,11 +406,96 @@ pub enum Applied {
     Gone,
 }
 
+/// High-level error classification used by the worker and UI recovery cards (`states-04`, `states-05`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ErrorKind {
+    /// Host unreachable, offline, DNS failure, or timeout.
+    Network,
+    /// OAuth token expired/revoked, IMAP login refused, Resend 401/403, or SMTP 535 auth failure.
+    Auth { code: Option<String>, detail: String },
+    /// Provider HTTP 429 throttle with a Retry-After duration.
+    RateLimited { provider: String, host: String, retry_after_secs: u64, detail: String },
+    /// Self-signed or rotated TLS certificate on an IMAP/SMTP host.
+    TlsCertChanged { host: String, port: u16, presented_sha256: String, pinned_sha256: Option<String>, self_signed: bool, detail: String },
+    /// Local storage nearly full.
+    DiskSpace { available_bytes: u64, total_bytes: u64, percent_used: u8 },
+    /// Non-auth SMTP/send failure with optional parsed status code and raw response.
+    SendFailed { code: Option<String>, response: String },
+    /// Unclassified error.
+    Other(String),
+}
+
+/// Parses an HTTP `Retry-After` header value (integer seconds) with a fallback default.
+pub(crate) fn parse_retry_after(headers: &reqwest::header::HeaderMap, default_secs: u64) -> u64 {
+    headers
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(default_secs)
+}
+
 impl Error {
-    /// Worth retrying later (network trouble), as opposed to the server refusing.
+    /// Classifies this provider error into an actionable recovery category.
+    pub fn classify(&self) -> ErrorKind {
+        match self {
+            Error::Connect { .. } | Error::Timeout(_) => ErrorKind::Network,
+            Error::Login(detail) => ErrorKind::Auth { code: Some("AUTH EXPIRED".into()), detail: detail.clone() },
+            Error::NoCredentials => ErrorKind::Auth { code: Some("NO CREDENTIALS".into()), detail: self.to_string() },
+            Error::SmtpAuth { code, response, .. } => {
+                ErrorKind::Auth { code: Some(format!("SMTP {}", code.unwrap_or(535))), detail: response.clone() }
+            }
+            Error::RateLimited { provider, host, retry_after_secs, detail } => ErrorKind::RateLimited {
+                provider: provider.clone(),
+                host: host.clone(),
+                retry_after_secs: *retry_after_secs,
+                detail: detail.clone(),
+            },
+            Error::TlsCertChanged { host, port, presented_sha256, pinned_sha256, self_signed, detail } => ErrorKind::TlsCertChanged {
+                host: host.clone(),
+                port: *port,
+                presented_sha256: presented_sha256.clone(),
+                pinned_sha256: pinned_sha256.clone(),
+                self_signed: *self_signed,
+                detail: detail.clone(),
+            },
+            Error::DiskFull { available_bytes, total_bytes, percent_used } => {
+                ErrorKind::DiskSpace { available_bytes: *available_bytes, total_bytes: *total_bytes, percent_used: *percent_used }
+            }
+            Error::Smtp(resp) => {
+                let lc = resp.to_ascii_lowercase();
+                if lc.contains("535") || lc.contains("5.7.8") || lc.contains("authentication") {
+                    ErrorKind::Auth { code: Some("SMTP 535".into()), detail: resp.clone() }
+                } else {
+                    let code = resp
+                        .split_whitespace()
+                        .find(|t| t.len() == 3 && t.chars().all(|c| c.is_ascii_digit()))
+                        .map(|c| format!("SMTP {c}"));
+                    ErrorKind::SendFailed { code, response: resp.clone() }
+                }
+            }
+            Error::Other(m) if m.starts_with("network:") || m.contains("dns error") || m.contains("error sending request") => {
+                ErrorKind::Network
+            }
+            Error::Imap(m) => {
+                let lc = m.to_ascii_lowercase();
+                if lc.contains("connection") || lc.contains("broken pipe") || lc.contains("io error") || lc.contains("eof") {
+                    ErrorKind::Network
+                } else if lc.contains("authenticationfailed") || lc.contains("invalid credentials") {
+                    ErrorKind::Auth { code: Some("IMAP AUTH".into()), detail: m.clone() }
+                } else {
+                    ErrorKind::Other(m.clone())
+                }
+            }
+            other => ErrorKind::Other(other.to_string()),
+        }
+    }
+
+    /// Worth retrying later (network trouble or rate limit), as opposed to auth/cert/refusal.
     pub fn is_transient(&self) -> bool {
         match self {
-            Error::Connect { .. } | Error::Tls { .. } | Error::Timeout(_) => true,
+            Error::Connect { .. } | Error::Tls { .. } | Error::Timeout(_) | Error::RateLimited { .. } => true,
+            Error::TlsCertChanged { .. } | Error::SmtpAuth { .. } | Error::DiskFull { .. } => false,
             Error::Imap(m) => {
                 let m = m.to_ascii_lowercase();
                 m.contains("connection") || m.contains("broken pipe") || m.contains("io error") || m.contains("eof")
@@ -484,7 +584,8 @@ pub fn provider_for(account: &Account, secrets: &pm_crypto::keychain::Shared) ->
                 .get(&account.credential_service(), &settings.username, pm_crypto::keychain::Scope::Device)?
                 .ok_or(Error::NoCredentials)?;
             let password = String::from_utf8(secret.to_vec()).map_err(|_| Error::NoCredentials)?;
-            Ok(Box::new(imap::ImapProvider::new(account.id.clone(), settings, password)))
+            let pinned = tls::pinned_fingerprint(secrets.as_ref(), &settings.imap.host, settings.imap.port);
+            Ok(Box::new(imap::ImapProvider::new(account.id.clone(), settings, password).with_pinned_sha256(pinned)))
         }
         K::Graph => {
             let http =
@@ -643,5 +744,34 @@ mod op_tests {
         assert!(Error::Imap("connection reset".into()).is_transient());
         assert!(!Error::Imap("NO [TRYCREATE] no such mailbox".into()).is_transient());
         assert!(!Error::Login("a".into()).is_transient());
+        assert!(
+            Error::RateLimited { provider: "Resend".into(), host: "api.resend.com".into(), retry_after_secs: 42, detail: "burst".into() }
+                .is_transient()
+        );
+        assert!(
+            !Error::TlsCertChanged {
+                host: "mail.northwind.internal".into(),
+                port: 993,
+                presented_sha256: "AA:BB".into(),
+                pinned_sha256: None,
+                self_signed: true,
+                detail: "self-signed".into(),
+            }
+            .is_transient()
+        );
+        assert!(matches!(
+            Error::SmtpAuth {
+                host: "smtp.fastmail.com".into(),
+                port: 465,
+                code: Some(535),
+                response: "535 5.7.8 Auth credentials invalid".into(),
+            }
+            .classify(),
+            ErrorKind::Auth { code: Some(ref c), .. } if c == "SMTP 535"
+        ));
+        assert!(matches!(
+            Error::DiskFull { available_bytes: 1_400_000_000, total_bytes: 500_000_000_000, percent_used: 94 }.classify(),
+            ErrorKind::DiskSpace { percent_used: 94, .. }
+        ));
     }
 }

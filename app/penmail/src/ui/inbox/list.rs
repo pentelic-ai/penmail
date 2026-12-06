@@ -101,6 +101,10 @@ fn account_filter_row(s: &AppState, i: &Ink) -> El {
             .border(1.0, if selected { i.accent } else { Color::TRANSPARENT })
             .on_press(move |s: &mut AppState| s.toggle_account_filter(id.clone()))
             .child(account_dot(a.color, 8.0));
+        // F (`states-04`): a mailbox that needs sign-in or has a changed certificate wears a warning ring.
+        if !selected && (s.sys.auth_issue_for(&a.id).is_some() || s.sys.tls_issue_for(&a.id).is_some()) {
+            dot_btn = dot_btn.border(1.0, i.warning);
+        }
         if dimmed {
             dot_btn = dot_btn.opacity(0.36);
         }
@@ -123,7 +127,14 @@ fn account_filter_row(s: &AppState, i: &Ink) -> El {
             .child(text("on").font(mono(size::XS)).color(i.accent))
     } else {
         let multi = matches!(s.folder, Folder::AllInboxes | Folder::Starred | Folder::NeedsReply | Folder::SmartView(_));
-        text(if multi { "all mailboxes" } else { "one mailbox" }).font(mono(size::XS)).color(i.icon)
+        let txt = if !s.sys.network_online {
+            "cached locally"
+        } else if multi {
+            "all mailboxes"
+        } else {
+            "one mailbox"
+        };
+        text(txt).font(mono(size::XS)).color(i.icon)
     };
 
     row()
@@ -808,6 +819,9 @@ pub(super) fn list(s: &AppState, i: &Ink) -> El {
     if s.folder == Folder::SmartView(SmartView::FollowUps) {
         return follow_ups_view(s, i);
     }
+    if s.folder == Folder::Outbox {
+        return outbox_list(s, i);
+    }
     let vis = s.visible();
     let filtering_accts = !s.inbox.account_filter.is_empty();
     let bulk_active = s.inbox.bulk_mode || !s.inbox.bulk_selected.is_empty();
@@ -860,6 +874,12 @@ pub(super) fn list(s: &AppState, i: &Ink) -> El {
                 ))
                 .font(mono(size::XS))
                 .color(i.accent)
+            } else if !s.sys.network_online {
+                // F (`states-03`): offline, with what's waiting to go out.
+                let q = s.sys.queued_count();
+                row().gap(6.0).center_y().child(icon(&icons::WIFI_OFF, 13.0).color(i.warning)).child(
+                    text(if q > 0 { format!("offline · {q} queued") } else { "offline".into() }).font(mono(size::XS)).color(i.warning),
+                )
             } else if let Some(drag) = &s.macos.drag.row {
                 // G's drag (`states-09`): the header counts what's in flight.
                 text(format!("moving {} thread{}", drag.thread_count, if drag.thread_count == 1 { "" } else { "s" }))
@@ -878,6 +898,12 @@ pub(super) fn list(s: &AppState, i: &Ink) -> El {
                 text(format!("{} starred · {} account{}", s.items.len(), distinct.len(), if distinct.len() == 1 { "" } else { "s" }))
                     .font(mono(size::XS))
                     .color(i.muted)
+            } else if s.sys.paused_or_expired_count() > 0 {
+                // F (`states-04`): unread across the mailboxes that are still syncing.
+                let (active, total) = s.active_account_counts();
+                row()
+                    .child(crate::ui::parts::rolling_number("head-unread", i64::from(n_unread), mono(size::XS), i.muted, s.fx.unread_rose))
+                    .child(text(format!(" unread · {active} of {total} active")).font(mono(size::XS)).color(i.muted))
             } else {
                 row()
                     .child(crate::ui::parts::rolling_number("head-unread", i64::from(n_unread), mono(size::XS), i.muted, s.fx.unread_rose))
@@ -1002,7 +1028,24 @@ pub(super) fn list(s: &AppState, i: &Ink) -> El {
         .fill(i.surface)
         .border_sides([0.0, 1.0, 0.0, 1.0], i.border)
         .child(head.key("list-head"))
-        .child(coverage_bar(s, i).key("list-coverage"));
+        .child(match crate::ui::skeleton::check_all_drawer(s, i, LIST_W) {
+            // F (`states-06`): ⌘R's "Checking N accounts…" drawer takes the coverage bar's place.
+            Some(drawer) => col().key("list-coverage").w_full().child(drawer),
+            None => coverage_bar(s, i).key("list-coverage"),
+        });
+    // F's account-level recovery cards (`states-04`, `states-05`), most urgent first.
+    if let Some(auth) = s.sys.active_auth_banner() {
+        pane = pane.child(crate::ui::banners::auth_expired_banner(s, i, auth));
+    }
+    if let Some(tls) = s.sys.active_tls_banner() {
+        pane = pane.child(crate::ui::banners::tls_mismatch_card(i, tls, false, true));
+    }
+    if let Some(rl) = s.sys.rate_limits.first() {
+        pane = pane.child(crate::ui::banners::rate_limited_card(i, rl, s.now_secs(), false, true));
+    }
+    if let Some(disk) = s.sys.disk.as_ref().filter(|d| d.low && !s.sys.disk_dismissed) {
+        pane = pane.child(crate::ui::banners::disk_full_card(i, disk, false, true));
+    }
     if briefing_visible {
         pane = pane.child(briefing::card(s, i));
     }
@@ -1110,13 +1153,9 @@ fn search_list(s: &AppState, i: &Ink, q: &str) -> El {
 }
 
 fn empty_list(s: &AppState, i: &Ink) -> El {
-    // First sync (`states-02`): skeleton rows with the highlight sweeping down the list.
+    // First sync (`states-02` / `states-06`): skeleton rows with the highlight sweeping down the list.
     if !s.accounts.is_empty() && !s.syncing_accounts.is_empty() {
-        let mut c = col().key("skeleton").role("status").label("Syncing").w_full().grow(1.0).min_h(0.0).clip_soft(0.0);
-        for n in 0..8 {
-            c = c.child(parts::skeleton_row(i, n, LIST_W));
-        }
-        return c;
+        return crate::ui::skeleton::skeleton_list(i, s.sys.list_compact, 8);
     }
     let (title, body) = if s.accounts.is_empty() {
         ("No mailboxes yet", "Add an IMAP mailbox to bring its mail here. Gmail is coming soon.")
@@ -1153,4 +1192,131 @@ fn empty_list(s: &AppState, i: &Ink) -> El {
         );
     }
     c
+}
+
+fn outbox_list(s: &AppState, i: &Ink) -> El {
+    let n = s.sys.outbox.len();
+    let status_txt = if !s.sys.network_online {
+        format!("{n} queued · offline")
+    } else if n == 0 {
+        "empty".into()
+    } else {
+        format!("{n} message{}", if n == 1 { "" } else { "s" })
+    };
+    let head = col().w_full().pt(16.0).px(16.0).pb(12.0).border_sides([0.0, 0.0, 1.0, 0.0], i.border).child(
+        row()
+            .w_full()
+            .justify_between()
+            .items_end()
+            .child(text("Outbox").font(mono(size::XL).tracking(-0.4)).color(i.ink))
+            .child(text(status_txt).font(mono(size::XS)).color(if !s.sys.network_online { i.warning } else { i.muted })),
+    );
+    let mut pane = col().key("list").w(LIST_W).h_full().min_h(0.0).fill(i.surface).border_sides([0.0, 1.0, 0.0, 1.0], i.border).child(head);
+    if let Some(rl) = s.sys.rate_limits.first() {
+        pane = pane.child(crate::ui::banners::rate_limited_card(i, rl, s.now_secs(), false, true));
+    }
+    if s.sys.outbox.is_empty() {
+        return pane.child(
+            col()
+                .key("outbox-empty")
+                .w_full()
+                .grow(1.0)
+                .center()
+                .gap(8.0)
+                .px(32.0)
+                .child(icon(&icons::UPLOAD, 24.0).color(i.border_strong))
+                .child(text("Outbox is empty").font(mono(size::MD)).color(i.emphasis))
+                .child(
+                    text("Messages queued offline, rate-limited, or waiting to retry appear here.")
+                        .font(sans(size::SM, 400.0))
+                        .color(i.muted)
+                        .wrap()
+                        .align(rune::Align::Center),
+                ),
+        );
+    }
+    let mut rows = col().key("outbox-rows").role("list").label("Outbox messages").w_full();
+    let now_ts = now(s);
+    for (idx, d) in s.sys.outbox.iter().enumerate() {
+        let on = s.sys.outbox_selected == Some(idx);
+        let acct_color = s.account(&d.account).map(|a| a.color).unwrap_or(0);
+        let badge = match d.state {
+            pm_core::DraftState::Queued => crate::ui::banners::queued_badge(i, &format!("ob-q-{idx}"), "queued"),
+            pm_core::DraftState::Sending => row()
+                .h(17.0)
+                .px(6.0)
+                .gap(5.0)
+                .center_y()
+                .fill(i.accent_soft)
+                .border(1.0, i.accent)
+                .child(parts::spinner(&format!("ob-sp-{idx}"), parts::Spin::Sm, i.accent))
+                .child(text("sending").font(mono(size::XS)).color(i.accent)),
+            pm_core::DraftState::Failed => row()
+                .h(17.0)
+                .px(6.0)
+                .center_y()
+                .fill(crate::theme::srgb_mix(i.bg, i.danger, 0.12))
+                .border(1.0, crate::theme::srgb_mix(i.border, i.danger, 0.5))
+                .child(text("failed").font(mono(size::XS)).color(i.danger)),
+            pm_core::DraftState::Scheduled => row()
+                .h(17.0)
+                .px(6.0)
+                .center_y()
+                .fill(i.accent_soft)
+                .border(1.0, i.accent)
+                .child(text("scheduled").font(mono(size::XS)).color(i.accent)),
+            pm_core::DraftState::Draft => el(),
+        };
+        let to_lbl = if d.to.trim().is_empty() { "(no recipient)".to_owned() } else { d.to.clone() };
+        let subj = if d.subject.trim().is_empty() { "(no subject)".to_owned() } else { d.subject.clone() };
+        let snip = pm_core::snippet_of(&d.body, 120);
+        let r = row()
+            .key(format!("outbox-row-{}", d.id))
+            .role("listitem")
+            .label(format!("{to_lbl}, {subj}"))
+            .focusable(true)
+            .focus_selected(on)
+            .w_full()
+            .gap(10.0)
+            .pl(14.0)
+            .pr(16.0)
+            .py(12.0)
+            .fill(if on { i.accent_soft } else { i.surface })
+            .hover_fill(if on { i.accent_soft } else { i.hover })
+            .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+            .on_press(move |s: &mut AppState| {
+                s.sys.outbox_selected = Some(idx);
+            })
+            .child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(2.0).fill(if on {
+                i.accent
+            } else {
+                crate::theme::account_hue(acct_color)
+            }))
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(3.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .center_y()
+                            .child(text(to_lbl).font(sans(size::MD, 500.0)).color(i.ink).grow(1.0).truncate())
+                            .child(text(super::row::short_time(d.updated_at, now_ts)).font(mono(size::XS)).color(i.muted)),
+                    )
+                    .child(text(subj).font(sans(size::SM, 400.0)).color(i.emphasis).truncate())
+                    .child(text(snip).font(sans(size::SM, 400.0)).color(i.muted).truncate())
+                    .child(
+                        row()
+                            .mt(3.0)
+                            .gap(6.0)
+                            .center_y()
+                            .child(text(format!("as {}", d.from.email)).font(mono(size::XS)).color(i.icon).truncate())
+                            .child(badge),
+                    ),
+            );
+        rows = rows.child(r);
+    }
+    pane.child(col().key("outbox-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(rows))
 }

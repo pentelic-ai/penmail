@@ -591,3 +591,38 @@ async fn lists_and_downloads_graph_attachments() {
     let bytes = p.fetch_attachment(&msg, &atts[0]).await.unwrap();
     assert_eq!(bytes, b"%PDF-1.7");
 }
+
+#[tokio::test]
+async fn graph_429_with_long_retry_after_returns_rate_limited() {
+    let (server, p, _) = setup().await;
+    Mock::given(method("POST"))
+        .and(path("/me/sendMail"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "35")
+                .set_body_json(json!({"error": {"code": "ApplicationThrottled", "message": "Mailbox concurrency limit"}})),
+        )
+        .mount(&server)
+        .await;
+    let out = Outgoing {
+        from: Address::new(None, "support@fernhill.example"),
+        to: vec![Address::new(None, "mira@lakeside.example")],
+        cc: vec![],
+        bcc: vec![],
+        subject: "Throttle test".into(),
+        text: "Hi".into(),
+        html: None,
+        attachments: vec![],
+        in_reply_to: None,
+        references: vec![],
+        send_at: None,
+    };
+    let err = p.send(&out).await.unwrap_err();
+    match err {
+        Error::RateLimited { provider, retry_after_secs, .. } => {
+            assert_eq!(provider, "Microsoft Graph");
+            assert_eq!(retry_after_secs, 35);
+        }
+        other => panic!("expected RateLimited, got {other:?}"),
+    }
+}
