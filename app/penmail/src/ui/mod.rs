@@ -7,6 +7,8 @@ pub mod inbox;
 pub mod move_sheet;
 pub mod palette;
 pub mod parts;
+pub mod shortcuts;
+pub mod snooze_sheet;
 pub mod welcome;
 
 use rune::{Cx, El, col};
@@ -29,6 +31,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     if s.phase == Phase::Inbox && s.sheet == Some(Sheet::Move) {
         root = root.child(move_sheet::sheet(s, &i));
     }
+    if s.phase == Phase::Inbox && s.sheet == Some(Sheet::Snooze) {
+        root = root.child(snooze_sheet::sheet(s, &i));
+    }
     if s.phase == Phase::Inbox {
         if s.compose.is_some() {
             root = root.child(compose::window(s, &i));
@@ -38,6 +43,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         }
         if s.palette.is_some() {
             root = root.child(palette::palette(s, &i));
+        }
+        if s.shortcuts {
+            root = root.child(shortcuts::sheet(s, &i));
         }
     }
     root

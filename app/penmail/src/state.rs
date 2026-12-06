@@ -27,6 +27,8 @@ pub enum Sheet {
     AddAccount,
     /// The "Move to…" folder picker for the selected message.
     Move,
+    /// The snooze picker for the selected message.
+    Snooze,
 }
 
 /// One step `z` can take back.
@@ -34,6 +36,8 @@ pub enum Sheet {
 pub enum Undo {
     /// A mail action in the op log.
     Op { op: i64, what: &'static str },
+    /// A snooze (undo wakes it).
+    Snooze { message: MessageId },
     /// Sample data (headless): the item as it was, and where.
     Sample { index: usize, item: Box<ListItem>, what: &'static str },
 }
@@ -207,12 +211,15 @@ pub enum Folder {
     Account(AccountId),
     /// Search results for a query (as typed).
     Search(String),
+    /// Every snoozed message.
+    Snoozed,
 }
 
 impl Folder {
     pub fn filter(&self) -> ListFilter {
         match self {
             Folder::AllInboxes | Folder::Search(_) => ListFilter::AllInboxes,
+            Folder::Snoozed => ListFilter::Snoozed,
             Folder::Role(r) => ListFilter::Role(*r),
             Folder::Account(a) => ListFilter::AccountInbox(a.clone()),
         }
@@ -286,6 +293,8 @@ pub struct AppState {
     pub shortcuts: bool,
     /// The sample inbox, for searching headless scenes.
     pub sample_items: Vec<ListItem>,
+    /// `g` was pressed: the next letter picks a folder.
+    pub go_chord: bool,
 }
 
 impl AppState {
@@ -326,6 +335,7 @@ impl AppState {
             palette: None,
             shortcuts: false,
             sample_items: Vec::new(),
+            go_chord: false,
         }
     }
 
@@ -379,6 +389,7 @@ impl AppState {
             Folder::Role(r) => format!("{r:?}"),
             Folder::Account(a) => self.account(a).map(|a| a.label().to_owned()).unwrap_or_else(|| "Inbox".into()),
             Folder::Search(_) => "Search".into(),
+            Folder::Snoozed => "Snoozed".into(),
         }
     }
 
@@ -387,7 +398,9 @@ impl AppState {
         self.selected = None;
         self.body = Body::default();
         if self.sample {
-            if !self.searching() {
+            if self.folder == Folder::Snoozed {
+                self.items.clear();
+            } else if !self.searching() {
                 self.items = self.sample_items.clone();
                 if !self.items.is_empty() {
                     self.select(0);
@@ -462,6 +475,62 @@ impl AppState {
                 }
             }
         }
+    }
+}
+
+// ───────────────────────────── snooze ─────────────────────────────
+
+impl AppState {
+    /// `h`: the snooze picker for the selected message.
+    pub fn open_snooze(&mut self) {
+        if self.selected_item().is_some() {
+            self.sheet = Some(Sheet::Snooze);
+        }
+    }
+
+    /// Sample scenes use UTC so snapshots don't depend on the Mac's time zone.
+    fn snooze_offset(&self) -> time::UtcOffset {
+        if self.sample { time::UtcOffset::UTC } else { crate::snooze::local_offset() }
+    }
+
+    pub fn snooze_presets(&self) -> Vec<crate::snooze::Preset> {
+        crate::snooze::presets(self.now_secs(), self.snooze_offset())
+    }
+
+    /// Snoozes the selected message until `until`: it leaves the inbox and comes back unread.
+    pub fn snooze_selected(&mut self, until: i64) {
+        self.sheet = None;
+        let Some(idx) = self.selected else { return };
+        let Some(item) = self.items.get(idx).cloned() else { return };
+        let when = crate::snooze::until_label(until, self.now_secs(), self.snooze_offset());
+        if self.sample {
+            self.undo.push(Undo::Sample { index: idx, item: Box::new(item), what: "Snoozed" });
+            self.items.remove(idx);
+            self.after_remove(idx);
+            self.notice = Some((format!("Snoozed until {when} · z to undo"), false));
+            return;
+        }
+        let Some(store) = crate::worker::ctx().and_then(|c| crate::worker::open_store(&c)) else { return };
+        match store.snooze(&item.meta.id, until, self.now_secs()) {
+            Ok(()) => {
+                self.undo.push(Undo::Snooze { message: item.meta.id.clone() });
+                self.notice = Some((format!("Snoozed until {when} · z to undo"), false));
+                let keep =
+                    self.items.get(idx + 1).or_else(|| idx.checked_sub(1).and_then(|p| self.items.get(p))).map(|i| i.meta.id.clone());
+                self.body = Body::default();
+                self.reload_keep(keep);
+                crate::worker::kick_snoozes();
+            }
+            Err(e) => self.notice = Some((format!("Couldn't snooze: {e}"), true)),
+        }
+    }
+
+    /// Snoozes ended: they're back in the inbox.
+    pub fn snoozes_woke(&mut self, n: usize) {
+        if n > 0 {
+            self.notice = Some((format!("{n} snoozed message{} back in your inbox", if n == 1 { " is" } else { "s are" }), false));
+        }
+        self.reload_from_store();
     }
 }
 
@@ -671,6 +740,13 @@ impl AppState {
                 self.body = crate::sample::body(&self.items[index]);
                 self.unread = self.items.iter().filter(|i| i.meta.unread()).count() as u32;
                 self.notice = Some((format!("Undid: {what}"), false));
+            }
+            Undo::Snooze { message } => {
+                if let Some(store) = crate::worker::ctx().and_then(|c| crate::worker::open_store(&c)) {
+                    let _ = store.unsnooze(&message);
+                }
+                self.notice = Some(("Undid: Snoozed".into(), false));
+                self.reload_keep(Some(message));
             }
             Undo::Op { op, what } => {
                 let Some(ctx) = crate::worker::ctx() else { return false };

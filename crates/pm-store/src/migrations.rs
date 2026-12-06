@@ -199,4 +199,16 @@ INSERT INTO messages_fts (rowid, subject, from_name, from_email, to_text, snippe
            snippet
     FROM messages;
 "#,
+    // 6: snooze. Local only; keyed by RFC 5322 Message-ID (stable across devices and folder moves)
+    // so the vault can carry it later, with the local message id as a fallback.
+    r#"
+CREATE TABLE snoozes (
+    key          TEXT PRIMARY KEY,
+    account_id   TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    message_id   TEXT,
+    until        INTEGER NOT NULL,
+    created_at   INTEGER NOT NULL
+);
+CREATE INDEX snoozes_by_until ON snoozes (until);
+"#,
 ];

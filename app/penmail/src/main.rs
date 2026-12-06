@@ -11,6 +11,7 @@ mod compose;
 mod icons;
 mod palette;
 mod sample;
+mod snooze;
 mod state;
 mod theme;
 mod ui;
@@ -136,6 +137,15 @@ fn scenes() -> &'static [Scene] {
             sample::inbox(s);
             s.palette = Some(palette::Palette { input: rune::TextEdit::new("arch"), selected: 0 });
         }),
+        ("snooze", |s| {
+            sample::inbox(s);
+            s.clock_now = Some(sample::now());
+            s.open_snooze();
+        }),
+        ("shortcuts", |s| {
+            sample::inbox(s);
+            s.shortcuts = true;
+        }),
         ("empty", |s| {
             s.sample = true;
             s.phase = Phase::Inbox;
@@ -160,6 +170,37 @@ fn on_key(s: &mut AppState, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
     }
     if s.phase != Phase::Inbox || s.sheet.is_some() || s.compose.is_some() || s.palette.is_some() {
         return false;
+    }
+    if s.shortcuts {
+        if matches!(ev.key, rune::Key::Escape) || ev.key == rune::Key::Text("?".into()) {
+            s.shortcuts = false;
+            return true;
+        }
+        return false;
+    }
+    if s.go_chord {
+        s.go_chord = false;
+        if let rune::Key::Text(t) = &ev.key {
+            use pm_core::MailboxRole as R;
+            let f = match t.as_str() {
+                "i" => Some(state::Folder::AllInboxes),
+                "s" => Some(state::Folder::Snoozed),
+                "t" => Some(state::Folder::Role(R::Sent)),
+                "d" => Some(state::Folder::Role(R::Drafts)),
+                "a" => Some(state::Folder::Role(R::Archive)),
+                _ => None,
+            };
+            if let Some(f) = f {
+                s.search = rune::TextEdit::new("");
+                s.before_search = None;
+                s.set_folder(f);
+                return true;
+            }
+        }
+    }
+    if ev.is_command('n') && ev.mods.shift {
+        s.open_add_account();
+        return true;
     }
     if ev.is_command('k') {
         s.palette = Some(palette::Palette::new());
@@ -210,6 +251,9 @@ fn on_key(s: &mut AppState, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
         "s" => s.toggle_star(),
         "u" => s.toggle_read(),
         "v" => s.open_move(),
+        "h" => s.open_snooze(),
+        "?" => s.shortcuts = true,
+        "g" => s.go_chord = true,
         _ => return false,
     }
     true
@@ -329,6 +373,9 @@ fn dump_store(keyfile: &str) -> std::process::ExitCode {
                 a.email, m.remote_name, c.stored, c.server, c.complete, m.unread, st.uid_next, st.highest_modseq
             );
         }
+    }
+    for (key, _, until) in store.snoozes().unwrap_or_default() {
+        println!("snoozed {key} until {until}");
     }
     if let Ok(q) = std::env::var("PENMAIL_DUMP_QUERY") {
         let hits = store.search_query(&pm_store::query::parse(&q), 50).unwrap_or_default();

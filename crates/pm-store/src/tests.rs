@@ -540,3 +540,31 @@ fn coverage_flag_deltas_and_removals() {
     s.set_sync_token(&mb, Some("delta-1")).unwrap();
     assert_eq!(s.sync_token(&mb).unwrap().as_deref(), Some("delta-1"));
 }
+
+#[test]
+fn snooze_hides_and_wakes_unread() {
+    let mut s = seeded();
+    let m = first(&s);
+    s.set_flags(&m.id, Flags { seen: true, ..Flags::default() }).unwrap();
+    assert_eq!(s.unread_inbox_count().unwrap(), 2);
+    s.snooze(&m.id, 500, 100).unwrap();
+    assert_eq!(s.snoozed_until(&m.id).unwrap(), Some(500));
+    assert_eq!(s.list(&ListFilter::AllInboxes, 50).unwrap().len(), 2);
+    assert_eq!(s.list(&ListFilter::AccountInbox(AccountId::new("a1")), 50).unwrap().len(), 2);
+    let snoozed = s.list(&ListFilter::Snoozed, 50).unwrap();
+    assert_eq!(snoozed.len(), 1);
+    assert_eq!(snoozed[0].meta.id, m.id);
+    // Re-snoozing moves the time.
+    s.snooze(&m.id, 600, 110).unwrap();
+    assert_eq!(s.next_wake().unwrap(), Some(600));
+    assert_eq!(s.snoozes().unwrap(), vec![("m1@lakeside.example".to_owned(), AccountId::new("a1"), 600)]);
+    assert!(s.wake_due(599).unwrap().is_empty());
+    assert_eq!(s.wake_due(600).unwrap(), vec![m.id.clone()]);
+    assert_eq!(s.list(&ListFilter::AllInboxes, 50).unwrap().len(), 3);
+    assert!(s.message(&m.id).unwrap().unread(), "back as unread");
+    assert_eq!(s.next_wake().unwrap(), None);
+    // Unsnooze by hand.
+    s.snooze(&m.id, 900, 700).unwrap();
+    assert!(s.unsnooze(&m.id).unwrap());
+    assert_eq!(s.list(&ListFilter::Snoozed, 50).unwrap().len(), 0);
+}

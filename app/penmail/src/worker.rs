@@ -29,6 +29,8 @@ pub struct Ctx {
     pub outbox: tokio::sync::Notify,
     /// Wakes the op runner when a mail action is recorded.
     pub ops: tokio::sync::Notify,
+    /// Wakes the snooze clock when a snooze is set.
+    pub snoozes: tokio::sync::Notify,
 }
 
 static CTX: OnceLock<Arc<Ctx>> = OnceLock::new();
@@ -65,6 +67,7 @@ pub fn start(handle: AppHandle<AppState>) {
         store_key: Mutex::new(None),
         outbox: tokio::sync::Notify::new(),
         ops: tokio::sync::Notify::new(),
+        snoozes: tokio::sync::Notify::new(),
     });
     if CTX.set(ctx.clone()).is_err() {
         return;
@@ -75,6 +78,37 @@ pub fn start(handle: AppHandle<AppState>) {
     ctx.rt.spawn(async move { outbox(c).await });
     let c = ctx.clone();
     ctx.rt.spawn(async move { op_runner(c).await });
+    let c = ctx.clone();
+    ctx.rt.spawn(async move { snooze_clock(c).await });
+}
+
+pub fn kick_snoozes() {
+    if let Some(c) = ctx() {
+        c.snoozes.notify_one();
+    }
+}
+
+/// Wakes snoozed messages when their time comes (and at launch for any that came due while
+/// Penmail was closed).
+async fn snooze_clock(ctx: Arc<Ctx>) {
+    loop {
+        let c = ctx.clone();
+        let now = crate::compose::now();
+        let (woke, next) = tokio::task::spawn_blocking(move || {
+            let Some(mut store) = open_store(&c) else { return (0, None) };
+            (store.wake_due(now).map(|v| v.len()).unwrap_or(0), store.next_wake().ok().flatten())
+        })
+        .await
+        .unwrap_or_default();
+        if woke > 0 {
+            ctx.handle.update(move |s, _| s.snoozes_woke(woke));
+        }
+        let wait = match next {
+            Some(t) => Duration::from_secs((t - crate::compose::now()).clamp(1, 3600) as u64),
+            None => Duration::from_secs(3600),
+        };
+        let _ = tokio::time::timeout(wait, ctx.snoozes.notified()).await;
+    }
 }
 
 /// Asks the op runner to look at the log now.

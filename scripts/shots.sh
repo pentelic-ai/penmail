@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "${0:A:h}/.."
 cargo build -p penmail
-for scene in welcome waiting inbox add add-imap add-microsoft add-resend compose reply reply-from forward undo send-failed move archived backfill search palette palette-filtered empty; do
+for scene in welcome waiting inbox add add-imap add-microsoft add-resend compose reply reply-from forward undo send-failed move archived backfill search palette palette-filtered snooze shortcuts empty; do
   ./target/debug/penmail --scene "$scene" --snap "docs/shots/$scene.png" --size 1440x900 --settle >/dev/null
   echo "docs/shots/$scene.png"
 done

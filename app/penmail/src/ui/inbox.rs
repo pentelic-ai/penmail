@@ -106,7 +106,7 @@ fn toolbar(s: &AppState, i: &Ink) -> El {
                 )
                 .child(el().w(1.0).h(16.0).mx(6.0).fill(i.border))
                 .child(icon_button(i, "archive", "Archive", &icons::ARCHIVE).on_press(AppState::archive))
-                .child(icon_button(i, "snooze", "Snooze", &icons::CLOCK))
+                .child(icon_button(i, "snooze", "Snooze", &icons::CLOCK).on_press(AppState::open_snooze))
                 .child(star_button(s, i))
                 .child(icon_button(i, "unread", "Mark unread", &icons::MAIL).on_press(AppState::toggle_read))
                 .child(icon_button(i, "move", "Move to", &icons::FOLDER).on_press(AppState::open_move))
@@ -226,6 +226,15 @@ fn sidebar(s: &AppState, i: &Ink) -> El {
             Some(s.unread),
             is(&Folder::AllInboxes),
             Folder::AllInboxes,
+        ))
+        .child(side_item(
+            i,
+            "f-snoozed".into(),
+            lead(&icons::CLOCK, is(&Folder::Snoozed)),
+            "Snoozed",
+            None,
+            is(&Folder::Snoozed),
+            Folder::Snoozed,
         ))
         .child(side_item(
             i,
@@ -893,7 +902,7 @@ fn status(s: &AppState, i: &Ink) -> El {
                 .grow(1.0)
                 .min_w(0.0)
                 .justify_end()
-                .child(text("e archive · # delete · z undo · ? shortcuts").font(mono(size::XS)).color(i.muted)),
+                .child(text("e archive · h snooze · z undo · ? shortcuts").font(mono(size::XS)).color(i.muted)),
         )
 }
 

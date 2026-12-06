@@ -309,3 +309,67 @@ fn cmd_k_runs_commands_by_name() {
     press(&mut rt, Key::Escape);
     assert!(rt.state.palette.is_none());
 }
+
+#[test]
+fn h_snoozes_with_a_number_and_z_brings_it_back() {
+    let mut rt = rt(|s| {
+        crate::sample::inbox(s);
+        s.clock_now = Some(crate::sample::now());
+    });
+    let n = rt.state.items.len();
+    let first = rt.state.items[0].meta.id.clone();
+    key(&mut rt, "h");
+    assert_eq!(rt.state.sheet, Some(crate::state::Sheet::Snooze));
+    assert!(rt.find("snooze-sheet").is_some());
+    let presets = rt.state.snooze_presets();
+    assert!(!presets.is_empty());
+    key(&mut rt, "2");
+    assert_eq!(rt.state.sheet, None);
+    assert_eq!(rt.state.items.len(), n - 1);
+    let note = rt.state.notice.clone().unwrap().0;
+    assert!(note.starts_with(&format!("Snoozed until {}", presets[1].when)), "{note}");
+    key(&mut rt, "z");
+    assert_eq!(rt.state.items.len(), n);
+    assert_eq!(rt.state.items[0].meta.id, first);
+}
+
+#[test]
+fn every_triage_key_on_the_shortcuts_sheet_works() {
+    let mut rt = rt(crate::sample::inbox);
+    // ? opens the sheet; Escape closes it.
+    key(&mut rt, "?");
+    assert!(rt.state.shortcuts);
+    assert!(rt.find("shortcuts").is_some());
+    press(&mut rt, Key::Escape);
+    assert!(!rt.state.shortcuts);
+    // j/k move.
+    key(&mut rt, "j");
+    assert_eq!(rt.state.selected, Some(1));
+    key(&mut rt, "k");
+    assert_eq!(rt.state.selected, Some(0));
+    // r/a/f open the right compose windows (Escape keeps the draft).
+    for (k, kind) in [
+        ("r", pm_core::DraftKind::Reply),
+        ("a", pm_core::DraftKind::ReplyAll),
+        ("f", pm_core::DraftKind::Forward),
+        ("c", pm_core::DraftKind::New),
+    ] {
+        key(&mut rt, k);
+        assert_eq!(rt.state.compose.as_ref().map(|c| c.kind), Some(kind), "{k}");
+        press(&mut rt, Key::Escape);
+        assert!(rt.state.compose.is_none());
+    }
+    // g then a letter jumps.
+    key(&mut rt, "g");
+    key(&mut rt, "s");
+    assert_eq!(rt.state.folder, crate::state::Folder::Snoozed);
+    key(&mut rt, "g");
+    key(&mut rt, "i");
+    assert_eq!(rt.state.folder, crate::state::Folder::AllInboxes);
+    // The sheet lists every key it promises.
+    assert!(crate::ui::shortcuts::count() >= 25);
+    let all: Vec<&str> = crate::ui::shortcuts::SECTIONS.iter().flat_map(|(_, r)| r.iter().map(|(_, k)| *k)).collect();
+    for k in ["J", "K", "E", "#", "R", "A", "F", "S", "U", "Z", "H", "?", "⌘ K", "/"] {
+        assert!(all.contains(&k), "{k} missing from the shortcuts sheet");
+    }
+}
