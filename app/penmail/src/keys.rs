@@ -7,10 +7,11 @@
 // Presets and remapping helpers live here ready for Settings > Keyboard and downstream packages.
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use pm_core::{DraftKind, MailboxRole};
 use rune::{Key, KeyEvent, TextEdit, Tx};
+use serde::{Deserialize, Serialize};
 
 use crate::palette;
 use crate::settings;
@@ -37,7 +38,8 @@ pub enum Category {
 }
 
 /// Built-in keymap presets (lead decision #4: Penmail default, Superhuman-style, Gmail-style).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Preset {
     #[default]
     Penmail,
@@ -58,7 +60,8 @@ impl Preset {
 }
 
 /// Every named command handled by the top-level key dispatcher.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Command {
     OpenSettings,
     AddMailbox,
@@ -108,6 +111,65 @@ pub enum Command {
 }
 
 impl Command {
+    /// Every command, for Settings > Keyboard and saved overrides (keyed by [`Command::id`]).
+    pub const ALL: [Command; 51] = [
+        Command::Archive,
+        Command::Reply,
+        Command::ReplyAll,
+        Command::Forward,
+        Command::Snooze,
+        Command::ToggleStar,
+        Command::ToggleRead,
+        Command::Move,
+        Command::Delete,
+        Command::Undo,
+        Command::OpenPalette,
+        Command::FocusSearch,
+        Command::CloseSearch,
+        Command::NextMessage,
+        Command::PrevMessage,
+        Command::GoInbox,
+        Command::GoSnoozed,
+        Command::GoSent,
+        Command::GoDrafts,
+        Command::GoArchive,
+        Command::Compose,
+        Command::OpenSettings,
+        Command::AddMailbox,
+        Command::ToggleShortcuts,
+        Command::ToggleTheme,
+        Command::ToggleReadingMode,
+        Command::ToggleExpandThread,
+        Command::LoadRemoteImages,
+        Command::QuickLook,
+        Command::ToggleSidebar,
+        Command::ToggleDensity,
+        Command::ToggleSelect,
+        Command::DismissBriefing,
+        Command::GoNeedsReply,
+        Command::GoStarred,
+        Command::GoFollowUps,
+        Command::ToggleMerged,
+        Command::OpenAccountHud,
+        Command::JumpAllInboxes,
+        Command::JumpAccount(1),
+        Command::JumpAccount(2),
+        Command::JumpAccount(3),
+        Command::JumpAccount(4),
+        Command::JumpAccount(5),
+        Command::JumpAccount(6),
+        Command::JumpAccount(7),
+        Command::JumpAccount(8),
+        Command::StartTriage,
+        Command::Unsnooze,
+        Command::Unsubscribe,
+        Command::SaveSearch,
+    ];
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.id() == id)
+    }
+
     pub const fn id(self) -> &'static str {
         match self {
             Command::OpenSettings => "open-settings",
@@ -312,10 +374,11 @@ impl Command {
 }
 
 /// A single key press pattern.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum KeyMatch {
     /// Printable character with no Cmd, Ctrl or Alt held (Shift is allowed so `#` and `?` match).
-    Plain(char),
+    Plain { ch: char },
     /// Command-modified character (`ev.is_command(ch)`), with exact Shift state.
     Cmd { ch: char, shift: bool },
     /// Escape key.
@@ -325,7 +388,7 @@ pub enum KeyMatch {
 impl KeyMatch {
     pub fn matches(self, ev: &KeyEvent) -> bool {
         match self {
-            KeyMatch::Plain(ch) => {
+            KeyMatch::Plain { ch } => {
                 if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
                     return false;
                 }
@@ -338,43 +401,77 @@ impl KeyMatch {
 }
 
 /// Either a single key press or a two-key plain chord (e.g. `g` then `i`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Binding {
-    Single(KeyMatch),
-    Chord(char, char),
+    Single { key: KeyMatch },
+    Chord { first: char, second: char },
 }
 
 impl Binding {
     pub const fn plain(ch: char) -> Self {
-        Self::Single(KeyMatch::Plain(ch))
+        Self::Single { key: KeyMatch::Plain { ch } }
     }
 
     pub const fn cmd(ch: char) -> Self {
-        Self::Single(KeyMatch::Cmd { ch, shift: false })
+        Self::Single { key: KeyMatch::Cmd { ch, shift: false } }
     }
 
     pub const fn cmd_shift(ch: char) -> Self {
-        Self::Single(KeyMatch::Cmd { ch, shift: true })
+        Self::Single { key: KeyMatch::Cmd { ch, shift: true } }
     }
 
     pub const fn escape() -> Self {
-        Self::Single(KeyMatch::Escape)
+        Self::Single { key: KeyMatch::Escape }
     }
 
     pub const fn chord(first: char, second: char) -> Self {
-        Self::Chord(first, second)
+        Self::Chord { first, second }
     }
 
     /// Formats the binding as keycap tokens for `parts::kbd` (e.g. `["⌘", "⇧", "N"]` or `["G", "I"]`).
     pub fn caps(self) -> Vec<String> {
         let cap = |ch: char| ch.to_ascii_uppercase().to_string();
         match self {
-            Binding::Single(KeyMatch::Plain(' ')) => vec!["Space".into()],
-            Binding::Single(KeyMatch::Plain(ch)) => vec![cap(ch)],
-            Binding::Single(KeyMatch::Cmd { ch, shift: false }) => vec!["⌘".into(), cap(ch)],
-            Binding::Single(KeyMatch::Cmd { ch, shift: true }) => vec!["⌘".into(), "⇧".into(), cap(ch)],
-            Binding::Single(KeyMatch::Escape) => vec!["Esc".into()],
-            Binding::Chord(a, b) => vec![cap(a), cap(b)],
+            Binding::Single { key: KeyMatch::Plain { ch: ' ' } } => vec!["Space".into()],
+            Binding::Single { key: KeyMatch::Plain { ch } } => vec![cap(ch)],
+            Binding::Single { key: KeyMatch::Cmd { ch, shift: false } } => vec!["⌘".into(), cap(ch)],
+            Binding::Single { key: KeyMatch::Cmd { ch, shift: true } } => vec!["⌘".into(), "⇧".into(), cap(ch)],
+            Binding::Single { key: KeyMatch::Escape } => vec!["Esc".into()],
+            Binding::Chord { first, second } => vec![cap(first), cap(second)],
+        }
+    }
+
+    /// Compact display string (e.g. "E", "⌘K", "G I") for banners and status labels.
+    pub fn display(self) -> String {
+        self.caps().join(" ")
+    }
+
+    /// Builds a single-key binding from a recorded key event (ignores Escape and bare modifiers).
+    pub fn from_event(ev: &KeyEvent) -> Option<Self> {
+        if ev.key == Key::Escape {
+            return None;
+        }
+        match &ev.key {
+            Key::Command(ch) if ev.mods.cmd => {
+                Some(Self::Single { key: KeyMatch::Cmd { ch: ch.to_ascii_lowercase(), shift: ev.mods.shift } })
+            }
+            Key::Text(t) => {
+                let mut chars = t.chars();
+                let ch = chars.next()?;
+                if chars.next().is_some() || ch.is_control() || ch.is_whitespace() {
+                    return None;
+                }
+                if ev.mods.cmd {
+                    Some(Self::Single { key: KeyMatch::Cmd { ch: ch.to_ascii_lowercase(), shift: ev.mods.shift } })
+                } else if !ev.mods.ctrl && !ev.mods.alt {
+                    let normalized = if ch.is_ascii_alphabetic() { ch.to_ascii_lowercase() } else { ch };
+                    Some(Self::plain(normalized))
+                } else {
+                    None
+                }
+            }
+            _ => None,
         }
     }
 }
@@ -575,6 +672,14 @@ pub fn preset_entries(preset: Preset) -> &'static [Entry] {
     }
 }
 
+/// Compact persisted representation of a [`Keymap`] for the vault and `penmail.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedKeymap {
+    #[serde(default)]
+    pub preset: Preset,
+    #[serde(default)]
+    pub overrides: BTreeMap<String, Vec<Binding>>,
+}
 /// Active keymap built from a preset plus optional per-command overrides.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Keymap {
@@ -626,6 +731,57 @@ impl Keymap {
         self.entries.iter().filter(|e| e.command == command).map(|e| e.binding).collect()
     }
 
+    /// Preset default bindings for `command`.
+    pub fn default_bindings_for(&self, command: Command) -> Vec<Binding> {
+        preset_entries(self.preset).iter().filter(|e| e.command == command).map(|e| e.binding).collect()
+    }
+
+    /// Whether `command` differs from its active preset default.
+    pub fn is_custom(&self, command: Command) -> bool {
+        self.bindings_for(command) != self.default_bindings_for(command)
+    }
+
+    /// Other commands in the same scope sharing any binding with `command`.
+    pub fn conflicts_for(&self, command: Command) -> Vec<Command> {
+        let mine = self.bindings_for(command);
+        let mut out = Vec::new();
+        for (scope, binding, cmds) in self.conflicts() {
+            if scope == command.scope() && mine.contains(&binding) && cmds.contains(&command) {
+                for c in cmds {
+                    if c != command && !out.contains(&c) {
+                        out.push(c);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn to_saved(&self) -> SavedKeymap {
+        let mut overrides = BTreeMap::new();
+        for cmd in Command::ALL {
+            if self.is_custom(cmd) {
+                overrides.insert(cmd.id().to_owned(), self.bindings_for(cmd));
+            }
+        }
+        SavedKeymap { preset: self.preset, overrides }
+    }
+
+    pub fn from_saved(saved: &SavedKeymap) -> Self {
+        let mut km = Self::for_preset(saved.preset);
+        for (id, bindings) in &saved.overrides {
+            if let Some(cmd) = Command::from_id(id)
+                && !bindings.is_empty()
+            {
+                km.entries.retain(|e| e.command != cmd);
+                for &b in bindings {
+                    km.entries.push(Entry::new(cmd, b));
+                }
+            }
+        }
+        km
+    }
+
     /// Finds the single-key command matching `ev` in `scope`.
     pub fn lookup(&self, ev: &KeyEvent, scope: Scope) -> Option<Command> {
         self.entries.iter().find_map(|e| {
@@ -633,7 +789,7 @@ impl Keymap {
                 return None;
             }
             match e.binding {
-                Binding::Single(km) if km.matches(ev) => Some(e.command),
+                Binding::Single { key: km } if km.matches(ev) => Some(e.command),
                 _ => None,
             }
         })
@@ -652,7 +808,7 @@ impl Keymap {
                 return None;
             }
             match e.binding {
-                Binding::Chord(a, b) if a == prefix && b == ch => Some(e.command),
+                Binding::Chord { first: a, second: b } if a == prefix && b == ch => Some(e.command),
                 _ => None,
             }
         })
@@ -669,7 +825,7 @@ impl Keymap {
         if chars.next().is_some() {
             return None;
         }
-        self.entries.iter().any(|e| e.scope == scope && matches!(e.binding, Binding::Chord(a, _) if a == ch)).then_some(ch)
+        self.entries.iter().any(|e| e.scope == scope && matches!(e.binding, Binding::Chord { first: a, .. } if a == ch)).then_some(ch)
     }
 
     /// Returns every `(scope, binding)` bound to more than one distinct command.
@@ -800,9 +956,11 @@ pub fn execute(cmd: Command, s: &mut AppState, tx: &mut Tx) -> bool {
     true
 }
 
-/// Top-level key handler using the preset chosen on this Mac (`pref.keymap`, onboarding-07).
+/// Top-level key handler using the active keymap on `AppState` (preset from onboarding-07 or
+/// Settings > Keyboard, plus any custom overrides).
 pub fn handle(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    handle_with(&Keymap::for_preset(s.onboarding.preset), s, ev, tx)
+    let km = s.keymap.clone();
+    handle_with(&km, s, ev, tx)
 }
 
 /// Top-level key handler parameterized by a [`Keymap`] so presets and custom overrides can swap

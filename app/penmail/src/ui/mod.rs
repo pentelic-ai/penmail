@@ -57,7 +57,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let mut root = col().key("root").w_full().h_full().fill(i.bg).hover_motion_within(hover_in, hover_out).child(screen);
     // The recovery key and unlock screens come first; sheets wait behind them.
     let inbox = s.phase == Phase::Inbox && !s.vault.needs_screen() && s.settings.is_none() && !s.onboarding.screen();
-    if inbox && s.sheet == Some(Sheet::AddAccount) {
+    // Add mailbox also opens over Settings → Accounts (E).
+    if s.phase == Phase::Inbox && !s.vault.needs_screen() && !s.onboarding.screen() && s.sheet == Some(Sheet::AddAccount) {
         root = root.child(add_account::sheet(s, &i));
     }
     if inbox && s.sheet == Some(Sheet::Move) {

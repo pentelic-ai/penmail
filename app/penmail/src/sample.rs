@@ -367,13 +367,108 @@ pub fn apply_reader(s: &mut AppState, idx: usize) {
     }
 }
 
-/// Settings sample data: devices and rules after the canvas frames.
+/// Rich 8-account sample set for Settings screens (`settings-01..09`), `.example` only, no Gmail.
+fn rich_settings_accounts() -> Vec<Account> {
+    let imap = |host: &str, email: &str| {
+        Some(ImapSettings {
+            imap: Endpoint::new(host, 993, Security::Tls),
+            smtp: Endpoint::new(host.replace("imap", "smtp"), 465, Security::Tls),
+            username: email.into(),
+        })
+    };
+    vec![
+        Account {
+            id: AccountId::new("set-1"),
+            provider: ProviderKind::Graph,
+            email: "alex@northwind.example".into(),
+            display_name: Some("Northwind · Work".into()),
+            color: 0,
+            imap: None,
+            aliases: vec![],
+        },
+        Account {
+            id: AccountId::new("set-2"),
+            provider: ProviderKind::Graph,
+            email: "billing@northwind.example".into(),
+            display_name: Some("Billing".into()),
+            color: 1,
+            imap: None,
+            aliases: vec!["invoices@northwind.example".into(), "receipts@northwind.example".into()],
+        },
+        Account {
+            id: AccountId::new("set-3"),
+            provider: ProviderKind::Graph,
+            email: "alex.rivera@outlook.example".into(),
+            display_name: Some("Outlook · personal".into()),
+            color: 2,
+            imap: None,
+            aliases: vec![],
+        },
+        Account {
+            id: AccountId::new("set-4"),
+            provider: ProviderKind::Imap,
+            email: "support@fernhill.example".into(),
+            display_name: Some("Fernhill support".into()),
+            color: 3,
+            imap: imap("imap.fernhill.example", "support@fernhill.example"),
+            aliases: vec![],
+        },
+        Account {
+            id: AccountId::new("set-5"),
+            provider: ProviderKind::Resend,
+            email: "hello@harbor.example".into(),
+            display_name: Some("Harbor · hello".into()),
+            color: 4,
+            imap: None,
+            aliases: vec![],
+        },
+        Account {
+            id: AccountId::new("set-6"),
+            provider: ProviderKind::Resend,
+            email: "alerts@harbor.example".into(),
+            display_name: Some("Harbor · alerts".into()),
+            color: 5,
+            imap: None,
+            aliases: vec![],
+        },
+        Account {
+            id: AccountId::new("set-7"),
+            provider: ProviderKind::Imap,
+            email: "me@alexrivera.example".into(),
+            display_name: Some("Fastmail · personal".into()),
+            color: 6,
+            imap: imap("imap.fastmail.com", "me@alexrivera.example"),
+            aliases: vec![],
+        },
+        Account {
+            id: AccountId::new("set-8"),
+            provider: ProviderKind::Imap,
+            email: "alex@icloud.example".into(),
+            display_name: Some("iCloud".into()),
+            color: 7,
+            imap: imap("imap.mail.me.com", "alex@icloud.example"),
+            aliases: vec![],
+        },
+    ]
+}
+
+/// Settings sample data: accounts, identities, signatures, devices, rules, and storage after the
+/// Doop canvas frames.
 pub fn settings(s: &mut AppState, section: crate::settings::Section) {
+    use crate::settings::{
+        AccountPrefs, ReplyRule, RoutingConditionKind, RoutingRule, Section, SignatureDoc, SignatureScope, SignedOutDevice, SyncWindow,
+    };
+    use pm_core::Identity;
     use pm_rules::{Action as A, Condition as C, Drift, Placement, Rule};
     inbox(s);
     s.sample_me();
     s.vault = crate::encryption::Vault::Ready;
     s.vault_synced_at = Some(std::time::SystemTime::now());
+    let rich_accounts = !matches!(section, Section::Account | Section::Devices | Section::Plan | Section::Rules);
+    if rich_accounts {
+        s.accounts = rich_settings_accounts();
+        s.sync_errors = vec![(AccountId::new("set-3"), "Re-authentication required".into())];
+    }
     let mut st = crate::settings::Settings::new(section);
     let dev = |id: &str, name: &str, model: &str, os: &str, v: &str, seen: &str, current: bool| pm_cloud::Device {
         id: id.into(),
@@ -384,11 +479,163 @@ pub fn settings(s: &mut AppState, section: crate::settings::Section) {
         app_version: Some(v.into()),
         last_seen_at: Some(seen.into()),
         current,
+        revoked_at: None,
     };
     st.loaded.devices = Some(vec![
         dev("d1", "Alex's MacBook Pro", "MacBook Pro 14\"", "macOS 15.2", "1.0.0", "2026-12-04T14:40:00Z", true),
         dev("d2", "Studio Mac mini", "Mac mini", "macOS 15.1", "1.0.0", "2026-12-01T10:00:00Z", false),
     ]);
+    st.loaded.signed_out_devices = vec![SignedOutDevice {
+        id: "d0".into(),
+        name: "Old iMac".into(),
+        model: Some("iMac 24\"".into()),
+        os: Some("macOS 15.0".into()),
+        app_version: Some("0.9.4".into()),
+        signed_out_at: "Signed out Nov 21".into(),
+        revoked_unix: now() - 13 * 86_400,
+    }];
+    st.loaded.storage = pm_store::StorageStats { index_bytes: 1_610_612_736, files_bytes: 1_503_238_554, meta_bytes: 322_122_547 };
+    let stats_table: [(&str, u64, u64); 8] = [
+        ("set-1", 14_218, 780 * 1_048_576),
+        ("set-2", 1_842, 120 * 1_048_576),
+        ("set-3", 6_410, 310 * 1_048_576),
+        ("set-4", 3_104, 240 * 1_048_576),
+        ("set-5", 912, 85 * 1_048_576),
+        ("set-6", 2_340, 140 * 1_048_576),
+        ("set-7", 8_920, 640 * 1_048_576),
+        ("set-8", 4_180, 290 * 1_048_576),
+    ];
+    for (id, messages, local_bytes) in stats_table {
+        st.loaded
+            .account_stats
+            .insert(AccountId::new(id), crate::settings::AccountStats { messages, local_bytes, synced_at: Some(now() - 14) });
+    }
+    st.loaded.identities.insert(
+        AccountId::new("set-2"),
+        vec![
+            Identity {
+                id: 1,
+                account: AccountId::new("set-2"),
+                email: "billing@northwind.example".into(),
+                name: Some("Northwind Billing".into()),
+                signature: Some("Northwind billing".into()),
+                is_default: true,
+            },
+            Identity {
+                id: 2,
+                account: AccountId::new("set-2"),
+                email: "invoices@northwind.example".into(),
+                name: Some("Northwind Invoices".into()),
+                signature: Some("Northwind billing".into()),
+                is_default: false,
+            },
+            Identity {
+                id: 3,
+                account: AccountId::new("set-2"),
+                email: "receipts@northwind.example".into(),
+                name: Some("Northwind Receipts".into()),
+                signature: Some("Northwind billing".into()),
+                is_default: false,
+            },
+        ],
+    );
+    s.prefs.account_prefs.insert(
+        "graph:billing@northwind.example".into(),
+        AccountPrefs {
+            sync_window: SyncWindow::Days30,
+            notifications: true,
+            default_signature: Some("Northwind billing".into()),
+            reply_rule: ReplyRule::MatchReceiving,
+            shared_mailbox: true,
+        },
+    );
+    s.prefs.routing_rules = vec![
+        RoutingRule {
+            id: "rr1".into(),
+            kind: RoutingConditionKind::SentTo,
+            tokens: vec!["billing@northwind.example".into(), "invoices@northwind.example".into()],
+            identity_email: "billing@northwind.example".into(),
+            signature_name: "Northwind billing".into(),
+            hits_30d: 48,
+            enabled: true,
+        },
+        RoutingRule {
+            id: "rr2".into(),
+            kind: RoutingConditionKind::SentTo,
+            tokens: vec!["support@fernhill.example".into()],
+            identity_email: "support@fernhill.example".into(),
+            signature_name: "Fernhill support".into(),
+            hits_30d: 112,
+            enabled: true,
+        },
+        RoutingRule {
+            id: "rr3".into(),
+            kind: RoutingConditionKind::ReplyingTo,
+            tokens: vec!["@harbor.example".into()],
+            identity_email: "hello@harbor.example".into(),
+            signature_name: "Minimal".into(),
+            hits_30d: 29,
+            enabled: true,
+        },
+        RoutingRule {
+            id: "rr4".into(),
+            kind: RoutingConditionKind::ReplyingTo,
+            tokens: vec!["*@lakeside.example".into()],
+            identity_email: "alex@northwind.example".into(),
+            signature_name: "Work · Northwind".into(),
+            hits_30d: 7,
+            enabled: false,
+        },
+    ];
+    s.prefs.default_identity = Some("alex@northwind.example".into());
+    s.prefs.signatures = vec![
+        SignatureDoc {
+            id: "sig-work".into(),
+            name: "Work · Northwind".into(),
+            account_email: "alex@northwind.example".into(),
+            body: "**Alex Rivera**\nDesign Lead · [Northwind](https://northwind.example)\n`+1 (555) 014-2890`".into(),
+            scope: SignatureScope::NewAndReplies,
+            note: String::new(),
+            updated_at: Some(now() - 3600),
+        },
+        SignatureDoc {
+            id: "sig-billing".into(),
+            name: "Northwind billing".into(),
+            account_email: "billing@northwind.example".into(),
+            body: "**Northwind Billing**\nbilling@northwind.example · [northwind.example](https://northwind.example)".into(),
+            scope: SignatureScope::NewAndReplies,
+            note: "2 aliases".into(),
+            updated_at: Some(now() - 86_400),
+        },
+        SignatureDoc {
+            id: "sig-support".into(),
+            name: "Fernhill support".into(),
+            account_email: "support@fernhill.example".into(),
+            body: "Alex Rivera\nSupport · Fernhill".into(),
+            scope: SignatureScope::NewAndReplies,
+            note: "Rule 01".into(),
+            updated_at: Some(now() - 2 * 86_400),
+        },
+        SignatureDoc {
+            id: "sig-minimal".into(),
+            name: "Minimal".into(),
+            account_email: "me@alexrivera.example".into(),
+            body: "Alex".into(),
+            scope: SignatureScope::RepliesOnly,
+            note: "Plain text".into(),
+            updated_at: Some(now() - 5 * 86_400),
+        },
+    ];
+    if section == Section::Signatures
+        && let Some(first) = s.prefs.signatures.first()
+    {
+        st.select_signature(first);
+    }
+    if section == Section::AccountDetail
+        && let Some(acct) = s.accounts.get(1).or_else(|| s.accounts.first())
+    {
+        st.open_detail(acct);
+    }
     let rule = |id: &str, name: &str, mb: &str, c: C, a: A| Rule {
         id: id.into(),
         name: name.into(),

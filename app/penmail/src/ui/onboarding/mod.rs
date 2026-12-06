@@ -180,10 +180,11 @@ mod tests {
         // The inbox's single keys don't run behind onboarding: `c` doesn't open compose.
         press(&mut rt, text("c"));
         assert!(rt.state.compose.is_none());
-        // Gmail can't be chosen; 1 picks iCloud, Return opens its form.
+        // Gmail can't be chosen; iCloud's number key picks it, Return opens its form.
         click(&mut rt, "provider-5");
         assert_ne!(rt.state.add.choice, ProviderChoice::Gmail);
-        press(&mut rt, text("1"));
+        let icloud = ProviderChoice::ALL.iter().position(|p| *p == ProviderChoice::ICloud).unwrap() + 1;
+        press(&mut rt, text(&icloud.to_string()));
         assert_eq!(rt.state.add.choice, ProviderChoice::ICloud);
         click(&mut rt, "continue");
         assert!(rt.state.add.form);

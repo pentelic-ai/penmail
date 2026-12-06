@@ -151,10 +151,13 @@ pub fn apply_remote(store: &Store, before: &Doc, after: &Doc, now: i64) -> pm_st
 
     // Mailboxes first: identities and snoozes hang off them.
     let (changed, removed) = Doc::diff(&before.live(C::MAILBOXES), &after.live(C::MAILBOXES));
-    for (key, m) in &changed {
+    let mut ordered: Vec<(i64, String, &Map<String, Value>)> =
+        changed.iter().map(|(k, m)| (m.get("position").and_then(Value::as_i64).unwrap_or(i64::MAX), k.clone(), m)).collect();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, key, m) in ordered {
         let provider = s(m, "provider").and_then(|p| ProviderKind::parse(&p)).unwrap_or(ProviderKind::Imap);
         let Some(email) = s(m, "email") else { continue };
-        let existing = by_key.get(key).cloned();
+        let existing = by_key.get(&key).cloned();
         let account = Account {
             id: existing
                 .as_ref()

@@ -298,6 +298,15 @@ pub fn avatar(i: &Ink, initials: &str, d: f32) -> El {
 
 /// A filter chip (canvas `Chip`).
 pub fn chip(i: &Ink, label_text: &str, count: Option<u32>, dot: bool, selected: bool) -> El {
+    chip_colored(i, label_text, count, dot.then_some(i.accent), selected)
+}
+
+/// A filter chip whose optional indicator dot uses amber warning color (attention / conflicts).
+pub fn chip_warn(i: &Ink, label_text: &str, count: Option<u32>, dot: bool, selected: bool) -> El {
+    chip_colored(i, label_text, count, dot.then_some(i.warning), selected)
+}
+
+fn chip_colored(i: &Ink, label_text: &str, count: Option<u32>, dot: Option<Color>, selected: bool) -> El {
     let mut c = row()
         .h(24.0)
         .px(8.0)
@@ -305,8 +314,8 @@ pub fn chip(i: &Ink, label_text: &str, count: Option<u32>, dot: bool, selected: 
         .center_y()
         .fill(if selected { i.accent_soft } else { i.subtle })
         .border(1.0, if selected { i.accent } else { i.border });
-    if dot {
-        c = c.child(el().size(6.0, 6.0).radius(3.0).fill(i.accent));
+    if let Some(dot_color) = dot {
+        c = c.child(el().size(6.0, 6.0).radius(3.0).fill(dot_color));
     }
     c = c.child(text(label_text).font(sans(size::XS, 400.0)).color(if selected { i.ink } else { i.text }));
     if let Some(n) = count {
@@ -735,7 +744,7 @@ impl ProviderBadgeSize {
 pub fn provider_badge(i: &Ink, p: ProviderChoice, sz: ProviderBadgeSize) -> El {
     let (ic, tint): (&'static Icon, Option<Color>) = match p {
         ProviderChoice::ICloud => (&icons::ICLOUD, Some(i.ink)),
-        ProviderChoice::Fastmail => (&icons::MAIL, Some(crate::theme::c("#4C7BF3"))),
+        ProviderChoice::Fastmail => (&icons::FASTMAIL, None),
         ProviderChoice::OtherImap => (&icons::SERVER, Some(i.emphasis)),
         ProviderChoice::Microsoft => (&icons::MICROSOFT, None),
         ProviderChoice::Resend => (&icons::RESEND, Some(i.ink)),
@@ -758,6 +767,11 @@ pub fn provider_kind_badge(i: &Ink, kind: pm_core::ProviderKind, sz: ProviderBad
         pm_core::ProviderKind::Gmail => ProviderChoice::Gmail,
     };
     provider_badge(i, choice, sz)
+}
+
+/// Provider badge from a stored [`pm_core::Account`] (distinguishes Fastmail and iCloud IMAP).
+pub fn account_badge(i: &Ink, a: &pm_core::Account, sz: ProviderBadgeSize) -> El {
+    provider_badge(i, crate::settings::provider_choice_for_account(a), sz)
 }
 
 /// Opens a URL in the browser; ignores failure (the link is shown to copy). `PENMAIL_NO_OPEN=1`

@@ -376,6 +376,14 @@ impl Client {
         }
     }
 
+    /// `DELETE /v1/me`: permanently deletes the Pentelic account, vault blob and device list,
+    /// then forgets local tokens. Mailboxes on providers are never touched.
+    pub async fn delete_account(&self) -> Result<()> {
+        let r = self.authed::<()>(Method::DELETE, "/me", None, None).await?;
+        check(r).await?;
+        self.forget().await
+    }
+
     async fn forget(&self) -> Result<()> {
         *self.session.lock().await = Session::default();
         self.tokens.clear()

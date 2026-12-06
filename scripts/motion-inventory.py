@@ -105,7 +105,7 @@ s("inbox-pulse", "done", "welcome hero", "the unified list's edge brightens with
 s("conv-settled-up conv-settled-dn conv-mid-up conv-mid-dn conv-high-up conv-high-dn", "done", "onboarding accounts", "every mailbox's dot starts on its own rail off the y = 0 hairline and settles onto it over 600 ms with a 35 ms wave (`motion::converge`), above the accounts list")
 s("oauthslide dashflow", "later", "Google OAuth", "skipped: Gmail is coming soon (waiting on Google's review)")
 s("routehop", "done", "accounts added", "`ui/onboarding/setup.rs`: the routing arrow hops 3 pt (`motion::looped`, 2.4 s)")
-s("recpulse", "later", "shortcut recorder", "settings · keyboard isn't built yet")
+s("recpulse", "done", "shortcut recorder", "`ui::settings::keyboard`: `motion::looped` pulse on the recording badge and dot")
 
 # ── Haptics and sound (motion-07) ────────────────────────────────────
 s("wave-sent wave-mail wave-err h-pulse", "done", "haptics", "the waveforms illustrate the haptics, now played through `motion::haptic`: sent `levelChange`, snooze and undo send `generic`, each From step `alignment`, an error a double `generic` 140 ms apart. Sounds stay off (opt-in in the frame; no sound setting yet). The archive swipe detent and drag lift wait for swipe and drag (package G)")
@@ -135,6 +135,7 @@ stepup stepdown archivego composelift cmdpop pkt-travel wireflow routehop coachi
 flow-dash inbox-pulse conv-settled-up conv-settled-dn conv-mid-up conv-mid-dn conv-high-up conv-high-dn
 chipin dockin popin treein tipin heroin bargrow sb-width
 winin popin popup chk drain dockin sendpulse warnin toastin fadein cmp-grow cmp-extra
+recpulse
 """.split())
 
 

@@ -113,8 +113,8 @@ fn filter_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn toggle_gmail_keymap(s: &mut AppState) {
-    s.onboarding.preset = if s.onboarding.preset == Preset::Gmail { Preset::Penmail } else { Preset::Gmail };
-    crate::onboarding::save_preset(s);
+    let next = if s.onboarding.preset == Preset::Gmail { Preset::Penmail } else { Preset::Gmail };
+    s.set_keymap_preset(next);
 }
 
 fn shortcut_row(i: &Ink, what: &str, keys: &str, query: &str, bottom_sep: bool) -> El {
