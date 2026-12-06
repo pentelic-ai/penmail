@@ -94,7 +94,42 @@ fn poll(s: &mut AppState, _now: f64, _tx: &mut Tx) -> bool {
     false
 }
 
-fn main() {
+/// `penmail --keychain-selftest`: writes, reads back and deletes one synchronizable (iCloud
+/// Keychain) item in the team access group, then one device item, and exits. Proves a signed
+/// bundle carries a working `keychain-access-groups` entitlement (see `scripts/bundle.sh`).
+fn keychain_selftest() -> std::process::ExitCode {
+    use pm_crypto::keychain::{self, Scope};
+    let secrets = keychain::system();
+    let service = "ai.pentelic.penmail.selftest";
+    let mut ok = true;
+    for scope in [Scope::Synced, Scope::Device] {
+        let value = pm_crypto::random_token(16).unwrap_or_default();
+        let res = secrets
+            .set(service, "selftest", value.as_bytes(), scope)
+            .and_then(|()| secrets.get(service, "selftest", scope))
+            .and_then(|got| {
+                secrets.delete(service, "selftest", scope)?;
+                Ok(got.as_deref().map(Vec::as_slice) == Some(value.as_bytes()))
+            });
+        match res {
+            Ok(true) => println!("{scope:?}: write, read back and delete ok"),
+            Ok(false) => {
+                ok = false;
+                println!("{scope:?}: read back a different value");
+            }
+            Err(e) => {
+                ok = false;
+                println!("{scope:?}: {e}");
+            }
+        }
+    }
+    if ok { std::process::ExitCode::SUCCESS } else { std::process::ExitCode::FAILURE }
+}
+
+fn main() -> std::process::ExitCode {
+    if std::env::args().any(|a| a == "--keychain-selftest") {
+        return keychain_selftest();
+    }
     #[cfg(target_os = "macos")]
     rune::prewarm_gpu();
     let spec = AppSpec {
@@ -139,6 +174,7 @@ fn main() {
             });
     }
     app.run();
+    std::process::ExitCode::SUCCESS
 }
 
 #[cfg(test)]

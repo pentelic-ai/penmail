@@ -44,7 +44,11 @@ There is no hosted CI: checks, builds, signing and releases all run locally. `sc
 
 ```sh
 scripts/bundle.sh --dev                   # build/Penmail Dev.app, signed; add --notarize to notarize
+scripts/bundle.sh --notarize              # build/Penmail.app with the Developer ID provisioning profile
+build/Penmail.app/Contents/MacOS/penmail --keychain-selftest   # checks the iCloud Keychain item
 ```
+
+Production bundles embed the Developer ID provisioning profile so the vault key can live in iCloud Keychain; the dev flavour stays on the login keychain (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#signing-and-the-keychain-access-group)).
 
 To try mail without a real account, run the local test server and seed it with sample mail:
 
