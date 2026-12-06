@@ -1,0 +1,348 @@
+//! The HTML mail reader: a sandboxed `WKWebView` placed as a child `NSView` of the app window's
+//! content view, its frame following a UI-drawn rect. Proven in the Rune spike
+//! (`spike/rune/REPORT.md`, branch `spike/rune`).
+//!
+//! Attaching (Rune):
+//! - `App::on_window` → `WindowHandle::with_raw_handle` gives the AppKit `ns_view` (winit's
+//!   `WinitView`, flipped, so window points are the subview frame directly). Call [`attach`].
+//! - Each drawn frame, `App::on_frame_drawn` reads the slot's drawn rect (`rt.presented(key)`)
+//!   and calls [`set_frame`]. Use the *drawn* rect, not the layout target, or the view jumps to
+//!   the end of a spring for a frame.
+//! - Nothing drawn by the UI can sit over the webview (it's an AppKit view above the Metal
+//!   layer): hide it with [`set_visible`] while a sheet or popover covers the reader.
+//!
+//! Security, each checked by the spike's beacon test (0 requests protected vs 5 unprotected):
+//! - JavaScript off (`WKWebpagePreferences.allowsContentJavaScript = NO`), no window opening.
+//! - A compiled `WKContentRuleList` blocks every URL except `data:`/`about:`/`cid:`. Mail never
+//!   loads before it is installed, so a failed compile fails closed.
+//! - A navigation delegate cancels everything except our own `loadHTMLString`; user link clicks
+//!   go to the default browser (http, https, mailto only). `target=_blank` is handled by the UI
+//!   delegate, which never creates a webview.
+//! - A non-persistent `WKWebsiteDataStore`: no cookies, cache or storage on disk.
+//! - Content is loaded with `baseURL: nil`, an opaque origin.
+//!
+//! Everything here must run on the main thread; the state lives in a thread-local.
+#![allow(unsafe_code)]
+
+use std::cell::{Cell, RefCell};
+
+use objc2::rc::Retained;
+use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2_app_kit::{NSView, NSWorkspace};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_foundation::{NSError, NSString, NSURL};
+use objc2_web_kit::{
+    WKContentRuleList, WKContentRuleListStore, WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationType,
+    WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWebpagePreferences, WKWebsiteDataStore, WKWindowFeatures,
+};
+
+/// Blocks every load except inline `data:`/`about:`/`cid:` URLs. WebKit's rule regexes don't
+/// support `|`, so one exception rule per scheme.
+pub const RULES: &str = r#"[
+  {"trigger": {"url-filter": ".*"}, "action": {"type": "block"}},
+  {"trigger": {"url-filter": "^data:"}, "action": {"type": "ignore-previous-rules"}},
+  {"trigger": {"url-filter": "^about:"}, "action": {"type": "ignore-previous-rules"}},
+  {"trigger": {"url-filter": "^cid:"}, "action": {"type": "ignore-previous-rules"}}
+]"#;
+const RULES_ID: &str = "penmail-block-remote";
+
+type ExitHook = Option<Box<dyn Fn(bool)>>;
+
+thread_local! {
+    static READER: RefCell<Option<Reader>> = const { RefCell::new(None) };
+    static LAST: Cell<[f32; 4]> = const { Cell::new([0.0; 4]) };
+    static HIDDEN: Cell<bool> = const { Cell::new(false) };
+    static ON_EXIT: RefCell<ExitHook> = const { RefCell::new(None) };
+}
+
+struct Reader {
+    web: Retained<WKWebView>,
+    delegate: Retained<Delegate>,
+    rules_ready: bool,
+    pending_html: Option<String>,
+}
+
+#[derive(Default)]
+struct DelegateIvars {
+    /// Our own `loadHTMLString` navigation is the only one allowed through.
+    allow_next: Cell<bool>,
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements; Delegate does not implement Drop.
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = DelegateIvars]
+    struct Delegate;
+
+    unsafe impl NSObjectProtocol for Delegate {}
+
+    unsafe impl WKNavigationDelegate for Delegate {
+        #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
+        fn decide(&self, _web: &WKWebView, action: &WKNavigationAction, handler: &block2::DynBlock<dyn Fn(WKNavigationActionPolicy)>) {
+            // SAFETY: plain property reads on a live WKNavigationAction, main thread.
+            let (kind, url) = unsafe { (action.navigationType(), action.request().URL()) };
+            let url_str = url.as_ref().and_then(|u| u.absoluteString()).map(|s| s.to_string()).unwrap_or_default();
+            if self.ivars().allow_next.replace(false) && kind == WKNavigationType::Other {
+                handler.call((WKNavigationActionPolicy::Allow,));
+                return;
+            }
+            if kind == WKNavigationType::LinkActivated {
+                open_external(&url_str);
+            }
+            handler.call((WKNavigationActionPolicy::Cancel,));
+        }
+    }
+
+    unsafe impl WKUIDelegate for Delegate {
+        /// `target=_blank` / `window.open`: never make a new webview; open the link outside.
+        #[unsafe(method_id(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
+        fn create(
+            &self,
+            _web: &WKWebView,
+            _config: &WKWebViewConfiguration,
+            action: &WKNavigationAction,
+            _features: &WKWindowFeatures,
+        ) -> Option<Retained<WKWebView>> {
+            // SAFETY: property reads on a live WKNavigationAction, main thread.
+            let url = unsafe { action.request().URL() }.and_then(|u| u.absoluteString()).map(|s| s.to_string());
+            if let Some(url) = url {
+                open_external(&url);
+            }
+            None
+        }
+    }
+);
+
+/// Whether a link may leave the reader: http, https and mailto only.
+pub fn is_openable(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
+}
+
+fn open_external(url: &str) {
+    if !is_openable(url) || std::env::var_os("PENMAIL_NO_OPEN").is_some() {
+        return;
+    }
+    if let Some(u) = NSURL::URLWithString(&NSString::from_str(url)) {
+        NSWorkspace::sharedWorkspace().openURL(&u);
+    }
+}
+
+/// Creates the reader inside `ns_view` (the window's content view). Main thread only; a second
+/// call replaces the first reader.
+pub fn attach(ns_view: *mut std::ffi::c_void) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    if ns_view.is_null() {
+        return;
+    }
+    detach();
+    // SAFETY: `ns_view` is the window's live NSView, borrowed on the main thread.
+    let parent: &NSView = unsafe { &*(ns_view as *const NSView) };
+    // SAFETY: WebKit configuration setters on fresh objects, main thread.
+    let (web, delegate) = unsafe {
+        let config = WKWebViewConfiguration::new(mtm);
+        config.setWebsiteDataStore(&WKWebsiteDataStore::nonPersistentDataStore(mtm));
+        let page = WKWebpagePreferences::new(mtm);
+        page.setAllowsContentJavaScript(false);
+        config.setDefaultWebpagePreferences(Some(&page));
+        let prefs = config.preferences();
+        prefs.setJavaScriptCanOpenWindowsAutomatically(false);
+        prefs.setTabFocusesLinks(true);
+        let frame = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(10.0, 10.0));
+        let web = WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), frame, &config);
+        let delegate: Retained<Delegate> = {
+            let this = Delegate::alloc(mtm).set_ivars(DelegateIvars::default());
+            msg_send![super(this), init]
+        };
+        web.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        web.setUIDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        web.setInspectable(cfg!(debug_assertions));
+        web.setHidden(true);
+        parent.addSubview(&web);
+        (web, delegate)
+    };
+    READER.with(|r| *r.borrow_mut() = Some(Reader { web, delegate, rules_ready: false, pending_html: None }));
+    LAST.with(|l| l.set([0.0; 4]));
+    compile_rules(mtm);
+}
+
+/// Removes the reader from its window (call from `on_window_released`).
+pub fn detach() {
+    READER.with(|r| {
+        if let Some(r) = r.borrow_mut().take() {
+            r.web.removeFromSuperview();
+        }
+    });
+}
+
+fn compile_rules(mtm: MainThreadMarker) {
+    // SAFETY: WebKit store call on the main thread; the block is called back on the main thread.
+    unsafe {
+        let Some(store) = WKContentRuleListStore::defaultStore(mtm) else {
+            return;
+        };
+        let block = block2::RcBlock::new(move |list: *mut WKContentRuleList, err: *mut NSError| {
+            if let Some(list) = list.as_ref() {
+                READER.with(|r| {
+                    let mut r = r.borrow_mut();
+                    let Some(r) = r.as_mut() else { return };
+                    r.web.configuration().userContentController().addContentRuleList(list);
+                    r.rules_ready = true;
+                    if let Some(html) = r.pending_html.take() {
+                        load_now(r, &html);
+                    }
+                });
+            } else if let Some(err) = err.as_ref() {
+                // Fail closed: mail never loads without the block list.
+                eprintln!("reader: rule list failed to compile: {}", err.localizedDescription());
+            }
+        });
+        store.compileContentRuleListForIdentifier_encodedContentRuleList_completionHandler(
+            Some(&NSString::from_str(RULES_ID)),
+            Some(&NSString::from_str(RULES)),
+            Some(&block),
+        );
+    }
+}
+
+fn load_now(r: &mut Reader, html: &str) {
+    r.delegate.ivars().allow_next.set(true);
+    // SAFETY: main-thread WebKit call on a live webview.
+    unsafe { r.web.loadHTMLString_baseURL(&NSString::from_str(html), None) };
+}
+
+/// Shows a full HTML document (from [`crate::document`]) once the block list is in place.
+pub fn load(html: &str) {
+    READER.with(|r| {
+        let mut r = r.borrow_mut();
+        let Some(r) = r.as_mut() else { return };
+        if r.rules_ready { load_now(r, html) } else { r.pending_html = Some(html.to_owned()) }
+    });
+}
+
+fn apply_visibility(r: &Reader) {
+    let [_, _, w, h] = LAST.with(|l| l.get());
+    r.web.setHidden(HIDDEN.with(|h| h.get()) || w < 1.0 || h < 1.0);
+}
+
+/// Moves the reader to `[x, y, w, h]` in window points (top-left origin).
+pub fn set_frame(rect: [f32; 4]) {
+    if LAST.with(|l| l.get()) == rect {
+        return;
+    }
+    LAST.with(|l| l.set(rect));
+    READER.with(|r| {
+        let r = r.borrow();
+        let Some(r) = r.as_ref() else { return };
+        let [x, y, w, h] = rect.map(f64::from);
+        r.web.setFrame(CGRect::new(CGPoint::new(x, y), CGSize::new(w.max(0.0), h.max(0.0))));
+        apply_visibility(r);
+    });
+}
+
+/// Hides or shows the reader without moving it (sheets and popovers over the reader pane).
+pub fn set_visible(on: bool) {
+    HIDDEN.with(|h| h.set(!on));
+    READER.with(|r| {
+        if let Some(r) = r.borrow().as_ref() {
+            apply_visibility(r);
+        }
+    });
+}
+
+/// The UI never sees keys while the webview is first responder. This AppKit monitor returns
+/// focus on Escape or Shift+Tab and calls `on_exit(shift_tab)`.
+pub fn install_key_monitor(on_exit: impl Fn(bool) + 'static) {
+    use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags};
+    ON_EXIT.with(|o| *o.borrow_mut() = Some(Box::new(on_exit)));
+    let block = block2::RcBlock::new(|event: std::ptr::NonNull<NSEvent>| -> *mut NSEvent {
+        // SAFETY: AppKit passes a live NSEvent on the main thread.
+        let ev = unsafe { event.as_ref() };
+        let code = ev.keyCode();
+        let shift = ev.modifierFlags().contains(NSEventModifierFlags::Shift);
+        let (esc, shift_tab) = (code == 53, code == 48 && shift);
+        if (esc || shift_tab) && has_focus() && unfocus() {
+            ON_EXIT.with(|o| {
+                if let Some(f) = o.borrow().as_ref() {
+                    f(shift_tab)
+                }
+            });
+            return std::ptr::null_mut();
+        }
+        event.as_ptr()
+    });
+    // SAFETY: registers a main-thread monitor; the token lives for the process.
+    let token = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &block) };
+    std::mem::forget(token);
+}
+
+/// Gives the webview keyboard focus.
+pub fn focus() -> bool {
+    READER.with(|r| {
+        let r = r.borrow();
+        let Some(r) = r.as_ref() else { return false };
+        r.web.window().is_some_and(|w| w.makeFirstResponder(Some(&r.web)))
+    })
+}
+
+/// Hands keyboard focus back to the window's content view.
+pub fn unfocus() -> bool {
+    READER.with(|r| {
+        let r = r.borrow();
+        let Some(r) = r.as_ref() else { return false };
+        // SAFETY: superview read on the main thread.
+        let (Some(win), Some(parent)) = (r.web.window(), unsafe { r.web.superview() }) else {
+            return false;
+        };
+        win.makeFirstResponder(Some(&parent))
+    })
+}
+
+/// Whether the webview (or something inside it) is first responder.
+pub fn has_focus() -> bool {
+    READER.with(|r| {
+        let r = r.borrow();
+        let Some(r) = r.as_ref() else { return false };
+        let Some(win) = r.web.window() else {
+            return false;
+        };
+        let Some(first) = win.firstResponder() else {
+            return false;
+        };
+        let first: &NSObject = &first;
+        // SAFETY: an NSResponder → NSView class check on the main thread.
+        let is_view: bool = unsafe { msg_send![first, isKindOfClass: NSView::class()] };
+        if !is_view {
+            return false;
+        }
+        // SAFETY: just checked it is an NSView.
+        let view: &NSView = unsafe { &*(first as *const NSObject as *const NSView) };
+        view.isDescendantOf(&r.web)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rules_are_valid_json_and_block_first() {
+        assert!(RULES.trim_start().starts_with('['));
+        assert!(RULES.contains(r#""url-filter": ".*"}, "action": {"type": "block"}"#));
+        // WebKit rejects disjunctions: one exception per scheme.
+        assert!(!RULES.contains('|'));
+    }
+
+    #[test]
+    fn only_web_and_mail_links_leave() {
+        assert!(is_openable("https://lakeside.example"));
+        assert!(is_openable("mailto:mira@lakeside.example"));
+        assert!(!is_openable("javascript:alert(1)"));
+        assert!(!is_openable("file:///etc/passwd"));
+        assert!(!is_openable("data:text/html,hi"));
+    }
+}
