@@ -68,6 +68,17 @@ impl DropTarget {
     }
 }
 
+/// A cross-account copy in flight after a drop (`states-09`): shown until the op runner reports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyProgress {
+    pub source_email: String,
+    pub source_color: u8,
+    pub dest_label: String,
+    pub dest_color: Option<u8>,
+    /// What the toast says once the copy lands.
+    pub done_text: String,
+}
+
 /// An active message-row drag session (`states-09` Panel 02).
 #[derive(Clone, Debug)]
 pub struct RowDrag {

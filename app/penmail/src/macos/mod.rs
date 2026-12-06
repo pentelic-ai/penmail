@@ -37,6 +37,8 @@ pub struct MacosState {
     pub blocked_senders: HashSet<String>,
     /// Local labels per message id (for the context menu Label submenu).
     pub message_labels: HashMap<MessageId, Vec<String>>,
+    /// A cross-account drop being copied (IMAP APPEND / provider upload) before the source archives.
+    pub copy_progress: Option<drag::CopyProgress>,
     /// Last Dock badge pushed to AppKit (prevents redundant updates).
     pub last_dock_badge: Option<Option<String>>,
     /// Last status-item title pushed to macOS tray.

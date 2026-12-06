@@ -4,7 +4,7 @@
 use rune::{El, Icon, col, el, icon, row, text};
 
 use crate::macos::drag::{DropTarget, RowDrag};
-use crate::motion;
+use crate::motion::{self, Enter};
 use crate::state::AppState;
 use crate::theme::{Ink, account_hue, mono, sans, size};
 use crate::ui::parts::account_dot;
@@ -130,4 +130,42 @@ fn row_drag_card(drag: &RowDrag, i: &Ink) -> El {
         .child(route_bar);
 
     motion::looped(card, motion::DRAG_FLOAT).pin(Some(x), Some(y), None, None).inert()
+}
+
+/// Cross-account copy in flight (`states-09`): the drag card's route (source → destination) with
+/// a spinner and the hairline sweep, where the undo toast lands once the copy finishes.
+pub fn copy_progress(s: &AppState, i: &Ink) -> Option<El> {
+    let p = s.macos.copy_progress.as_ref()?;
+    let mut route = row()
+        .gap(6.0)
+        .center_y()
+        .child(account_dot(p.source_color, 6.0))
+        .child(text(short_account_name(&p.source_email)).font(mono(size::XS)).color(i.muted))
+        .child(icon(&ARROW_RIGHT, 12.0).color(i.accent));
+    if let Some(c) = p.dest_color {
+        route = route.child(account_dot(c, 6.0));
+    }
+    route = route.child(text(p.dest_label.clone()).font(mono(size::XS)).color(i.ink).truncate());
+    let body = col()
+        .key("copy-progress")
+        .role("status")
+        .label(format!("Copying to {}", p.dest_label))
+        .w(440.0)
+        .fill(i.surface)
+        .border(1.0, i.border)
+        .shadow(12.0, 32.0, i.shadow)
+        .child(
+            row()
+                .h(40.0)
+                .pl(14.0)
+                .pr(12.0)
+                .gap(10.0)
+                .center_y()
+                .child(crate::ui::parts::spinner("copy-progress-spin", crate::ui::parts::Spin::Sm, i.accent))
+                .child(text("Copying").font(sans(size::SM, 400.0)).color(i.emphasis))
+                .child(route.grow(1.0).min_w(0.0)),
+        )
+        .child(crate::ui::parts::progress_indeterminate(i, "copy-progress-bar", 0.0, i.accent, crate::ui::parts::ProgressSize::Xs))
+        .enter(motion::rise(8.0), motion::PANE);
+    Some(el().key("copy-progress-layer").pin(Some(0.0), None, Some(0.0), Some(40.0)).child(row().w_full().justify_center().child(body)))
 }

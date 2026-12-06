@@ -14,14 +14,14 @@ SCENES=(
   limit-rules send-later send-later-free first-sync syncing empty
   onboarding-welcome onboarding-providers onboarding-reconnect onboarding-microsoft onboarding-imap onboarding-resend
   onboarding-accounts onboarding-personalize onboarding-shortcuts onboarding-first-sync onboarding-first-inbox inbox-zero
-  reading-01 reading-04 reading-05 reading-06 reading-09
+  reading-01 reading-02 reading-04 reading-05 reading-06 reading-09
   inbox-unified inbox-needs-reply inbox-account-filter inbox-bulk-select inbox-snoozed inbox-merged
   inbox-sidebar-tree inbox-collapsed-rail inbox-morning-briefing inbox-starred inbox-follow-ups compose-follow-up
   search-suggest search-no-results go-to-account triage
   settings-accounts settings-account-detail settings-identities settings-signatures settings-appearance settings-keyboard
   reading-summary morning-briefing settings-privacy-ai
   compose-autocomplete compose-markdown compose-schedule compose-templates compose-send-states compose-focus compose-drafts reply-sending
-  menubar context-menu drag-folder
+  menubar context-menu drag-folder drag-copying
   states-03 states-04 states-05 states-06 outbox reauth-microsoft reauth-imap reauth-resend check-all reader-skeleton
   bounce rate-limited tls-warning disk-full compose-failed compose-offline
 )

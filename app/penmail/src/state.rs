@@ -1660,6 +1660,15 @@ impl AppState {
 
     /// The op runner finished some ops: refresh, and say so when the server refused one.
     pub fn ops_finished(&mut self, outcomes: Vec<pm_sync::OpOutcome>) {
+        let refused = outcomes.iter().any(|o| o.result.is_err() && !o.retrying);
+        let retrying = outcomes.iter().any(|o| o.retrying);
+        if !retrying
+            && let Some(p) = self.macos.copy_progress.take()
+            && !refused
+        {
+            self.toast(&p.done_text);
+            self.notice = Some((format!("{} · z to undo", p.done_text), false));
+        }
         if let Some(e) = outcomes.iter().find_map(|o| o.result.as_ref().err().filter(|_| !o.retrying)) {
             self.notice = Some((format!("The server refused a change, so it was undone: {e}"), true));
         } else if outcomes.iter().any(|o| o.retrying) {
@@ -2972,6 +2981,7 @@ impl AppState {
         };
         let cross = target.is_cross_account(&item.meta.account);
         let dst_label = target.destination_label();
+        let dst_color = target.target_color();
         let action = match target {
             crate::macos::drag::DropTarget::Role { role, .. } => pm_core::MailAction::MoveToRole { role },
             crate::macos::drag::DropTarget::AccountInbox { account_id, .. } => {
@@ -3000,8 +3010,20 @@ impl AppState {
         };
         self.act_on_message(msg_id, action);
         if cross {
-            self.toast(&format!("Copied to {dst_label} & archived"));
-            self.notice = Some((format!("Copied to {dst_label} & archived · z to undo"), false));
+            let done = format!("Copied to {dst_label} & archived");
+            if self.sample {
+                self.toast(&done);
+                self.notice = Some((format!("{done} · z to undo"), false));
+            } else {
+                // The copy runs through the op log; the pill shows until it reports back.
+                self.macos.copy_progress = Some(crate::macos::drag::CopyProgress {
+                    source_email: item.account_email.clone(),
+                    source_color: item.account_color,
+                    dest_label: dst_label,
+                    dest_color: dst_color,
+                    done_text: done,
+                });
+            }
         } else {
             self.toast(&format!("Moved to {dst_label}"));
             self.notice = Some((format!("Moved to {dst_label} · z to undo"), false));

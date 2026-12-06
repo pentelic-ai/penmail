@@ -499,7 +499,7 @@ pub fn palette(s: &AppState, i: &Ink) -> [El; 2] {
             motion::overlay(
                 "palette-layer",
                 i,
-                0.35,
+                0.56,
                 |c| row().justify_center().items_start().pt(38.0 + 96.0).child(c),
                 cascade,
                 motion::palette_in,
@@ -509,7 +509,7 @@ pub fn palette(s: &AppState, i: &Ink) -> [El; 2] {
         None => motion::overlay(
             "palette-layer",
             i,
-            0.35,
+            0.56,
             |p| col().items_center().pt(38.0 + 38.0).child(p),
             panel,
             motion::palette_in,

@@ -18,6 +18,31 @@ pub struct ReaderTag {
     pub dot: bool,
 }
 
+/// A structured CI/CD failure alert (`inbox-09`): metadata strip, build-log excerpt, actions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeployAlert {
+    /// (label, value, warn) cells across the metadata strip: Branch, Stage, Duration.
+    pub meta: Vec<(String, String, bool)>,
+    /// Build-log lines with their tone.
+    pub log: Vec<(LogTone, String)>,
+    /// Primary action label and URL ("Open build logs").
+    pub logs_url: String,
+    /// "2 of 2 deploy alerts today".
+    pub count_note: String,
+}
+
+/// Colour role for one line of a [`DeployAlert`] build log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogTone {
+    Muted,
+    Ink,
+    Emphasis,
+    Danger,
+    Icon,
+    /// A source line with the `>` pointer in danger ink.
+    Pointer,
+}
+
 /// A participant in the thread's header avatar stack (`reading-01`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Participant {
@@ -242,6 +267,7 @@ pub struct ReaderState {
     pub toolbar_label_override: Option<String>,
     pub reply_bar_prompt: Option<String>,
     pub deploy_meta: Option<(String, String, String)>,
+    pub deploy_alert: Option<DeployAlert>,
 
     // Interactive state:
     pub expanded_earlier: HashSet<MessageId>,
@@ -286,6 +312,7 @@ impl ReaderState {
         self.toolbar_label_override = None;
         self.reply_bar_prompt = None;
         self.deploy_meta = None;
+        self.deploy_alert = None;
         self.expanded_earlier.clear();
         self.expanded_bodies.clear();
         self.collapse_gap_expanded = false;
