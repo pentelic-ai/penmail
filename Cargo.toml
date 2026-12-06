@@ -29,6 +29,7 @@ pm-cloud = { path = "crates/pm-cloud" }
 pm-crypto = { path = "crates/pm-crypto" }
 pm-render = { path = "crates/pm-render" }
 pm-rules = { path = "crates/pm-rules" }
+pm-vault = { path = "crates/pm-vault" }
 
 # Rune is pre-release: pinned to one `dev` rev. Every Rune line, and every patch below, uses the
 # same URL and rev (Rune's crates/rune/README.md, "Depending on Rune"). Bump all of them together.

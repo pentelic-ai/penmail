@@ -1,0 +1,19 @@
+[package]
+name = "pm-vault"
+description = "Penmail's synced setup: the vault document, hybrid logical clocks, field-level merge and its encryption."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+pm-crypto.workspace = true
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

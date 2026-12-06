@@ -9,7 +9,8 @@ app/penmail     Rune UI shell: screens, sheets, the background worker
   ├── pm-sync     providers behind one trait: IMAP/SMTP now; Microsoft Graph, Resend next
   ├── pm-store    SQLite (SQLCipher) + FTS5, encrypted body cache on disk
   ├── pm-render   HTML sanitizer + the sandboxed WKWebView reader
-  ├── pm-crypto   vault encryption, recovery keys, Keychain
+  ├── pm-vault    the synced setup: document, hybrid logical clocks, merge, sync loop
+  ├── pm-crypto   vault encryption, recovery keys, pairing, Keychain
   ├── pm-rules    rules engine (empty until M3)
   └── pm-core     domain types shared by all of the above
 ```
@@ -58,6 +59,12 @@ app/penmail     Rune UI shell: screens, sheets, the background worker
   - `Client` exchanges the code, keeps the rotating refresh token in the Keychain, refreshes before expiry and once on a 401, and signs out when a refresh is refused.
   - Also covers `/me`, devices, vault (with `If-Match`), limits, ping and logout.
   - The flavour fixes the API, the URL scheme and the client id; `CLOUD_URL` overrides the API origin.
+- **pm-vault:** the synced setup (identities, signatures, rules, snoozes, settings and the mailbox list; never credentials).
+  - **Document:** collections → records → fields; every field carries the hybrid logical clock (`Hlc`: wall ms, counter, device) of its last write. A delete is a `_deleted` field, so it merges like a write.
+  - **Merge:** field-level last-writer-wins. Equal timestamps compare the values, so the result is the same whichever device merges and in whatever order (tested: commutative, associative, idempotent over random three-device histories).
+  - **Local changes:** `apply_snapshot` compares what the store holds now with the document and ticks only changed fields; missing records get a tombstone. `compact` drops tombstones older than a cut-off.
+  - **Encryption:** the JSON is sealed with the vault key, with `penmail vault v1 <user id>` as associated data.
+  - **Sync:** `PUT /v1/vault` with `If-Match`; on 409 it GETs, merges, and tries again (up to 6 rounds). The recovery key wrap goes up with the first write and is kept by the server otherwise.
 - **pm-crypto:**
   - `VaultKey` (random 256-bit), `seal`/`open` (XChaCha20-Poly1305 with a versioned header and AAD).
   - `RecoveryKey`: 30 Crockford base32 characters in six groups. An argon2id key-wrapping key wraps the vault key (`KeyWrap`, uploaded as `key_wrap_b64`).
