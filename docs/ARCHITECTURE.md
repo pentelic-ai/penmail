@@ -91,6 +91,11 @@ app/penmail     Rune UI shell: screens, sheets, the background worker
   - **Undo (`z`, ⌘Z):** an op not yet sent is cancelled and rolled back. A flag change already sent gets its inverse. A move already sent gets a `Restore`, which finds the message by Message-ID in the folder it landed in and moves it back.
   - Ops left running at a crash are requeued (every op is safe to repeat). Finished ops are pruned after 7 days.
 - **Search and the palette:** `/` or ⌘F focuses the toolbar search, which searches live as you type; Escape returns to where you were. Results replace the list, with the operators as chips (canvas `command-03`). ⌘K opens the command palette (canvas `command-01`): every action, folder and account by fuzzy name, plus "Search mail for …".
+- **Snooze (`h`):** presets in local time (later today, this evening, tomorrow morning, this weekend, next week), keys 1–5.
+  - Stored locally in `snoozes` (migration 6), keyed by RFC 5322 Message-ID so the encrypted vault can carry them between Macs in M3 (`Store::snoozes`).
+  - Snoozed mail leaves the inbox and unread counts and is listed under Snoozed (`g s`).
+  - The worker's snooze clock wakes due ones, including any that came due while Penmail was closed, back into the inbox as unread. `z` undoes.
+- **Keyboard:** `j/k` move, `e` archive, `#` delete, `s` star, `u` read/unread, `h` snooze, `v` move, `z` undo, `r`/`a`/`f`/`c` compose, `/` search, ⌘K palette, `g` + `i/s/t/d/a` to jump, `?` for the shortcuts sheet (canvas `command-05`). Single keys work when no text field has focus.
 - **Reader:** HTML mail renders in the native WKWebView laid over the `reader-slot` element. Plain-text mail is drawn by Rune, so it shows up in headless snapshots too. Nothing Rune draws can sit over the webview, so it is hidden while a sheet is open.
 - **Headless:** `penmail --scene <name> --snap out.png` renders a screen with sample data. Headless runs never start the worker, so they don't touch the network or the Keychain. `scripts/shots.sh` renders every scene into `docs/shots/`.
 
@@ -118,6 +123,6 @@ The vault key is a synchronizable (iCloud Keychain) item in the access group `P3
 
 ## What's next
 
-- **M2:** snooze and the keyboard sheet. (Compose, actions, incremental sync, search, Microsoft Graph and Resend are in.) Live Graph and Resend runs wait for test accounts.
+- **M2 follow-ups:** the NSTextView compose body (docs/compose-body.md), live Graph and Resend round trips once test accounts exist, Graph `createReply` for server-side threading.
 - **M3:** vault sync and recovery-key flow, devices, plan-limit UI, rules.
 - **M4:** Sparkle 2 updates and a signed, notarized DMG built locally (`scripts/bundle.sh`) and uploaded with `gh release create`.

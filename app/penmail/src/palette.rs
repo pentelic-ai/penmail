@@ -16,6 +16,7 @@ pub enum Cmd {
     Star,
     ToggleRead,
     Move,
+    Snooze,
     Undo,
     Go(Folder),
     Search(String),
@@ -66,10 +67,12 @@ pub fn commands(s: &AppState) -> Vec<Item> {
         add("Actions", if it.meta.flags.flagged { "Unstar" } else { "Star" }, String::new(), "S", Cmd::Star);
         add("Actions", if it.meta.flags.seen { "Mark unread" } else { "Mark read" }, String::new(), "U", Cmd::ToggleRead);
         add("Actions", "Move to folder…", String::new(), "V", Cmd::Move);
+        add("Actions", "Snooze…", "Pick a return time".into(), "H", Cmd::Snooze);
     }
     add("Actions", "Compose new message", "Start a draft".into(), "C", Cmd::Compose);
     add("Actions", "Undo last action", String::new(), "Z", Cmd::Undo);
     add("Go to", "All Inboxes", format!("Unified view across {} mailboxes", s.accounts.len()), "G I", Cmd::Go(Folder::AllInboxes));
+    add("Go to", "Snoozed", String::new(), "G S", Cmd::Go(Folder::Snoozed));
     add("Go to", "Sent", String::new(), "G T", Cmd::Go(Folder::Role(MailboxRole::Sent)));
     add("Go to", "Drafts", String::new(), "G D", Cmd::Go(Folder::Role(MailboxRole::Drafts)));
     add("Go to", "Archive", String::new(), "", Cmd::Go(Folder::Role(MailboxRole::Archive)));
@@ -143,6 +146,7 @@ pub fn run(s: &mut AppState, cmd: Cmd, tx: &mut Tx) {
         Cmd::Star => s.toggle_star(),
         Cmd::ToggleRead => s.toggle_read(),
         Cmd::Move => s.open_move(),
+        Cmd::Snooze => s.open_snooze(),
         Cmd::Undo => {
             s.undo_last();
         }

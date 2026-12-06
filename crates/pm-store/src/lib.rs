@@ -180,8 +180,10 @@ pub struct Op {
 /// Which messages a list shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListFilter {
-    /// Every account's inbox.
+    /// Every account's inbox (snoozed messages hidden).
     AllInboxes,
+    /// Every snoozed message, soonest first.
+    Snoozed,
     /// One account's inbox.
     AccountInbox(AccountId),
     /// One mailbox.
@@ -615,18 +617,32 @@ impl Store {
 
     /// The newest messages for a list, newest first.
     pub fn list(&self, filter: &ListFilter, limit: usize) -> Result<Vec<ListItem>> {
+        const AWAKE: &str =
+            "NOT EXISTS (SELECT 1 FROM snoozes z WHERE z.key = coalesce(m.message_id, m.id) AND z.account_id = m.account_id)";
+        let inbox = format!("mb.role = 'inbox' AND {AWAKE}");
+        let inbox_acct = format!("{inbox} AND m.account_id = ?2");
         let (cond, arg): (&str, String) = match filter {
-            ListFilter::AllInboxes => ("mb.role = 'inbox'", String::new()),
-            ListFilter::AccountInbox(a) => ("mb.role = 'inbox' AND m.account_id = ?2", a.to_string()),
+            ListFilter::AllInboxes => (&inbox, String::new()),
+            ListFilter::Snoozed => (
+                "EXISTS (SELECT 1 FROM snoozes z WHERE z.key = coalesce(m.message_id, m.id) AND z.account_id = m.account_id)",
+                String::new(),
+            ),
+            ListFilter::AccountInbox(a) => (&inbox_acct, a.to_string()),
             ListFilter::Mailbox(id) => ("m.mailbox_id = ?2", id.to_string()),
             ListFilter::Role(r) => ("mb.role = ?2", r.as_str().to_owned()),
+        };
+        let order = match filter {
+            ListFilter::Snoozed => {
+                "(SELECT until FROM snoozes z WHERE z.key = coalesce(m.message_id, m.id) AND z.account_id = m.account_id)"
+            }
+            _ => "m.date DESC",
         };
         let sql = format!(
             "SELECT {MSG_COLS}, a.color, a.email,
                     (SELECT COUNT(*) FROM messages t WHERE t.thread_id = m.thread_id)
              FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id JOIN accounts a ON a.id = m.account_id
              WHERE {cond} AND (m.flags & 16) = 0 AND m.hidden_by IS NULL
-             ORDER BY m.date DESC LIMIT ?1"
+             ORDER BY {order} LIMIT ?1"
         );
         let mut st = self.conn.prepare(&sql)?;
         let map = |r: &Row<'_>| {
@@ -650,7 +666,8 @@ impl Store {
     /// Unread count across every inbox.
     pub fn unread_inbox_count(&self) -> Result<u32> {
         Ok(self.conn.query_row(
-            "SELECT COUNT(*) FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id WHERE mb.role = 'inbox' AND (m.flags & 1) = 0 AND m.hidden_by IS NULL",
+            "SELECT COUNT(*) FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id WHERE mb.role = 'inbox' AND (m.flags & 1) = 0 AND m.hidden_by IS NULL
+               AND NOT EXISTS (SELECT 1 FROM snoozes z WHERE z.key = coalesce(m.message_id, m.id) AND z.account_id = m.account_id)",
             [],
             |r| r.get(0),
         )?)
@@ -982,6 +999,68 @@ impl Store {
     /// Drops finished ops older than `before` (the log only needs recent ones for undo).
     pub fn prune_ops(&self, before: i64) -> Result<usize> {
         Ok(self.conn.execute("DELETE FROM ops WHERE state IN ('done', 'failed', 'cancelled') AND created_at < ?1", [before])?)
+    }
+
+    // ───────────────────────────── snooze ─────────────────────────────
+
+    /// Snoozes a message until `until` (unix seconds): it leaves the inbox and comes back then.
+    /// Keyed by its Message-ID so the snooze survives moves and can sync between Macs.
+    pub fn snooze(&self, id: &MessageId, until: i64, now: i64) -> Result<()> {
+        let m = self.message(id)?;
+        let key = m.message_id.clone().unwrap_or_else(|| m.id.to_string());
+        self.conn.execute(
+            "INSERT INTO snoozes (key, account_id, message_id, until, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(key) DO UPDATE SET until = ?4, created_at = ?5",
+            params![key, m.account.as_str(), m.id.as_str(), until, now],
+        )?;
+        Ok(())
+    }
+
+    /// Wakes a snoozed message now (undo, or "unsnooze").
+    pub fn unsnooze(&self, id: &MessageId) -> Result<bool> {
+        let m = self.message(id)?;
+        let key = m.message_id.clone().unwrap_or_else(|| m.id.to_string());
+        Ok(self.conn.execute("DELETE FROM snoozes WHERE key = ?1 AND account_id = ?2", params![key, m.account.as_str()])? > 0)
+    }
+
+    /// When a message's snooze ends, if it's snoozed.
+    pub fn snoozed_until(&self, id: &MessageId) -> Result<Option<i64>> {
+        let m = self.message(id)?;
+        let key = m.message_id.clone().unwrap_or_else(|| m.id.to_string());
+        Ok(self
+            .conn
+            .query_row("SELECT until FROM snoozes WHERE key = ?1 AND account_id = ?2", params![key, m.account.as_str()], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// Ends every snooze due at `now`; the messages are back in their inbox, marked unread so they
+    /// stand out. Returns the message ids that woke.
+    pub fn wake_due(&mut self, now: i64) -> Result<Vec<MessageId>> {
+        let tx = self.conn.transaction()?;
+        let woke: Vec<MessageId> = {
+            let mut st = tx.prepare(
+                "SELECT m.id FROM snoozes z JOIN messages m ON coalesce(m.message_id, m.id) = z.key AND m.account_id = z.account_id
+                 WHERE z.until <= ?1",
+            )?;
+            st.query_map([now], |r| Ok(MessageId::new(r.get::<_, String>(0)?)))?.collect::<Result<_, _>>()?
+        };
+        tx.execute("DELETE FROM snoozes WHERE until <= ?1", [now])?;
+        for id in &woke {
+            tx.execute("UPDATE messages SET flags = flags & ~1 WHERE id = ?1", [id.as_str()])?;
+        }
+        tx.commit()?;
+        Ok(woke)
+    }
+
+    /// The soonest snooze end, for the next wake.
+    pub fn next_wake(&self) -> Result<Option<i64>> {
+        Ok(self.conn.query_row("SELECT MIN(until) FROM snoozes", [], |r| r.get(0))?)
+    }
+
+    /// Every snooze as (Message-ID or local id, account, until), for the encrypted vault.
+    pub fn snoozes(&self) -> Result<Vec<(String, AccountId, i64)>> {
+        let mut st = self.conn.prepare("SELECT key, account_id, until FROM snoozes ORDER BY until")?;
+        Ok(st.query_map([], |r| Ok((r.get(0)?, AccountId::new(r.get::<_, String>(1)?), r.get(2)?)))?.collect::<Result<_, _>>()?)
     }
 
     // ───────────────────────────── drafts and the outbox ─────────────────────────────
