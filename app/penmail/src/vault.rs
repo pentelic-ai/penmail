@@ -128,7 +128,10 @@ pub fn apply_remote(store: &Store, before: &Doc, after: &Doc, now: i64) -> pm_st
         let Some(email) = s(m, "email") else { continue };
         let existing = by_key.get(key).cloned();
         let account = Account {
-            id: existing.as_ref().map(|a| a.id.clone()).unwrap_or_else(|| AccountId::new(pm_crypto::random_token(9).unwrap_or_else(|_| key.clone()))),
+            id: existing
+                .as_ref()
+                .map(|a| a.id.clone())
+                .unwrap_or_else(|| AccountId::new(pm_crypto::random_token(9).unwrap_or_else(|_| key.clone()))),
             provider,
             email: email.clone(),
             display_name: s(m, "name"),
@@ -234,10 +237,12 @@ pub fn save_local(store: &Store, local: &pm_vault::Local) -> pm_store::Result<()
 }
 
 /// A synced setting (`setting.<name>`), as JSON.
+#[cfg_attr(not(test), allow(dead_code))] // Settings → Privacy and the rules screen read these.
 pub fn setting(store: &Store, name: &str) -> Option<Value> {
     store.kv(&format!("{}{name}", keys::SETTING)).ok().flatten().and_then(|v| serde_json::from_str(&v).ok())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn set_setting(store: &Store, name: &str, v: &Value) -> pm_store::Result<()> {
     store.set_kv(&format!("{}{name}", keys::SETTING), &v.to_string())
 }

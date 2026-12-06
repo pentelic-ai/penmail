@@ -89,6 +89,16 @@ lucide!(
     "pm-wifi-off",
     r#"<path d="M12 20h.01"/><path d="M8.5 16.43a5 5 0 0 1 7 0"/><path d="M2 8.82a15 15 0 0 1 4.17-2.65"/><path d="M10.66 5c4.01-.36 8.14.9 11.34 3.76"/><path d="M16.85 11.25a10 10 0 0 1 2.22 1.68"/><path d="M5 13a10 10 0 0 1 5.24-2.76"/><path d="m2 2 20 20"/>"#
 );
+lucide!(
+    LAPTOP,
+    "pm-laptop",
+    r#"<path d="M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9m16 0H4m16 0 1.28 2.55a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45L4 16"/>"#
+);
+lucide!(
+    KEY,
+    "pm-key",
+    r#"<path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5"/>"#
+);
 lucide!(CHECK, "pm-check", r#"<path d="M20 6 9 17l-5-5"/>"#);
 lucide!(CHEVRON_RIGHT, "pm-chevron-right", r#"<path d="m9 18 6-6-6-6"/>"#);
 lucide!(CHEVRON_DOWN, "pm-chevron-down", r#"<path d="m6 9 6 6 6-6"/>"#);

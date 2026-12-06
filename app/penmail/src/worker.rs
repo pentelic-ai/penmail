@@ -31,6 +31,10 @@ pub struct Ctx {
     pub ops: tokio::sync::Notify,
     /// Wakes the snooze clock when a snooze is set.
     pub snoozes: tokio::sync::Notify,
+    /// Asks the vault sync loop for a (debounced) sync.
+    pub vault_kick: tokio::sync::Notify,
+    /// The vault key and pairing state, once known.
+    pub live: crate::sync::Shared,
 }
 
 static CTX: OnceLock<Arc<Ctx>> = OnceLock::new();
@@ -52,7 +56,15 @@ pub fn data_dir(flavor: Flavor) -> PathBuf {
 /// the network or the person's Keychain.
 pub fn start(handle: AppHandle<AppState>) {
     let flavor = Flavor::current();
-    let secrets = keychain::system();
+    let mut secrets = keychain::system();
+    // Staging only: `PENMAIL_PROFILE=b` keeps a second profile's secrets apart, so one Mac can
+    // play two devices in live tests (pair with its own PENMAIL_DATA_DIR).
+    if flavor == Flavor::Staging
+        && let Ok(p) = std::env::var("PENMAIL_PROFILE")
+        && !p.trim().is_empty()
+    {
+        secrets = Arc::new(keychain::Prefixed::new(secrets, format!("profile-{}", p.trim())));
+    }
     let tokens = TokenStore::new(secrets.clone(), flavor);
     let Ok(cloud) = Client::new(flavor, tokens) else { return };
     let Ok(rt) = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().thread_name("penmail-worker").build() else {
@@ -68,6 +80,8 @@ pub fn start(handle: AppHandle<AppState>) {
         outbox: tokio::sync::Notify::new(),
         ops: tokio::sync::Notify::new(),
         snoozes: tokio::sync::Notify::new(),
+        vault_kick: tokio::sync::Notify::new(),
+        live: Default::default(),
     });
     if CTX.set(ctx.clone()).is_err() {
         return;
@@ -80,6 +94,10 @@ pub fn start(handle: AppHandle<AppState>) {
     ctx.rt.spawn(async move { op_runner(c).await });
     let c = ctx.clone();
     ctx.rt.spawn(async move { snooze_clock(c).await });
+    let c = ctx.clone();
+    ctx.rt.spawn(async move { crate::sync::sync_loop(c).await });
+    let c = ctx.clone();
+    ctx.rt.spawn(async move { crate::sync::watch_pairings(c).await });
 }
 
 pub fn kick_snoozes() {
@@ -102,6 +120,7 @@ async fn snooze_clock(ctx: Arc<Ctx>) {
         .unwrap_or_default();
         if woke > 0 {
             ctx.handle.update(move |s, _| s.snoozes_woke(woke));
+            crate::sync::kick();
         }
         let wait = match next {
             Some(t) => Duration::from_secs((t - crate::compose::now()).clamp(1, 3600) as u64),
@@ -241,12 +260,18 @@ async fn launch(ctx: Arc<Ctx>) {
         let signed_in = match me {
             Ok(me) => {
                 remember_me(&ctx, &me).await;
+                let (c, user) = (ctx.clone(), me.user.id.clone());
+                ctx.rt.spawn(async move { crate::sync::start(c, user).await });
                 ctx.handle.update(move |s, _| s.set_me(me));
                 true
             }
             // Offline with a stored session: carry on with local data and the cached plan.
             Err(pm_cloud::Error::Network(_)) | Err(pm_cloud::Error::Api { status: 500..=599, .. }) => {
                 let cached = cached_me(&ctx).await;
+                if let Some(cm) = &cached {
+                    let (c, user) = (ctx.clone(), cm.me.user.id.clone());
+                    ctx.rt.spawn(async move { crate::sync::start(c, user).await });
+                }
                 let now = crate::compose::now();
                 ctx.handle.update(move |s, _| s.working_offline(cached, now));
                 true
@@ -348,6 +373,8 @@ pub fn finish_sign_in(attempt: SignIn, url: String) {
                 let me = c.cloud.me().await.ok();
                 if let Some(me) = &me {
                     remember_me(&c, me).await;
+                    let (c2, user) = (c.clone(), me.user.id.clone());
+                    c.rt.spawn(async move { crate::sync::start(c2, user).await });
                 }
                 let c2 = c.clone();
                 c.rt.spawn(async move { daily(c2).await });
@@ -395,18 +422,22 @@ pub fn sign_out() {
     let c = ctx.clone();
     ctx.rt.spawn(async move {
         let _ = c.cloud.sign_out().await;
-        // The cached plan belongs to the account that just left.
+        crate::sync::forget(&c);
+        // The cached plan and this account's sync state belong to the account that just left.
         let c2 = c.clone();
         let _ = tokio::task::spawn_blocking(move || {
             open_store(&c2).map(|s| {
                 let _ = s.delete_kv(crate::account::keys::ME);
                 let _ = s.delete_kv(crate::account::keys::LAST_PING_DAY);
+                let _ = s.delete_kv(crate::vault::keys::LOCAL);
             })
         })
         .await;
         c.handle.update(|s, _| {
             s.me = None;
             s.offline = None;
+            s.vault = crate::encryption::Vault::Unknown;
+            s.approval = None;
             s.phase = Phase::Welcome;
         });
     });
@@ -496,6 +527,7 @@ pub fn add_imap_account(new: NewImap) {
                     s.sheet = None;
                     s.reload_from_store();
                 });
+                crate::sync::kick();
                 spawn_account(&c, account);
             }
             Err(msg) => c.handle.update(move |s, _| s.add.fail(msg)),
@@ -565,6 +597,7 @@ pub fn add_resend_account(new: NewResend) {
                     s.sheet = None;
                     s.reload_from_store();
                 });
+                crate::sync::kick();
                 spawn_account(&c, account);
             }
             Err(msg) => c.handle.update(move |s, _| s.add.fail(msg)),
@@ -644,6 +677,7 @@ pub fn add_microsoft_account(login_hint: Option<String>) {
                     s.sheet = None;
                     s.reload_from_store();
                 });
+                crate::sync::kick();
                 spawn_account(&c, account);
             }
             Err(msg) => fail(&c, msg),

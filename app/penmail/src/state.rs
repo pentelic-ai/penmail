@@ -299,6 +299,12 @@ pub struct AppState {
     pub limit: Option<crate::account::Limit>,
     /// Working from cached limits: (days since the cloud last answered, days of grace left).
     pub offline: Option<(i64, i64)>,
+    /// Encrypted setup sync on this Mac.
+    pub vault: crate::encryption::Vault,
+    /// Another Mac asks this one to approve it.
+    pub approval: Option<crate::encryption::Approval>,
+    /// When the setup last synced.
+    pub vault_synced_at: Option<SystemTime>,
     /// "Sign out of Penmail?" is showing.
     pub confirm_sign_out: bool,
     /// The offline banner was dismissed for this launch.
@@ -348,12 +354,44 @@ impl AppState {
             offline: None,
             offline_dismissed: false,
             confirm_sign_out: false,
+            vault: crate::encryption::Vault::Unknown,
+            approval: None,
+            vault_synced_at: None,
         }
     }
 
     pub fn set_me(&mut self, me: Me) {
         self.me = Some(me);
         self.offline = None;
+    }
+
+    /// The sample account for headless scenes.
+    pub fn sample_me(&mut self) {
+        self.me = serde_json::from_value(serde_json::json!({
+            "user": {"id": "u-sample", "email": "me@alexrivera.example", "name": "Alex Rivera"},
+            "plan": "free", "plan_limits": {"devices": 2, "mailboxes": 3, "provider_rules": 10},
+            "founder": false, "devices_used": 2
+        }))
+        .ok();
+    }
+
+    /// A vault sync finished; changes from other Macs are in the store.
+    pub fn vault_synced(&mut self, applied: crate::vault::Applied) {
+        self.vault_synced_at = Some(SystemTime::now());
+        if !applied.mailboxes_added.is_empty() {
+            let n = applied.mailboxes_added.len();
+            self.notice = Some((
+                format!(
+                    "{n} mailbox{} arrived from your other Mac. Sign in to {} once on this Mac to start syncing mail.",
+                    if n == 1 { "" } else { "es" },
+                    if n == 1 { "it" } else { "each" }
+                ),
+                false,
+            ));
+        }
+        if applied.changes > 0 {
+            self.reload_from_store();
+        }
     }
 
     /// The cloud can't be reached: carry on with the cached plan and say so.
@@ -545,6 +583,7 @@ impl AppState {
                 self.body = Body::default();
                 self.reload_keep(keep);
                 crate::worker::kick_snoozes();
+                crate::sync::kick();
             }
             Err(e) => self.notice = Some((format!("Couldn't snooze: {e}"), true)),
         }
@@ -770,6 +809,7 @@ impl AppState {
                 if let Some(store) = crate::worker::ctx().and_then(|c| crate::worker::open_store(&c)) {
                     let _ = store.unsnooze(&message);
                 }
+                crate::sync::kick();
                 self.notice = Some(("Undid: Snoozed".into(), false));
                 self.reload_keep(Some(message));
             }
@@ -981,6 +1021,10 @@ pub fn render_body(id: &MessageId, raw: &[u8]) -> Body {
 
 /// The Mac's name for the device list ("Alex's MacBook Pro").
 pub fn device_name() -> String {
+    // Headless scenes and tests never show the real machine's name.
+    if rune::is_headless() || cfg!(test) {
+        return "Mac mini".into();
+    }
     #[cfg(target_os = "macos")]
     if let Ok(out) = std::process::Command::new("/usr/sbin/scutil").args(["--get", "ComputerName"]).output() {
         let n = String::from_utf8_lossy(&out.stdout).trim().to_owned();

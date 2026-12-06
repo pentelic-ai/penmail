@@ -3,6 +3,7 @@
 
 pub mod add_account;
 pub mod compose;
+pub mod encryption;
 pub mod inbox;
 pub mod limit_sheet;
 pub mod move_sheet;
@@ -23,6 +24,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         Phase::Loading => parts::window(&i, "Penmail", None, col().grow(1.0), parts::status_plain(&i, "", "")),
         Phase::Welcome => welcome::welcome(s, &i),
         Phase::Waiting => welcome::waiting(s, &i),
+        Phase::Inbox if matches!(s.vault, crate::encryption::Vault::Setup(_)) => encryption::setup(s, &i),
+        Phase::Inbox if matches!(s.vault, crate::encryption::Vault::Unlock(_)) => encryption::unlock(s, &i),
         Phase::Inbox => inbox::inbox(s, cx, &i),
     };
     let mut root = col().key("root").w_full().h_full().fill(i.bg).child(screen);
@@ -48,6 +51,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         if s.shortcuts {
             root = root.child(shortcuts::sheet(s, &i));
         }
+    }
+    if s.phase == Phase::Inbox && s.approval.is_some() && !s.vault.needs_screen() {
+        root = root.child(encryption::approval_sheet(s, &i));
     }
     if s.limit.is_some() {
         root = root.child(limit_sheet::sheet(s, &i));

@@ -3260,7 +3260,6 @@ dependencies = [
  "pm-core",
  "pm-crypto",
  "pm-render",
- "pm-rules",
  "pm-store",
  "pm-sync",
  "pm-vault",

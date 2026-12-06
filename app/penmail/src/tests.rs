@@ -428,3 +428,67 @@ fn offline_banner_shows_grace_and_dismisses() {
     click(&mut rt, "offline-dismiss");
     assert!(rt.find("offline-banner").is_none());
 }
+
+fn setup_scene(s: &mut AppState) {
+    crate::sample::inbox(s);
+    s.sample_me();
+    let k = pm_crypto::RecoveryKey::parse("K7QFM-2X9PM-4D8RT-VW3HN-6CJBE-YA5GS").unwrap();
+    s.vault = crate::encryption::Vault::Setup(crate::encryption::Setup::new(k, false));
+}
+
+#[test]
+fn recovery_key_screen_needs_the_tick_before_continue() {
+    let mut rt = rt(setup_scene);
+    assert!(rt.find("recovery-grid").is_some());
+    assert!(rt.find("list-scroll").is_none(), "the inbox waits behind the setup");
+    click(&mut rt, "setup-continue");
+    assert!(matches!(rt.state.vault, crate::encryption::Vault::Setup(_)), "disabled until ticked");
+    // Single-key shortcuts don't reach the inbox underneath.
+    press(&mut rt, Key::Text("e".into()));
+    assert_eq!(rt.state.items.len(), rt.state.sample_items.len());
+    click(&mut rt, "copy-key");
+    click(&mut rt, "saved-check");
+    click(&mut rt, "setup-continue");
+    assert!(matches!(rt.state.vault, crate::encryption::Vault::Ready));
+    assert!(rt.find("list-scroll").is_some());
+}
+
+#[test]
+fn unlock_needs_six_groups_and_start_fresh_asks_first() {
+    let mut rt = rt(|s| {
+        crate::sample::inbox(s);
+        s.sample_me();
+        s.vault = crate::encryption::Vault::Unlock(Box::new(crate::encryption::Unlock::new(false)));
+    });
+    assert!(rt.find("pair-code").is_some());
+    click(&mut rt, "unlock");
+    let busy = |rt: &Runtime<AppState>| matches!(&rt.state.vault, crate::encryption::Vault::Unlock(u) if u.busy);
+    assert!(!busy(&rt));
+    if let crate::encryption::Vault::Unlock(u) = &mut rt.state.vault {
+        u.key = rune::TextEdit::new("k7qfm 2x9pm 4d8rt vw3hn 6cjbe ya5gs");
+    }
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "unlock");
+    assert!(busy(&rt));
+    click(&mut rt, "start-fresh");
+    assert!(rt.find("fresh-confirm").is_some());
+    click(&mut rt, "fresh-cancel");
+    assert!(rt.find("fresh-confirm").is_none());
+}
+
+#[test]
+fn approving_another_mac_shows_its_code() {
+    let mut rt = rt(|s| {
+        crate::sample::inbox(s);
+        s.approval = Some(crate::encryption::Approval { id: "p1".into(), device: "Studio Mac mini".into(), code: None, busy: false });
+    });
+    assert!(rt.find("approve-sheet").is_some());
+    assert!(rt.find("pair-code").is_none(), "no code until the new Mac reveals its key");
+    rt.state.approval.as_mut().unwrap().code = Some("482917".into());
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("pair-code").is_some());
+    click(&mut rt, "deny-device");
+    assert!(rt.state.approval.is_none());
+}
