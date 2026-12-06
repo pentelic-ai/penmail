@@ -3471,6 +3471,15 @@ dependencies = [
 [[package]]
 name = "pm-rules"
 version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "native-tls",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-native-tls",
+]
 
 [[package]]
 name = "pm-store"

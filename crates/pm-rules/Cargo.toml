@@ -1,6 +1,6 @@
 [package]
 name = "pm-rules"
-description = "Penmail rules: model, provider compilers, drift repair and the local runner (M3)."
+description = "Penmail rules: model, provider compilers (Graph, Sieve), ManageSieve, drift repair and the local runner."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,13 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64.workspace = true
+native-tls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-native-tls.workspace = true
 
 [lints]
 workspace = true

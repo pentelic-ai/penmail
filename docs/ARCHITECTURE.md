@@ -11,7 +11,7 @@ app/penmail     Rune UI shell: screens, sheets, the background worker
   ├── pm-render   HTML sanitizer + the sandboxed WKWebView reader
   ├── pm-vault    the synced setup: document, hybrid logical clocks, merge, sync loop
   ├── pm-crypto   vault encryption, recovery keys, pairing, Keychain
-  ├── pm-rules    rules engine (empty until M3)
+  ├── pm-rules    rules: model, Graph + Sieve compilers, ManageSieve, drift, local runner
   └── pm-core     domain types shared by all of the above
 ```
 
@@ -65,6 +65,13 @@ app/penmail     Rune UI shell: screens, sheets, the background worker
   - **Local changes:** `apply_snapshot` compares what the store holds now with the document and ticks only changed fields; missing records get a tombstone. `compact` drops tombstones older than a cut-off.
   - **Encryption:** the JSON is sealed with the vault key, with `penmail vault v1 <user id>` as associated data.
   - **Sync:** `PUT /v1/vault` with `If-Match`; on 409 it GETs, merges, and tries again (up to 6 rounds). The recovery key wrap goes up with the first write and is kept by the server otherwise.
+- **pm-rules:** rules written once and installed as each provider's own.
+  - **Model:** conditions from / to / subject / has attachment / list-id (AND); actions move, label, archive, mark read, star, forward, delete, and a cross-account move.
+  - **Placement:** Graph mailboxes → a Graph inbox rule ("Runs 24/7 at Outlook"); IMAP hosts with ManageSieve → Sieve ("Runs 24/7 on Fastmail (Sieve)"); iCloud, Resend, IMAP without Sieve, and cross-account rules → the local runner ("Runs when Penmail is open").
+  - **Sieve:** one script, `penmail`, with each rule a block between `# penmail:rule <id> <fingerprint>` / `# penmail:end <id>`. `fileinto :create`, `addflag` for labels and flags, `redirect :copy` to forward, `discard` to delete. A script the person already had is `include`d. The ManageSieve client (RFC 5804) does STARTTLS (or implicit TLS), `AUTHENTICATE PLAIN` with the app password, LIST/GET/PUT/SETACTIVE, and passes the server's compile errors through.
+  - **Graph:** one `messageRule` per rule, tagged in its display name (`<name> · penmail:<id>:<fingerprint>`). The fingerprint covers conditions, actions and enabled state, normalised for Graph's extra nulls.
+  - **Drift:** `reconcile` compares the vault's rules with the tagged rules found at the provider: missing, edited at the provider, still on although disabled in Penmail, or orphans (deleted on another Mac).
+  - **Limit:** enabled provider-run rules count against the plan (`/v1/limits/rules`); device-run rules don't.
 - **pm-crypto:**
   - `VaultKey` (random 256-bit), `seal`/`open` (XChaCha20-Poly1305 with a versioned header and AAD).
   - `RecoveryKey`: 30 Crockford base32 characters in six groups. An argon2id key-wrapping key wraps the vault key (`KeyWrap`, uploaded as `key_wrap_b64`).
