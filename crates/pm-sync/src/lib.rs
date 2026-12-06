@@ -101,6 +101,128 @@ impl Outgoing {
     }
 }
 
+/// One mailbox to bring up to date, with what the store knows about it.
+#[derive(Debug, Clone)]
+pub struct DeltaRequest {
+    pub mailbox: Mailbox,
+    pub state: pm_store::SyncState,
+    /// The lowest stored UID: the bottom of the window a UID-based delta checks.
+    pub lowest_uid: Option<u32>,
+    /// A provider's delta token (Graph).
+    pub token: Option<String>,
+}
+
+/// What changed in a mailbox since the last sync.
+#[derive(Debug, Clone, Default)]
+pub struct Delta {
+    pub uid_validity: Option<u32>,
+    pub uid_next: Option<u32>,
+    pub highest_modseq: Option<u64>,
+    /// EXISTS, for coverage.
+    pub server_total: Option<u32>,
+    /// New (or refetched) messages.
+    pub messages: Vec<MessageMeta>,
+    pub bodies: Vec<(pm_core::MessageId, Vec<u8>, String)>,
+    /// Flag changes on stored messages, by UID.
+    pub flags: Vec<(u32, pm_core::Flags)>,
+    /// UIDs the server expunged.
+    pub vanished: Vec<u32>,
+    /// Messages removed, by id (providers without UIDs).
+    pub removed_ids: Vec<pm_core::MessageId>,
+    /// When set, every UID the server has at or above the lowest one listed; stored UIDs in that
+    /// range that aren't listed were expunged.
+    pub present: Option<Vec<u32>>,
+    pub backfill_done: Option<bool>,
+    /// A new delta token (Graph).
+    pub token: Option<String>,
+    /// How this delta was computed, for logs and tests.
+    pub mode: SyncMode,
+}
+
+/// How a mailbox was synced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SyncMode {
+    /// The newest window, from scratch (first sync, or UIDVALIDITY changed).
+    #[default]
+    Full,
+    /// QRESYNC: flags since the last MODSEQ and VANISHED expunges.
+    Qresync,
+    /// CONDSTORE: flags since the last MODSEQ; expunges by UID search.
+    Condstore,
+    /// No extensions: new UIDs, plus a flags-and-UIDs check of the stored window.
+    Uid,
+    /// A provider's own delta token.
+    Token,
+}
+
+impl Delta {
+    pub fn from_batch(b: FetchBatch) -> Self {
+        Self {
+            uid_validity: b.uid_validity,
+            uid_next: b.uid_next,
+            present: Some(b.present_uids),
+            messages: b.messages,
+            bodies: b.bodies,
+            ..Self::default()
+        }
+    }
+}
+
+/// Writes a delta to the store. Returns (new, removed).
+pub fn store_delta(store: &mut pm_store::Store, mailbox: &Mailbox, mut d: Delta) -> Result<(usize, usize)> {
+    let before = store.sync_state(&mailbox.id)?;
+    if d.uid_validity.is_some() || d.uid_next.is_some() {
+        store.set_sync_state(
+            &mailbox.id,
+            pm_store::SyncState {
+                uid_validity: d.uid_validity.or(before.uid_validity),
+                uid_next: d.uid_next.or(before.uid_next),
+                highest_modseq: d.highest_modseq,
+            },
+        )?;
+    }
+    let new = d.messages.iter().filter(|m| m.uid == 0 || before.uid_next.is_none_or(|n| m.uid >= n)).count();
+    store.upsert_messages(&mut d.messages)?;
+    for (id, raw, text) in &d.bodies {
+        store.put_body(id, raw, text)?;
+    }
+    store.update_flags(&mailbox.id, &d.flags)?;
+    let mut removed = store.remove_uids(&mailbox.id, &d.vanished)?;
+    for id in &d.removed_ids {
+        removed += store.delete_message(id)?;
+    }
+    if let Some(present) = &d.present {
+        removed += if present.is_empty() && d.messages.is_empty() {
+            store.retain_uids(&mailbox.id, &[])?
+        } else {
+            let min = present.iter().copied().min().unwrap_or(0);
+            let keep: Vec<u32> = store_uids_below(store, &mailbox.id, min)?.into_iter().chain(present.iter().copied()).collect();
+            store.retain_uids(&mailbox.id, &keep)?
+        };
+    }
+    if let Some(t) = d.server_total {
+        store.set_server_total(&mailbox.id, t)?;
+    }
+    if let Some(done) = d.backfill_done {
+        store.set_backfill_done(&mailbox.id, done)?;
+    }
+    if d.token.is_some() {
+        store.set_sync_token(&mailbox.id, d.token.as_deref())?;
+    }
+    store.recount(&mailbox.id)?;
+    Ok((new, removed))
+}
+
+/// The request for a mailbox, from the store.
+pub fn delta_request(store: &pm_store::Store, mailbox: &Mailbox) -> Result<DeltaRequest> {
+    Ok(DeltaRequest {
+        mailbox: mailbox.clone(),
+        state: store.sync_state(&mailbox.id)?,
+        lowest_uid: store.lowest_uid(&mailbox.id)?,
+        token: store.sync_token(&mailbox.id)?,
+    })
+}
+
 /// What a sync pass did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SyncReport {
@@ -137,6 +259,23 @@ pub trait Provider: Send + Sync {
 
     /// Sends a message, returning its Message-ID.
     async fn send(&self, msg: &Outgoing) -> Result<String>;
+
+    /// Brings several mailboxes up to date in one connection, each from its stored state. The
+    /// default fetches the newest `window` headers of each (a full window, no deltas).
+    async fn sync_deltas(&self, reqs: &[DeltaRequest], window: u32) -> Result<Vec<Delta>> {
+        let mut out = Vec::new();
+        for r in reqs {
+            out.push(Delta::from_batch(self.fetch_recent(&r.mailbox, window).await?));
+        }
+        Ok(out)
+    }
+
+    /// Up to `batch` headers older than the oldest stored message (`below`: its UID, or for
+    /// providers without UIDs, `None` and their own paging). Empty `messages` with
+    /// `backfill_done` means there's nothing older.
+    async fn backfill(&self, _mailbox: &Mailbox, _below: Option<u32>, _batch: u32) -> Result<Delta> {
+        Ok(Delta { backfill_done: Some(true), ..Delta::default() })
+    }
 
     /// Replays mail actions from the op log on the server, in order, one result per op. A move's
     /// result is the folder it landed in. Every op must be safe to repeat: a crash between the
@@ -208,47 +347,9 @@ pub async fn sync_mailbox(provider: &dyn Provider, store: &mut pm_store::Store, 
     store_batch(store, mailbox, batch)
 }
 
-/// Writes what a sync fetched: the folder list (dropping folders that are gone) and each
-/// mailbox's batch. For callers that fetch on an async task and write on a blocking one.
-pub fn store_batches(
-    store: &mut pm_store::Store,
-    account: &Account,
-    boxes: &[Mailbox],
-    batches: Vec<(Mailbox, FetchBatch)>,
-) -> Result<SyncReport> {
-    for m in boxes {
-        store.upsert_mailbox(m)?;
-    }
-    let ids: Vec<_> = boxes.iter().map(|m| m.id.clone()).collect();
-    store.retain_mailboxes(&account.id, &ids)?;
-    let mut report = SyncReport { mailboxes: boxes.len(), ..SyncReport::default() };
-    for (m, batch) in batches {
-        report_add(&mut report, store_batch(store, &m, batch)?);
-    }
-    Ok(report)
-}
-
-/// Writes one mailbox's batch. Returns (new, removed).
-pub fn store_batch(store: &mut pm_store::Store, mailbox: &Mailbox, mut batch: FetchBatch) -> Result<(usize, usize)> {
-    let before = store.sync_state(&mailbox.id)?;
-    store.set_sync_state(
-        &mailbox.id,
-        pm_store::SyncState { uid_validity: batch.uid_validity, uid_next: batch.uid_next, highest_modseq: None },
-    )?;
-    let new = batch.messages.iter().filter(|m| before.uid_next.is_none_or(|n| m.uid >= n)).count();
-    store.upsert_messages(&mut batch.messages)?;
-    for (id, raw, text) in &batch.bodies {
-        store.put_body(id, raw, text)?;
-    }
-    let removed = if batch.present_uids.is_empty() && batch.messages.is_empty() {
-        store.retain_uids(&mailbox.id, &[])?
-    } else {
-        let min = batch.present_uids.iter().copied().min().unwrap_or(0);
-        let keep: Vec<u32> = store_uids_below(store, &mailbox.id, min)?.into_iter().chain(batch.present_uids.iter().copied()).collect();
-        store.retain_uids(&mailbox.id, &keep)?
-    };
-    store.recount(&mailbox.id)?;
-    Ok((new, removed))
+/// Writes one mailbox's full-window batch. Returns (new, removed).
+pub fn store_batch(store: &mut pm_store::Store, mailbox: &Mailbox, batch: FetchBatch) -> Result<(usize, usize)> {
+    store_delta(store, mailbox, Delta::from_batch(batch))
 }
 
 /// UIDs older than the fetched window: kept, since this pass didn't look at them.

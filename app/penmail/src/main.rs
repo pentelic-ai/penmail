@@ -103,6 +103,10 @@ fn scenes() -> &'static [Scene] {
             s.select(1);
             s.archive();
         }),
+        ("backfill", |s| {
+            sample::inbox(s);
+            s.coverage = pm_store::Coverage { stored: 1240, server: Some(3812), complete: false };
+        }),
         ("empty", |s| {
             s.sample = true;
             s.phase = Phase::Inbox;
@@ -256,9 +260,35 @@ fn keychain_selftest() -> std::process::ExitCode {
     if ok { std::process::ExitCode::SUCCESS } else { std::process::ExitCode::FAILURE }
 }
 
+/// Debug builds: `penmail --dump-store KEYFILE` prints each mailbox's sync state and coverage
+/// from `PENMAIL_DATA_DIR`, opened with the 32-byte store key in KEYFILE (live test runs write it
+/// with `PENMAIL_STORE_KEY_OUT`). For checking live runs against the local test servers.
+fn dump_store(keyfile: &str) -> std::process::ExitCode {
+    let Ok(bytes) = std::fs::read(keyfile) else { return std::process::ExitCode::FAILURE };
+    let Ok(key) = <[u8; 32]>::try_from(bytes.as_slice()) else { return std::process::ExitCode::FAILURE };
+    let dir = worker::data_dir(pm_cloud::Flavor::current());
+    let Ok(store) = pm_store::Store::open(&dir, pm_store::StoreKey::from_bytes(key)) else { return std::process::ExitCode::FAILURE };
+    for a in store.accounts().unwrap_or_default() {
+        for m in store.mailboxes(&a.id).unwrap_or_default() {
+            let st = store.sync_state(&m.id).unwrap_or_default();
+            let c = store.coverage(&m.id).unwrap_or_default();
+            println!(
+                "{} {:<8} stored={} server={:?} complete={} unread={} uidnext={:?} modseq={:?}",
+                a.email, m.remote_name, c.stored, c.server, c.complete, m.unread, st.uid_next, st.highest_modseq
+            );
+        }
+    }
+    std::process::ExitCode::SUCCESS
+}
+
 fn main() -> std::process::ExitCode {
     if std::env::args().any(|a| a == "--keychain-selftest") {
         return keychain_selftest();
+    }
+    if cfg!(debug_assertions)
+        && let Some(k) = std::env::args().skip_while(|a| a != "--dump-store").nth(1)
+    {
+        return dump_store(&k);
     }
     #[cfg(target_os = "macos")]
     rune::prewarm_gpu();

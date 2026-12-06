@@ -23,8 +23,16 @@ app/penmail     Rune UI shell: screens, sheets, the background worker
   - Raw messages are files under `bodies/`, each sealed with XChaCha20-Poly1305.
   - Migrations are append-only, tracked by `PRAGMA user_version`.
   - Threads join by `References`/`In-Reply-To`, in either arrival order.
-- **pm-sync:** the `Provider` trait (`verify`, `list_mailboxes`, `fetch_recent`, `fetch_raw`, `send`).
-  - `ImapProvider` uses `async-imap` over tokio with the system TLS stack, and `lettre` for SMTP. It maps SPECIAL-USE folders to roles, fetches the newest N headers plus small bodies, and IDLEs on INBOX.
+- **pm-sync:** the `Provider` trait (`verify`, `list_mailboxes`, `fetch_recent`, `sync_deltas`, `backfill`, `fetch_raw`, `send`, `apply`).
+  - `ImapProvider` uses `async-imap` over tokio with the system TLS stack, and `lettre` for SMTP. It maps SPECIAL-USE folders to roles and IDLEs on INBOX.
+  - **Incremental sync** (`sync_deltas`, one connection for every synced folder: Inbox, Sent, Drafts, Archive, Trash):
+    - First sync, or a new UIDVALIDITY: the newest 200 headers (plus bodies up to 64 KB).
+    - New mail: always the UIDs at or above the stored UIDNEXT.
+    - **QRESYNC:** `ENABLE QRESYNC`, then `UID FETCH … (CHANGEDSINCE m VANISHED)` gives changed flags and expunged UIDs. Nothing is fetched when HIGHESTMODSEQ hasn't moved.
+    - **CONDSTORE:** `CHANGEDSINCE` for flags, plus a UID SEARCH of the stored range for expunges.
+    - **Neither:** a `UID FETCH (FLAGS)` and the UID list of the stored range.
+    - `Delta` is written by `store_delta`. Server flags never overwrite a flag with a pending op.
+  - **Backfill:** after the first pass, older mail is fetched 100 at a time below the lowest stored UID, until the oldest is reached (`backfill_done`). Coverage (`stored` of the server's EXISTS) shows as a 2 pt bar under the list header and in the status bar.
   - Passwords are read from the Keychain by `Account::credential_service`.
   - Graph and Resend are stubs until M2. Gmail is "coming soon".
 - **pm-cloud:** the client for `api.pentelic.ai/v1`.
@@ -91,6 +99,6 @@ The vault key is a synchronizable (iCloud Keychain) item in the access group `P3
 
 ## What's next
 
-- **M2:** Microsoft Graph and Resend providers, CONDSTORE/QRESYNC, compose and send UI (NSTextView body island), search UI, snooze.
+- **M2:** Microsoft Graph and Resend providers, search UI, snooze. (Compose, actions and incremental sync are in.)
 - **M3:** vault sync and recovery-key flow, devices, plan-limit UI, rules.
 - **M4:** Sparkle 2 updates and a signed, notarized DMG built locally (`scripts/bundle.sh`) and uploaded with `gh release create`.
