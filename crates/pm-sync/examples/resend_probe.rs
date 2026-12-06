@@ -20,7 +20,11 @@ async fn main() {
         println!("{}: {} messages, {} with a date, {} with a sender", m.name, b.messages.len(), dated, from);
         if let Some(first) = b.messages.first() {
             let raw = p.fetch_raw(first).await.unwrap();
-            println!("  newest body: {} bytes, parses: {}", raw.len(), !pm_sync::parse::body(&raw).text.is_empty() || pm_sync::parse::body(&raw).html.is_some());
+            println!(
+                "  newest body: {} bytes, parses: {}",
+                raw.len(),
+                !pm_sync::parse::body(&raw).text.is_empty() || pm_sync::parse::body(&raw).html.is_some()
+            );
         }
     }
 }
