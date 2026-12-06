@@ -149,8 +149,33 @@ fn report_add(r: &mut SyncReport, (new, removed): (usize, usize)) {
 
 /// Fetches the newest `limit` headers of one mailbox into `store`. Returns (new, removed).
 pub async fn sync_mailbox(provider: &dyn Provider, store: &mut pm_store::Store, mailbox: &Mailbox, limit: u32) -> Result<(usize, usize)> {
+    let batch = provider.fetch_recent(mailbox, limit).await?;
+    store_batch(store, mailbox, batch)
+}
+
+/// Writes what a sync fetched: the folder list (dropping folders that are gone) and each
+/// mailbox's batch. For callers that fetch on an async task and write on a blocking one.
+pub fn store_batches(
+    store: &mut pm_store::Store,
+    account: &Account,
+    boxes: &[Mailbox],
+    batches: Vec<(Mailbox, FetchBatch)>,
+) -> Result<SyncReport> {
+    for m in boxes {
+        store.upsert_mailbox(m)?;
+    }
+    let ids: Vec<_> = boxes.iter().map(|m| m.id.clone()).collect();
+    store.retain_mailboxes(&account.id, &ids)?;
+    let mut report = SyncReport { mailboxes: boxes.len(), ..SyncReport::default() };
+    for (m, batch) in batches {
+        report_add(&mut report, store_batch(store, &m, batch)?);
+    }
+    Ok(report)
+}
+
+/// Writes one mailbox's batch. Returns (new, removed).
+pub fn store_batch(store: &mut pm_store::Store, mailbox: &Mailbox, mut batch: FetchBatch) -> Result<(usize, usize)> {
     let before = store.sync_state(&mailbox.id)?;
-    let mut batch = provider.fetch_recent(mailbox, limit).await?;
     store.set_sync_state(
         &mailbox.id,
         pm_store::SyncState { uid_validity: batch.uid_validity, uid_next: batch.uid_next, highest_modseq: None },

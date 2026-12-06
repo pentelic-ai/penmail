@@ -116,7 +116,8 @@ pub fn body(raw: &[u8]) -> Body {
         return Body::default();
     };
     let m = msg.root();
-    let html = m.body_html(0).map(|s| s.into_owned());
+    // Only a real text/html part counts as HTML (mail-parser converts plain text to HTML too).
+    let html = m.html_body().find(|p| matches!(p.kind(), mail_parser::PartKind::Html)).and_then(|p| p.text()).map(|s| s.into_owned());
     let text = m.body_text(0).map(|s| s.into_owned()).or_else(|| html.as_deref().map(mail_parser::html_to_text)).unwrap_or_default();
     Body { text, html }
 }
@@ -170,6 +171,13 @@ Hi Alex,\r\n\r\nEvery time I click Export it spins.\r\n> earlier\r\n";
         let b = body(raw);
         assert!(b.html.is_some());
         assert!(b.text.contains("Hello"));
+    }
+
+    #[test]
+    fn plain_text_is_not_html() {
+        let b = body(b"Subject: x\r\nContent-Type: text/plain\r\n\r\nHello");
+        assert!(b.html.is_none());
+        assert_eq!(b.text.trim(), "Hello");
     }
 
     #[test]
