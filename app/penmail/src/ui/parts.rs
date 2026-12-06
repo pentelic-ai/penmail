@@ -207,7 +207,11 @@ pub fn icon_button(i: &Ink, key: &str, label_text: &str, ic: &'static Icon) -> E
         .child(icon(ic, 16.0).color(i.muted))
 }
 
-/// Opens a URL in the browser; ignores failure (the link is shown to copy).
+/// Opens a URL in the browser; ignores failure (the link is shown to copy). `PENMAIL_NO_OPEN=1`
+/// skips it, for scripted sign-in tests that play the browser's part themselves.
 pub fn open(tx: &mut Tx, url: &str) {
+    if std::env::var_os("PENMAIL_NO_OPEN").is_some() {
+        return;
+    }
     let _ = tx.open_url(url);
 }
