@@ -3,7 +3,9 @@
 //! - [`imap::ImapProvider`]: any IMAP/SMTP server with an app password (iCloud, Fastmail,
 //!   Proton Bridge, Yahoo, Zoho, self-hosted). Lists folders, fetches recent headers into the
 //!   store, IDLEs on the inbox, sends with SMTP.
-//! - [`graph::GraphProvider`] and [`resend::ResendProvider`]: stubs until milestone M2.
+//! - [`graph::GraphProvider`]: Microsoft 365 and Outlook.com through Microsoft Graph, signed in with
+//!   a public-client PKCE flow.
+//! - [`resend::ResendProvider`]: stub until it lands.
 //!
 //! Every provider talks to the mail service directly from this Mac. Nothing here sends mail
 //! data, addresses or credentials anywhere else.
@@ -110,6 +112,8 @@ pub struct DeltaRequest {
     pub lowest_uid: Option<u32>,
     /// A provider's delta token (Graph).
     pub token: Option<String>,
+    /// Unix seconds of the oldest stored message (where date-based backfill continues).
+    pub oldest_date: Option<i64>,
 }
 
 /// What changed in a mailbox since the last sync.
@@ -220,6 +224,7 @@ pub fn delta_request(store: &pm_store::Store, mailbox: &Mailbox) -> Result<Delta
         state: store.sync_state(&mailbox.id)?,
         lowest_uid: store.lowest_uid(&mailbox.id)?,
         token: store.sync_token(&mailbox.id)?,
+        oldest_date: store.oldest_date(&mailbox.id)?,
     })
 }
 
@@ -270,10 +275,9 @@ pub trait Provider: Send + Sync {
         Ok(out)
     }
 
-    /// Up to `batch` headers older than the oldest stored message (`below`: its UID, or for
-    /// providers without UIDs, `None` and their own paging). Empty `messages` with
-    /// `backfill_done` means there's nothing older.
-    async fn backfill(&self, _mailbox: &Mailbox, _below: Option<u32>, _batch: u32) -> Result<Delta> {
+    /// Up to `batch` headers older than what's stored (below `req.lowest_uid`, or continuing a
+    /// provider's paging token). `backfill_done` says there's nothing older.
+    async fn backfill(&self, _req: &DeltaRequest, _batch: u32) -> Result<Delta> {
         Ok(Delta { backfill_done: Some(true), ..Delta::default() })
     }
 
@@ -357,8 +361,12 @@ fn store_uids_below(store: &pm_store::Store, mailbox: &pm_core::MailboxId, min: 
     Ok(store.uids(mailbox)?.into_iter().filter(|u| *u < min).collect())
 }
 
+fn shared_secrets(s: &pm_crypto::keychain::Shared) -> pm_crypto::keychain::Shared {
+    s.clone()
+}
+
 /// Builds the provider for an account, reading its secret from `secrets`.
-pub fn provider_for(account: &Account, secrets: &dyn pm_crypto::keychain::SecretStore) -> Result<Box<dyn Provider>> {
+pub fn provider_for(account: &Account, secrets: &pm_crypto::keychain::Shared) -> Result<Box<dyn Provider>> {
     use pm_core::ProviderKind as K;
     match account.provider {
         K::Imap => {
@@ -369,7 +377,18 @@ pub fn provider_for(account: &Account, secrets: &dyn pm_crypto::keychain::Secret
             let password = String::from_utf8(secret.to_vec()).map_err(|_| Error::NoCredentials)?;
             Ok(Box::new(imap::ImapProvider::new(account.id.clone(), settings, password)))
         }
-        K::Graph => Ok(Box::new(graph::GraphProvider)),
+        K::Graph => {
+            let http =
+                reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).build().map_err(|e| Error::Other(e.to_string()))?;
+            let tokens = graph::oauth::TokenSource::new(
+                http.clone(),
+                graph::oauth::token_url(),
+                shared_secrets(secrets),
+                account.credential_service(),
+                account.email.clone(),
+            );
+            Ok(Box::new(graph::GraphProvider::new(account.id.clone(), tokens, http)))
+        }
         K::Resend => Ok(Box::new(resend::ResendProvider)),
         K::Gmail => Err(Error::Unsupported("Gmail")),
     }

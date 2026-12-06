@@ -1,0 +1,361 @@
+//! Graph provider against recorded-shape fixtures (`tests/fixtures/graph/*.json`) served by
+//! wiremock. A live run needs a real Outlook / Microsoft 365 test account.
+#![allow(clippy::unwrap_used)]
+
+use std::sync::Arc;
+
+use pm_core::{AccountId, Address, MailAction, MailboxRole};
+use pm_crypto::keychain::{Memory, Scope, SecretStore, Shared};
+use wiremock::matchers::{body_partial_json, header, method, path, query_param};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+use super::*;
+use crate::{DeltaRequest, Outgoing, Provider};
+
+fn fixture(name: &str, base: &str) -> Value {
+    let p = format!("{}/tests/fixtures/graph/{name}", env!("CARGO_MANIFEST_DIR"));
+    let s = std::fs::read_to_string(p).unwrap().replace("{BASE}", base);
+    serde_json::from_str(&s).unwrap()
+}
+
+/// A mock Graph + token endpoint with the fixtures mounted, and a provider pointed at it.
+async fn setup() -> (MockServer, GraphProvider, Shared) {
+    let server = MockServer::start().await;
+    let base = server.uri();
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(fixture("token.json", &base)))
+        .mount(&server)
+        .await;
+    let secrets: Shared = Arc::new(Memory::new());
+    secrets.set("svc", "support@fernhill.example", b"M.C5_stored-refresh", Scope::Device).unwrap();
+    let http = reqwest::Client::new();
+    let tokens =
+        oauth::TokenSource::new(http.clone(), format!("{base}/token"), secrets.clone(), "svc".into(), "support@fernhill.example".into());
+    let p = GraphProvider::new(AccountId::new("acc"), tokens, http).with_base(base);
+    (server, p, secrets)
+}
+
+async fn mount_folders(server: &MockServer) {
+    let base = server.uri();
+    Mock::given(method("GET"))
+        .and(path("/me/mailFolders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(fixture("folders.json", &base)))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/me/mailFolders/AQMkAArchive/childFolders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(fixture("archive-children.json", &base)))
+        .mount(server)
+        .await;
+    for (name, id) in [("inbox", "AQMkAInbox"), ("sentitems", "AQMkASent"), ("archive", "AQMkAArchive"), ("deleteditems", "AQMkADeleted")] {
+        Mock::given(method("GET"))
+            .and(path(format!("/me/mailFolders/{name}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": id})))
+            .mount(server)
+            .await;
+    }
+    for name in ["drafts", "junkemail"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/me/mailFolders/{name}")))
+            .respond_with(ResponseTemplate::new(404).set_body_json(fixture("error-404.json", "")))
+            .mount(server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/me/mailFolders/AQMkAInbox"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"id": "AQMkAInbox", "displayName": "Inbox", "totalItemCount": 3, "unreadItemCount": 2})),
+        )
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn folders_map_to_roles_with_children() {
+    let (server, p, _) = setup().await;
+    mount_folders(&server).await;
+    let boxes = p.list_mailboxes().await.unwrap();
+    let role = |name: &str| boxes.iter().find(|m| m.name == name).map(|m| m.role);
+    assert_eq!(role("Inbox"), Some(MailboxRole::Inbox));
+    assert_eq!(role("Sent Items"), Some(MailboxRole::Sent));
+    assert_eq!(role("Archive"), Some(MailboxRole::Archive));
+    assert_eq!(role("Deleted Items"), Some(MailboxRole::Trash));
+    assert_eq!(role("Archive/2026"), Some(MailboxRole::Other));
+    let inbox = boxes.iter().find(|m| m.role == MailboxRole::Inbox).unwrap();
+    assert_eq!(inbox.remote_name, "AQMkAInbox");
+    assert_eq!(inbox.id.as_str(), "acc/AQMkAInbox");
+}
+
+#[tokio::test]
+async fn delta_pages_then_incremental_with_removals() {
+    let (server, p, secrets) = setup().await;
+    mount_folders(&server).await;
+    let base = server.uri();
+    Mock::given(method("GET"))
+        .and(path("/me/mailFolders/AQMkAInbox/messages/delta"))
+        .and(query_param("$skiptoken", "page2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(fixture("delta-page2.json", &base)))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/me/mailFolders/AQMkAInbox/messages/delta"))
+        .and(query_param("$deltatoken", "dt-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(fixture("delta-next.json", &base)))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/me/mailFolders/AQMkAInbox/messages/delta"))
+        .and(header("authorization", "Bearer eyJ0eXAi.fixture-access.sig"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(fixture("delta-page1.json", &base)))
+        .mount(&server)
+        .await;
+
+    let account = pm_core::Account {
+        id: AccountId::new("acc"),
+        provider: pm_core::ProviderKind::Graph,
+        email: "support@fernhill.example".into(),
+        display_name: None,
+        color: 0,
+        imap: None,
+    };
+    let mut store = pm_store::Store::open_in_memory().unwrap();
+    store.upsert_account(&account).unwrap();
+    let inbox = p.list_mailboxes().await.unwrap().into_iter().find(|m| m.role == MailboxRole::Inbox).unwrap();
+    store.upsert_mailbox(&inbox).unwrap();
+
+    // First pass: the window, over two pages.
+    let req = crate::delta_request(&store, &inbox).unwrap();
+    let d = p.sync_deltas(&[req], 200).await.unwrap().remove(0);
+    assert_eq!(d.mode, SyncMode::Full);
+    assert_eq!(d.messages.len(), 3);
+    assert!(d.token.as_deref().unwrap().ends_with("$deltatoken=dt-1"));
+    let first = &d.messages[0];
+    assert_eq!(first.id.as_str(), "acc/graph/AAMkAGm1");
+    assert_eq!(first.remote_id.as_deref(), Some("AAMkAGm1"));
+    assert_eq!(first.message_id.as_deref(), Some("q3-3@lakeside.example"));
+    assert_eq!(first.from, Some(Address::new(Some("Mira Santos"), "mira@lakeside.example")));
+    assert!(first.has_attachments && !first.flags.seen);
+    assert_eq!(first.date, 1_796_395_260);
+    assert!(d.messages[1].flags.flagged && d.messages[1].flags.seen);
+    assert_eq!(d.messages[1].cc[0].email, "casey@brightwater.example");
+    crate::store_delta(&mut store, &inbox, d).unwrap();
+    let list = store.list(&pm_store::ListFilter::AllInboxes, 50).unwrap();
+    assert_eq!(list.len(), 3);
+    // Conversation ids thread the reply with its original.
+    let reply = list.iter().find(|i| i.meta.subject.starts_with("Re:")).unwrap();
+    assert_eq!(reply.thread_count, 2);
+    assert_eq!(store.sync_token(&inbox.id).unwrap().as_deref().map(|t| t.ends_with("dt-1")), Some(true));
+    // The refresh token was rotated into the Keychain.
+    assert_eq!(secrets.get("svc", "support@fernhill.example", Scope::Device).unwrap().unwrap().as_slice(), b"M.C5_fixture-refresh");
+
+    // Incremental: one removed, one changed.
+    let req = crate::delta_request(&store, &inbox).unwrap();
+    let d = p.sync_deltas(&[req], 200).await.unwrap().remove(0);
+    assert_eq!(d.mode, SyncMode::Token);
+    assert_eq!(d.removed_ids, [message_id(&AccountId::new("acc"), "AAMkAGm2")]);
+    crate::store_delta(&mut store, &inbox, d).unwrap();
+    let list = store.list(&pm_store::ListFilter::AllInboxes, 50).unwrap();
+    assert_eq!(list.len(), 2);
+    let m1 = list.iter().find(|i| i.meta.remote_id.as_deref() == Some("AAMkAGm1")).unwrap();
+    assert!(m1.meta.flags.seen && m1.meta.flags.flagged);
+    assert!(store.sync_token(&inbox.id).unwrap().unwrap().ends_with("dt-2"));
+}
+
+#[tokio::test]
+async fn expired_delta_token_starts_over() {
+    let (server, p, _) = setup().await;
+    mount_folders(&server).await;
+    let base = server.uri();
+    Mock::given(method("GET"))
+        .and(path("/me/mailFolders/AQMkAInbox/messages/delta"))
+        .and(query_param("$deltatoken", "stale"))
+        .respond_with(ResponseTemplate::new(410).set_body_json(fixture("error-410.json", &base)))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/me/mailFolders/AQMkAInbox/messages/delta"))
+        .and(query_param("$skiptoken", "page2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(fixture("delta-page2.json", &base)))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/me/mailFolders/AQMkAInbox/messages/delta"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(fixture("delta-page1.json", &base)))
+        .mount(&server)
+        .await;
+    let inbox = p.list_mailboxes().await.unwrap().into_iter().find(|m| m.role == MailboxRole::Inbox).unwrap();
+    let req = DeltaRequest {
+        mailbox: inbox,
+        state: Default::default(),
+        lowest_uid: None,
+        token: Some(format!("{base}/me/mailFolders/AQMkAInbox/messages/delta?$deltatoken=stale")),
+        oldest_date: None,
+    };
+    let d = p.sync_deltas(&[req], 200).await.unwrap().remove(0);
+    assert_eq!(d.mode, SyncMode::Full);
+    assert_eq!(d.messages.len(), 3);
+}
+
+/// Answers 401 once, then 200: the provider refreshes the token and retries.
+struct OnceUnauthorized(std::sync::atomic::AtomicBool);
+
+impl Respond for OnceUnauthorized {
+    fn respond(&self, _: &Request) -> ResponseTemplate {
+        if self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            ResponseTemplate::new(202)
+        } else {
+            ResponseTemplate::new(401).set_body_json(json!({"error": {"code": "InvalidAuthenticationToken"}}))
+        }
+    }
+}
+
+#[tokio::test]
+async fn send_mail_body_and_token_retry() {
+    let (server, p, _) = setup().await;
+    Mock::given(method("POST"))
+        .and(path("/me/sendMail"))
+        .and(body_partial_json(json!({
+            "saveToSentItems": true,
+            "message": {
+                "subject": "Re: Can't export report to PDF",
+                "body": {"contentType": "Text"},
+                "toRecipients": [{"emailAddress": {"address": "mira@lakeside.example", "name": "Mira Santos"}}],
+                "bccRecipients": [{"emailAddress": {"address": "audit@fernhill.example"}}]
+            }
+        })))
+        .respond_with(OnceUnauthorized(Default::default()))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let out = Outgoing {
+        from: Address::new(Some("Fernhill Support"), "support@fernhill.example"),
+        to: vec![Address::new(Some("Mira Santos"), "mira@lakeside.example")],
+        cc: vec![],
+        bcc: vec![Address::new(None, "audit@fernhill.example")],
+        subject: "Re: Can't export report to PDF".into(),
+        text: "Restarted the export job.".into(),
+        in_reply_to: Some("q3-3@lakeside.example".into()),
+        references: vec!["q3-3@lakeside.example".into()],
+    };
+    p.send(&out).await.unwrap();
+}
+
+fn op(action: MailAction, remote: &str) -> pm_store::Op {
+    pm_store::Op {
+        id: 1,
+        message: message_id(&AccountId::new("acc"), remote),
+        account: AccountId::new("acc"),
+        action,
+        mailbox: MailboxId::new("acc/AQMkAInbox"),
+        remote_name: "AQMkAInbox".into(),
+        uid: 0,
+        remote_id: Some(remote.into()),
+        header_id: None,
+        flags_before: Flags::default(),
+        state: pm_store::OpState::Running,
+        attempts: 1,
+        dest: None,
+        error: None,
+        created_at: 0,
+    }
+}
+
+#[tokio::test]
+async fn actions_patch_move_and_delete() {
+    let (server, p, _) = setup().await;
+    Mock::given(method("PATCH"))
+        .and(path("/me/messages/AAMkAGm1"))
+        .and(body_partial_json(json!({"isRead": true})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/me/messages/AAMkAGm1"))
+        .and(body_partial_json(json!({"flag": {"flagStatus": "flagged"}})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/me/messages/AAMkAGm1/move"))
+        .and(body_partial_json(json!({"destinationId": "archive"})))
+        .respond_with(ResponseTemplate::new(201).set_body_json(fixture("move-response.json", "")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/me/messages/AAMkAGm9"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/me/messages/AAMkGone"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(fixture("error-404.json", "")))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/me/messages/AAMkAGm1/move"))
+        .and(body_partial_json(json!({"destinationId": "junkemail"})))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({"error": {"code": "ErrorInvalidIdMalformed", "message": "bad id"}})))
+        .mount(&server)
+        .await;
+
+    let ops = [
+        op(MailAction::Seen { on: true }, "AAMkAGm1"),
+        op(MailAction::Flagged { on: true }, "AAMkAGm1"),
+        op(MailAction::MoveToRole { role: MailboxRole::Archive }, "AAMkAGm1"),
+        op(MailAction::Expunge, "AAMkAGm9"),
+        op(MailAction::Seen { on: false }, "AAMkGone"),
+        op(MailAction::MoveToRole { role: MailboxRole::Junk }, "AAMkAGm1"),
+    ];
+    let r = p.apply(&ops).await;
+    assert_eq!(r[0].as_ref().unwrap(), &Applied::Done(None));
+    assert_eq!(r[1].as_ref().unwrap(), &Applied::Done(None));
+    assert_eq!(r[2].as_ref().unwrap(), &Applied::Done(Some("AQMkAArchive".into())));
+    assert_eq!(r[3].as_ref().unwrap(), &Applied::Done(None));
+    assert_eq!(r[4].as_ref().unwrap(), &Applied::Gone, "moved or deleted elsewhere: the server wins");
+    let e = r[5].as_ref().unwrap_err();
+    assert!(!e.is_transient(), "a refusal isn't retried: {e}");
+}
+
+#[tokio::test]
+async fn backfill_pages_below_the_oldest_date() {
+    let (server, p, _) = setup().await;
+    let base = server.uri();
+    Mock::given(method("GET"))
+        .and(path("/me/mailFolders/AQMkAInbox/messages"))
+        .and(query_param("$filter", "receivedDateTime lt 2026-11-01T00:00:00Z"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                fixture("delta-page2.json", &base)
+                    .as_object()
+                    .map(|o| {
+                        let mut o = o.clone();
+                        o.remove("@odata.deltaLink");
+                        Value::Object(o)
+                    })
+                    .unwrap(),
+            ),
+        )
+        .mount(&server)
+        .await;
+    let inbox = Mailbox {
+        id: MailboxId::new("acc/AQMkAInbox"),
+        account: AccountId::new("acc"),
+        remote_name: "AQMkAInbox".into(),
+        name: "Inbox".into(),
+        role: MailboxRole::Inbox,
+        uid_validity: None,
+        unread: 0,
+        total: 0,
+    };
+    let req = DeltaRequest { mailbox: inbox, state: Default::default(), lowest_uid: None, token: None, oldest_date: Some(1_793_491_200) };
+    let d = p.backfill(&req, 50).await.unwrap();
+    assert_eq!(d.messages.len(), 1);
+    assert_eq!(d.backfill_done, Some(true));
+    assert!(d.token.is_none());
+}

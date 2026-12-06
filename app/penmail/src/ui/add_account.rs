@@ -154,7 +154,7 @@ fn picker(s: &AppState, i: &Ink) -> El {
         .border_sides([1.0, 1.0, 1.0, 2.0], i.border_strong)
         .child(icon(&icons::ALERT, 16.0).color(i.icon).mt(2.0))
         .child(
-            text("Gmail needs Google's security review before we can switch it on. We'll let you know in the app when it's ready. Microsoft 365 and Resend Inboxes are next. Until then, any address can forward to an IMAP mailbox.")
+            text("Gmail needs Google's security review before we can switch it on. We'll let you know in the app when it's ready. Until then, any address can forward to an IMAP or Microsoft mailbox.")
                 .font(sans(size::SM, 400.0).lh(19.0))
                 .color(i.text)
                 .wrap()
@@ -205,7 +205,139 @@ fn short_name(p: ProviderChoice) -> &'static str {
     }
 }
 
+fn start_microsoft(s: &mut AppState) {
+    if s.add.busy {
+        return;
+    }
+    s.add.busy = true;
+    s.add.error = None;
+    let hint = s.add.email.text.trim().to_owned();
+    crate::worker::add_microsoft_account((!hint.is_empty()).then_some(hint));
+}
+
+/// Microsoft: one button that signs in in the browser; nothing to type.
+fn microsoft(s: &AppState, i: &Ink) -> El {
+    let a = &s.add;
+    let state_line = match (&a.error, a.busy) {
+        (Some(e), _) => row()
+            .gap(8.0)
+            .center_y()
+            .child(el().size(6.0, 6.0).radius(3.0).fill(i.danger))
+            .child(text(e.clone()).font(mono(size::XS)).color(i.danger).wrap().grow(1.0)),
+        (None, true) => row()
+            .gap(8.0)
+            .center_y()
+            .child(el().size(6.0, 6.0).radius(3.0).fill(i.accent))
+            .child(text("waiting for Microsoft in your browser").font(mono(size::XS)).color(i.accent)),
+        (None, false) => row()
+            .gap(8.0)
+            .center_y()
+            .child(el().size(6.0, 6.0).radius(3.0).fill(i.icon))
+            .child(text("nothing sent yet").font(mono(size::XS)).color(i.muted)),
+    };
+    let line = |l: &str, v: &str| {
+        row()
+            .w_full()
+            .h(22.0)
+            .center_y()
+            .child(text(l.to_owned()).font(mono(size::XS)).color(i.muted).w(180.0))
+            .child(text(v.to_owned()).font(mono(size::XS)).color(i.emphasis).grow(1.0).truncate())
+    };
+    let mut card = col()
+        .mt(22.0)
+        .w_full()
+        .fill(i.surface)
+        .border(1.0, i.border)
+        .border_layout()
+        .child(col().w_full().py(22.0).px(24.0).gap(18.0).border_sides([0.0, 0.0, 1.0, 0.0], i.border).child(field(
+            i,
+            "email",
+            "Email address (optional)",
+            &a.email,
+            "you@contoso.example",
+            Some("Prefills the Microsoft sign-in page."),
+            false,
+            |s| &mut s.add.email,
+        )))
+        .child(
+            col()
+                .w_full()
+                .pt(16.0)
+                .pb(18.0)
+                .px(24.0)
+                .fill(i.bg)
+                .child(
+                    row()
+                        .w_full()
+                        .mb(10.0)
+                        .justify_between()
+                        .child(label("Connection", i.muted))
+                        .child(text("direct from this Mac").font(mono(size::XS)).color(i.muted)),
+                )
+                .child(line("Sign-in", "Microsoft, in your browser (no password here)"))
+                .child(line("Access", "Mail, send, mailbox settings, your profile"))
+                .child(line("Token", "macOS Keychain · this Mac only"))
+                .child(line("New mail", "checked every 60 s while Penmail is open"))
+                .child(row().w_full().mt(8.0).pt(10.0).border_sides([1.0, 0.0, 0.0, 0.0], i.border).child(state_line)),
+        );
+    if let (true, Some(u)) = (a.busy, &a.oauth_url) {
+        let url = u.clone();
+        card = card.child(
+            row()
+                .key("copy-oauth")
+                .role("button")
+                .label("Copy the sign-in link")
+                .focusable(true)
+                .w_full()
+                .h(42.0)
+                .px(24.0)
+                .gap(8.0)
+                .center_y()
+                .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
+                .hover_fill(i.subtle)
+                .on_press_tx(move |_: &mut AppState, tx: &mut rune::Tx| {
+                    tx.copy(url.clone());
+                })
+                .child(icon(&icons::EXTERNAL, 14.0).color(i.icon))
+                .child(text("Browser didn't open? Copy the sign-in link").font(mono(size::XS)).color(i.emphasis)),
+        );
+    }
+    let go_label = if a.busy { "Waiting for Microsoft…" } else { "Sign in with Microsoft" };
+    let go = button(i, "connect", go_label, Some("↵"), Tone::Ink, Size::Md);
+    let go = if a.busy { disabled(go) } else { go.on_press(start_microsoft).default_button() };
+    col()
+        .w_full()
+        .max_w(600.0)
+        .child(row().gap(12.0).center_y().child(badge(i, ProviderChoice::Microsoft).size(32.0, 32.0)).child(label("Outlook / Microsoft 365 · Microsoft Graph", i.muted)))
+        .child(text("Sign in to Microsoft").font(mono(size::XXL).tracking(-0.48)).color(i.ink).mt(16.0))
+        .child(
+            text("Works with Microsoft 365 work and school accounts and with Outlook.com. Penmail talks to Microsoft from this Mac; your mail never touches Pentelic servers.")
+                .font(sans(size::MD, 400.0))
+                .color(i.muted)
+                .mt(6.0)
+                .wrap(),
+        )
+        .child(card)
+        .child(
+            row()
+                .mt(22.0)
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(button(i, "back", "Back", None, Tone::Quiet, Size::Md).on_press(|s: &mut AppState| {
+                    if !s.add.busy {
+                        s.add.form = false;
+                        s.add.error = None;
+                    }
+                }))
+                .child(go),
+        )
+}
+
 fn form(s: &AppState, i: &Ink) -> El {
+    if s.add.choice == ProviderChoice::Microsoft {
+        return microsoft(s, i);
+    }
     let a = &s.add;
     let p = a.choice;
     let email = a.email.text.trim();
@@ -417,7 +549,9 @@ pub fn sheet(s: &AppState, i: &Ink) -> El {
         .child(col().w_full().grow(1.0).min_h(0.0).items_center().justify_center().px(48.0).pb(24.0).child(body))
         .child(crate::ui::parts::status_plain(
             i,
-            if s.add.form {
+            if s.add.form && s.add.choice == ProviderChoice::Microsoft {
+                "Microsoft sign-in token stored in macOS Keychain · Direct to Microsoft Graph"
+            } else if s.add.form {
                 "App password stored in macOS Keychain · Direct IMAP/SMTP"
             } else {
                 "Direct connections only · Mail never touches Pentelic servers"

@@ -48,7 +48,7 @@ impl ProviderKind {
 
     /// Whether Penmail can connect this kind of account in this build.
     pub const fn available(self) -> bool {
-        matches!(self, Self::Imap)
+        matches!(self, Self::Imap | Self::Graph)
     }
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "pm-sync"
-description = "Penmail mail providers behind one trait: IMAP/SMTP now, Microsoft Graph and Resend next."
+description = "Penmail mail providers behind one trait: IMAP/SMTP, Microsoft Graph and Resend."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,6 +14,12 @@ pm-crypto.workspace = true
 pm-store.workspace = true
 async-imap.workspace = true
 async-trait.workspace = true
+base64.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+url.workspace = true
 futures.workspace = true
 lettre.workspace = true
 mail-parser.workspace = true
@@ -26,6 +32,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+wiremock.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

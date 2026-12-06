@@ -75,15 +75,15 @@ impl ProviderChoice {
             Self::ICloud => "App password · IMAP",
             Self::Fastmail => "App password · IMAP",
             Self::OtherImap => "Manual · Custom server",
-            Self::Microsoft => "Coming soon · Microsoft Graph",
+            Self::Microsoft => "Sign in · Microsoft Graph",
             Self::Resend => "Coming soon · Resend API",
             Self::Gmail => "Coming soon · after Google's review",
         }
     }
 
-    /// IMAP tiles work in this build; the rest are on the way.
+    /// Everything but Gmail works in this build.
     pub fn available(self) -> bool {
-        matches!(self, Self::ICloud | Self::Fastmail | Self::OtherImap)
+        !matches!(self, Self::Gmail | Self::Resend)
     }
 
     pub fn default_servers(self) -> Option<(Endpoint, Endpoint)> {
@@ -122,6 +122,8 @@ pub struct AddAccount {
     pub advanced: bool,
     pub busy: bool,
     pub error: Option<String>,
+    /// The Microsoft sign-in URL while the browser is open (to copy if it didn't open).
+    pub oauth_url: Option<String>,
 }
 
 impl Default for AddAccount {
@@ -138,6 +140,7 @@ impl Default for AddAccount {
             advanced: false,
             busy: false,
             error: None,
+            oauth_url: None,
         }
     }
 }
