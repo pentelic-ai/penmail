@@ -51,7 +51,6 @@ pub enum Limit {
     /// Installing a provider rule past the plan's count.
     Rules { used: u32, limit: u32 },
     /// A Plus feature (send later, follow-ups, templates, smart folders, cross-account rules).
-    #[allow(dead_code)] // Raised by the send-later gate (next PR).
     Feature { name: &'static str, blurb: &'static str },
 }
 
@@ -103,6 +102,15 @@ impl Limit {
 
 fn frac(a: u32, b: u32) -> f32 {
     if b == 0 { 1.0 } else { (a as f32 / b as f32).min(1.0) }
+}
+
+/// The Plus features gated in this build, for the calm upsell. Only send later is built so far;
+/// the rest get their gate when they arrive.
+pub mod features {
+    pub const SEND_LATER: (&str, &str) = (
+        "Send later",
+        "Schedule a message for the right moment. Penmail Plus adds send later, follow-up reminders, templates and smart folders across your mailboxes.",
+    );
 }
 
 /// Today's date (UTC) as `YYYY-MM-DD`, for the once-a-day ping.

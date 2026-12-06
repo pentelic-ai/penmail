@@ -1193,10 +1193,42 @@ impl Store {
         Ok(())
     }
 
-    /// Undo send: takes a queued draft back while the outbox hasn't claimed it. Returns whether it
-    /// was still queued (false: it is already being sent or is gone).
+    /// Undo send: takes a queued (or scheduled) draft back while the outbox hasn't claimed it.
+    /// Returns whether it was still waiting (false: it is already being sent or is gone).
     pub fn unqueue_draft(&self, id: &str) -> Result<bool> {
-        Ok(self.conn.execute("UPDATE drafts SET state = 'draft', send_at = NULL WHERE id = ?1 AND state = 'queued'", [id])? == 1)
+        Ok(self
+            .conn
+            .execute("UPDATE drafts SET state = 'draft', send_at = NULL WHERE id = ?1 AND state IN ('queued', 'scheduled')", [id])?
+            == 1)
+    }
+
+    /// Send later: the draft goes out at `at` (unix seconds).
+    pub fn schedule_draft(&self, id: &str, at: i64, now: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE drafts SET state = 'scheduled', send_at = ?2, error = NULL, updated_at = ?3 WHERE id = ?1",
+            params![id, at, now],
+        )?;
+        Ok(())
+    }
+
+    /// Every scheduled draft, soonest first.
+    pub fn scheduled_drafts(&self) -> Result<Vec<Draft>> {
+        let mut st = self.conn.prepare(&format!("SELECT {DRAFT_COLS} FROM drafts WHERE state = 'scheduled' ORDER BY send_at"))?;
+        Ok(st.query_map([], draft_row)?.collect::<Result<_, _>>()?)
+    }
+
+    /// Claims one scheduled draft to hand to a provider that holds mail until its time. `None`
+    /// when it was cancelled or claimed meanwhile.
+    pub fn claim_scheduled(&mut self, id: &str) -> Result<Option<Draft>> {
+        let tx = self.conn.transaction()?;
+        let n = tx.execute("UPDATE drafts SET state = 'sending' WHERE id = ?1 AND state = 'scheduled'", [id])?;
+        let d = if n == 1 {
+            tx.query_row(&format!("SELECT {DRAFT_COLS} FROM drafts WHERE id = ?1"), [id], draft_row).optional()?
+        } else {
+            None
+        };
+        tx.commit()?;
+        Ok(d)
     }
 
     /// Claims every queued draft whose undo window has passed at `now`, marking it `sending`.
@@ -1204,8 +1236,9 @@ impl Store {
     pub fn claim_due(&mut self, now: i64) -> Result<Vec<Draft>> {
         let tx = self.conn.transaction()?;
         let due: Vec<Draft> = {
-            let mut st =
-                tx.prepare(&format!("SELECT {DRAFT_COLS} FROM drafts WHERE state = 'queued' AND send_at <= ?1 ORDER BY send_at"))?;
+            let mut st = tx.prepare(&format!(
+                "SELECT {DRAFT_COLS} FROM drafts WHERE state IN ('queued', 'scheduled') AND send_at <= ?1 ORDER BY send_at"
+            ))?;
             st.query_map([now], draft_row)?.collect::<Result<_, _>>()?
         };
         for d in &due {
@@ -1217,7 +1250,7 @@ impl Store {
 
     /// The earliest `send_at` of a queued draft, for the outbox's next wake.
     pub fn next_due(&self) -> Result<Option<i64>> {
-        Ok(self.conn.query_row("SELECT MIN(send_at) FROM drafts WHERE state = 'queued'", [], |r| r.get(0))?)
+        Ok(self.conn.query_row("SELECT MIN(send_at) FROM drafts WHERE state IN ('queued', 'scheduled')", [], |r| r.get(0))?)
     }
 
     /// A send failed: back to a draft the person can fix, with the reason.

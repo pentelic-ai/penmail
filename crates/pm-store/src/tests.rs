@@ -610,3 +610,28 @@ fn kv_rules_and_vault_side_snoozes() {
     .unwrap();
     assert!(s.delete_identity(&a1, "x@fernhill.example").unwrap());
 }
+
+#[test]
+fn send_later_waits_or_is_handed_over() {
+    let mut s = seeded();
+    s.save_draft(&draft("later")).unwrap();
+    s.schedule_draft("later", 5_000, 100).unwrap();
+    assert_eq!(s.scheduled_drafts().unwrap().len(), 1);
+    assert_eq!(s.next_due().unwrap(), Some(5_000));
+    // Not due yet: the undo-send claim leaves it.
+    assert!(s.claim_due(4_999).unwrap().is_empty());
+    // Penmail's own outbox sends it when the time comes…
+    let due = s.claim_due(5_000).unwrap();
+    assert_eq!((due.len(), due[0].send_at), (1, Some(5_000)));
+    // …or a provider that holds mail takes it right away, once.
+    s.save_draft(&draft("later2")).unwrap();
+    s.schedule_draft("later2", 9_000, 100).unwrap();
+    let d = s.claim_scheduled("later2").unwrap().unwrap();
+    assert_eq!((d.state, d.send_at), (DraftState::Sending, Some(9_000)));
+    assert!(s.claim_scheduled("later2").unwrap().is_none());
+    // Cancelling a scheduled draft takes it back.
+    s.save_draft(&draft("later3")).unwrap();
+    s.schedule_draft("later3", 9_000, 100).unwrap();
+    assert!(s.unqueue_draft("later3").unwrap());
+    assert_eq!(s.draft("later3").unwrap().unwrap().state, DraftState::Draft);
+}

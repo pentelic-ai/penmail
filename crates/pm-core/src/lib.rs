@@ -437,6 +437,9 @@ pub enum DraftState {
     Sending,
     /// Submission failed; `error` says why. Stays as a draft to fix and retry.
     Failed,
+    /// Send later (Plus): `send_at` is when it goes out. Providers that can hold mail (Graph,
+    /// Resend) get it right after the undo window; otherwise Penmail's outbox sends it then.
+    Scheduled,
 }
 
 impl DraftState {
@@ -446,6 +449,7 @@ impl DraftState {
             Self::Queued => "queued",
             Self::Sending => "sending",
             Self::Failed => "failed",
+            Self::Scheduled => "scheduled",
         }
     }
 
@@ -454,6 +458,7 @@ impl DraftState {
             "queued" => Self::Queued,
             "sending" => Self::Sending,
             "failed" => Self::Failed,
+            "scheduled" => Self::Scheduled,
             _ => Self::Draft,
         }
     }

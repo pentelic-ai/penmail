@@ -546,3 +546,27 @@ fn privacy_crash_reports_are_off_by_default() {
     click(&mut rt, "crash-toggle");
     assert!(rt.state.crash_reports);
 }
+
+#[test]
+fn send_later_is_plus_with_a_calm_upsell() {
+    let mut rt = rt(|s| {
+        crate::sample::inbox(s);
+        s.sample_me();
+        s.clock_now = Some(crate::sample::now());
+    });
+    press(&mut rt, Key::Text("r".into()));
+    click(&mut rt, "compose-later");
+    assert!(rt.find("compose-later-menu").is_some());
+    click(&mut rt, "later-0");
+    assert!(matches!(rt.state.limit, Some(crate::account::Limit::Feature { name: "Send later", .. })), "Free sees the upsell");
+    assert!(rt.state.compose.is_some(), "the draft is still open");
+    rt.state.limit = None;
+    rt.state.me.as_mut().unwrap().plan = "plus".into();
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "compose-later");
+    assert!(rt.state.compose.as_ref().unwrap().later_open, "menu open again");
+    click(&mut rt, "later-1");
+    assert!(rt.state.compose.is_none());
+    assert!(rt.state.notice.as_ref().is_some_and(|(n, _)| n.starts_with("Scheduled for Tomorrow 09:00")), "{:?}", rt.state.notice);
+}

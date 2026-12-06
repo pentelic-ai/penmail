@@ -85,6 +85,76 @@ fn from_pill(i: &Ink, c: &Compose) -> El {
 }
 
 /// The identity list under the From pill (keys 1–9 pick).
+/// The send-later menu (Plus): the snooze presets as send times, and where it will be held.
+fn later_menu(s: &AppState, i: &Ink) -> El {
+    let mut presets = crate::snooze::presets(s.now_secs(), s.snooze_offset());
+    // Debug builds: `PENMAIL_SEND_LATER_SECS=n` adds an "In n seconds" choice for live tests.
+    if cfg!(debug_assertions)
+        && let Some(n) = std::env::var("PENMAIL_SEND_LATER_SECS").ok().and_then(|v| v.parse::<i64>().ok())
+    {
+        presets.insert(0, crate::snooze::Preset { label: "In a moment (test)", when: format!("+{n}s"), until: s.now_secs() + n });
+    }
+    let plus =
+        s.me.as_ref().is_some_and(|m| m.is_plus()) || (cfg!(debug_assertions) && std::env::var_os("PENMAIL_SEND_LATER_SECS").is_some());
+    let mut list = col()
+        .key("compose-later-menu")
+        .role("listbox")
+        .label("Send later")
+        .w(340.0)
+        .fill(i.surface)
+        .border(1.0, i.border_strong)
+        .shadow(12.0, 32.0, rune::Color::BLACK.alpha(0.45))
+        .anchored("compose-later", Side::Top, Align::End, 4.0)
+        .child(
+            row()
+                .w_full()
+                .h(32.0)
+                .px(14.0)
+                .center_y()
+                .justify_between()
+                .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+                .child(label("Send later", i.muted))
+                .child(if plus {
+                    label("esc", i.icon)
+                } else {
+                    row().h(18.0).px(6.0).center().border(1.0, i.accent).child(text("Plus").font(mono(size::XS)).color(i.accent))
+                }),
+        );
+    for (n, p) in presets.into_iter().enumerate() {
+        let at = p.until;
+        list = list.child(
+            row()
+                .key(format!("later-{n}"))
+                .role("option")
+                .label(format!("{}, {}", p.label, p.when))
+                .focusable(true)
+                .w_full()
+                .h(32.0)
+                .px(14.0)
+                .gap(10.0)
+                .center_y()
+                .hover_fill(i.hover)
+                .on_press(move |s: &mut AppState| s.send_later(at))
+                .child(icon(&icons::CLOCK, 14.0).color(i.icon))
+                .child(text(p.label).font(sans(size::SM, 400.0)).color(i.ink).grow(1.0))
+                .child(text(p.when).font(mono(size::XS)).color(i.muted)),
+        );
+    }
+    let note = if s.compose_provider_holds() {
+        "Your provider holds it and sends it on time, even with this Mac off."
+    } else {
+        "IMAP can't hold mail for later: Penmail sends it at that time, so leave Penmail running (it catches up when it next opens)."
+    };
+    list.child(
+        col()
+            .w_full()
+            .px(14.0)
+            .py(10.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
+            .child(text(note).font(sans(size::XS, 400.0).lh(16.0)).color(i.muted).wrap().w(312.0)),
+    )
+}
+
 fn from_menu(i: &Ink, c: &Compose) -> El {
     let mut list = col()
         .key("compose-from-menu")
@@ -286,6 +356,12 @@ pub fn window(s: &AppState, i: &Ink) -> El {
         _ => text("draft · not sent").font(mono(size::XS)).color(i.icon),
     };
     let send = button(i, "compose-send", "Send", Some("⌘ ↵"), Tone::Ink, Size::Sm).on_press(AppState::send_compose);
+    let later = icon_button(i, "compose-later", "Send later", &icons::CLOCK).on_press(|s: &mut AppState| {
+        if let Some(c) = s.compose.as_mut() {
+            c.later_open = !c.later_open;
+            c.from_open = false;
+        }
+    });
     let bar = row()
         .w_full()
         .h(52.0)
@@ -296,6 +372,7 @@ pub fn window(s: &AppState, i: &Ink) -> El {
         .child(text(format!("Undo for {UNDO_SECS}s after sending")).font(mono(size::XS)).color(i.icon))
         .child(el().grow(1.0))
         .child(status.key("compose-status"))
+        .child(later)
         .child(send);
     let panel = col()
         .key("compose")
@@ -303,9 +380,10 @@ pub fn window(s: &AppState, i: &Ink) -> El {
         .label(c.title())
         .modal(false, |s: &mut AppState| {
             if let Some(c) = s.compose.as_mut()
-                && c.from_open
+                && (c.from_open || c.later_open)
             {
                 c.from_open = false;
+                c.later_open = false;
                 return;
             }
             s.close_compose();
@@ -328,6 +406,9 @@ pub fn window(s: &AppState, i: &Ink) -> El {
         .child(col().w_full().h_full().items_center().pt(72.0).child(panel));
     if c.from_open {
         layer = layer.child(from_menu(i, c));
+    }
+    if c.later_open {
+        layer = layer.child(later_menu(s, i));
     }
     layer
 }

@@ -360,11 +360,23 @@ pub fn send_body(msg: &Outgoing) -> Value {
     if !headers.is_empty() {
         m["internetMessageHeaders"] = Value::Array(headers);
     }
+    // Send later: Exchange holds the message in the Outbox until PidTagDeferredSendTime
+    // (0x3FEF, PT_SYSTIME), then sends it, Mac on or off.
+    if let Some(at) = msg.send_at
+        && let Ok(t) = time::OffsetDateTime::from_unix_timestamp(at)
+        && let Ok(iso) = t.format(&time::format_description::well_known::Rfc3339)
+    {
+        m["singleValueExtendedProperties"] = json!([{ "id": "SystemTime 0x3FEF", "value": iso }]);
+    }
     json!({"message": m, "saveToSentItems": true})
 }
 
 #[async_trait]
 impl Provider for GraphProvider {
+    fn schedules(&self) -> bool {
+        true
+    }
+
     async fn verify(&self) -> Result<()> {
         let _: Value = self.get_json("/me?$select=id,mail,userPrincipalName").await?;
         Ok(())

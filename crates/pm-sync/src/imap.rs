@@ -828,6 +828,7 @@ mod tests {
             text: "Restarted the job.".into(),
             in_reply_to: Some("m2@lakeside.example".into()),
             references: vec!["m1@lakeside.example".into(), "m2@lakeside.example".into()],
+            send_at: None,
         };
         let (id, m) = smtp::build(&out).unwrap();
         assert!(id.ends_with("@fernhill.example"));
