@@ -1,0 +1,99 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "app/penmail"]
+# The Rune feasibility spike lives on the `spike/rune` branch; it is not part of this workspace.
+exclude = ["spike"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+repository = "https://github.com/pentelic-ai/penmail"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
+
+[workspace.dependencies]
+pm-core = { path = "crates/pm-core" }
+pm-store = { path = "crates/pm-store" }
+pm-sync = { path = "crates/pm-sync" }
+pm-cloud = { path = "crates/pm-cloud" }
+pm-crypto = { path = "crates/pm-crypto" }
+pm-render = { path = "crates/pm-render" }
+pm-rules = { path = "crates/pm-rules" }
+
+# Rune is pre-release: pinned to one `dev` rev. Every Rune line, and every patch below, uses the
+# same URL and rev (Rune's crates/rune/README.md, "Depending on Rune"). Bump all of them together.
+rune = { git = "https://github.com/anomalyco/rune", rev = "05dcf2b7eb50ba58de38ce3c6d6462442411fa37" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "05dcf2b7eb50ba58de38ce3c6d6462442411fa37", default-features = false }
+
+async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio"] }
+async-trait = "0.1"
+ammonia = "4.2"
+argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
+base64 = "0.23"
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
+futures = "0.3"
+getrandom = "0.4"
+lettre = { version = "0.11", default-features = false, features = ["builder", "hostname", "smtp-transport", "tokio1", "tokio1-native-tls", "pool"] }
+mail-parser = "1.0"
+native-tls = "0.2"
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "http2", "system-proxy"] }
+rusqlite = { version = "0.43", features = ["bundled-sqlcipher"] }
+security-framework = { version = "3.7", features = ["OSX_10_15"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tempfile = "3"
+thiserror = "2"
+time = { version = "0.3", features = ["formatting", "macros", "local-offset"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
+tokio-native-tls = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2.5"
+wiremock = "0.6"
+zeroize = { version = "1.9", features = ["derive"] }
+
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSString", "NSURL", "NSURLRequest", "NSArray", "NSError", "NSGeometry", "NSObject", "NSData", "NSDictionary", "NSValue", "block2"] }
+objc2-app-kit = { version = "0.3", features = ["NSView", "NSWindow", "NSEvent", "NSResponder", "NSWorkspace", "NSColor", "NSPasteboard", "objc2-core-foundation"] }
+objc2-web-kit = { version = "0.3", features = ["WKWebView", "WKWebViewConfiguration", "WKPreferences", "WKWebpagePreferences", "WKWebsiteDataStore", "WKNavigationDelegate", "WKNavigationAction", "WKNavigation", "WKContentRuleList", "WKContentRuleListStore", "WKUserContentController", "WKFrameInfo", "WKUIDelegate", "WKWindowFeatures", "objc2-app-kit", "block2"] }
+objc2-core-foundation = { version = "0.3", features = ["CFCGTypes"] }
+
+# Copied from Rune's root Cargo.toml at the same rev: Cargo doesn't inherit a dependency's patches.
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "05dcf2b7eb50ba58de38ce3c6d6462442411fa37" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "05dcf2b7eb50ba58de38ce3c6d6462442411fa37" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "05dcf2b7eb50ba58de38ce3c6d6462442411fa37" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "05dcf2b7eb50ba58de38ce3c6d6462442411fa37" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "05dcf2b7eb50ba58de38ce3c6d6462442411fa37" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "05dcf2b7eb50ba58de38ce3c6d6462442411fa37" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "05dcf2b7eb50ba58de38ce3c6d6462442411fa37" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "05dcf2b7eb50ba58de38ce3c6d6462442411fa37" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "05dcf2b7eb50ba58de38ce3c6d6462442411fa37" }
+
+# Same split as Rune's own workspace: line tables only in dev, dependencies optimised.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 2
+
+# Shipping build. Rune's agent tooling (`--snap`, `--tree`, `--script`) is always present in
+# debug builds and is deliberately not enabled here (no `tooling` feature).
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
