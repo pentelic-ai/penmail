@@ -432,10 +432,10 @@ fn every_triage_key_on_the_shortcuts_sheet_works() {
     key(&mut rt, "g");
     key(&mut rt, "i");
     assert_eq!(rt.state.folder, crate::state::Folder::AllInboxes);
-    // The sheet lists every key it promises.
-    assert!(crate::ui::shortcuts::count() >= 25);
+    // The sheet lists every key it promises (the canvas's 37 plus Starred, Follow-ups and merged threads, across 5 groups).
+    assert_eq!(crate::ui::shortcuts::count(), 40);
     let all: Vec<&str> = crate::ui::shortcuts::SECTIONS.iter().flat_map(|(_, r)| r.iter().map(|(_, k)| *k)).collect();
-    for k in ["J", "K", "E", "#", "R", "A", "F", "S", "U", "Z", "H", "?", "⌘ K", "/"] {
+    for k in ["J", "K", "E", "#", "R", "A", "F", "S", "U", "Z", "H", "⌘K", "/", "⇧T", "⌘0"] {
         assert!(all.contains(&k), "{k} missing from the shortcuts sheet");
     }
 }
@@ -1193,4 +1193,127 @@ fn follow_up_reminder_is_plus_gated_and_creates_entry_on_send() {
     assert!(rt.state.inbox.follow_ups[0].remind_at >= before_at);
     rt.state.dismiss_follow_up(&fu_id);
     assert!(rt.state.inbox.follow_ups.is_empty());
+}
+
+#[test]
+fn palette_submenu_cascades_and_snoozes_with_natural_language() {
+    let mut rt = rt(crate::cmd_scenes::eight_account_inbox);
+    let n = rt.state.items.len();
+    rt.key(cmd('k'));
+    rt.frame(1.0 / 60.0);
+    for ch in "snooze".chars() {
+        rt.key(KeyEvent { key: Key::Text(ch.to_string()), mods: Mods::default() });
+    }
+    rt.frame(1.0 / 60.0);
+    press(&mut rt, Key::Enter);
+    assert!(rt.state.palette.as_ref().and_then(|p| p.submenu.as_ref()).is_some(), "snooze submenu opens");
+    assert!(rt.find("palette-submenu").is_some());
+    for ch in "in 3h".chars() {
+        rt.key(KeyEvent { key: Key::Text(ch.to_string()), mods: Mods::default() });
+    }
+    rt.frame(1.0 / 60.0);
+    press(&mut rt, Key::Enter);
+    assert!(rt.state.palette.is_none());
+    assert_eq!(rt.state.items.len(), n - 1, "natural-language snooze removed item");
+}
+
+#[test]
+fn search_suggest_results_did_you_mean_and_plus_gate() {
+    let mut rt = rt(crate::cmd_scenes::eight_account_inbox);
+    // `/` opens Search Suggest.
+    key(&mut rt, "/");
+    assert!(rt.state.search_ui.open);
+    assert!(rt.find("search-suggest").is_some());
+
+    // Typo query triggers Did-You-Mean and clicking it recovers results.
+    for ch in "stirpe payout".chars() {
+        rt.key(KeyEvent { key: Key::Text(ch.to_string()), mods: Mods::default() });
+    }
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.items.is_empty());
+    assert_eq!(rt.state.search_ui.did_you_mean.as_ref().map(|d| d.query.as_str()), Some("stripe payout"));
+    click(&mut rt, "nr-fix-dym");
+    assert!(!rt.state.items.is_empty(), "accepting did-you-mean finds Stripe payouts");
+
+    // Save search is Plus-gated on Free plan, succeeds on Plus.
+    rt.state.me.as_mut().unwrap().plan = "free".into();
+    rt.state.save_current_search();
+    assert!(matches!(rt.state.limit, Some(crate::account::Limit::Feature { .. })));
+    rt.state.limit = None;
+    rt.state.me.as_mut().unwrap().plan = "plus".into();
+    let before_saved = rt.state.search_ui.saved.len();
+    rt.state.save_current_search();
+    assert_eq!(rt.state.search_ui.saved.len(), before_saved + 1);
+}
+
+#[test]
+fn account_hud_jumps_between_accounts_and_all_inboxes() {
+    let mut rt = rt(crate::cmd_scenes::eight_account_inbox);
+    // ⌘0 opens HUD.
+    rt.key(cmd('0'));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.account_hud.is_some());
+    assert!(rt.find("account-hud").is_some());
+
+    // ⌘4 jumps directly to Fernhill support.
+    rt.key(cmd('4'));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.account_hud.is_none());
+    assert_eq!(rt.state.folder, crate::state::Folder::Account(pm_core::AccountId::new("d-fernhill")));
+
+    // ⌘⇧0 returns to Unified All Inboxes.
+    rt.key(KeyEvent { key: Key::Command('0'), mods: Mods { cmd: true, shift: true, ..Mods::default() } });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.folder, crate::state::Folder::AllInboxes);
+}
+
+#[test]
+fn triage_mode_archives_skips_undoes_and_unsubscribes() {
+    let mut rt = rt(crate::cmd_scenes::eight_account_inbox);
+    key(&mut rt, "T");
+    assert!(rt.state.triage.is_some());
+    assert!(rt.find("triage-screen").is_some());
+    let first_id = rt.state.triage.as_ref().unwrap().current().unwrap().meta.id.clone();
+
+    // E archives and populates undo toast.
+    key(&mut rt, "e");
+    assert_eq!(rt.state.triage.as_ref().unwrap().cleared, 1);
+    assert!(rt.state.triage.as_ref().unwrap().toast.is_some());
+    assert_ne!(rt.state.triage.as_ref().unwrap().current().unwrap().meta.id, first_id);
+
+    // Z undoes archive and brings the first card back.
+    key(&mut rt, "z");
+    assert_eq!(rt.state.triage.as_ref().unwrap().cleared, 0);
+    assert_eq!(rt.state.triage.as_ref().unwrap().current().unwrap().meta.id, first_id);
+
+    // J skips, K goes back, U triggers one-click unsubscribe in sample mode.
+    key(&mut rt, "j");
+    assert_eq!(rt.state.triage.as_ref().unwrap().cursor, 1);
+    key(&mut rt, "k");
+    assert_eq!(rt.state.triage.as_ref().unwrap().cursor, 0);
+    key(&mut rt, "u");
+    assert_eq!(rt.state.triage.as_ref().unwrap().cleared, 1);
+
+    // Escape exits triage mode.
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.triage.is_none());
+}
+
+#[test]
+fn shortcuts_sheet_filters_and_toggles_gmail_keymap() {
+    let mut rt = rt(crate::cmd_scenes::eight_account_inbox);
+    key(&mut rt, "?");
+    assert!(rt.state.shortcuts);
+    assert!(rt.find("shortcuts").is_some());
+    assert_eq!(rt.state.onboarding.preset, crate::keys::Preset::Penmail);
+
+    click(&mut rt, "shortcuts-gmail-toggle");
+    assert_eq!(rt.state.onboarding.preset, crate::keys::Preset::Gmail);
+
+    press(&mut rt, Key::Escape);
+    assert!(!rt.state.shortcuts);
+    // Gmail keymap is now active: `b` opens snooze.
+    key(&mut rt, "b");
+    assert_eq!(rt.state.sheet, Some(Sheet::Snooze));
 }

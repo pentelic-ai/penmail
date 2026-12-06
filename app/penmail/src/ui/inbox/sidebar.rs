@@ -101,16 +101,16 @@ fn section_smart(s: &AppState, i: &Ink, count: usize) -> El {
 }
 
 fn account_unread(s: &AppState, a: &Account) -> u32 {
-    if let Some(&n) = s.inbox.account_unreads.get(&a.id) {
-        return n;
+    match s.inbox.account_unreads.get(&a.id) {
+        Some(&n) => n,
+        None => s.account_unread(&a.id),
     }
-    let src = if s.sample && !s.sample_items.is_empty() { &s.sample_items } else { &s.items };
-    src.iter().filter(|it| it.meta.account == a.id && it.meta.unread()).count() as u32
 }
 
 fn account_row(s: &AppState, i: &Ink, a: &Account, tree_mode: bool) -> El {
     let f = Folder::Account(a.id.clone());
-    let active = s.folder == f;
+    // A search scoped to this mailbox (D) keeps its row highlighted.
+    let active = s.folder == f || (s.searching() && s.search_ui.scope_account.as_ref() == Some(&a.id));
     let expanded = s.inbox.expanded_accounts.contains(&a.id);
     let unread = account_unread(s, a);
     let count = if unread > 0 { Some(unread) } else { None };

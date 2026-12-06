@@ -31,6 +31,8 @@ pub enum Category {
     Navigation,
     Triage,
     Compose,
+    Accounts,
+    View,
     Penmail,
 }
 
@@ -95,6 +97,14 @@ pub enum Command {
     GoStarred,
     GoFollowUps,
     ToggleMerged,
+    // Package D additions (appended, never reordered):
+    OpenAccountHud,
+    JumpAllInboxes,
+    JumpAccount(u8),
+    StartTriage,
+    Unsnooze,
+    Unsubscribe,
+    SaveSearch,
 }
 
 impl Command {
@@ -137,6 +147,20 @@ impl Command {
             Command::GoStarred => "go-starred",
             Command::GoFollowUps => "go-follow-ups",
             Command::ToggleMerged => "toggle-merged",
+            Command::OpenAccountHud => "open-account-hud",
+            Command::JumpAllInboxes => "jump-all-inboxes",
+            Command::JumpAccount(1) => "jump-account-1",
+            Command::JumpAccount(2) => "jump-account-2",
+            Command::JumpAccount(3) => "jump-account-3",
+            Command::JumpAccount(4) => "jump-account-4",
+            Command::JumpAccount(5) => "jump-account-5",
+            Command::JumpAccount(6) => "jump-account-6",
+            Command::JumpAccount(7) => "jump-account-7",
+            Command::JumpAccount(_) => "jump-account-8",
+            Command::StartTriage => "start-triage",
+            Command::Unsnooze => "unsnooze",
+            Command::Unsubscribe => "unsubscribe",
+            Command::SaveSearch => "save-search",
         }
     }
 
@@ -179,6 +203,13 @@ impl Command {
             Command::GoStarred => "Go to Starred",
             Command::GoFollowUps => "Go to Follow-ups",
             Command::ToggleMerged => "Toggle merged conversations",
+            Command::OpenAccountHud => "Open account quick-jump HUD",
+            Command::JumpAllInboxes => "Return to Unified All Inboxes",
+            Command::JumpAccount(_) => "Jump to account",
+            Command::StartTriage => "Start keyboard triage",
+            Command::Unsnooze => "Unsnooze conversation",
+            Command::Unsubscribe => "Unsubscribe sender",
+            Command::SaveSearch => "Save search",
         }
     }
 
@@ -221,6 +252,13 @@ impl Command {
             Command::GoStarred => "Switch to Starred messages",
             Command::GoFollowUps => "Switch to pending follow-up reminders",
             Command::ToggleMerged => "Merge cross-mailbox threads into single timelines",
+            Command::OpenAccountHud => "Open the account switcher HUD",
+            Command::JumpAllInboxes => "Return immediately to All Inboxes",
+            Command::JumpAccount(_) => "Jump directly to a connected account",
+            Command::StartTriage => "Start a full-window inbox-zero sprint",
+            Command::Unsnooze => "Return a snoozed thread to All Inboxes",
+            Command::Unsubscribe => "One-click List-Unsubscribe from the sender",
+            Command::SaveSearch => "Save the active search query (Plus)",
         }
     }
 
@@ -245,7 +283,8 @@ impl Command {
             | Command::GoNeedsReply
             | Command::GoStarred
             | Command::GoFollowUps
-            | Command::ToggleMerged => Category::Navigation,
+            | Command::ToggleMerged
+            | Command::SaveSearch => Category::Navigation,
             Command::Archive
             | Command::Delete
             | Command::ToggleStar
@@ -254,8 +293,12 @@ impl Command {
             | Command::Snooze
             | Command::Undo
             | Command::LoadRemoteImages
-            | Command::ToggleSelect => Category::Triage,
+            | Command::ToggleSelect
+            | Command::StartTriage
+            | Command::Unsnooze
+            | Command::Unsubscribe => Category::Triage,
             Command::Compose | Command::Reply | Command::ReplyAll | Command::Forward => Category::Compose,
+            Command::OpenAccountHud | Command::JumpAllInboxes | Command::JumpAccount(_) => Category::Accounts,
             Command::OpenSettings | Command::AddMailbox | Command::ToggleShortcuts | Command::ToggleTheme => Category::Penmail,
         }
     }
@@ -392,6 +435,20 @@ pub const DEFAULT_BINDINGS: &[Entry] = &[
     Entry::new(Command::GoStarred, Binding::chord('g', 'l')),
     Entry::new(Command::GoFollowUps, Binding::chord('g', 'f')),
     Entry::new(Command::ToggleMerged, Binding::chord('g', 'm')),
+    Entry::new(Command::OpenAccountHud, Binding::cmd('0')),
+    Entry::new(Command::JumpAllInboxes, Binding::cmd_shift('0')),
+    Entry::new(Command::JumpAccount(1), Binding::cmd('1')),
+    Entry::new(Command::JumpAccount(2), Binding::cmd('2')),
+    Entry::new(Command::JumpAccount(3), Binding::cmd('3')),
+    Entry::new(Command::JumpAccount(4), Binding::cmd('4')),
+    Entry::new(Command::JumpAccount(5), Binding::cmd('5')),
+    Entry::new(Command::JumpAccount(6), Binding::cmd('6')),
+    Entry::new(Command::JumpAccount(7), Binding::cmd('7')),
+    Entry::new(Command::JumpAccount(8), Binding::cmd('8')),
+    Entry::new(Command::StartTriage, Binding::plain('T')),
+    Entry::new(Command::Unsnooze, Binding::plain('H')),
+    Entry::new(Command::Unsubscribe, Binding::plain('X')),
+    Entry::new(Command::SaveSearch, Binding::cmd('s')),
 ];
 
 /// Superhuman-style preset: identical core triage with `h` snooze, `s` star, `g e` archive.
@@ -436,6 +493,20 @@ pub const SUPERHUMAN_BINDINGS: &[Entry] = &[
     Entry::new(Command::GoStarred, Binding::chord('g', 'l')),
     Entry::new(Command::GoFollowUps, Binding::chord('g', 'f')),
     Entry::new(Command::ToggleMerged, Binding::chord('g', 'm')),
+    Entry::new(Command::OpenAccountHud, Binding::cmd('0')),
+    Entry::new(Command::JumpAllInboxes, Binding::cmd_shift('0')),
+    Entry::new(Command::JumpAccount(1), Binding::cmd('1')),
+    Entry::new(Command::JumpAccount(2), Binding::cmd('2')),
+    Entry::new(Command::JumpAccount(3), Binding::cmd('3')),
+    Entry::new(Command::JumpAccount(4), Binding::cmd('4')),
+    Entry::new(Command::JumpAccount(5), Binding::cmd('5')),
+    Entry::new(Command::JumpAccount(6), Binding::cmd('6')),
+    Entry::new(Command::JumpAccount(7), Binding::cmd('7')),
+    Entry::new(Command::JumpAccount(8), Binding::cmd('8')),
+    Entry::new(Command::StartTriage, Binding::plain('T')),
+    Entry::new(Command::Unsnooze, Binding::plain('H')),
+    Entry::new(Command::Unsubscribe, Binding::plain('X')),
+    Entry::new(Command::SaveSearch, Binding::cmd('s')),
 ];
 
 /// Gmail-style preset: `b` snoozes, `g b` goes to Snoozed, `g a` goes to Archive.
@@ -480,6 +551,20 @@ pub const GMAIL_BINDINGS: &[Entry] = &[
     Entry::new(Command::GoStarred, Binding::chord('g', 'l')),
     Entry::new(Command::GoFollowUps, Binding::chord('g', 'f')),
     Entry::new(Command::ToggleMerged, Binding::chord('g', 'm')),
+    Entry::new(Command::OpenAccountHud, Binding::cmd('0')),
+    Entry::new(Command::JumpAllInboxes, Binding::cmd_shift('0')),
+    Entry::new(Command::JumpAccount(1), Binding::cmd('1')),
+    Entry::new(Command::JumpAccount(2), Binding::cmd('2')),
+    Entry::new(Command::JumpAccount(3), Binding::cmd('3')),
+    Entry::new(Command::JumpAccount(4), Binding::cmd('4')),
+    Entry::new(Command::JumpAccount(5), Binding::cmd('5')),
+    Entry::new(Command::JumpAccount(6), Binding::cmd('6')),
+    Entry::new(Command::JumpAccount(7), Binding::cmd('7')),
+    Entry::new(Command::JumpAccount(8), Binding::cmd('8')),
+    Entry::new(Command::StartTriage, Binding::plain('T')),
+    Entry::new(Command::Unsnooze, Binding::plain('H')),
+    Entry::new(Command::Unsubscribe, Binding::plain('X')),
+    Entry::new(Command::SaveSearch, Binding::cmd('s')),
 ];
 
 pub fn preset_entries(preset: Preset) -> &'static [Entry] {
@@ -611,11 +696,21 @@ pub fn execute(cmd: Command, s: &mut AppState, tx: &mut Tx) -> bool {
         Command::OpenSettings => s.open_settings(settings::Section::Account),
         Command::AddMailbox => s.open_add_account(),
         Command::OpenPalette => {
+            s.account_hud = None;
             s.palette = Some(palette::Palette::new());
             tx.focus("palette-input", false);
         }
-        Command::FocusSearch => tx.focus("search", true),
-        Command::CloseSearch => return s.handle_escape(),
+        Command::FocusSearch => {
+            s.open_search_suggest();
+            tx.focus("search", true);
+        }
+        Command::CloseSearch => {
+            if s.search_ui.open && !s.searching() {
+                s.close_search();
+                return true;
+            }
+            return s.handle_escape();
+        }
         Command::Compose => s.open_new_message(),
         Command::Reply => s.open_answer(DraftKind::Reply),
         Command::ReplyAll => s.open_answer(DraftKind::ReplyAll),
@@ -639,7 +734,11 @@ pub fn execute(cmd: Command, s: &mut AppState, tx: &mut Tx) -> bool {
         Command::ToggleRead => s.toggle_read(),
         Command::Move => s.open_move(),
         Command::Snooze => s.open_snooze(),
-        Command::ToggleShortcuts => s.shortcuts = true,
+        Command::ToggleShortcuts => {
+            s.account_hud = None;
+            s.shortcuts = true;
+            s.shortcuts_filter = TextEdit::new("");
+        }
         Command::GoInbox => go(s, Folder::AllInboxes),
         Command::GoSnoozed => go(s, Folder::Snoozed),
         Command::GoSent => go(s, Folder::Role(MailboxRole::Sent)),
@@ -685,6 +784,18 @@ pub fn execute(cmd: Command, s: &mut AppState, tx: &mut Tx) -> bool {
         Command::GoStarred => go(s, Folder::Starred),
         Command::GoFollowUps => go(s, Folder::SmartView(pm_store::SmartView::FollowUps)),
         Command::ToggleMerged => s.toggle_merged_mode(),
+        Command::OpenAccountHud => s.open_account_hud(),
+        Command::JumpAllInboxes => s.jump_to_account_slot(0),
+        Command::JumpAccount(n) => s.jump_to_account_slot(n as usize),
+        Command::StartTriage => s.start_triage(),
+        Command::Unsnooze => s.unsnooze_selected(),
+        Command::Unsubscribe => s.unsubscribe_current(tx),
+        Command::SaveSearch => {
+            if !s.searching() && !s.search_ui.open {
+                return false;
+            }
+            s.save_current_search();
+        }
     }
     true
 }
@@ -734,9 +845,125 @@ pub fn handle_with(keymap: &Keymap, s: &mut AppState, ev: &KeyEvent, tx: &mut Tx
         return false;
     }
     if s.shortcuts {
-        if matches!(ev.key, Key::Escape) || ev.key == Key::Text("?".into()) {
+        if matches!(ev.key, Key::Escape) {
+            if !s.shortcuts_filter.text.is_empty() {
+                s.shortcuts_filter = TextEdit::new("");
+            } else {
+                s.shortcuts = false;
+            }
+            return true;
+        }
+        if ev.key == Key::Text("?".into()) && s.shortcuts_filter.text.is_empty() {
             s.shortcuts = false;
             return true;
+        }
+        if ev.key == Key::Text("/".into()) && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
+            tx.focus("shortcuts-filter", true);
+            return true;
+        }
+        return false;
+    }
+    if let Some(sel) = s.account_hud {
+        let total = s.accounts.len() + 1;
+        match &ev.key {
+            Key::Escape => {
+                s.account_hud = None;
+                return true;
+            }
+            Key::Down => {
+                s.account_hud = Some((sel + 1) % total);
+                return true;
+            }
+            Key::Up => {
+                s.account_hud = Some((sel + total - 1) % total);
+                return true;
+            }
+            Key::Enter => {
+                s.jump_to_account_slot(sel);
+                return true;
+            }
+            Key::Command(ch) if ch.is_ascii_digit() => {
+                let d = (*ch as u8 - b'0') as usize;
+                if d <= 8 {
+                    s.jump_to_account_slot(d);
+                    return true;
+                }
+            }
+            Key::Text(t) if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt => match t.as_str() {
+                "j" => {
+                    s.account_hud = Some((sel + 1) % total);
+                    return true;
+                }
+                "k" => {
+                    s.account_hud = Some((sel + total - 1) % total);
+                    return true;
+                }
+                _ if t.len() == 1 && t.as_bytes()[0].is_ascii_digit() => {
+                    let d = (t.as_bytes()[0] - b'0') as usize;
+                    if d <= 8 {
+                        s.jump_to_account_slot(d);
+                        return true;
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        return false;
+    }
+    if s.triage.is_some() {
+        if ev.is_command('k') {
+            return execute(Command::OpenPalette, s, tx);
+        }
+        if ev.key == Key::Text("?".into()) && !ev.mods.cmd {
+            return execute(Command::ToggleShortcuts, s, tx);
+        }
+        let plain = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt;
+        match &ev.key {
+            Key::Escape => {
+                s.exit_triage();
+                return true;
+            }
+            Key::Text(t) if plain => match t.as_str() {
+                "e" | "E" => {
+                    s.triage_archive();
+                    return true;
+                }
+                "r" | "R" => {
+                    s.triage_reply();
+                    return true;
+                }
+                "s" | "S" | "h" => {
+                    s.triage_snooze(None);
+                    return true;
+                }
+                "u" => {
+                    s.unsubscribe_current(tx);
+                    return true;
+                }
+                "U" => {
+                    s.triage_keep_unread();
+                    return true;
+                }
+                "j" | "J" => {
+                    s.triage_next();
+                    return true;
+                }
+                "k" | "K" => {
+                    s.triage_prev();
+                    return true;
+                }
+                "o" | "O" => {
+                    if let Some(tr) = s.triage.as_mut() {
+                        tr.expanded_earlier = !tr.expanded_earlier;
+                    }
+                    return true;
+                }
+                "z" | "Z" => return s.triage_undo(),
+                _ => {}
+            },
+            _ if ev.is_command('z') => return s.triage_undo(),
+            _ => {}
         }
         return false;
     }
@@ -750,12 +977,33 @@ pub fn handle_with(keymap: &Keymap, s: &mut AppState, ev: &KeyEvent, tx: &mut Tx
         s.reader.overflow_open = false;
         return true;
     }
-    if !ev.mods.shift && !ev.mods.ctrl && !ev.mods.alt {
-        for (idx, digit) in ('1'..='8').enumerate() {
-            if ev.is_command(digit) {
-                s.select_account_by_index(idx);
-                return true;
-            }
+    if s.search_ui.open || s.searching() {
+        // ⌥1..⌥4 runs saved searches 1..4 in Search Suggest.
+        if ev.mods.alt
+            && !ev.mods.cmd
+            && let Key::Text(t) = &ev.key
+            && let Ok(n @ 1..=4) = t.parse::<usize>()
+            && let Some(saved) = s.search_ui.saved.get(n - 1).cloned()
+        {
+            s.search_for(&saved.query);
+            return true;
+        }
+        // Enter on Search results opens the selected thread (when focus is not in search input).
+        if s.searching() && !s.items.is_empty() && ev.key == Key::Enter && !ev.mods.cmd {
+            s.open_thread_from_search();
+            return true;
+        }
+        // Enter on Search no-results with Did-You-Mean runs the suggested spelling correction.
+        if s.searching()
+            && s.items.is_empty()
+            && ev.key == Key::Enter
+            && !ev.mods.cmd
+            && let Some(sug) = s.search_ui.did_you_mean.clone()
+        {
+            s.search_ui.scope_account = None;
+            s.search_ui.inbox_only = false;
+            s.search_for(&sug.query);
+            return true;
         }
     }
     if s.go_chord {

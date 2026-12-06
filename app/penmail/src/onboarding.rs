@@ -499,6 +499,20 @@ pub fn save_choices(s: &AppState) {
 }
 
 /// The keymap the primer and the personalize cards show.
+/// Saves the keymap preset on this Mac (`pref.keymap`), e.g. from the shortcuts sheet's Gmail toggle.
+pub fn save_preset(s: &AppState) {
+    if s.sample {
+        return;
+    }
+    let Some(ctx) = crate::worker::ctx() else { return };
+    let (c, preset) = (ctx.clone(), s.onboarding.preset);
+    ctx.rt.spawn_blocking(move || {
+        if let Some(store) = crate::worker::open_store(&c) {
+            let _ = store.set_kv(kv::KEYMAP, preset_id(preset));
+        }
+    });
+}
+
 pub fn keymap(s: &AppState) -> keys::Keymap {
     keys::Keymap::for_preset(s.onboarding.preset)
 }

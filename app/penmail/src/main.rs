@@ -8,6 +8,7 @@
 //! Headless runs use sample data and never touch the network or the Keychain.
 
 mod account;
+mod cmd_scenes;
 mod compose;
 mod crash;
 mod encryption;
@@ -22,12 +23,15 @@ mod reader_state;
 mod rules;
 mod sample;
 mod sample_inbox;
+mod search;
 mod settings;
 mod snooze;
 mod state;
 mod sync;
 mod theme;
+mod triage;
 mod ui;
+mod unsubscribe;
 #[cfg(target_os = "macos")]
 mod updater;
 mod vault;
@@ -153,27 +157,19 @@ fn scenes() -> &'static [Scene] {
             sample::inbox(s);
             s.coverage = pm_store::Coverage { stored: 1240, server: Some(3812), complete: false };
         }),
-        ("search", |s| {
-            sample::inbox(s);
-            s.search_for("from:mira has:attachment export");
-        }),
-        ("palette", |s| {
-            sample::inbox(s);
-            s.palette = Some(palette::Palette::new());
-        }),
-        ("palette-filtered", |s| {
-            sample::inbox(s);
-            s.palette = Some(palette::Palette { input: rune::TextEdit::new("arch"), selected: 0 });
-        }),
+        ("search", cmd_scenes::search),
+        ("search-suggest", cmd_scenes::search_suggest),
+        ("search-no-results", cmd_scenes::search_no_results),
+        ("palette", cmd_scenes::palette),
+        ("palette-filtered", cmd_scenes::palette_filtered),
+        ("go-to-account", cmd_scenes::go_to_account),
+        ("triage", cmd_scenes::triage),
         ("snooze", |s| {
             sample::inbox(s);
             s.clock_now = Some(sample::now());
             s.open_snooze();
         }),
-        ("shortcuts", |s| {
-            sample::inbox(s);
-            s.shortcuts = true;
-        }),
+        ("shortcuts", cmd_scenes::shortcuts),
         ("limit-mailboxes", |s| {
             sample::inbox(s);
             s.limit = Some(account::Limit::Mailboxes { used: 3, limit: 3, adding: Some("support@fernhill.example".into()) });
@@ -363,6 +359,11 @@ fn poll_reader(s: &mut AppState) -> bool {
             && s.reader.reading_mode.is_none()
             && s.reader.quick_look.is_none()
             && !s.reader.overflow_open
+            && s.triage.is_none()
+            && !s.search_ui.open
+            && s.account_hud.is_none()
+            && s.palette.is_none()
+            && !s.shortcuts
         {
             s.body.html.as_ref().and(s.body.id.clone())
         } else {
