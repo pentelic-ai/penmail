@@ -363,6 +363,16 @@ pub struct AppState {
     pub onboarding: crate::onboarding::Onboarding,
     /// Package A inbox views, filters, density, bulk select, tree, rail, briefing and follow-ups.
     pub inbox: crate::inbox_view::InboxExtra,
+    /// Search workspace, facets, history, saved searches and did-you-mean (Package D).
+    pub search_ui: crate::search::SearchState,
+    /// ⌘0-8 Account Switcher HUD: selected row (0 = All Inboxes, 1..=n = account slot).
+    pub account_hud: Option<usize>,
+    /// Full-window Keyboard Triage sprint (`⇧T`).
+    pub triage: Option<crate::triage::TriageState>,
+    /// Live filter field inside the `?` Keyboard Shortcuts sheet.
+    pub shortcuts_filter: TextEdit,
+    /// Cached snoozed messages with return timestamps (for palette "Currently snoozed").
+    pub snoozed_items: Vec<(ListItem, i64)>,
 }
 
 impl AppState {
@@ -422,6 +432,11 @@ impl AppState {
             reader: crate::reader_state::ReaderState::default(),
             onboarding: Default::default(),
             inbox: crate::inbox_view::InboxExtra::new(),
+            search_ui: crate::search::SearchState::default(),
+            account_hud: None,
+            triage: None,
+            shortcuts_filter: TextEdit::new(""),
+            snoozed_items: Vec::new(),
         }
     }
 
@@ -731,14 +746,22 @@ impl AppState {
         let keep = self.selected_item().map(|i| i.meta.id.clone());
         self.inbox.merged_info.clear();
         self.inbox.snoozed_until.clear();
-
+        let now = self.now_secs();
         self.items = match &self.folder {
             Folder::Search(q) => {
-                let mut res = store.search_query(&pm_store::query::parse(q), 500).unwrap_or_default();
-                if !self.inbox.account_filter.is_empty() {
-                    res.retain(|it| self.inbox.account_filter.contains(&it.meta.account));
+                let t0 = std::time::Instant::now();
+                let parsed = pm_store::query::parse(q);
+                let mut hits = store.search_query_at(&parsed, now, 500).unwrap_or_default();
+                if self.search_ui.sort == crate::search::SearchSort::Oldest {
+                    hits.reverse();
                 }
-                res
+                self.search_ui.elapsed_ms = t0.elapsed().as_millis().max(1) as u32;
+                self.search_ui.did_you_mean = if hits.is_empty() { store.did_you_mean(q, now).ok().flatten() } else { None };
+                if !self.inbox.account_filter.is_empty() {
+                    hits.retain(|it| self.inbox.account_filter.contains(&it.meta.account));
+                }
+                self.search_ui.facets = crate::search::compute_facets(q, &hits, None, &self.accounts, now, &self.search_ui);
+                hits
             }
             Folder::Snoozed => {
                 let entries = store.list_snoozed(500).unwrap_or_default();
@@ -771,6 +794,9 @@ impl AppState {
             self.sort_items_for_grouping();
         }
         self.unread = store.unread_inbox_count().unwrap_or(0);
+        self.snoozed_items = store.snoozed_with_until(10).unwrap_or_default();
+        self.search_ui.indexed_total = store.indexed_message_count().unwrap_or(0);
+        self.search_ui.saved = crate::search::load_saved(&store);
         self.coverage = store.coverage_by_role(MailboxRole::Inbox).unwrap_or_default();
         self.selected =
             keep.and_then(|id| self.items.iter().position(|i| i.meta.id == id)).or(if self.items.is_empty() { None } else { Some(0) });
@@ -958,6 +984,7 @@ impl AppState {
         if self.sample {
             self.inbox.snoozed_until.remove(&item.meta.id);
             self.inbox.snoozed_count = self.inbox.snoozed_count.saturating_sub(1);
+            self.snoozed_items.retain(|(it, _)| it.meta.id != item.meta.id);
             if self.folder == Folder::Snoozed {
                 self.items.remove(idx);
                 self.after_remove(idx);
@@ -967,11 +994,12 @@ impl AppState {
         }
         let Some(store) = crate::worker::ctx().and_then(|c| crate::worker::open_store(&c)) else { return };
         match store.unsnooze(&item.meta.id) {
-            Ok(_) => {
+            Ok(true) => {
                 self.notice = Some(("Unsnoozed to All Inboxes".into(), false));
                 self.reload_from_store();
                 crate::sync::kick();
             }
+            Ok(false) => self.notice = Some(("That conversation isn't snoozed".into(), false)),
             Err(e) => self.notice = Some((format!("Couldn't unsnooze: {e}"), true)),
         }
     }
@@ -1000,33 +1028,80 @@ impl AppState {
         matches!(self.folder, Folder::Search(_))
     }
 
-    /// Runs what's in the search field (live, as it's typed). An empty field shows the folder
-    /// it started from.
+    /// Opens the dedicated empty Search Suggest screen (`/` or `⌘F`).
+    pub fn open_search_suggest(&mut self) {
+        if !self.searching() && self.before_search.is_none() {
+            if let Folder::Account(a) = &self.folder {
+                self.search_ui.scope_account = Some(a.clone());
+            }
+            self.before_search = Some(self.folder.clone());
+        }
+        self.search_ui.open = true;
+        self.search_ui.suggest_selected = 0;
+        self.triage = None;
+        self.account_hud = None;
+    }
+
+    /// Runs what's in the search field (live, as it's typed). An empty field returns to the
+    /// Search Suggest screen if search is open, or to the previous folder otherwise.
     pub fn run_search(&mut self) {
         let q = self.search.text.trim().to_owned();
         if q.is_empty() {
+            self.search_ui.did_you_mean = None;
+            if self.search_ui.open {
+                if self.searching() {
+                    self.folder = self.before_search.clone().unwrap_or(Folder::AllInboxes);
+                }
+                return;
+            }
             if let Some(f) = self.before_search.take() {
                 self.set_folder(f);
             }
             return;
         }
-        if !self.searching() {
+        if !self.searching() && self.before_search.is_none() {
+            if let Folder::Account(a) = &self.folder {
+                self.search_ui.scope_account = Some(a.clone());
+            }
             self.before_search = Some(self.folder.clone());
         }
+        self.search_ui.open = true;
         self.folder = Folder::Search(q.clone());
         self.selected = None;
         self.body = Body::default();
         if self.sample {
+            let t0 = std::time::Instant::now();
+            let now = self.now_secs();
             let parsed = pm_store::query::parse(&q);
-            self.items = self
+            let mut hits: Vec<ListItem> = self
                 .sample_items
                 .iter()
                 .filter(|i| {
-                    sample_matches(&parsed, i)
-                        && (self.inbox.account_filter.is_empty() || self.inbox.account_filter.contains(&i.meta.account))
+                    if parsed.account.is_empty()
+                        && let Some(scope) = &self.search_ui.scope_account
+                        && &i.meta.account != scope
+                    {
+                        return false;
+                    }
+                    (self.inbox.account_filter.is_empty() || self.inbox.account_filter.contains(&i.meta.account))
+                        && crate::search::sample_matches(&parsed, i, &self.accounts, now, &self.search_ui)
                 })
                 .cloned()
                 .collect();
+            if self.search_ui.sort == crate::search::SearchSort::Oldest {
+                hits.reverse();
+            }
+            if self.search_ui.elapsed_ms == 0 {
+                self.search_ui.elapsed_ms = t0.elapsed().as_millis().max(1) as u32;
+            }
+            self.search_ui.did_you_mean = if hits.is_empty() {
+                crate::search::sample_did_you_mean(&q, &self.sample_items, &self.accounts, now, &self.search_ui)
+            } else {
+                None
+            };
+            self.search_ui.facets =
+                crate::search::compute_facets(&q, &hits, Some(&self.sample_items), &self.accounts, now, &self.search_ui);
+            self.items = hits;
             if !self.items.is_empty() {
                 self.select(0);
             }
@@ -1038,6 +1113,10 @@ impl AppState {
     /// Escape in the field: clears it and goes back.
     pub fn close_search(&mut self) {
         self.search = TextEdit::new("");
+        self.search_ui.open = false;
+        self.search_ui.did_you_mean = None;
+        self.search_ui.scope_account = None;
+        self.search_ui.inbox_only = false;
         if let Some(f) = self.before_search.take() {
             self.set_folder(f);
         } else if self.searching() {
@@ -1045,30 +1124,110 @@ impl AppState {
         }
     }
 
-    /// Search from the palette or a chip: puts `q` in the field and runs it.
+    /// Search from the palette, a chip, or a recent/saved search: puts `q` in the field and runs it.
     pub fn search_for(&mut self, q: &str) {
+        self.search_ui.open = true;
         self.search = TextEdit::new(q);
         self.run_search();
+        if !q.trim().is_empty() {
+            self.commit_recent_search();
+        }
     }
-}
 
-/// The same matching as the store's search, for the sample inbox (headless scenes and tests).
-fn sample_matches(q: &pm_store::query::Query, i: &ListItem) -> bool {
-    let m = &i.meta;
-    let lc = |s: &str| s.to_lowercase();
-    let from = m.from.as_ref().map(|f| lc(&format!("{} {}", f.name.clone().unwrap_or_default(), f.email))).unwrap_or_default();
-    let to =
-        lc(&m.to.iter().chain(&m.cc).map(|a| format!("{} {}", a.name.clone().unwrap_or_default(), a.email)).collect::<Vec<_>>().join(" "));
-    let all = format!("{} {from} {to} {}", lc(&m.subject), lc(&m.snippet));
-    q.words.iter().all(|w| all.contains(&lc(w)))
-        && !q.not_words.iter().any(|w| all.contains(&lc(w)))
-        && q.from.iter().all(|v| from.contains(&lc(v)))
-        && q.to.iter().all(|v| to.contains(&lc(v)))
-        && q.subject.iter().all(|v| lc(&m.subject).contains(&lc(v)))
-        && q.has_attachment.is_none_or(|h| m.has_attachments == h)
-        && q.unread.is_none_or(|u| m.unread() == u)
-        && q.starred.is_none_or(|st| m.flags.flagged == st)
-        && q.folder.as_deref().is_none_or(|f| f == "inbox")
+    /// Commits the current search query to device-only recent search history.
+    pub fn commit_recent_search(&mut self) {
+        let q = self.search.text.trim().to_owned();
+        if q.is_empty() {
+            return;
+        }
+        let hits = self.search_ui.sample_total_hits.unwrap_or(self.items.len());
+        self.search_ui.record_recent(&q, hits);
+        if !self.sample {
+            crate::worker::save_recent_searches(self.search_ui.recent.clone());
+        }
+    }
+
+    /// Removes the recent search at `idx` (`⌘⌫` in search suggest).
+    pub fn remove_recent_search(&mut self, idx: usize) {
+        if self.search_ui.remove_recent(idx) && !self.sample {
+            crate::worker::save_recent_searches(self.search_ui.recent.clone());
+        }
+    }
+
+    /// Saves the current query as a Plus saved search (synced via the encrypted vault).
+    pub fn save_current_search(&mut self) {
+        let q = self.search.text.trim().to_owned();
+        if q.is_empty() {
+            return;
+        }
+        if !self.me.as_ref().is_some_and(|m| m.is_plus()) {
+            let (name, blurb) = crate::account::features::SAVED_SEARCHES;
+            self.limit = Some(crate::account::Limit::Feature { name, blurb });
+            return;
+        }
+        let name = crate::search::SearchState::default_saved_name(&q);
+        let saved = self.search_ui.upsert_saved(name.clone(), q);
+        self.notice = Some((format!("Saved search “{name}”"), false));
+        if !self.sample {
+            crate::worker::save_saved_search(saved);
+        }
+    }
+
+    /// Toggles or replaces a facet operator token in the search bar and re-runs search.
+    pub fn apply_search_facet(&mut self, token: &str, replace_prefix: Option<&str>) {
+        let cur = self.search.text.clone();
+        let next = match replace_prefix {
+            Some(pfx) => {
+                let already = cur.split_whitespace().any(|t| t.eq_ignore_ascii_case(token));
+                if already {
+                    pm_store::query::set_operator(&cur, pfx, None)
+                } else {
+                    let val = token.strip_prefix(pfx).unwrap_or(token);
+                    pm_store::query::set_operator(&cur, pfx, Some(val))
+                }
+            }
+            None => pm_store::query::toggle_token(&cur, token),
+        };
+        self.search_ui.sample_total_hits = None;
+        self.search_ui.sample_account_totals.clear();
+        self.search = TextEdit::new(next);
+        self.run_search();
+    }
+
+    /// Removes a single operator chip (`×`) from the active query and re-runs search.
+    pub fn remove_search_chip(&mut self, raw_token: &str) {
+        let next = pm_store::query::remove_token(&self.search.text, raw_token);
+        self.search_ui.sample_total_hits = None;
+        self.search_ui.sample_account_totals.clear();
+        self.search = TextEdit::new(next);
+        self.run_search();
+    }
+
+    /// Removes account/folder restrictions so a zero-result search expands across all mailboxes.
+    pub fn expand_search_scope(&mut self) {
+        self.search_ui.scope_account = None;
+        self.search_ui.inbox_only = false;
+        let expanded = pm_store::query::expand_scope(&self.search.text);
+        self.search = TextEdit::new(expanded);
+        self.run_search();
+    }
+
+    /// Closes search and opens the currently previewed message in the inbox.
+    pub fn open_thread_from_search(&mut self) {
+        let Some(target) = self.selected_item().map(|it| it.meta.id.clone()) else {
+            self.close_search();
+            return;
+        };
+        self.search = TextEdit::new("");
+        self.search_ui.open = false;
+        self.search_ui.did_you_mean = None;
+        self.search_ui.scope_account = None;
+        self.before_search = None;
+        self.set_folder(Folder::AllInboxes);
+        if let Some(pos) = self.items.iter().position(|it| it.meta.id == target) {
+            self.select(pos);
+        }
+    }
 }
 
 // ───────────────────────────── mail actions ─────────────────────────────
@@ -1712,13 +1871,6 @@ impl AppState {
         }
     }
 
-    /// Jumps to the Nth account (0-based, bound to `⌘1`..`⌘8`).
-    pub fn select_account_by_index(&mut self, idx: usize) {
-        if let Some(a) = self.accounts.get(idx).cloned() {
-            self.set_folder(Folder::Account(a.id));
-        }
-    }
-
     /// Toggles checkbox multi-select mode (`inbox-04`).
     pub fn toggle_bulk_mode(&mut self) {
         if self.inbox.bulk_mode || !self.inbox.bulk_selected.is_empty() {
@@ -1981,6 +2133,269 @@ pub fn render_body(id: &MessageId, raw: &[u8]) -> Body {
         None => (None, 0),
     };
     Body { id: Some(id.clone()), html, text: Some(parsed.text), blocked_images: blocked, earlier: Vec::new() }
+}
+
+// ───────────────────────────── accounts HUD, triage & unsubscribe (Package D) ─────────────────────────────
+
+impl AppState {
+    /// Per-account unread count for the Account Switcher HUD, palette and sidebar.
+    pub fn account_unread(&self, id: &AccountId) -> u32 {
+        if let Some(&n) = self.inbox.account_unreads.get(id) {
+            return n;
+        }
+        let pool = if self.sample && !self.sample_items.is_empty() { &self.sample_items } else { &self.items };
+        pool.iter().filter(|it| &it.meta.account == id && it.meta.unread()).count() as u32
+    }
+
+    /// Count of awake inbox messages waiting on a reply (uses sample heuristic when in sample mode).
+    pub fn needs_reply_badge_count(&self) -> u32 {
+        if self.inbox.needs_reply_count > 0 || !self.sample {
+            return self.inbox.needs_reply_count;
+        }
+        let q = pm_store::query::parse("is:needs-reply");
+        let now = self.now_secs();
+        self.sample_items.iter().filter(|it| crate::search::sample_matches(&q, it, &self.accounts, now, &self.search_ui)).count() as u32
+    }
+
+    /// Opens or toggles the ⌘0-8 "Switch account" HUD.
+    pub fn open_account_hud(&mut self) {
+        if self.account_hud.is_some() {
+            self.account_hud = None;
+            return;
+        }
+        let active_slot = match &self.folder {
+            Folder::Account(id) => self.accounts.iter().position(|a| &a.id == id).map(|idx| idx + 1).unwrap_or(0),
+            _ => 0,
+        };
+        self.palette = None;
+        self.shortcuts = false;
+        self.account_hud = Some(active_slot);
+    }
+
+    /// Jumps to slot `0` (All Inboxes) or `1..=8` (account index `slot - 1`) and closes the HUD.
+    pub fn jump_to_account_slot(&mut self, slot: usize) {
+        self.account_hud = None;
+        self.triage = None;
+        self.search = TextEdit::new("");
+        self.search_ui.open = false;
+        self.before_search = None;
+        if slot == 0 {
+            self.set_folder(Folder::AllInboxes);
+            return;
+        }
+        if let Some(a) = self.accounts.get(slot - 1).cloned() {
+            self.set_folder(Folder::Account(a.id));
+        }
+    }
+
+    /// Starts full-window Keyboard Triage mode (`⇧T`) over the current inbox list.
+    pub fn start_triage(&mut self) {
+        self.palette = None;
+        self.account_hud = None;
+        self.shortcuts = false;
+        self.search_ui.open = false;
+        let queue: Vec<ListItem> = if self.sample {
+            self.sample_items.clone()
+        } else if !self.items.is_empty() && !self.searching() {
+            self.items.clone()
+        } else {
+            crate::worker::ctx()
+                .and_then(|c| crate::worker::open_store(&c))
+                .and_then(|st| st.list(&pm_store::ListFilter::AllInboxes, 200).ok())
+                .unwrap_or_default()
+        };
+        let now = self.now_secs();
+        let mut t = crate::triage::TriageState::start(queue, now);
+        if let Some(first) = t.current().cloned() {
+            self.select_item_for_triage(&first);
+        }
+        t.active_key = 0;
+        self.triage = Some(t);
+    }
+
+    pub fn exit_triage(&mut self) {
+        self.triage = None;
+    }
+
+    fn select_item_for_triage(&mut self, item: &ListItem) {
+        if let Some(pos) = self.items.iter().position(|i| i.meta.id == item.meta.id) {
+            self.select(pos);
+        } else if self.sample {
+            self.body = crate::sample::body(item);
+        } else if let Some(ctx) = crate::worker::ctx()
+            && let Some(store) = crate::worker::open_store(&ctx)
+        {
+            let earlier: Vec<_> = store
+                .thread(&item.meta.thread)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| m.id != item.meta.id && m.date <= item.meta.date)
+                .collect();
+            self.body = match store.body(&item.meta.id) {
+                Ok(Some(raw)) => Body { earlier, ..render_body(&item.meta.id, &raw) },
+                _ => {
+                    if let Some(account) = self.account(&item.meta.account).cloned() {
+                        crate::worker::load_body(account, item.meta.clone());
+                    }
+                    Body { id: Some(item.meta.id.clone()), earlier, ..Body::default() }
+                }
+            };
+        }
+    }
+
+    /// Triage `E`: archives the current card and advances.
+    pub fn triage_archive(&mut self) {
+        let Some(cur) = self.triage.as_ref().and_then(|t| t.current()).cloned() else { return };
+        let who = cur.meta.from.as_ref().map(|f| f.display().to_owned()).unwrap_or_else(|| cur.meta.subject.clone());
+        if let Some(pos) = self.items.iter().position(|i| i.meta.id == cur.meta.id) {
+            self.selected = Some(pos);
+            self.archive();
+        }
+        if let Some(t) = self.triage.as_mut() {
+            t.active_key = 0;
+            t.clear_current(crate::triage::TriageStepKind::Archived, format!("Archived {who}"));
+        }
+        if let Some(next) = self.triage.as_ref().and_then(|t| t.current()).cloned() {
+            self.select_item_for_triage(&next);
+        }
+    }
+
+    /// Triage `R`: opens Reply matched to the current card's landing address.
+    pub fn triage_reply(&mut self) {
+        let Some(cur) = self.triage.as_ref().and_then(|t| t.current()).cloned() else { return };
+        if let Some(pos) = self.items.iter().position(|i| i.meta.id == cur.meta.id) {
+            self.selected = Some(pos);
+        }
+        if let Some(t) = self.triage.as_mut() {
+            t.active_key = 1;
+        }
+        self.open_answer(pm_core::DraftKind::Reply);
+    }
+
+    /// Triage `S` / `H`: snoozes the current card (uses default first preset or opens picker).
+    pub fn triage_snooze(&mut self, until: Option<i64>) {
+        let Some(cur) = self.triage.as_ref().and_then(|t| t.current()).cloned() else { return };
+        let target_until = until.or_else(|| self.snooze_presets().first().map(|p| p.until));
+        let Some(u) = target_until else { return };
+        let when = crate::snooze::until_label(u, self.now_secs(), self.snooze_offset());
+        let who = cur.meta.from.as_ref().map(|f| f.display().to_owned()).unwrap_or_else(|| cur.meta.subject.clone());
+        if let Some(pos) = self.items.iter().position(|i| i.meta.id == cur.meta.id) {
+            self.selected = Some(pos);
+            self.snooze_selected(u);
+        }
+        if let Some(t) = self.triage.as_mut() {
+            t.active_key = 2;
+            t.clear_current(crate::triage::TriageStepKind::Snoozed, format!("Snoozed {who} · {when}"));
+        }
+        if let Some(next) = self.triage.as_ref().and_then(|t| t.current()).cloned() {
+            self.select_item_for_triage(&next);
+        }
+    }
+
+    /// Triage `U` or inbox `⇧X`: executes RFC 8058 one-click List-Unsubscribe POST directly from
+    /// this device (or falls back to `mailto:` compose / browser HTTPS).
+    pub fn unsubscribe_current(&mut self, tx: &mut rune::Tx) {
+        let in_triage = self.triage.is_some();
+        let item = if in_triage { self.triage.as_ref().and_then(|t| t.current()).cloned() } else { self.selected_item().cloned() };
+        let Some(item) = item else { return };
+        let sender = item.meta.from.as_ref().map(|f| f.display().to_owned()).unwrap_or_else(|| "sender".into());
+
+        if self.sample {
+            if let Some(t) = self.triage.as_mut() {
+                t.active_key = 3;
+                t.clear_current(crate::triage::TriageStepKind::Unsubscribed, format!("Unsubscribed from {sender}"));
+            }
+            if let Some(next) = self.triage.as_ref().and_then(|t| t.current()).cloned() {
+                self.select_item_for_triage(&next);
+            }
+            self.notice = Some((format!("Unsubscribed from {sender} (RFC 8058 one-click)"), false));
+            return;
+        }
+
+        let raw = crate::worker::ctx().and_then(|c| crate::worker::open_store(&c)).and_then(|st| st.body(&item.meta.id).ok().flatten());
+        let Some(raw) = raw else {
+            self.notice = Some(("Message headers not cached yet · open it once to unsubscribe".into(), true));
+            return;
+        };
+        let info = crate::unsubscribe::parse_headers(&raw);
+        if let Some(url) = info.one_click_url {
+            if let Some(t) = self.triage.as_mut() {
+                t.active_key = 3;
+                t.unsub_busy = true;
+                t.clear_current(crate::triage::TriageStepKind::Unsubscribed, format!("Unsubscribing from {sender}…"));
+            }
+            if let Some(next) = self.triage.as_ref().and_then(|t| t.current()).cloned() {
+                self.select_item_for_triage(&next);
+            }
+            crate::worker::unsubscribe_one_click(url, sender);
+        } else if let Some(mailto) = info.mailto {
+            let mut c = Compose::new_message(self.sender_choices(), Some(&item.meta.account));
+            c.to = TextEdit::new(mailto.to);
+            c.subject = TextEdit::new(mailto.subject);
+            if !mailto.body.is_empty() {
+                c.body = TextEdit::new(mailto.body).with_return_inserts_newline(true);
+            }
+            self.compose = Some(c);
+            self.notice = Some((format!("Prepared unsubscribe email for {sender}"), false));
+        } else if let Some(url) = info.http_url {
+            crate::ui::parts::open(tx, &url);
+            self.notice = Some((format!("Opened unsubscribe link for {sender}"), false));
+        } else {
+            let msg = format!("No List-Unsubscribe header on {sender}");
+            if let Some(t) = self.triage.as_mut() {
+                t.toast = Some(crate::triage::TriageToast { message: msg.clone(), action: None, count: None, is_error: true });
+            }
+            self.notice = Some((msg, true));
+        }
+    }
+
+    /// Triage `J`: skips current message and moves to next.
+    pub fn triage_next(&mut self) {
+        if let Some(t) = self.triage.as_mut() {
+            t.active_key = 4;
+            t.advance(false);
+        }
+        if let Some(next) = self.triage.as_ref().and_then(|t| t.current()).cloned() {
+            self.select_item_for_triage(&next);
+        }
+    }
+
+    /// Triage `K`: returns to the previous card.
+    pub fn triage_prev(&mut self) {
+        if let Some(t) = self.triage.as_mut() {
+            t.prev();
+        }
+        if let Some(cur) = self.triage.as_ref().and_then(|t| t.current()).cloned() {
+            self.select_item_for_triage(&cur);
+        }
+    }
+
+    /// Triage `⇧U`: keeps the message unread and moves to the next card.
+    pub fn triage_keep_unread(&mut self) {
+        let Some(cur) = self.triage.as_ref().and_then(|t| t.current()).cloned() else { return };
+        if cur.meta.flags.seen
+            && let Some(pos) = self.items.iter().position(|i| i.meta.id == cur.meta.id)
+        {
+            self.selected = Some(pos);
+            self.act(pm_core::MailAction::Seen { on: false });
+        }
+        if let Some(t) = self.triage.as_mut() {
+            t.advance(true);
+        }
+        if let Some(next) = self.triage.as_ref().and_then(|t| t.current()).cloned() {
+            self.select_item_for_triage(&next);
+        }
+    }
+
+    /// Triage `Z`: undoes the newest triage step and reverses the underlying mail action.
+    pub fn triage_undo(&mut self) -> bool {
+        let Some(step) = self.triage.as_mut().and_then(|t| t.undo()) else { return false };
+        if matches!(step.kind, crate::triage::TriageStepKind::Archived | crate::triage::TriageStepKind::Snoozed) {
+            let _ = self.undo_last();
+        }
+        self.select_item_for_triage(&step.item);
+        true
+    }
 }
 
 /// The Mac's name for the device list ("Alex's MacBook Pro").

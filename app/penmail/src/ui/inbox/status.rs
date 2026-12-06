@@ -64,6 +64,39 @@ fn status_dot(c: rune::Color, live: Option<&'static [rune::Beat]>) -> El {
 }
 
 pub(super) fn status(s: &AppState, i: &Ink) -> El {
+    if s.searching() && s.items.is_empty() {
+        let indexed = crate::search::thousands_u64(s.search_ui.indexed_total.max(s.sample_items.len() as u64));
+        let ms = s.search_ui.elapsed_ms.max(1);
+        let scope = if let Some(ref acct) = s.search_ui.scope_account {
+            s.account(acct).map(|a| a.label().to_owned()).unwrap_or_else(|| "1 account".into())
+        } else if s.search_ui.inbox_only {
+            "Inbox only".to_owned()
+        } else {
+            format!("all {} accounts", s.accounts.len().max(1))
+        };
+        return row()
+            .key("status")
+            .h(24.0)
+            .w_full()
+            .px(12.0)
+            .gap(16.0)
+            .center_y()
+            .fill(i.bg)
+            .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
+            .child(
+                row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .center_y()
+                    .child(status_dot(i.success, None))
+                    .child(text(format!("local index · {indexed} messages · {ms}ms")).font(mono(size::XS)).color(i.muted).truncate()),
+            )
+            .child(text(format!("Search · 0 results in {scope}")).font(mono(size::XS)).color(i.muted).truncate())
+            .child(
+                row().grow(1.0).min_w(0.0).justify_end().child(text("⌘K commands · esc clear search").font(mono(size::XS)).color(i.muted)),
+            );
+    }
     let syncing = !s.syncing_accounts.is_empty();
     let err = s.sync_errors.first();
     let (dot, left) = if let (Some((days, left)), None) = (s.offline, &s.notice) {
@@ -97,7 +130,15 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
     } else {
         None
     };
-    let center = if let Some(ql) = &s.reader.quick_look {
+    let center = if let Some(slot) = s.account_hud {
+        if slot == 0 {
+            format!("All Inboxes · {} unread · ⌘0", s.unread)
+        } else if let Some(a) = s.accounts.get(slot - 1) {
+            format!("{} · {} unread · ⌘{slot}", a.label(), s.account_unread(&a.id))
+        } else {
+            s.folder_title()
+        }
+    } else if let Some(ql) = &s.reader.quick_look {
         let files = s.reader.file_attachments();
         let name = files.get(ql.index).map(|a| a.filename.as_str()).unwrap_or("Attachment");
         format!("Quick Look · {name} ({} of {})", ql.index + 1, files.len().max(1))
@@ -170,7 +211,13 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
     } else {
         s.folder_title()
     };
-    let right = if s.reader.quick_look.is_some() {
+    let right = if s.account_hud.is_some() {
+        "⌘0-8 switch account · esc close"
+    } else if s.shortcuts {
+        "⌘K commands · esc close shortcuts"
+    } else if let Some(p) = &s.palette {
+        if p.submenu.is_some() { "⌘K commands · ⌫ back · esc close" } else { "⌘K commands · esc close" }
+    } else if s.reader.quick_look.is_some() {
         "Space close · ← → next file · ⌘K commands"
     } else if !s.inbox.bulk_selected.is_empty() {
         "E archive · H snooze · Esc clear"

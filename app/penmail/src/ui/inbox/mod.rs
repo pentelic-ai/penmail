@@ -57,7 +57,13 @@ fn panes(s: &AppState, i: &Ink) -> El {
     if crate::onboarding::zero_visible(s) {
         return first_inbox::zero(s, i);
     }
-    let right = if crate::onboarding::sync_panel_visible(s) { first_inbox::sync_panel(s, i) } else { reader::reader(s, i) };
+    let right = if crate::onboarding::sync_panel_visible(s) {
+        first_inbox::sync_panel(s, i)
+    } else if s.searching() && s.items.is_empty() {
+        crate::ui::search::no_results_pane(s, i)
+    } else {
+        reader::reader(s, i)
+    };
     hrow().grow(1.0).min_w(0.0).h_full().child(list::list(s, i)).child(right)
 }
 

@@ -1,7 +1,9 @@
 //! The views, one module per screen, built from the small parts in [`parts`]. Every screen is
 //! drawn after a frame on the Doop canvas `AuTr-Z_6FV`.
 
+pub mod account_hud;
 pub mod add_account;
+pub mod cmd_parts;
 pub mod compose;
 pub mod encryption;
 pub mod inbox;
@@ -12,10 +14,12 @@ pub mod palette;
 pub mod parts;
 pub mod quick_look;
 pub mod reading_mode;
+pub mod search;
 pub mod settings;
 pub mod shortcuts;
 pub mod snooze_sheet;
 pub mod toast;
+pub mod triage;
 pub mod welcome;
 
 use rune::{Cx, El, col};
@@ -41,6 +45,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         Phase::Inbox if s.onboarding.screen() => onboarding::view(s, &i),
         Phase::Inbox if s.settings.is_some() => settings::view(s, &i),
         Phase::Inbox if s.reader.reading_mode.is_some() => reading_mode::view(s, &i),
+        Phase::Inbox if s.triage.is_some() => triage::view(s, &i),
+        Phase::Inbox if s.search_ui.open && (!s.searching() || !s.items.is_empty()) => search::workspace(s, &i),
         Phase::Inbox => inbox::inbox(s, cx, &i),
     };
     // Hover fills and colours ease in over `--dur-fast` and out a little slower (motion-05).
@@ -69,6 +75,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         }
         if s.palette.is_some() {
             root = root.children(palette::palette(s, &i));
+        }
+        if s.account_hud.is_some() {
+            root = root.child(account_hud::hud(s, &i));
         }
         if s.shortcuts {
             root = root.children(shortcuts::sheet(s, &i));

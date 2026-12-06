@@ -742,6 +742,65 @@ fn mailbox_folder_header(s: &AppState, i: &Ink, account: &pm_core::AccountId, na
         .child(chips)
 }
 
+/// One mailbox's list header (`command-06` jump target): its dot, name, unread · provider, the
+/// usual chips, and the address with its ⌘ slot.
+fn account_header(s: &AppState, i: &Ink, acct_id: &pm_core::AccountId) -> El {
+    let Some((slot_idx, acct)) = s.accounts.iter().enumerate().find(|(_, a)| &a.id == acct_id) else { return el() };
+    let acct_unread = s.account_unread(&acct.id);
+    let provider = crate::ui::cmd_parts::provider_name(acct);
+    let slot = slot_idx + 1;
+    col()
+        .w_full()
+        .pt(14.0)
+        .px(16.0)
+        .pb(10.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .justify_between()
+                .items_end()
+                .child(
+                    row()
+                        .grow(1.0)
+                        .gap(8.0)
+                        .center_y()
+                        .min_w(0.0)
+                        .child(account_dot(acct.color, 8.0))
+                        .shrink()
+                        .child(text(acct.label()).font(mono(size::XL).tracking(-0.4)).color(i.ink).max_w(180.0).truncate()),
+                )
+                .child(text(format!("{acct_unread} unread · {provider}")).font(mono(size::XS)).color(i.muted)),
+        )
+        .child(
+            row()
+                .mt(10.0)
+                .gap(6.0)
+                .child(chip(i, "All", None, false, !s.unread_only && !s.attachments_only).key("chip-all").on_press(|s: &mut AppState| {
+                    s.unread_only = false;
+                    s.attachments_only = false;
+                }))
+                .child(parts::chip_rolling(i, "chip-unread", "Unread", acct_unread, s.fx.unread_rose, s.unread_only).on_press(
+                    |s: &mut AppState| {
+                        s.unread_only = !s.unread_only;
+                    },
+                ))
+                .child(chip(i, "Attachments", None, false, s.attachments_only).key("chip-attach").on_press(|s: &mut AppState| {
+                    s.attachments_only = !s.attachments_only;
+                })),
+        )
+        .child(
+            row()
+                .mt(10.0)
+                .gap(8.0)
+                .center_y()
+                .justify_between()
+                .child(text(acct.email.clone()).font(mono(size::XS)).color(i.muted).truncate())
+                .child(text(format!("⌘{slot}")).font(mono(size::XS)).color(i.icon)),
+        )
+}
+
 pub(super) fn list(s: &AppState, i: &Ink) -> El {
     if let Folder::Search(q) = &s.folder {
         return search_list(s, i, q);
@@ -785,6 +844,9 @@ pub(super) fn list(s: &AppState, i: &Ink) -> El {
         Folder::NeedsReply => needs_reply_header(s, i, vis.len()),
         Folder::Snoozed => snoozed_header(s, i),
         Folder::Mailbox { account, name, breadcrumb, .. } => mailbox_folder_header(s, i, account, name, breadcrumb),
+        Folder::Account(acct_id) if !filtering_accts && !bulk_active && s.accounts.iter().any(|a| &a.id == acct_id) => {
+            account_header(s, i, acct_id)
+        }
         _ => {
             let n_acc = if filtering_accts { s.inbox.account_filter.len() } else { s.accounts.len() };
             let title_right: El = if bulk_active && !s.inbox.bulk_selected.is_empty() {
@@ -987,6 +1049,9 @@ fn message_rows(s: &AppState, i: &Ink, vis: Vec<usize>, label: &str) -> El {
 /// The list in search mode, after "Command · 03 Search": the operators as chips, the count,
 /// and the matches (scoped to `account_filter` when active).
 fn search_list(s: &AppState, i: &Ink, q: &str) -> El {
+    if s.items.is_empty() {
+        return crate::ui::search::no_results_list(s, i, q);
+    }
     let parsed = pm_store::query::parse(q);
     let mut chips = row().mt(12.0).gap(6.0).wrap();
     for c in parsed.chips() {
@@ -1011,6 +1076,7 @@ fn search_list(s: &AppState, i: &Ink, q: &str) -> El {
     let scope =
         if s.inbox.account_filter.is_empty() { "local index".to_owned() } else { format!("{} filtered", s.inbox.account_filter.len()) };
     let head = col()
+        .key("search-list-head")
         .w_full()
         .pt(16.0)
         .px(16.0)

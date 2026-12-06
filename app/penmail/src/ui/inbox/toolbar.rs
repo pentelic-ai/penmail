@@ -3,14 +3,15 @@
 
 use std::collections::HashSet;
 
-use rune::{El, Key, KeyEvent, Tx, el, icon, row};
+use rune::{El, el, icon, row};
 
 use crate::icons;
 use crate::inbox_view::{Density, snooze_return_pill};
 use crate::motion;
 use crate::state::{AppState, Folder};
-use crate::theme::{Ink, sans, size};
+use crate::theme::{Ink, mono, sans, size};
 use crate::ui::parts::{icon_button, icon_button_active, kbd, label};
+use crate::ui::search::{no_results_toolbar_right, search_input_key};
 
 use super::row::now;
 use super::{LIST_W, RAIL_W, SIDEBAR_W};
@@ -97,7 +98,8 @@ fn reader_context_label(s: &AppState) -> String {
 }
 
 pub(super) fn toolbar(s: &AppState, i: &Ink) -> El {
-    let field = rune::text_input(&s.search, sans(size::SM, 400.0))
+    let no_results = s.searching() && s.items.is_empty();
+    let field = rune::text_input(&s.search, if no_results { mono(size::SM) } else { sans(size::SM, 400.0) })
         .single_line()
         .key("search")
         .label("Search mail")
@@ -107,8 +109,8 @@ pub(super) fn toolbar(s: &AppState, i: &Ink) -> El {
         .grow(1.0)
         .min_w(0.0)
         .on_edit(|s: &mut AppState| &mut s.search)
-        .on_input_key(search_key);
-    let search = row()
+        .on_input_key(search_input_key);
+    let mut search = row()
         .grow(1.0)
         .h(26.0)
         .px(8.0)
@@ -117,8 +119,23 @@ pub(super) fn toolbar(s: &AppState, i: &Ink) -> El {
         .fill(i.subtle)
         .border(1.0, if s.searching() { i.accent } else { i.border })
         .child(icon(&icons::SEARCH, 14.0).color(if s.searching() { i.accent } else { i.icon }))
-        .child(field)
-        .child(if s.searching() { kbd(i, "esc") } else { kbd(i, "/") });
+        .child(field);
+    if no_results {
+        search = search.child(
+            row()
+                .key("search-clear")
+                .role("button")
+                .label("Clear search")
+                .focusable(true)
+                .size(18.0, 18.0)
+                .center()
+                .hover_fill(i.hover)
+                .on_press(AppState::close_search)
+                .child(icon(&icons::CLOSE, 12.0).color(i.muted)),
+        );
+    } else {
+        search = search.child(if s.searching() { kbd(i, "esc") } else { kbd(i, "/") });
+    }
 
     let collapsed = s.inbox.sidebar_collapsed;
     let toggle_btn = icon_button_active(
@@ -228,7 +245,7 @@ pub(super) fn toolbar(s: &AppState, i: &Ink) -> El {
         .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
         .window_drag()
         .child(left_and_list)
-        .child(right_bar)
+        .child(if no_results { no_results_toolbar_right(s, i) } else { right_bar })
 }
 
 fn star_button(s: &AppState, i: &Ink) -> El {
@@ -273,27 +290,4 @@ fn snooze_button(s: &AppState, i: &Ink, active: bool) -> El {
     // The pop plays on a wrapper keyed by the snooze, so the button keeps the key the picker
     // anchors to.
     motion::once(el().key(format!("snooze-pop-{n}")).child(b.child(ring)), motion::CLOCK_POP).motion_intent(rune::MotionIntent::BOUNCE)
-}
-
-/// Keys in the search field: every edit searches (live); Escape clears and goes back; Return or
-/// Down moves into the results.
-fn search_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    match ev.key {
-        Key::Escape => {
-            s.close_search();
-            tx.blur();
-            true
-        }
-        Key::Enter | Key::Down => {
-            if let Some(it) = s.selected_item().or(s.items.first()) {
-                let id = it.meta.id.to_string();
-                if s.selected.is_none() {
-                    s.select(0);
-                }
-                tx.focus(id, true);
-            }
-            true
-        }
-        _ => false,
-    }
 }

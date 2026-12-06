@@ -270,7 +270,7 @@ async fn launch(ctx: Arc<Ctx>) {
         }
         return;
     }
-    // Device preferences.
+    // Device preferences and search history / saved searches.
     let c = ctx.clone();
     let prefs = tokio::task::spawn_blocking(move || {
         let s = open_store(&c)?;
@@ -282,12 +282,16 @@ async fn launch(ctx: Arc<Ctx>) {
             s.kv(crate::account::keys::PREVIEW).ok().flatten().as_deref() != Some("false"),
             s.kv(crate::account::keys::SIDEBAR_COLLAPSED).ok().flatten().as_deref() == Some("true"),
             s.kv(crate::account::keys::MERGED_CONVERSATIONS).ok().flatten().as_deref() == Some("true"),
+            crate::search::load_recent(&s),
+            crate::search::load_saved(&s),
+            s.indexed_message_count().unwrap_or(0),
         ))
     })
     .await
     .ok()
     .flatten();
-    if let Some((crash, approve, appearance, density, preview, collapsed, merged)) = prefs {
+    let crash_opt_in = prefs.as_ref().is_some_and(|p| p.0);
+    if let Some((crash, approve, appearance, density, preview, collapsed, merged, recent, saved, indexed)) = prefs {
         let saved_appearance = if crate::theme::cli_appearance().is_none() { appearance } else { None };
         if let Some(a) = saved_appearance {
             ctx.handle.set_color_scheme(a.color_scheme());
@@ -303,13 +307,16 @@ async fn launch(ctx: Arc<Ctx>) {
             s.inbox.show_preview = preview;
             s.inbox.sidebar_collapsed = collapsed;
             s.inbox.merged_mode = merged;
+            s.search_ui.recent = recent;
+            s.search_ui.saved = saved;
+            s.search_ui.indexed_total = indexed;
         });
     }
     // A crash report from the last run goes out only when the person opted in; it's deleted
     // either way.
     let crashed = crate::crash::take(&ctx.data_dir);
     if let Some(report) = crashed
-        && prefs.is_some_and(|(crash, ..)| crash)
+        && crash_opt_in
         && let Ok(body) = serde_json::to_value(&report)
     {
         let _ = ctx.cloud.crash(&body).await;
@@ -1368,5 +1375,62 @@ pub fn allow_remote_images(domain: String) {
         {
             crate::sync::kick();
         }
+    });
+}
+
+// ───────────────────────────── search & unsubscribe (Package D) ─────────────────────────────
+
+/// Saves device-only recent searches (`pref.recent_searches`, never synced to vault).
+pub fn save_recent_searches(recent: Vec<crate::search::RecentSearch>) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn_blocking(move || {
+        if let Some(s) = open_store(&c) {
+            let _ = crate::search::save_recent(&s, &recent);
+        }
+    });
+}
+
+/// Saves a Plus saved search to the store and kicks encrypted vault sync.
+pub fn save_saved_search(saved: crate::search::SavedSearch) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn_blocking(move || {
+        if let Some(s) = open_store(&c) {
+            let _ = crate::search::put_saved(&s, &saved);
+        }
+    });
+    crate::sync::kick();
+}
+
+/// Runs an RFC 8058 one-click List-Unsubscribe POST directly from this device.
+pub fn unsubscribe_one_click(url: String, sender: String) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let res = crate::unsubscribe::post_one_click(&url).await;
+        c.handle.update(move |s, _| {
+            if let Some(t) = s.triage.as_mut() {
+                t.unsub_busy = false;
+                t.toast = Some(match &res {
+                    Ok(()) => crate::triage::TriageToast {
+                        message: format!("Unsubscribed from {sender}"),
+                        action: Some("Undo · Z".into()),
+                        count: Some(4),
+                        is_error: false,
+                    },
+                    Err(e) => crate::triage::TriageToast {
+                        message: format!("Couldn't unsubscribe from {sender}: {e}"),
+                        action: None,
+                        count: None,
+                        is_error: true,
+                    },
+                });
+            }
+            s.notice = Some(match res {
+                Ok(()) => (format!("Unsubscribed from {sender}"), false),
+                Err(e) => (format!("Couldn't unsubscribe from {sender}: {e}"), true),
+            });
+        });
     });
 }

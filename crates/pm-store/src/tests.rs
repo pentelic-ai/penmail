@@ -314,6 +314,70 @@ fn search_operators() {
     assert_eq!(subj("from:billing eighteenth"), ["Invoice #1042 is ready"]);
 }
 
+#[test]
+fn search_extended_operators_and_did_you_mean() {
+    use crate::query::parse;
+    let mut s = Store::open_in_memory().unwrap();
+    let mut a1 = account("a1", "support@fernhill.example");
+    a1.display_name = Some("Fernhill support".into());
+    let mut a2 = account("a2", "billing@northwind.example");
+    a2.display_name = Some("Northwind billing".into());
+    s.upsert_account(&a1).unwrap();
+    s.upsert_account(&a2).unwrap();
+    s.upsert_mailbox(&inbox("a1")).unwrap();
+    s.upsert_mailbox(&inbox("a2")).unwrap();
+    let billing_mb = Mailbox {
+        id: MailboxId::for_remote(&AccountId::new("a2"), "Billing"),
+        remote_name: "Billing".into(),
+        name: "Billing".into(),
+        role: MailboxRole::Other,
+        ..inbox("a2")
+    };
+    s.upsert_mailbox(&billing_mb).unwrap();
+
+    let nov_15 = 1_794_700_800; // 2026-11-15 UTC
+    let sep_15 = 1_789_430_400; // 2026-09-15 UTC
+    let now = 1_796_377_260; // 2026-12-04 UTC
+
+    let mut m1 = msg("a1", 1, "Can't export Q3 PDF", "m1@x", &[], nov_15);
+    m1.has_attachments = true;
+    let mut m2 = msg("a2", 2, "Stripe payout settlement", "m2@x", &[], nov_15 - 86_400);
+    m2.mailbox = billing_mb.id.clone();
+    m2.id = MessageId::imap(&billing_mb.id, 7, 2);
+    m2.from = Some(Address::new(Some("Stripe"), "payouts@stripe.example"));
+    m2.has_attachments = true;
+    let mut m3 = msg("a2", 3, "Old September receipt", "m3@x", &[], sep_15);
+    m3.from = Some(Address::new(Some("NoReply"), "noreply@vendor.example"));
+    m3.flags.answered = true;
+    s.upsert_messages(&mut [m1.clone(), m2.clone(), m3]).unwrap();
+    s.put_body(&m2.id, b"raw", "Statement attached payout-2026-11-14.pdf").unwrap();
+
+    let subj = |q: &str| s.search_query_at(&parse(q), now, 50).unwrap().into_iter().map(|i| i.meta.subject).collect::<Vec<_>>();
+    assert_eq!(subj("account:fernhill"), ["Can't export Q3 PDF"]);
+    assert_eq!(subj("account:northwind after:2026-10"), ["Stripe payout settlement"]);
+    assert_eq!(subj("before:2026-10"), ["Old September receipt"]);
+    assert_eq!(subj("filename:pdf"), ["Can't export Q3 PDF", "Stripe payout settlement"]);
+    assert_eq!(subj("has:pdf account:northwind"), ["Stripe payout settlement"]);
+    assert_eq!(subj("label:billing"), ["Stripe payout settlement"]);
+    assert_eq!(subj("is:needs-reply"), ["Can't export Q3 PDF"]);
+    assert_eq!(subj("account:fernhill OR label:billing"), ["Can't export Q3 PDF", "Stripe payout settlement"]);
+    assert_eq!(subj("account:northwind -in:billing"), ["Old September receipt"]);
+
+    // Did-you-mean uses the real FTS5 vocabulary table.
+    let sug = s.did_you_mean("stirpe payout", now).unwrap();
+    assert!(sug.is_some(), "expected did-you-mean suggestion for stirpe");
+    let sug = sug.unwrap();
+    assert_eq!(sug.from_term, "stirpe");
+    assert_eq!(sug.to_term, "stripe");
+    assert_eq!(sug.query, "stripe payout");
+    assert_eq!(sug.hits, 1);
+
+    assert_eq!(s.indexed_message_count().unwrap(), 3);
+    assert_eq!(s.needs_reply_count().unwrap(), 1);
+    let unread = s.unread_by_account().unwrap();
+    assert_eq!(unread.get(&a1.id), Some(&1));
+}
+
 fn draft(id: &str) -> Draft {
     Draft {
         id: id.into(),

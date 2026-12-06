@@ -21,7 +21,12 @@ pub mod keys {
     pub const NODE: &str = "vault.node";
     /// Settings that sync live under this prefix (`setting.<name>`).
     pub const SETTING: &str = "setting.";
+    /// Vault-synced saved searches (Plus) live under `saved_search.<id>`.
+    pub const SAVED_SEARCH: &str = "saved_search.";
 }
+
+/// Vault collection name for Plus saved searches.
+const SAVED_SEARCHES_COLLECTION: &str = "saved_searches";
 
 fn account_key(a: &Account) -> String {
     format!("{}:{}", a.provider.as_str(), a.email.to_lowercase())
@@ -90,6 +95,16 @@ pub fn snapshot(store: &Store) -> pm_store::Result<BTreeMap<&'static str, Snapsh
         s.insert("app".into(), settings);
     }
     out.insert(C::SETTINGS, s);
+
+    let mut saved_searches = Snapshot::new();
+    for (k, v) in store.kv_prefix(keys::SAVED_SEARCH)? {
+        let id = k[keys::SAVED_SEARCH.len()..].to_owned();
+        let m = obj(serde_json::from_str(&v).unwrap_or(Value::Null));
+        if !m.is_empty() {
+            saved_searches.insert(id, m);
+        }
+    }
+    out.insert(SAVED_SEARCHES_COLLECTION, saved_searches);
     Ok(out)
 }
 
@@ -215,6 +230,16 @@ pub fn apply_remote(store: &Store, before: &Doc, after: &Doc, now: i64) -> pm_st
         store.delete_kv(&format!("{}{k}", keys::SETTING))?;
         applied.changes += 1;
     }
+
+    let (changed, removed) = Doc::diff(&before.live(SAVED_SEARCHES_COLLECTION), &after.live(SAVED_SEARCHES_COLLECTION));
+    for (id, m) in &changed {
+        store.set_kv(&format!("{}{id}", keys::SAVED_SEARCH), &Value::Object(m.clone()).to_string())?;
+        applied.changes += 1;
+    }
+    for id in &removed {
+        store.delete_kv(&format!("{}{id}", keys::SAVED_SEARCH))?;
+        applied.changes += 1;
+    }
     Ok(applied)
 }
 
@@ -300,6 +325,9 @@ mod tests {
         s.put_rule("r1", r#"{"name":"Receipts","enabled":true}"#, 0, 1).unwrap();
         set_setting(&s, "density", &json!("compact")).unwrap();
         s.set_kv("pref.crash_reports", "true").unwrap();
+        s.set_kv("pref.recent_searches", r#"[{"query":"from:stripe","hits":5}]"#).unwrap();
+        s.set_kv("saved_search.ss-1", r#"{"id":"ss-1","name":"Q4 Stripe payouts","query":"from:stripe after:2026-10","position":0}"#)
+            .unwrap();
         s
     }
 
@@ -325,6 +353,11 @@ mod tests {
         assert_eq!(b.rules().unwrap()[0].0, "r1");
         assert_eq!(setting(&b, "density"), Some(json!("compact")));
         assert_eq!(b.kv("pref.crash_reports").unwrap(), None);
+        assert_eq!(b.kv("pref.recent_searches").unwrap(), None, "recent searches stay device-only");
+        assert!(
+            b.kv("saved_search.ss-1").unwrap().as_deref().is_some_and(|v| v.contains("Q4 Stripe payouts")),
+            "saved searches sync through the encrypted vault"
+        );
 
         // B's own snapshot of what it received is the same document: nothing to push back.
         let mut doc_b = doc.clone();

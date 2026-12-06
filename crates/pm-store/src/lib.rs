@@ -699,6 +699,15 @@ impl Store {
         Ok(st.query_map([thread.as_str()], message_row)?.collect::<Result<_, _>>()?)
     }
 
+    /// Placeholder predicate for `is:needs-reply` until Package A's heuristic replaces it:
+    /// inbox mail that is not answered, not sent by the account itself, and not automated noreply.
+    pub const NEEDS_REPLY_SQL: &'static str = "mb.role = 'inbox' \
+        AND (m.flags & 4) = 0 \
+        AND lower(coalesce(m.from_email, '')) != lower(a.email) \
+        AND lower(coalesce(m.from_email, '')) NOT LIKE 'noreply%' \
+        AND lower(coalesce(m.from_email, '')) NOT LIKE 'no-reply%' \
+        AND lower(coalesce(m.from_email, '')) NOT LIKE 'notifications@%'";
+
     /// Unread count across every inbox.
     pub fn unread_inbox_count(&self) -> Result<u32> {
         Ok(self.conn.query_row(
@@ -707,6 +716,39 @@ impl Store {
             [],
             |r| r.get(0),
         )?)
+    }
+
+    /// Total non-deleted messages currently indexed in the local store.
+    pub fn indexed_message_count(&self) -> Result<u64> {
+        let n: i64 = self.conn.query_row("SELECT COUNT(*) FROM messages WHERE (flags & 16) = 0 AND hidden_by IS NULL", [], |r| r.get(0))?;
+        Ok(n.max(0) as u64)
+    }
+
+    /// Snoozed messages with their wake-up timestamp, soonest first.
+    pub fn snoozed_with_until(&self, limit: usize) -> Result<Vec<(ListItem, i64)>> {
+        let sql = format!(
+            "SELECT {MSG_COLS}, a.color, a.email,
+                    (SELECT COUNT(*) FROM messages t WHERE t.thread_id = m.thread_id),
+                    z.until
+             FROM messages m
+             JOIN accounts a ON a.id = m.account_id
+             JOIN snoozes z ON z.key = coalesce(m.message_id, m.id) AND z.account_id = m.account_id
+             WHERE (m.flags & 16) = 0 AND m.hidden_by IS NULL
+             ORDER BY z.until ASC LIMIT ?1"
+        );
+        let mut st = self.conn.prepare(&sql)?;
+        let rows = st.query_map(params![limit as i64], |r| {
+            Ok((
+                ListItem {
+                    meta: message_row(r)?,
+                    account_color: r.get(MSG_N)?,
+                    account_email: r.get(MSG_N + 1)?,
+                    thread_count: r.get(MSG_N + 2)?,
+                },
+                r.get(MSG_N + 3)?,
+            ))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Full-text search over headers, snippets and cached bodies, with every word required (as a
@@ -720,66 +762,27 @@ impl Store {
     }
 
     /// Runs a parsed [`query::Query`] over every account, newest first. Free words match
-    /// subject, people, snippet or body text; `from:` `to:` `subject:` match their fields;
-    /// `has:` `is:` `in:` filter. An empty query returns nothing.
+    /// subject, people, snippet or body text; `from:` `to:` `subject:` `account:` `filename:`
+    /// `label:` `after:` `before:` `has:` `is:` `in:` filter. An empty query returns nothing.
     pub fn search_query(&self, q: &query::Query, limit: usize) -> Result<Vec<ListItem>> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        self.search_query_at(q, now, limit)
+    }
+
+    /// Runs a parsed [`query::Query`] with an explicit `now` timestamp (for relative `after:` /
+    /// `before:` windows in deterministic tests and headless scenes).
+    pub fn search_query_at(&self, q: &query::Query, now: i64, limit: usize) -> Result<Vec<ListItem>> {
         if q.is_empty() {
             return Ok(Vec::new());
         }
-        let mut conds: Vec<String> = vec!["(m.flags & 16) = 0".into(), "m.hidden_by IS NULL".into()];
         let mut args: Vec<String> = Vec::new();
-        let arg = |v: String, args: &mut Vec<String>| {
-            args.push(v);
-            format!("?{}", args.len() + 1)
-        };
-        let either =
-            "SELECT rowid FROM messages_fts WHERE messages_fts MATCH {p} UNION SELECT rowid FROM bodies_fts WHERE bodies_fts MATCH {p}";
-        for w in &q.words {
-            if let Some(m) = query::word_match(w) {
-                let p = arg(m, &mut args);
-                conds.push(format!("m.rowid IN ({})", either.replace("{p}", &p)));
-            }
-        }
-        for w in &q.not_words {
-            if let Some(m) = query::word_match(w) {
-                let p = arg(m, &mut args);
-                conds.push(format!("m.rowid NOT IN ({})", either.replace("{p}", &p)));
-            }
-        }
-        if let Some(m) = query::field_match(q) {
-            let p = arg(m, &mut args);
-            conds.push(format!("m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH {p})"));
-        }
-        if let Some(h) = q.has_attachment {
-            conds.push(format!("m.has_attachments = {}", h as i32));
-        }
-        if let Some(u) = q.unread {
-            conds.push(format!("(m.flags & 1) = {}", if u { 0 } else { 1 }));
-        }
-        if let Some(st) = q.starred {
-            conds.push(format!("(m.flags & 2) = {}", if st { 2 } else { 0 }));
-        }
-        if let Some(f) = &q.folder {
-            let role = match f.as_str() {
-                "inbox" => "inbox",
-                "sent" => "sent",
-                "drafts" | "draft" => "drafts",
-                "archive" | "archived" => "archive",
-                "trash" | "deleted" => "trash",
-                "junk" | "spam" => "junk",
-                _ => "",
-            };
-            let p = arg(f.clone(), &mut args);
-            let r = arg(role.to_owned(), &mut args);
-            conds.push(format!("(mb.role = {r} OR lower(mb.remote_name) = {p} OR lower(mb.name) = {p})"));
-        }
+        let predicate = build_query_where(q, now, &mut args);
         let sql = format!(
             "SELECT {MSG_COLS}, a.color, a.email,
                     (SELECT COUNT(*) FROM messages t WHERE t.thread_id = m.thread_id)
              FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id JOIN accounts a ON a.id = m.account_id
-             WHERE {}
-             ORDER BY m.date DESC LIMIT ?1",
-            conds.join(" AND ")
+             WHERE (m.flags & 16) = 0 AND m.hidden_by IS NULL AND ({predicate})
+             ORDER BY m.date DESC LIMIT ?1"
         );
         let mut st = self.conn.prepare(&sql)?;
         let limit = limit as i64;
@@ -796,6 +799,36 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Suggests a spelling correction from the local FTS5 vocabulary (`fts5vocab`) when a query
+    /// returns no results, verifying that the corrected query actually matches at least one message.
+    pub fn did_you_mean(&self, raw_query: &str, now: i64) -> Result<Option<query::Suggestion>> {
+        self.conn.execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS temp.messages_vocab USING fts5vocab(main, messages_fts, row);
+             CREATE VIRTUAL TABLE IF NOT EXISTS temp.bodies_vocab USING fts5vocab(main, bodies_fts, row);",
+        )?;
+        let mut st = self.conn.prepare(
+            "SELECT term, SUM(doc) AS docs FROM (
+                SELECT term, doc FROM temp.messages_vocab
+                UNION ALL
+                SELECT term, doc FROM temp.bodies_vocab
+             ) WHERE length(term) >= 3
+             GROUP BY term
+             ORDER BY docs DESC
+             LIMIT 2000",
+        )?;
+        let vocab: Vec<(String, usize)> =
+            st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as usize)))?.collect::<Result<_, _>>()?;
+        let Some(mut sug) = query::suggest_correction(raw_query, &vocab) else {
+            return Ok(None);
+        };
+        let hits = self.search_query_at(&query::parse(&sug.query), now, 500)?.len();
+        if hits == 0 {
+            return Ok(None);
+        }
+        sug.hits = hits;
+        Ok(Some(sug))
     }
 
     // ───────────────────────────── bodies ─────────────────────────────
@@ -1640,6 +1673,136 @@ fn resolve_thread(conn: &Connection, m: &MessageMeta) -> rusqlite::Result<Thread
         }
     }
     Ok(ThreadId::new(refs.first().copied().or(m.message_id.as_deref()).unwrap_or(m.id.as_str())))
+}
+
+fn folder_predicate(f: &str, args: &mut Vec<String>) -> String {
+    let arg = |v: String, args: &mut Vec<String>| {
+        args.push(v);
+        format!("?{}", args.len() + 1)
+    };
+    if f == "snoozed" {
+        return "EXISTS (SELECT 1 FROM snoozes z WHERE z.key = coalesce(m.message_id, m.id) AND z.account_id = m.account_id)".into();
+    }
+    let role = match f {
+        "inbox" => "inbox",
+        "sent" => "sent",
+        "drafts" | "draft" => "drafts",
+        "archive" | "archived" => "archive",
+        "trash" | "deleted" => "trash",
+        "junk" | "spam" => "junk",
+        _ => "",
+    };
+    let p = arg(f.to_owned(), args);
+    let r = arg(role.to_owned(), args);
+    format!("(mb.role = {r} OR lower(mb.remote_name) = {p} OR lower(mb.name) = {p})")
+}
+
+fn build_query_where(q: &query::Query, now: i64, args: &mut Vec<String>) -> String {
+    if !q.or_branches.is_empty() {
+        let parts: Vec<String> = q.or_branches.iter().map(|b| format!("({})", build_query_where(b, now, args))).collect();
+        return parts.join(" OR ");
+    }
+    let mut conds: Vec<String> = Vec::new();
+    let arg = |v: String, args: &mut Vec<String>| {
+        args.push(v);
+        format!("?{}", args.len() + 1)
+    };
+    let either =
+        "SELECT rowid FROM messages_fts WHERE messages_fts MATCH {p} UNION SELECT rowid FROM bodies_fts WHERE bodies_fts MATCH {p}";
+    for w in &q.words {
+        if let Some(m) = query::word_match(w) {
+            let p = arg(m, args);
+            conds.push(format!("m.rowid IN ({})", either.replace("{p}", &p)));
+        }
+    }
+    for w in &q.not_words {
+        if let Some(m) = query::word_match(w) {
+            let p = arg(m, args);
+            conds.push(format!("m.rowid NOT IN ({})", either.replace("{p}", &p)));
+        }
+    }
+    if let Some(m) = query::field_match(q) {
+        let p = arg(m, args);
+        conds.push(format!("m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH {p})"));
+    }
+    for acct in &q.account {
+        let p = arg(format!("%{}%", acct.to_ascii_lowercase()), args);
+        conds.push(format!("(lower(a.email) LIKE {p} OR lower(coalesce(a.display_name, '')) LIKE {p} OR lower(a.provider) LIKE {p})"));
+    }
+    for acct in &q.not_account {
+        let p = arg(format!("%{}%", acct.to_ascii_lowercase()), args);
+        conds.push(format!("NOT (lower(a.email) LIKE {p} OR lower(coalesce(a.display_name, '')) LIKE {p} OR lower(a.provider) LIKE {p})"));
+    }
+    for f in &q.filename {
+        conds.push("m.has_attachments = 1".into());
+        if let Some(m) = query::word_match(f) {
+            let p = arg(m, args);
+            conds.push(format!("m.rowid IN ({})", either.replace("{p}", &p)));
+        }
+    }
+    for lbl in &q.label {
+        let p = arg(format!("%{lbl}%"), args);
+        let exact = arg(lbl.clone(), args);
+        conds.push(format!("(lower(mb.remote_name) LIKE {p} OR lower(mb.name) LIKE {p} OR mb.role = {exact})"));
+    }
+    for lbl in &q.not_label {
+        let p = arg(format!("%{lbl}%"), args);
+        let exact = arg(lbl.clone(), args);
+        conds.push(format!("NOT (lower(mb.remote_name) LIKE {p} OR lower(mb.name) LIKE {p} OR mb.role = {exact})"));
+    }
+    if let Some(h) = q.has_attachment {
+        conds.push(format!("m.has_attachments = {}", h as i32));
+    }
+    if let Some(pdf) = q.has_pdf {
+        let p = arg("\"pdf\"*".into(), args);
+        if pdf {
+            conds.push(format!("(m.has_attachments = 1 AND m.rowid IN ({}))", either.replace("{p}", &p)));
+        } else {
+            conds.push(format!("NOT (m.has_attachments = 1 AND m.rowid IN ({}))", either.replace("{p}", &p)));
+        }
+    }
+    if let Some(cal) = q.has_calendar {
+        let p = arg("\"calendar\"* OR \"invite\"* OR \"ics\"*".into(), args);
+        if cal {
+            conds.push(format!("m.rowid IN ({})", either.replace("{p}", &p)));
+        } else {
+            conds.push(format!("m.rowid NOT IN ({})", either.replace("{p}", &p)));
+        }
+    }
+    if let Some(u) = q.unread {
+        conds.push(format!("(m.flags & 1) = {}", if u { 0 } else { 1 }));
+    }
+    if let Some(st) = q.starred {
+        conds.push(format!("(m.flags & 2) = {}", if st { 2 } else { 0 }));
+    }
+    if let Some(nr) = q.needs_reply {
+        if nr {
+            conds.push(format!("({})", Store::NEEDS_REPLY_SQL));
+        } else {
+            conds.push(format!("NOT ({})", Store::NEEDS_REPLY_SQL));
+        }
+    }
+    if let Some(f) = &q.folder {
+        conds.push(folder_predicate(f, args));
+    }
+    for f in &q.not_folder {
+        conds.push(format!("NOT ({})", folder_predicate(f, args)));
+    }
+    if let Some(after) = &q.after {
+        if let Some(ts) = query::resolve_after(after, now) {
+            conds.push(format!("m.date >= {ts}"));
+        } else {
+            conds.push("0 = 1".into());
+        }
+    }
+    if let Some(before) = &q.before {
+        if let Some(ts) = query::resolve_before(before, now) {
+            conds.push(format!("m.date < {ts}"));
+        } else {
+            conds.push("0 = 1".into());
+        }
+    }
+    if conds.is_empty() { "0 = 1".into() } else { conds.join(" AND ") }
 }
 
 fn body_rel_path(id: &MessageId) -> String {

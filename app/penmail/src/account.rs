@@ -25,6 +25,8 @@ pub mod keys {
     pub const SIDEBAR_COLLAPSED: &str = "pref.sidebar_collapsed";
     /// Cross-account merged conversations mode: "true" or "false".
     pub const MERGED_CONVERSATIONS: &str = "pref.merged_conversations";
+    /// Local recent searches (device-only, never synced to the vault).
+    pub const RECENT_SEARCHES: &str = "pref.recent_searches";
 }
 
 /// `/me` as last seen, and when.
@@ -124,6 +126,10 @@ pub mod features {
     pub const FOLLOW_UPS: (&str, &str) = (
         "Follow-up reminders",
         "Remind yourself if nobody replies in a few days and resurface the thread unread. Penmail Plus adds follow-up reminders, send later, templates and smart folders.",
+    );
+    pub const SAVED_SEARCHES: (&str, &str) = (
+        "Saved searches",
+        "Pin complex queries and smart folders across every mailbox, synced privately in your encrypted vault with Penmail Plus.",
     );
 }
 
