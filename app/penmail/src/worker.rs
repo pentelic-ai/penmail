@@ -266,22 +266,31 @@ async fn launch(ctx: Arc<Ctx>) {
         Some((
             s.kv(crate::account::keys::CRASH_REPORTS).ok().flatten().as_deref() == Some("true"),
             s.kv(crate::account::keys::APPROVE_DEVICES).ok().flatten().as_deref() != Some("false"),
+            s.kv(crate::account::keys::APPEARANCE).ok().flatten().and_then(|v| crate::theme::Appearance::parse(&v)),
         ))
     })
     .await
     .ok()
     .flatten();
-    if let Some((crash, approve)) = prefs {
-        ctx.handle.update(move |s, _| {
+    if let Some((crash, approve, appearance)) = prefs {
+        let saved_appearance = if crate::theme::cli_appearance().is_none() { appearance } else { None };
+        if let Some(a) = saved_appearance {
+            ctx.handle.set_color_scheme(a.color_scheme());
+        }
+        ctx.handle.update(move |s, tx| {
             s.crash_reports = crash;
             s.approve_devices = approve;
+            if let Some(a) = saved_appearance {
+                s.appearance = a;
+                tx.set_color_scheme(a.color_scheme());
+            }
         });
     }
     // A crash report from the last run goes out only when the person opted in; it's deleted
     // either way.
     let crashed = crate::crash::take(&ctx.data_dir);
     if let Some(report) = crashed
-        && prefs.is_some_and(|(crash, _)| crash)
+        && prefs.is_some_and(|(crash, _, _)| crash)
         && let Ok(body) = serde_json::to_value(&report)
     {
         let _ = ctx.cloud.crash(&body).await;
@@ -522,6 +531,13 @@ pub fn set_pref(key: &'static str, value: &'static str) {
             let _ = s.set_kv(key, value);
         }
     });
+}
+
+/// Applies an app-wide native light/dark appearance override (menus, panels, windows).
+pub fn set_color_scheme(scheme: rune::ColorScheme) {
+    if let Some(ctx) = ctx() {
+        ctx.handle.set_color_scheme(scheme);
+    }
 }
 
 pub fn sign_out() {

@@ -91,7 +91,7 @@ pub fn sheet(_s: &AppState, i: &Ink) -> [El; 2] {
         .w(1040.0)
         .fill(i.surface)
         .border(1.0, i.border_strong)
-        .shadow(24.0, 64.0, rune::Color::BLACK.alpha(0.5))
+        .shadow(24.0, 64.0, i.shadow)
         .child(
             row()
                 .w_full()
@@ -114,6 +114,7 @@ pub fn sheet(_s: &AppState, i: &Ink) -> [El; 2] {
                 .px(20.0)
                 .gap(8.0)
                 .center_y()
+                .fill(i.subtle)
                 .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
                 .child(
                     text("Single keys work when no text field has focus · G then a letter jumps")
@@ -127,6 +128,7 @@ pub fn sheet(_s: &AppState, i: &Ink) -> [El; 2] {
         );
     crate::motion::overlay(
         "shortcuts-layer",
+        i,
         0.45,
         |p| col().items_center().justify_center().child(p),
         panel,

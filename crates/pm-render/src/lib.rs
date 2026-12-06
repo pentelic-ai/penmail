@@ -24,21 +24,68 @@ pub use sanitize::{Options, Sanitized, sanitize};
 pub const CSP: &str =
     "default-src 'none'; img-src data: cid:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none'";
 
-/// Wraps sanitized body HTML in a full document for the reader: CSP, a neutral base style
-/// (mail is authored for white paper), and a viewport that fits the pane.
+/// The reader's appearance theme, matching Penmail's brand-03 Dark and Light surface tokens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Theme {
+    #[default]
+    Dark,
+    Light,
+}
+
+impl Theme {
+    pub const fn is_dark(self) -> bool {
+        matches!(self, Self::Dark)
+    }
+
+    pub const fn color_scheme(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+
+    /// sRGB components of `--color-surface` (`#161616` dark, `#FFFFFF` light) for the WKWebView backdrop.
+    pub const fn surface_rgb(self) -> (f64, f64, f64) {
+        match self {
+            Self::Dark => (22.0 / 255.0, 22.0 / 255.0, 22.0 / 255.0),
+            Self::Light => (1.0, 1.0, 1.0),
+        }
+    }
+}
+
+/// Wraps sanitized body HTML in a full document for the reader using the light base style.
+/// Prefer [`document_for`] so the reader follows the app's live Dark/Light theme.
 pub fn document(body_html: &str) -> String {
+    document_for(body_html, Theme::Light)
+}
+
+/// Wraps sanitized body HTML in a full document for the reader: CSP, theme-matched base colours
+/// (matching brand-03 surface, emphasis, accent, border-strong and muted tokens), and a viewport
+/// that fits the pane. HTML mail that specifies its own paper background (e.g. newsletters) keeps
+/// its authored canvas while unstyled HTML replies adapt seamlessly to Dark and Light.
+pub fn document_for(body_html: &str, theme: Theme) -> String {
+    let scheme = theme.color_scheme();
+    let css = match theme {
+        Theme::Dark => DARK_CSS,
+        Theme::Light => LIGHT_CSS,
+    };
     format!(
         "<!doctype html><html><head><meta charset=\"utf-8\">\
 <meta http-equiv=\"Content-Security-Policy\" content=\"{CSP}\">\
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-<meta name=\"color-scheme\" content=\"light\">\
-<style>{BASE_CSS}</style></head><body>{body_html}</body></html>"
+<meta name=\"color-scheme\" content=\"{scheme}\">\
+<style>{css}</style></head><body>{body_html}</body></html>"
     )
 }
 
-const BASE_CSS: &str = "html{background:#fff}body{margin:0;padding:24px 32px;font:15px/1.55 -apple-system,'Helvetica Neue',sans-serif;color:#1b1b1b;word-wrap:break-word;overflow-wrap:anywhere}\
+const DARK_CSS: &str = "html{background:#161616;color:#dbdbdb}body{margin:0;padding:24px 32px;font:15px/1.55 -apple-system,'Helvetica Neue',sans-serif;color:#dbdbdb;word-wrap:break-word;overflow-wrap:anywhere}\
+img{max-width:100%;height:auto}table{max-width:100%}pre{white-space:pre-wrap}a{color:#6b8fff}\
+blockquote{margin:0 0 0 8px;padding-left:12px;border-left:2px solid #4b4b4b;color:#8f8f8f}\
+.pm-plain{white-space:pre-wrap;font:15px/1.6 -apple-system,'Helvetica Neue',sans-serif}";
+
+const LIGHT_CSS: &str = "html{background:#ffffff;color:#3a3a3a}body{margin:0;padding:24px 32px;font:15px/1.55 -apple-system,'Helvetica Neue',sans-serif;color:#3a3a3a;word-wrap:break-word;overflow-wrap:anywhere}\
 img{max-width:100%;height:auto}table{max-width:100%}pre{white-space:pre-wrap}a{color:#3b5cf6}\
-blockquote{margin:0 0 0 8px;padding-left:12px;border-left:2px solid #d2d2d2;color:#5c5c5c}\
+blockquote{margin:0 0 0 8px;padding-left:12px;border-left:2px solid #d2d2d2;color:#6b6b6b}\
 .pm-plain{white-space:pre-wrap;font:15px/1.6 -apple-system,'Helvetica Neue',sans-serif}";
 
 /// Renders a plain-text body as HTML: escaped, wrapped, with `>` quotes as blockquotes and
@@ -118,5 +165,23 @@ mod tests {
         let d = document("<p>x</p>");
         assert!(d.contains("Content-Security-Policy"));
         assert!(d.contains("default-src 'none'"));
+        assert!(d.contains("content=\"light\""));
+    }
+
+    #[test]
+    fn document_for_follows_dark_and_light_brand_03_tokens() {
+        let dark = document_for("<p>hi</p>", Theme::Dark);
+        assert!(dark.contains("content=\"dark\""));
+        assert!(dark.contains("background:#161616"));
+        assert!(dark.contains("color:#dbdbdb"));
+        assert!(dark.contains("a{color:#6b8fff}"));
+        assert!(dark.contains("border-left:2px solid #4b4b4b;color:#8f8f8f"));
+
+        let light = document_for("<p>hi</p>", Theme::Light);
+        assert!(light.contains("content=\"light\""));
+        assert!(light.contains("background:#ffffff"));
+        assert!(light.contains("color:#3a3a3a"));
+        assert!(light.contains("a{color:#3b5cf6}"));
+        assert!(light.contains("border-left:2px solid #d2d2d2;color:#6b6b6b"));
     }
 }

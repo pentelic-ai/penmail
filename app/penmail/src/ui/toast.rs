@@ -46,7 +46,7 @@ pub fn toast(s: &AppState, i: &Ink) -> Option<El> {
         .center_y()
         .fill(i.surface)
         .border(1.0, i.border)
-        .shadow(12.0, 32.0, rune::Color::BLACK.alpha(0.45))
+        .shadow(12.0, 32.0, i.shadow)
         .child(text(t.text.clone()).font(sans(size::SM, 400.0)).color(i.emphasis))
         .child(undo)
         .child(count)

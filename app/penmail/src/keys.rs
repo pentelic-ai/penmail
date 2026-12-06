@@ -82,6 +82,7 @@ pub enum Command {
     GoSent,
     GoDrafts,
     GoArchive,
+    ToggleTheme,
 }
 
 impl Command {
@@ -111,6 +112,7 @@ impl Command {
             Command::GoSent => "go-sent",
             Command::GoDrafts => "go-drafts",
             Command::GoArchive => "go-archive",
+            Command::ToggleTheme => "toggle-theme",
         }
     }
 
@@ -140,6 +142,7 @@ impl Command {
             Command::GoSent => "Go to Sent",
             Command::GoDrafts => "Go to Drafts",
             Command::GoArchive => "Go to Archive",
+            Command::ToggleTheme => "Toggle light / dark theme",
         }
     }
 
@@ -169,6 +172,7 @@ impl Command {
             Command::GoSent => "Switch to Sent",
             Command::GoDrafts => "Switch to Drafts",
             Command::GoArchive => "Switch to Archive",
+            Command::ToggleTheme => "Switch between Dark and Light appearance live",
         }
     }
 
@@ -192,13 +196,13 @@ impl Command {
             | Command::Snooze
             | Command::Undo => Category::Triage,
             Command::Compose | Command::Reply | Command::ReplyAll | Command::Forward => Category::Compose,
-            Command::OpenSettings | Command::AddMailbox | Command::ToggleShortcuts => Category::Penmail,
+            Command::OpenSettings | Command::AddMailbox | Command::ToggleShortcuts | Command::ToggleTheme => Category::Penmail,
         }
     }
 
     pub const fn scope(self) -> Scope {
         match self {
-            Command::OpenSettings => Scope::Global,
+            Command::OpenSettings | Command::ToggleTheme => Scope::Global,
             _ => Scope::Inbox,
         }
     }
@@ -314,6 +318,7 @@ pub const DEFAULT_BINDINGS: &[Entry] = &[
     Entry::new(Command::GoSent, Binding::chord('g', 't')),
     Entry::new(Command::GoDrafts, Binding::chord('g', 'd')),
     Entry::new(Command::GoArchive, Binding::chord('g', 'a')),
+    Entry::new(Command::ToggleTheme, Binding::cmd_shift('l')),
 ];
 
 /// Superhuman-style preset: identical core triage with `h` snooze, `s` star, `g e` archive.
@@ -345,6 +350,7 @@ pub const SUPERHUMAN_BINDINGS: &[Entry] = &[
     Entry::new(Command::GoSent, Binding::chord('g', 't')),
     Entry::new(Command::GoDrafts, Binding::chord('g', 'd')),
     Entry::new(Command::GoArchive, Binding::chord('g', 'e')),
+    Entry::new(Command::ToggleTheme, Binding::cmd_shift('l')),
 ];
 
 /// Gmail-style preset: `b` snoozes, `g b` goes to Snoozed, `g a` goes to Archive.
@@ -376,6 +382,7 @@ pub const GMAIL_BINDINGS: &[Entry] = &[
     Entry::new(Command::GoSent, Binding::chord('g', 't')),
     Entry::new(Command::GoDrafts, Binding::chord('g', 'd')),
     Entry::new(Command::GoArchive, Binding::chord('g', 'a')),
+    Entry::new(Command::ToggleTheme, Binding::cmd_shift('l')),
 ];
 
 pub fn preset_entries(preset: Preset) -> &'static [Entry] {
@@ -546,6 +553,7 @@ pub fn execute(cmd: Command, s: &mut AppState, tx: &mut Tx) -> bool {
         Command::GoSent => go(s, Folder::Role(MailboxRole::Sent)),
         Command::GoDrafts => go(s, Folder::Role(MailboxRole::Drafts)),
         Command::GoArchive => go(s, Folder::Role(MailboxRole::Archive)),
+        Command::ToggleTheme => s.toggle_theme(tx),
     }
     true
 }

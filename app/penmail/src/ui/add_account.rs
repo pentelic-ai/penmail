@@ -18,7 +18,7 @@ fn tile(s: &AppState, i: &Ink, n: usize, p: ProviderChoice) -> El {
     let avail = p.available();
     let mut right = row().gap(8.0).center_y();
     if selected {
-        right = right.child(row().size(20.0, 20.0).center().fill(i.accent).child(icon(&icons::CHECK, 14.0).color(i.ink)));
+        right = right.child(row().size(20.0, 20.0).center().fill(i.accent).child(icon(&icons::CHECK, 14.0).color(i.on_accent)));
     }
     if avail {
         right = right.child(kbd(i, &(n + 1).to_string()));

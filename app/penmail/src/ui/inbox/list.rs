@@ -106,6 +106,7 @@ pub(super) fn list(s: &AppState, i: &Ink) -> El {
     let body = if vis.is_empty() {
         empty_list(s, i)
     } else {
+        let row_ink = *i;
         let rows = col()
             .key("rows")
             .role("list")
@@ -116,8 +117,8 @@ pub(super) fn list(s: &AppState, i: &Ink) -> El {
                 vis.len(),
                 ROW_H,
                 |s: &AppState, n| s.visible_at(n).map_or(Cow::Borrowed(""), |k| Cow::Borrowed(s.items[k].meta.id.as_str())),
-                |s: &AppState, n| match s.visible_at(n) {
-                    Some(k) => msg_row(s, k),
+                move |s: &AppState, n| match s.visible_at(n) {
+                    Some(k) => msg_row(s, &row_ink, k),
                     None => el(),
                 },
             )
@@ -151,8 +152,9 @@ pub(super) fn list(s: &AppState, i: &Ink) -> El {
         .child(body)
 }
 
-fn result_rows(s: &AppState) -> El {
+fn result_rows(s: &AppState, i: &Ink) -> El {
     let vis = s.visible();
+    let row_ink = *i;
     col()
         .key("rows")
         .role("list")
@@ -163,8 +165,8 @@ fn result_rows(s: &AppState) -> El {
             vis.len(),
             ROW_H,
             |s: &AppState, n| s.visible_at(n).map_or(Cow::Borrowed(""), |k| Cow::Borrowed(s.items[k].meta.id.as_str())),
-            |s: &AppState, n| match s.visible_at(n) {
-                Some(k) => msg_row(s, k),
+            move |s: &AppState, n| match s.visible_at(n) {
+                Some(k) => msg_row(s, &row_ink, k),
                 None => el(),
             },
         )
@@ -227,7 +229,7 @@ fn search_list(s: &AppState, i: &Ink, q: &str) -> El {
                 .align(rune::Align::Center),
         )
     } else {
-        col().key("list-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(result_rows(s))
+        col().key("list-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(result_rows(s, i))
     };
     col().key("list").w(LIST_W).h_full().min_h(0.0).fill(i.surface).border_sides([0.0, 1.0, 0.0, 1.0], i.border).child(head).child(body)
 }

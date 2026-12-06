@@ -271,7 +271,7 @@ pub fn kbd(i: &Ink, k: &str) -> El {
         .min_w(20.0)
         .px(6.0)
         .center()
-        .fill(i.hover)
+        .fill(if i.is_dark() { i.hover } else { i.surface })
         .border_sides([1.0, 1.0, 2.0, 1.0], i.border_strong)
         .radius(3.0)
         // `kbd-depress`: a clicked keycap sinks 1 pt into its lip.
@@ -377,7 +377,7 @@ pub fn toggle(i: &Ink, key: &str, label_text: &str, on: bool) -> El {
             el().key("knob")
                 .size(14.0, 14.0)
                 .radius(7.0)
-                .fill(i.ink)
+                .fill(if on { i.on_accent } else { i.muted })
                 .offset(if on { 14.0 } else { 0.0 }, 0.0)
                 .offset_motion(motion::spring(motion::ROW)),
         )

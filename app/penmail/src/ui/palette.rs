@@ -70,7 +70,21 @@ fn item_row(i: &Ink, n: usize, it: &Item, on: bool) -> El {
         .child(text(it.title.clone()).font(sans(size::MD, if on { 500.0 } else { 400.0 })).color(i.ink))
         .child(text(it.hint.clone()).font(sans(size::SM, 400.0)).color(i.muted).grow(1.0).truncate());
     for k in it.keys.split(' ').filter(|k| !k.is_empty()) {
-        r = r.child(kbd(i, k));
+        if on {
+            r = r.child(
+                row()
+                    .h(20.0)
+                    .min_w(20.0)
+                    .px(6.0)
+                    .center()
+                    .fill(i.surface)
+                    .border_sides([1.0, 1.0, 2.0, 1.0], i.accent)
+                    .radius(3.0)
+                    .child(text(k).font(mono(size::XS)).color(i.ink)),
+            );
+        } else {
+            r = r.child(kbd(i, k));
+        }
     }
     r
 }
@@ -111,6 +125,7 @@ pub fn palette(s: &AppState, i: &Ink) -> [El; 2] {
         .px(16.0)
         .gap(8.0)
         .center_y()
+        .fill(i.subtle)
         .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
         .child(kbd(i, "↑"))
         .child(kbd(i, "↓"))
@@ -129,7 +144,7 @@ pub fn palette(s: &AppState, i: &Ink) -> [El; 2] {
         .w(W)
         .fill(i.surface)
         .border(1.0, i.border_strong)
-        .shadow(24.0, 64.0, rune::Color::BLACK.alpha(0.5))
+        .shadow(24.0, 64.0, i.shadow)
         .child(
             row()
                 .w_full()
@@ -145,5 +160,13 @@ pub fn palette(s: &AppState, i: &Ink) -> [El; 2] {
         .child(foot);
     // `motion-04`: the scrim fades in as the palette settles from the top third, −6 pt and 0.98
     // to rest in 160 ms; both leave 25 % faster.
-    crate::motion::overlay("palette-layer", 0.35, |p| col().items_center().pt(80.0).child(p), panel, crate::motion::palette_in, (0.5, 0.18))
+    crate::motion::overlay(
+        "palette-layer",
+        i,
+        0.35,
+        |p| col().items_center().pt(80.0).child(p),
+        panel,
+        crate::motion::palette_in,
+        (0.5, 0.18),
+    )
 }

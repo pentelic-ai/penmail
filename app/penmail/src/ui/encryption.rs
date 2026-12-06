@@ -145,7 +145,7 @@ fn check(i: &Ink, on: bool) -> El {
         .border(1.0, if on { i.accent } else { i.border_strong })
         .fill(if on { i.accent } else { i.subtle })
         .motion(crate::motion::spring(crate::motion::ROW));
-    if on { b.child(crate::motion::draw_on(icon(&icons::CHECK, 12.0).color(i.ink).key("check-tick"))) } else { b }
+    if on { b.child(crate::motion::draw_on(icon(&icons::CHECK, 12.0).color(i.on_accent).key("check-tick"))) } else { b }
 }
 
 pub fn setup(s: &AppState, i: &Ink) -> El {
@@ -518,7 +518,7 @@ pub fn approval_sheet(s: &AppState, i: &Ink) -> [El; 2] {
         .w(520.0)
         .fill(i.surface)
         .border(1.0, i.border)
-        .shadow(12.0, 32.0, rune::Color::BLACK.alpha(0.5))
+        .shadow(12.0, 32.0, i.shadow)
         .child(
             col()
                 .padding(28.0)
@@ -547,6 +547,7 @@ pub fn approval_sheet(s: &AppState, i: &Ink) -> [El; 2] {
         );
     crate::motion::overlay(
         "approve-layer",
+        i,
         0.55,
         |p| col().items_center().justify_center().child(p),
         panel,
