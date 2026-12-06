@@ -30,7 +30,7 @@ const SAMPLES: [Sample; 9] = [
     Sample {
         account: 0,
         from: ("Mira Santos", "mira@lakeside.example"),
-        subject: "Can't export case to PDF",
+        subject: "Can't export report to PDF",
         snippet: "Every time I click Export on the Q3 report it spins for about a minute and then nothing downloads.",
         mins_ago: 0,
         unread: true,
@@ -83,8 +83,8 @@ const SAMPLES: [Sample; 9] = [
     },
     Sample {
         account: 1,
-        from: ("Marcus Webb", "marcus@webbco.example"),
-        subject: "Invoice INV-2291 question",
+        from: ("Theo Marsh", "theo@oakline.example"),
+        subject: "Invoice #1042 question",
         snippet: "Quick one on the October invoice: is the hosting line monthly or annual?",
         mins_ago: 60 * 26,
         unread: false,
@@ -101,7 +101,7 @@ const SAMPLES: [Sample; 9] = [
     },
     Sample {
         account: 0,
-        from: ("Priya Patel", "priya@casefile.example"),
+        from: ("Nina Okoro", "nina@lakeside.example"),
         subject: "Thanks for the quick fix",
         snippet: "The upload works again on our side. Appreciate you jumping on it so fast.",
         mins_ago: 60 * 75,
@@ -169,12 +169,12 @@ fn items(accounts: &[Account]) -> Vec<ListItem> {
 /// The reader body for a sample message: its snippet as a short plain note.
 pub fn body(item: &ListItem) -> Body {
     let first = item.meta.from.as_ref().map(|f| f.display().split(' ').next().unwrap_or("").to_owned()).unwrap_or_default();
-    let text = if item.meta.subject == "Can't export case to PDF" {
+    let text = if item.meta.subject == "Can't export report to PDF" {
         "Hi Alex,\n\nEvery time I click Export on the Q3 report it spins for about a minute and then nothing downloads. No email arrives either. I tried Chrome and Safari.\n\nWe have a filing at 2pm today, so anything you can do quickly would be a lifesaver.\n\nMira".to_owned()
     } else {
         format!("{}\n\n{first}", item.meta.snippet)
     };
-    let earlier = if item.meta.subject == "Can't export case to PDF" {
+    let earlier = if item.meta.subject == "Can't export report to PDF" {
         let mk = |n: u32, from: Address, snippet: &str| MessageMeta {
             id: MessageId::new(format!("{}-earlier-{n}", item.meta.id)),
             from: Some(from),

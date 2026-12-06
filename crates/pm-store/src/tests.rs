@@ -61,8 +61,8 @@ fn seeded() -> Store {
     s.upsert_account(&account("a1", "support@fernhill.example")).unwrap();
     s.upsert_mailbox(&inbox("a1")).unwrap();
     let mut msgs = vec![
-        msg("a1", 1, "Can't export case to PDF", "m1@lakeside.example", &[], 100),
-        msg("a1", 2, "Re: Can't export case to PDF", "m2@fernhill.example", &["m1@lakeside.example"], 200),
+        msg("a1", 1, "Can't export report to PDF", "m1@lakeside.example", &[], 100),
+        msg("a1", 2, "Re: Can't export report to PDF", "m2@fernhill.example", &["m1@lakeside.example"], 200),
         msg("a1", 3, "Quarterly invoice", "m3@harbor.example", &[], 300),
     ];
     s.upsert_messages(&mut msgs).unwrap();
@@ -191,7 +191,7 @@ fn search_headers_and_bodies() {
     let mut s = Store::open(dir.path(), StoreKey::from_bytes([1; 32])).unwrap();
     s.upsert_account(&account("a1", "support@fernhill.example")).unwrap();
     s.upsert_mailbox(&inbox("a1")).unwrap();
-    s.upsert_messages(&mut [msg("a1", 1, "Can't export case to PDF", "m1@x", &[], 1), msg("a1", 2, "Lunch", "m2@x", &[], 2)]).unwrap();
+    s.upsert_messages(&mut [msg("a1", 1, "Can't export report to PDF", "m1@x", &[], 1), msg("a1", 2, "Lunch", "m2@x", &[], 2)]).unwrap();
     assert_eq!(s.search("expo", 10).unwrap().len(), 1);
     assert_eq!(s.search("mira", 10).unwrap().len(), 2);
     assert!(s.search("\"unbalanced OR", 10).unwrap().is_empty());

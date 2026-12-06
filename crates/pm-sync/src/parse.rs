@@ -130,7 +130,7 @@ mod tests {
     const RAW: &[u8] = b"From: Mira Santos <mira@lakeside.example>\r\n\
 To: Fernhill Support <support@fernhill.example>, ops@fernhill.example\r\n\
 Cc: =?UTF-8?Q?Jos=C3=A9?= <jose@lakeside.example>\r\n\
-Subject: =?UTF-8?Q?Can=E2=80=99t_export?= case to PDF\r\n\
+Subject: =?UTF-8?Q?Can=E2=80=99t_export?= report to PDF\r\n\
 Date: Fri, 04 Dec 2026 09:41:00 -0500\r\n\
 Message-ID: <m2@lakeside.example>\r\n\
 In-Reply-To: <m1@fernhill.example>\r\n\
@@ -148,7 +148,7 @@ Hi Alex,\r\n\r\nEvery time I click Export it spins.\r\n> earlier\r\n";
         assert_eq!(p.from, Some(Address::new(Some("Mira Santos"), "mira@lakeside.example")));
         assert_eq!(p.to.len(), 2);
         assert_eq!(p.cc[0].name.as_deref(), Some("José"));
-        assert_eq!(p.subject, "Can’t export case to PDF");
+        assert_eq!(p.subject, "Can’t export report to PDF");
         assert_eq!(p.date, Some(1_796_395_260));
         assert_eq!(p.snippet, "Hi Alex, Every time I click Export it spins.");
     }

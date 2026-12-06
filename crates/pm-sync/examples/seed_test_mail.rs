@@ -67,7 +67,7 @@ async fn main() {
             msg(
                 "Mira Santos <mira@lakeside.example>",
                 &to,
-                "Can't export case to PDF",
+                "Can't export report to PDF",
                 &today(9, 41),
                 "q3-3@lakeside.example",
                 Some("q3-2@fernhill.example"),
@@ -91,9 +91,9 @@ async fn main() {
             msg(
                 "Billing <billing@harbor.example>",
                 &to,
-                "Invoice INV-2291 is ready",
+                "Invoice #1042 is ready",
                 &today(8, 2),
-                "inv-2291@harbor.example",
+                "inv-1042@harbor.example",
                 None,
                 "Your invoice for November is ready: $1,240.00, due Dec 18.\r\n\r\nhttps://billing.harbor.example/inv/2291",
             ),
@@ -101,13 +101,13 @@ async fn main() {
         ),
         (
             msg(
-                "Priya Patel <priya@casefile.example>",
+                "Nina Okoro <nina@lakeside.example>",
                 &to,
                 "Thanks for the quick fix",
                 "Wed, 02 Dec 2026 16:20:00 -0500",
-                "fix-1@casefile.example",
+                "fix-1@lakeside.example",
                 None,
-                "The upload works again on our side. Appreciate you jumping on it so fast.\r\n\r\nPriya",
+                "The upload works again on our side. Appreciate you jumping on it so fast.\r\n\r\nNina",
             ),
             true,
         ),
