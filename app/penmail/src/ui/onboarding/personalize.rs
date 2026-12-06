@@ -2,7 +2,7 @@
 //! in each, message list density (Comfortable, Compact) with sample rows, and the keyboard scheme
 //! (Penmail, Superhuman, Gmail presets from `keys.rs`, three of each preset's keys shown).
 //!
-//! Appearance and density are synced settings (`setting.appearance`, `setting.density`); the
+//! The appearance syncs (`setting.appearance`); density is the message list's `pref.density`; the
 //! preset is a device pref (`pref.keymap`). They're saved when the step moves on.
 
 use rune::{Color, El, col, el, row, text};
@@ -245,7 +245,10 @@ fn preset_card(i: &Ink, n: usize, p: Preset, on: bool) -> El {
         .label(format!("{} keyboard scheme", p.name()))
         .padding(16.0)
         .gap(8.0)
-        .on_press(move |s: &mut AppState| s.onboarding.preset = p)
+        .on_press(move |s: &mut AppState| {
+            s.onboarding.preset = p;
+            s.keymap = Keymap::for_preset(p);
+        })
         .child(
             row()
                 .w_full()

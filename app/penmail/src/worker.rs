@@ -2,6 +2,7 @@
 //! Results come back as `AppHandle::update` closures, so the UI thread never blocks on the
 //! network or the Keychain.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -35,6 +36,8 @@ pub struct Ctx {
     pub vault_kick: tokio::sync::Notify,
     /// The vault key and pairing state, once known.
     pub live: crate::sync::Shared,
+    /// Abort handles for each account's sync/IDLE and backfill tasks (cancelled on remove).
+    pub account_tasks: Mutex<HashMap<AccountId, Vec<tokio::task::AbortHandle>>>,
 }
 
 static CTX: OnceLock<Arc<Ctx>> = OnceLock::new();
@@ -82,6 +85,7 @@ pub fn start(handle: AppHandle<AppState>) {
         snoozes: tokio::sync::Notify::new(),
         vault_kick: tokio::sync::Notify::new(),
         live: Default::default(),
+        account_tasks: Mutex::new(HashMap::new()),
     });
     if CTX.set(ctx.clone()).is_err() {
         return;
@@ -270,7 +274,7 @@ async fn launch(ctx: Arc<Ctx>) {
         }
         return;
     }
-    // Device preferences and search history / saved searches.
+    // Device and synced preferences, search history and saved searches.
     let c = ctx.clone();
     let prefs = tokio::task::spawn_blocking(move || {
         let s = open_store(&c)?;
@@ -286,13 +290,16 @@ async fn launch(ctx: Arc<Ctx>) {
             crate::search::load_saved(&s),
             s.indexed_message_count().unwrap_or(0),
             crate::compose::parse_undo_secs(s.kv(crate::account::keys::UNDO_SEND_SECS).ok().flatten().as_deref()),
+            load_prefs(&s),
         ))
     })
     .await
     .ok()
     .flatten();
     let crash_opt_in = prefs.as_ref().is_some_and(|p| p.0);
-    if let Some((crash, approve, appearance, density, preview, collapsed, merged, recent, saved, indexed, undo_secs)) = prefs {
+    if let Some((crash, approve, appearance, density, preview, collapsed, merged, recent, saved, indexed, undo_secs, (app_prefs, keymap))) =
+        prefs
+    {
         let saved_appearance = if crate::theme::cli_appearance().is_none() { appearance } else { None };
         if let Some(a) = saved_appearance {
             ctx.handle.set_color_scheme(a.color_scheme());
@@ -312,6 +319,8 @@ async fn launch(ctx: Arc<Ctx>) {
             s.search_ui.saved = saved;
             s.search_ui.indexed_total = indexed;
             s.undo_send_secs = undo_secs;
+            s.prefs = app_prefs;
+            s.set_keymap_loaded(keymap);
         });
     }
     // A crash report from the last run goes out only when the person opted in; it's deleted
@@ -500,12 +509,193 @@ pub fn open_portal() {
     });
 }
 
-/// Loads what a Settings section shows: devices from the cloud, rules from the store (and a
-/// provider check for Rules).
+/// Loads persisted synced and device preferences from the local store.
+pub fn load_prefs(store: &Store) -> (crate::settings::Prefs, crate::keys::Keymap) {
+    use crate::settings::{Prefs, setting_keys as K};
+    let mut p = Prefs::default();
+    if let Some(v) = crate::vault::setting(store, K::APPEARANCE)
+        && let Ok(a) = serde_json::from_value(v)
+    {
+        p.appearance = a;
+    }
+    if let Some(v) = crate::vault::setting(store, K::PRIVACY)
+        && let Ok(pr) = serde_json::from_value(v)
+    {
+        p.privacy = pr;
+    }
+    if let Ok(Some(v)) = store.kv(crate::account::keys::AI_SUMMARIES) {
+        p.privacy.ai_summaries = v != "false";
+    }
+    if let Ok(Some(v)) = store.kv(crate::account::keys::BACKGROUND_SYNC) {
+        p.privacy.background_sync = v != "false";
+    }
+    if let Some(v) = crate::vault::setting(store, K::ROUTING_RULES)
+        && let Ok(r) = serde_json::from_value(v)
+    {
+        p.routing_rules = r;
+    }
+    if let Some(v) = crate::vault::setting(store, K::DEFAULT_IDENTITY)
+        && let Ok(d) = serde_json::from_value(v)
+    {
+        p.default_identity = d;
+    }
+    if let Some(v) = crate::vault::setting(store, K::WARN_MISMATCH)
+        && let Ok(w) = serde_json::from_value(v)
+    {
+        p.warn_identity_mismatch = w;
+    }
+    if let Some(v) = crate::vault::setting(store, K::SIGNATURES)
+        && let Ok(sigs) = serde_json::from_value(v)
+    {
+        p.signatures = sigs;
+    }
+    if let Some(v) = crate::vault::setting(store, K::SIG_OPTIONS) {
+        if let Some(d) = v.get("delimiter").and_then(|x| x.as_bool()) {
+            p.sig_delimiter = d;
+        }
+        if let Some(a) = v.get("above_quote").and_then(|x| x.as_bool()) {
+            p.sig_above_quote = a;
+        }
+    }
+    if let Some(v) = crate::vault::setting(store, K::ACCOUNT_PREFS)
+        && let Ok(ap) = serde_json::from_value(v)
+    {
+        p.account_prefs = ap;
+    }
+    let keymap = crate::vault::setting(store, K::KEYMAP)
+        .and_then(|v| serde_json::from_value::<crate::keys::SavedKeymap>(v).ok())
+        .map(|s| crate::keys::Keymap::from_saved(&s))
+        .unwrap_or_default();
+    (p, keymap)
+}
+
+/// Persists a synced setting (`setting.<name>`) in the store and kicks encrypted vault sync.
+pub fn save_setting<T: serde::Serialize + Send + 'static>(name: &'static str, value: T) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn_blocking(move || {
+        if let Some(s) = open_store(&c)
+            && let Ok(v) = serde_json::to_value(value)
+            && crate::vault::set_setting(&s, name, &v).is_ok()
+        {
+            crate::sync::kick();
+        }
+    });
+}
+
+/// Persists every portable preference and keymap at once (used after `penmail.json` import).
+pub fn save_all_prefs(prefs: crate::settings::Prefs, keymap: crate::keys::Keymap) {
+    use crate::settings::setting_keys as K;
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn_blocking(move || {
+        let Some(s) = open_store(&c) else { return };
+        let _ = s.set_kv(crate::account::keys::AI_SUMMARIES, if prefs.privacy.ai_summaries { "true" } else { "false" });
+        let _ = s.set_kv(crate::account::keys::BACKGROUND_SYNC, if prefs.privacy.background_sync { "true" } else { "false" });
+        let write = |k: &str, v: serde_json::Value| {
+            let _ = crate::vault::set_setting(&s, k, &v);
+        };
+        if let Ok(v) = serde_json::to_value(&prefs.appearance) {
+            write(K::APPEARANCE, v);
+        }
+        if let Ok(v) = serde_json::to_value(&prefs.privacy) {
+            write(K::PRIVACY, v);
+        }
+        if let Ok(v) = serde_json::to_value(&prefs.routing_rules) {
+            write(K::ROUTING_RULES, v);
+        }
+        if let Ok(v) = serde_json::to_value(&prefs.default_identity) {
+            write(K::DEFAULT_IDENTITY, v);
+        }
+        write(K::WARN_MISMATCH, serde_json::json!(prefs.warn_identity_mismatch));
+        if let Ok(v) = serde_json::to_value(&prefs.signatures) {
+            write(K::SIGNATURES, v);
+        }
+        write(K::SIG_OPTIONS, serde_json::json!({ "delimiter": prefs.sig_delimiter, "above_quote": prefs.sig_above_quote }));
+        if let Ok(v) = serde_json::to_value(&prefs.account_prefs) {
+            write(K::ACCOUNT_PREFS, v);
+        }
+        if let Ok(v) = serde_json::to_value(keymap.to_saved()) {
+            write(K::KEYMAP, v);
+        }
+        // Mirror active signature bodies onto matching store identities for Compose.
+        if let Ok(accounts) = s.accounts() {
+            for a in accounts {
+                if let Ok(ids) = s.identities(&a.id) {
+                    for mut id in ids {
+                        if let Some(sig) = prefs.signatures.iter().find(|sg| sg.account_email.eq_ignore_ascii_case(&id.email)) {
+                            id.signature = Some(sig.body.clone());
+                            let _ = s.upsert_identity(&id);
+                        }
+                    }
+                }
+            }
+        }
+        crate::sync::kick();
+    });
+}
+
+fn format_signed_out_label(ts: i64) -> String {
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    if let Ok(dt) = time::OffsetDateTime::from_unix_timestamp(ts) {
+        let m = months[(dt.month() as usize).saturating_sub(1).min(11)];
+        return format!("Signed out {m} {}", dt.day());
+    }
+    "Signed out recently".into()
+}
+
+fn load_signed_out_local(store: &Store, now: i64) -> Vec<crate::settings::SignedOutDevice> {
+    let cutoff = now - 30 * 86_400;
+    store
+        .kv_json::<Vec<crate::settings::SignedOutDevice>>(crate::account::keys::SIGNED_OUT_DEVICES)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|d| d.revoked_unix == 0 || d.revoked_unix >= cutoff)
+        .collect()
+}
+
+/// Loads what a Settings section shows: accounts stats, identities, devices, rules, storage.
 pub fn settings_opened(section: crate::settings::Section) {
     use crate::settings::Section as S;
     let Some(ctx) = ctx() else { return };
     match section {
+        S::Accounts | S::AccountDetail | S::Identities | S::Signatures => {
+            let c = ctx.clone();
+            ctx.rt.spawn_blocking(move || {
+                let Some(store) = open_store(&c) else { return };
+                let accounts = store.accounts().unwrap_or_default();
+                let mut stats = HashMap::new();
+                let mut identities = HashMap::new();
+                for a in &accounts {
+                    if let Ok((messages, local_bytes, synced_at)) = store.account_stats(&a.id) {
+                        stats.insert(a.id.clone(), crate::settings::AccountStats { messages, local_bytes, synced_at });
+                    }
+                    if let Ok(ids) = store.identities(&a.id) {
+                        identities.insert(a.id.clone(), ids);
+                    }
+                }
+                c.handle.update(move |s, _| {
+                    if let Some(st) = &mut s.settings {
+                        st.loaded.account_stats = stats;
+                        st.loaded.identities = identities;
+                    }
+                });
+            });
+        }
+        S::Privacy => {
+            let c = ctx.clone();
+            ctx.rt.spawn_blocking(move || {
+                let Some(store) = open_store(&c) else { return };
+                let storage = store.storage_stats(&c.data_dir);
+                c.handle.update(move |s, _| {
+                    if let Some(st) = &mut s.settings {
+                        st.loaded.storage = storage;
+                    }
+                });
+            });
+        }
         S::Rules => crate::rules::refresh(true, false),
         S::Account => crate::rules::refresh(false, false),
         S::Devices => {
@@ -516,14 +706,48 @@ pub fn settings_opened(section: crate::settings::Section) {
                     remember_me(&c, &me).await;
                     c.handle.update(move |s, _| s.set_me(me));
                 }
+                let c2 = c.clone();
+                let now = crate::compose::now();
+                let local_signed_out =
+                    tokio::task::spawn_blocking(move || open_store(&c2).map(|s| load_signed_out_local(&s, now)).unwrap_or_default())
+                        .await
+                        .unwrap_or_default();
                 c.handle.update(move |s, _| {
                     if let Some(st) = &mut s.settings {
                         match res {
-                            Ok(d) => {
-                                st.loaded.devices = Some(d);
+                            Ok(all) => {
+                                let mut active = Vec::new();
+                                let mut revoked = local_signed_out;
+                                for d in all {
+                                    if let Some(ref ts) = d.revoked_at {
+                                        if !revoked.iter().any(|x| x.id == d.id) {
+                                            let unix = time::OffsetDateTime::parse(ts, &time::format_description::well_known::Rfc3339)
+                                                .map(|t| t.unix_timestamp())
+                                                .unwrap_or(now);
+                                            if unix >= now - 30 * 86_400 {
+                                                revoked.push(crate::settings::SignedOutDevice {
+                                                    id: d.id,
+                                                    name: d.name,
+                                                    model: d.model,
+                                                    os: d.os,
+                                                    app_version: d.app_version,
+                                                    signed_out_at: format_signed_out_label(unix),
+                                                    revoked_unix: unix,
+                                                });
+                                            }
+                                        }
+                                    } else {
+                                        active.push(d);
+                                    }
+                                }
+                                st.loaded.devices = Some(active);
+                                st.loaded.signed_out_devices = revoked;
                                 st.loaded.devices_error = None;
                             }
-                            Err(e) => st.loaded.devices_error = Some(format!("Couldn't load your devices: {e}")),
+                            Err(e) => {
+                                st.loaded.signed_out_devices = local_signed_out;
+                                st.loaded.devices_error = Some(format!("Couldn't load your devices: {e}"));
+                            }
                         }
                     }
                 });
@@ -533,12 +757,35 @@ pub fn settings_opened(section: crate::settings::Section) {
     }
 }
 
-/// Signs another device out of the account (its slot frees at once).
-pub fn remove_device(id: String) {
+/// Signs another device out of the account (its slot frees at once) and records it in the
+/// 30-day signed-out history.
+pub fn remove_device(device: pm_cloud::Device) {
     let Some(ctx) = ctx() else { return };
     let c = ctx.clone();
     ctx.rt.spawn(async move {
-        let res = c.cloud.remove_device(&id).await;
+        let res = c.cloud.remove_device(&device.id).await;
+        if res.is_ok() {
+            let c2 = c.clone();
+            let now = crate::compose::now();
+            let entry = crate::settings::SignedOutDevice {
+                id: device.id.clone(),
+                name: device.name.clone(),
+                model: device.model.clone(),
+                os: device.os.clone(),
+                app_version: device.app_version.clone(),
+                signed_out_at: format_signed_out_label(now),
+                revoked_unix: now,
+            };
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(s) = open_store(&c2) {
+                    let mut list = load_signed_out_local(&s, now);
+                    list.retain(|x| x.id != entry.id);
+                    list.insert(0, entry);
+                    let _ = s.set_kv_json(crate::account::keys::SIGNED_OUT_DEVICES, &list);
+                }
+            })
+            .await;
+        }
         c.handle.update(move |s, _| {
             s.notice = Some(match res {
                 Ok(()) => ("Signed that device out · its slot is free".into(), false),
@@ -546,6 +793,229 @@ pub fn remove_device(id: String) {
             });
         });
         settings_opened(crate::settings::Section::Devices);
+    });
+}
+
+/// Disconnects and completely removes a mailbox: stops its background sync/backfill tasks,
+/// removes its password/token from Keychain, deletes local data and cached bodies, and kicks
+/// vault sync so other Macs learn of the removal.
+pub fn remove_account(id: AccountId) {
+    let Some(ctx) = ctx() else { return };
+    if let Ok(mut map) = ctx.account_tasks.lock()
+        && let Some(handles) = map.remove(&id)
+    {
+        for h in handles {
+            h.abort();
+        }
+    }
+    let c = ctx.clone();
+    ctx.rt.spawn_blocking(move || {
+        let Some(store) = open_store(&c) else { return };
+        let acct = store.account(&id).ok();
+        let email = acct.as_ref().map(|a| a.email.clone()).unwrap_or_default();
+        // Remove all possible Keychain credential entries for this mailbox.
+        if let Some(a) = &acct {
+            let service = a.credential_service();
+            let _ = c.secrets.delete(&service, &a.email, Scope::Device);
+            if let Some(imap) = &a.imap
+                && imap.username != a.email
+            {
+                let _ = c.secrets.delete(&service, &imap.username, Scope::Device);
+            }
+        }
+        let deleted = store.delete_account(&id);
+        let _ = store.delete_kv(&format!("rules.sieve.{id}"));
+        let _ = store.delete_kv_prefix(&format!("acct.{id}."));
+        match deleted {
+            Ok(()) => {
+                crate::sync::kick();
+                c.handle.update(move |s, _| {
+                    s.reload_from_store();
+                    s.notice = Some((format!("Removed {email}"), false));
+                });
+                settings_opened(crate::settings::Section::Accounts);
+            }
+            Err(e) => {
+                c.handle.update(move |s, _| {
+                    s.reload_from_store();
+                    s.notice = Some((format!("Couldn't remove {email}: {e}"), true));
+                });
+            }
+        }
+    });
+}
+
+/// Persists account display order to SQLite and kicks vault sync.
+pub fn reorder_accounts(ids: Vec<AccountId>) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn_blocking(move || {
+        if let Some(mut s) = open_store(&c)
+            && s.reorder_accounts(&ids).is_ok()
+        {
+            crate::sync::kick();
+        }
+    });
+}
+
+/// Saves edits to a connected account (display name, hue colour, aliases) and kicks vault sync.
+pub fn update_account(account: Account) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn_blocking(move || {
+        if let Some(s) = open_store(&c)
+            && s.upsert_account(&account).is_ok()
+        {
+            crate::sync::kick();
+            c.handle.update(|s, _| s.reload_from_store());
+        }
+    });
+}
+
+/// Adds or updates a sending identity/alias in SQLite and kicks vault sync.
+pub fn upsert_identity(identity: pm_core::Identity) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn_blocking(move || {
+        if let Some(s) = open_store(&c)
+            && s.upsert_identity(&identity).is_ok()
+        {
+            crate::sync::kick();
+            settings_opened(crate::settings::Section::AccountDetail);
+        }
+    });
+}
+
+/// Removes a sending alias from SQLite and kicks vault sync.
+pub fn delete_identity(account: AccountId, email: String) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn_blocking(move || {
+        if let Some(s) = open_store(&c)
+            && s.delete_identity(&account, &email).is_ok()
+        {
+            crate::sync::kick();
+            settings_opened(crate::settings::Section::AccountDetail);
+        }
+    });
+}
+
+/// Triggers a one-shot sync for one account (Settings -> Account detail "Sync now").
+pub fn sync_account_now(id: AccountId) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let c2 = c.clone();
+        let id2 = id.clone();
+        let acct = tokio::task::spawn_blocking(move || open_store(&c2).and_then(|s| s.account(&id2).ok())).await.ok().flatten();
+        if let Some(account) = acct {
+            if let Err(e) = sync_once(&c, &account).await {
+                let msg = e.to_string();
+                c.handle.update(move |s, _| s.sync_error(&id, msg));
+            } else {
+                settings_opened(crate::settings::Section::Accounts);
+            }
+        }
+    });
+}
+
+/// Triggers a one-shot sync across every connected mailbox (Settings -> Accounts "Sync all").
+pub fn sync_all_accounts() {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let c2 = c.clone();
+        let accounts = tokio::task::spawn_blocking(move || open_store(&c2).and_then(|s| s.accounts().ok()).unwrap_or_default())
+            .await
+            .unwrap_or_default();
+        for account in accounts {
+            let c3 = c.clone();
+            c.rt.spawn(async move {
+                let id = account.id.clone();
+                if let Err(e) = sync_once(&c3, &account).await {
+                    let msg = e.to_string();
+                    c3.handle.update(move |s, _| s.sync_error(&id, msg));
+                } else {
+                    settings_opened(crate::settings::Section::Accounts);
+                }
+            });
+        }
+    });
+}
+
+/// Compacts the local SQLite database (`WAL checkpoint + VACUUM`) and refreshes storage stats.
+pub fn compact_storage() {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.handle.update(|s, _| {
+        if let Some(st) = &mut s.settings {
+            st.loaded.storage_compacting = true;
+        }
+    });
+    ctx.rt.spawn_blocking(move || {
+        let Some(store) = open_store(&c) else { return };
+        let before = store.storage_stats(&c.data_dir).total_bytes();
+        let res = store.compact();
+        let after_stats = store.storage_stats(&c.data_dir);
+        let saved = before.saturating_sub(after_stats.total_bytes());
+        c.handle.update(move |s, _| {
+            if let Some(st) = &mut s.settings {
+                st.loaded.storage = after_stats;
+                st.loaded.storage_compacting = false;
+            }
+            s.notice = Some(match res {
+                Ok(()) if saved > 0 => (format!("Compacted local store · freed {}", crate::settings::format_bytes(saved)), false),
+                Ok(()) => ("Local store is already compact".into(), false),
+                Err(e) => (format!("Couldn't compact store: {e}"), true),
+            });
+        });
+    });
+}
+
+/// Opens the local data directory in Finder (Settings -> Privacy & advanced).
+pub fn open_data_folder() {
+    let dir = ctx().map(|c| c.data_dir.clone()).unwrap_or_else(|| data_dir(Flavor::current()));
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(&dir).spawn();
+    }
+}
+
+/// Permanently deletes the Pentelic account (`DELETE /v1/me`) and clears local session/vault
+/// metadata. Mail on providers is untouched.
+pub fn delete_account() {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        match c.cloud.delete_account().await {
+            Ok(()) => {
+                crate::sync::forget(&c);
+                let c2 = c.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    open_store(&c2).map(|s| {
+                        let _ = s.delete_kv(crate::account::keys::ME);
+                        let _ = s.delete_kv(crate::account::keys::LAST_PING_DAY);
+                        let _ = s.delete_kv(crate::vault::keys::LOCAL);
+                    })
+                })
+                .await;
+                c.handle.update(|s, _| {
+                    s.me = None;
+                    s.offline = None;
+                    s.settings = None;
+                    s.vault = crate::encryption::Vault::Unknown;
+                    s.approval = None;
+                    s.phase = Phase::Welcome;
+                    s.notice = Some(("Pentelic account deleted".into(), false));
+                });
+            }
+            Err(e) => {
+                c.handle.update(move |s, _| {
+                    s.notice = Some((format!("Couldn't delete account: {e}"), true));
+                });
+            }
+        }
     });
 }
 
@@ -614,7 +1084,6 @@ pub fn save_folder_order(account: AccountId, order: Vec<pm_core::MailboxId>) {
 }
 
 /// Persists the undo-send delay preference (`Off`/`5`/`10`/`20`/`30` s).
-#[allow(dead_code)]
 pub fn set_undo_send_secs(secs: u16) {
     let Some(ctx) = ctx() else { return };
     let c = ctx.clone();
@@ -1012,8 +1481,9 @@ pub fn has_credentials(c: &Ctx, a: &Account) -> bool {
 
 /// Syncs an account now, then keeps an IDLE on its inbox and re-syncs on every change.
 pub fn spawn_account(ctx: &Arc<Ctx>, account: Account) {
+    let acct_id = account.id.clone();
     let c = ctx.clone();
-    ctx.rt.spawn(async move {
+    let jh = ctx.rt.spawn(async move {
         let mut backoff = Duration::from_secs(5);
         let mut backfilled = false;
         loop {
@@ -1023,10 +1493,23 @@ pub fn spawn_account(ctx: &Arc<Ctx>, account: Account) {
                     if !backfilled {
                         backfilled = true;
                         let (c2, a2) = (c.clone(), account.clone());
-                        c.rt.spawn(async move { backfill(&c2, &a2).await });
+                        let bf_id = account.id.clone();
+                        let bf = c.rt.spawn(async move { backfill(&c2, &a2).await });
+                        if let Ok(mut map) = c.account_tasks.lock() {
+                            map.entry(bf_id).or_default().push(bf.abort_handle());
+                        }
                     }
                 }
                 Err(e) => {
+                    // If this mailbox was removed while syncing, exit quietly.
+                    let c2 = c.clone();
+                    let check_id = account.id.clone();
+                    let exists = tokio::task::spawn_blocking(move || open_store(&c2).is_some_and(|s| s.account(&check_id).is_ok()))
+                        .await
+                        .unwrap_or(false);
+                    if !exists {
+                        return;
+                    }
                     let (id, msg) = (account.id.clone(), e.to_string());
                     c.handle.update(move |s, _| s.sync_error(&id, msg));
                     tokio::time::sleep(backoff).await;
@@ -1047,6 +1530,13 @@ pub fn spawn_account(ctx: &Arc<Ctx>, account: Account) {
             }
         }
     });
+    if let Ok(mut map) = ctx.account_tasks.lock()
+        && let Some(old) = map.insert(acct_id, vec![jh.abort_handle()])
+    {
+        for h in old {
+            h.abort();
+        }
+    }
 }
 
 fn imap_provider(c: &Ctx, account: &Account) -> Option<pm_sync::imap::ImapProvider> {

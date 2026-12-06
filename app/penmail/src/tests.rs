@@ -59,10 +59,13 @@ fn add_mailbox_sheet_offers_imap_and_gmail_is_coming_soon() {
     let mut rt = rt(crate::sample::inbox);
     click(&mut rt, "add-account");
     assert_eq!(rt.state.sheet, Some(Sheet::AddAccount));
+    // Microsoft is first and preselected (account-11 order).
+    assert_eq!(rt.state.add.choice, ProviderChoice::Microsoft);
     // Gmail can't be chosen.
     click(&mut rt, "provider-5");
     assert_ne!(rt.state.add.choice, ProviderChoice::Gmail);
-    click(&mut rt, "provider-0");
+    // iCloud is second (index 1).
+    click(&mut rt, "provider-1");
     assert_eq!(rt.state.add.choice, ProviderChoice::ICloud);
     click(&mut rt, "continue");
     assert!(rt.state.add.form);
@@ -1570,4 +1573,234 @@ fn compose_failed_state_offers_retry_and_reauth() {
     click(&mut rt, "compose-retry");
     assert!(rt.state.compose.is_none());
     assert!(rt.state.pending.is_some());
+}
+
+#[test]
+fn settings_accounts_remove_mailbox_hue_and_reorder() {
+    let mut rt = rt(|s| crate::sample::settings(s, crate::settings::Section::Accounts));
+    assert_eq!(rt.state.accounts.len(), 8);
+    // Inline hue swatch picker changes account colour.
+    click(&mut rt, "acct-swatch-set-1");
+    assert!(rt.find("acct-hue-bar-set-1").is_some());
+    click(&mut rt, "acct-pick-set-1-4");
+    assert_eq!(rt.state.accounts[0].color, 4);
+
+    // Reorder helper moves set-2 (index 1) ahead of set-1 (index 0).
+    rt.state.reorder_account(1, 0);
+    assert_eq!(rt.state.accounts[0].id.as_str(), "set-2");
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+
+    // Warning account renders Reconnect CTA, and clicking the row opens Account Detail to Remove mailbox.
+    assert!(rt.find("acct-reconnect-set-3").is_some());
+    click(&mut rt, "acct-open-set-3");
+    assert_eq!(rt.state.settings.as_ref().map(|st| st.section), Some(crate::settings::Section::AccountDetail));
+    click(&mut rt, "detail-remove-account");
+    assert!(rt.find("remove-account-sheet").is_some());
+    click(&mut rt, "remove-acct-cancel");
+    assert!(rt.find("remove-account-sheet").is_none());
+    assert_eq!(rt.state.accounts.len(), 8);
+
+    click(&mut rt, "detail-remove-account");
+    click(&mut rt, "remove-acct-confirm");
+    assert_eq!(rt.state.accounts.len(), 7);
+    assert!(!rt.state.accounts.iter().any(|a| a.id.as_str() == "set-3"));
+    assert!(rt.state.sync_errors.iter().all(|(id, _)| id.as_str() != "set-3"));
+    assert_eq!(rt.state.settings.as_ref().map(|st| st.section), Some(crate::settings::Section::Accounts));
+}
+
+#[test]
+fn settings_account_detail_edits_name_hue_alias_and_sync_window() {
+    let mut rt = rt(|s| crate::sample::settings(s, crate::settings::Section::AccountDetail));
+    // Change hue swatch on detail screen.
+    click(&mut rt, "detail-hue-5");
+    assert_eq!(rt.state.accounts[1].color, 5);
+
+    // Add a new send-as alias and remove it.
+    let before = rt.state.accounts[1].aliases.len();
+    click(&mut rt, "detail-add-alias");
+    assert!(rt.find("alias-form").is_some());
+    type_into(&mut rt, "alias-email-input", "finance@northwind.example");
+    click(&mut rt, "alias-save");
+    assert_eq!(rt.state.accounts[1].aliases.len(), before + 1);
+    assert!(rt.state.accounts[1].aliases.iter().any(|a| a == "finance@northwind.example"));
+
+    // Sync window menu selection persists into prefs.
+    click(&mut rt, "detail-sw-sel");
+    assert!(rt.find("detail-sw-menu").is_some());
+    click(&mut rt, "sw-opt-2");
+    let key = crate::rules::mailbox_key(&rt.state.accounts[1]);
+    assert_eq!(rt.state.prefs.account_prefs(&key).sync_window, crate::settings::SyncWindow::Year1);
+}
+
+#[test]
+fn settings_identities_routing_toggle_test_and_add_rule() {
+    let mut rt = rt(|s| crate::sample::settings(s, crate::settings::Section::Identities));
+    let initially = rt.state.prefs.routing_rules[0].enabled;
+    click(&mut rt, "routing-toggle-rr1");
+    assert_eq!(rt.state.prefs.routing_rules[0].enabled, !initially);
+    click(&mut rt, "routing-toggle-rr1");
+
+    // Test against address panel matches rule 1.
+    click(&mut rt, "routing-test-btn");
+    assert!(rt.find("routing-test-panel").is_some());
+    type_into(&mut rt, "routing-test-input", "invoices@northwind.example");
+    let hit = crate::settings::evaluate_routing(&rt.state.prefs.routing_rules, "invoices@northwind.example", "");
+    assert_eq!(hit.map(|(idx, r)| (idx, r.identity_email.as_str())), Some((0, "billing@northwind.example")));
+
+    // Add a new routing rule via the inline builder.
+    let count = rt.state.prefs.routing_rules.len();
+    click(&mut rt, "routing-open-builder");
+    assert!(rt.find("routing-builder").is_some());
+    type_into(&mut rt, "rb-token-input", "@brightwater.example");
+    click(&mut rt, "rb-add-token");
+    click(&mut rt, "rb-add");
+    assert_eq!(rt.state.prefs.routing_rules.len(), count + 1);
+}
+
+#[test]
+fn settings_signatures_modes_toolbar_and_toggles() {
+    let mut rt = rt(|s| crate::sample::settings(s, crate::settings::Section::Signatures));
+    assert!(rt.find("sig-editor-box").is_some());
+    assert!(rt.find("sig-preview-box").is_some());
+    click(&mut rt, "sig-mode-md");
+    assert!(rt.find("sig-editor-box").is_some());
+    assert!(rt.find("sig-preview-box").is_none());
+    click(&mut rt, "sig-mode-prev");
+    assert!(rt.find("sig-editor-box").is_none());
+    assert!(rt.find("sig-preview-box").is_some());
+    click(&mut rt, "sig-mode-split");
+    assert!(rt.find("sig-editor-box").is_some() && rt.find("sig-preview-box").is_some());
+
+    // Formatting toolbar inserts Markdown snippet and syncs into prefs.
+    click(&mut rt, "sig-fmt-bold");
+    assert!(rt.state.prefs.signatures[0].body.contains("**bold**"));
+
+    // Select a different signature from the left list.
+    click(&mut rt, "sig-item-sig-minimal");
+    assert_eq!(rt.state.settings.as_ref().and_then(|st| st.sig_selected.as_deref()), Some("sig-minimal"));
+}
+
+#[test]
+fn settings_appearance_persists_prefs_and_gates_alternate_icons_to_plus() {
+    let mut rt = rt(|s| crate::sample::settings(s, crate::settings::Section::Appearance));
+    click(&mut rt, "app-theme-light");
+    assert_eq!(rt.state.appearance, crate::theme::Appearance::Light);
+    click(&mut rt, "app-density-compact");
+    // One density pref: Settings > Appearance drives the message list's own density.
+    assert_eq!(rt.state.inbox.density, crate::inbox_view::Density::Compact);
+    click(&mut rt, "app-font-newsreader");
+    assert_eq!(rt.state.prefs.appearance.reading_font, crate::settings::ReadingFont::Newsreader);
+
+    // Alternate app icon triggers calm Plus upsell on Free.
+    click(&mut rt, "app-icon-pixel");
+    assert!(matches!(rt.state.limit, Some(crate::account::Limit::Feature { name: "Alternate app icons", .. })));
+    assert_eq!(rt.state.prefs.appearance.app_icon, crate::settings::AppIcon::DarkNib);
+
+    // On Plus, alternate icon applies directly.
+    rt.state.limit = None;
+    rt.state.me.as_mut().unwrap().plan = "plus".into();
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "app-icon-pixel");
+    assert_eq!(rt.state.prefs.appearance.app_icon, crate::settings::AppIcon::Pixel);
+
+    click(&mut rt, "app-reset-defaults");
+    assert_eq!(rt.state.prefs.appearance, crate::settings::AppearancePrefs::default());
+}
+
+#[test]
+fn settings_keyboard_presets_recording_conflicts_and_live_dispatch() {
+    let mut rt = rt(|s| crate::sample::settings(s, crate::settings::Section::Keyboard));
+    // Switching preset updates AppState::keymap live.
+    click(&mut rt, "kb-preset-gmail");
+    assert_eq!(rt.state.keymap.preset(), crate::keys::Preset::Gmail);
+    assert_eq!(rt.state.keymap.bindings_for(crate::keys::Command::Snooze), vec![crate::keys::Binding::plain('b')]);
+
+    // Click row to record, press conflicting key `e` (bound to Archive), see conflict banner, resolve it.
+    click(&mut rt, "kb-preset-penmail");
+    click(&mut rt, "kb-row-snooze");
+    assert_eq!(rt.state.settings.as_ref().and_then(|st| st.kb_recording), Some(crate::keys::Command::Snooze));
+    key(&mut rt, "e");
+    assert!(rt.state.settings.as_ref().and_then(|st| st.kb_recording).is_none());
+    assert!(rt.find("kb-conflict-banner").is_some());
+    click(&mut rt, "kb-resolve-conflict");
+    assert!(rt.find("kb-conflict-banner").is_none());
+    assert_eq!(rt.state.keymap.bindings_for(crate::keys::Command::Snooze), vec![crate::keys::Binding::plain('h')]);
+
+    // Verify live inbox dispatch honors the chosen Gmail preset (`b` opens Snooze).
+    click(&mut rt, "kb-preset-gmail");
+    click(&mut rt, "settings-back");
+    assert!(rt.state.settings.is_none());
+    key(&mut rt, "b");
+    assert_eq!(rt.state.sheet, Some(Sheet::Snooze));
+}
+
+#[test]
+fn settings_privacy_undo_window_ai_toggle_compact_and_no_developer_section() {
+    let mut rt = rt(|s| crate::sample::settings(s, crate::settings::Section::Privacy));
+    // Default undo window is 10 s (lead decision 2), AI summaries is ON (lead decision 1).
+    assert_eq!(i64::from(rt.state.undo_send_secs), 10);
+    assert!(rt.state.prefs.privacy.ai_summaries);
+
+    click(&mut rt, "ai-summaries-toggle");
+    assert!(!rt.state.prefs.privacy.ai_summaries);
+
+    click(&mut rt, "undo-win-20");
+    assert_eq!(i64::from(rt.state.undo_send_secs), 20);
+
+    let meta_before = rt.state.settings.as_ref().unwrap().loaded.storage.meta_bytes;
+    click(&mut rt, "privacy-compact");
+    assert!(rt.state.settings.as_ref().unwrap().loaded.storage.meta_bytes < meta_before);
+
+    // Undo window = 0 sends immediately with no pending undo timer.
+    click(&mut rt, "undo-win-0");
+    assert_eq!(i64::from(rt.state.undo_send_secs), 0);
+    click(&mut rt, "settings-back");
+    press(&mut rt, Key::Text("r".into()));
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods { cmd: true, ..Mods::default() } });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.pending.is_none());
+    assert!(matches!(rt.state.outcome, Some(crate::compose::Outcome::Sent { .. })));
+}
+
+#[test]
+fn settings_rules_apply_existing_is_plus_with_undo() {
+    let mut rt = rt(|s| crate::sample::settings(s, crate::settings::Section::Rules));
+    // Free plan opens calm Plus upsell.
+    click(&mut rt, "rules-apply-existing");
+    assert!(matches!(rt.state.limit, Some(crate::account::Limit::Feature { name: "Apply rules to existing mail", .. })));
+
+    // Plus runs retroactively and surfaces Undo.
+    rt.state.limit = None;
+    rt.state.me.as_mut().unwrap().plan = "plus".into();
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "rules-apply-existing");
+    assert!(rt.find("rules-apply-done").is_some());
+    assert!(rt.find("rules-apply-undo").is_some());
+    click(&mut rt, "rules-apply-undo");
+    assert!(rt.find("rules-apply-done").is_none());
+}
+
+#[test]
+fn settings_account_devices_and_filter_deltas() {
+    let mut rt = rt(|s| crate::sample::settings(s, crate::settings::Section::Account));
+    // Delete account opens alertdialog modal.
+    click(&mut rt, "settings-delete-account");
+    assert!(rt.find("delete-account-sheet").is_some());
+    press(&mut rt, Key::Escape);
+    assert!(rt.find("delete-account-sheet").is_none());
+
+    // Devices shows signed-out history and moves a newly signed-out device into it.
+    click(&mut rt, "set-devices");
+    assert!(rt.find("device-signed-out-d0").is_some());
+    click(&mut rt, "remove-d2");
+    click(&mut rt, "remove-yes-d2");
+    assert!(rt.find("device-signed-out-d2").is_some());
+
+    // Settings filter finds Keyboard section and jumps cleanly.
+    type_into(&mut rt, "settings-filter", "superhuman");
+    let hits = crate::settings::filter_hits("superhuman");
+    assert!(hits.iter().any(|(sec, _)| *sec == crate::settings::Section::Keyboard));
 }

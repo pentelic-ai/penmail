@@ -44,6 +44,8 @@ pub struct User {
     pub email: String,
     #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +94,8 @@ pub struct Device {
     pub app_version: Option<String>,
     #[serde(default)]
     pub last_seen_at: Option<String>,
+    #[serde(default)]
+    pub revoked_at: Option<String>,
     #[serde(default)]
     pub current: bool,
 }

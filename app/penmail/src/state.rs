@@ -62,10 +62,10 @@ pub enum ProviderChoice {
 
 impl ProviderChoice {
     pub const ALL: [ProviderChoice; 6] = [
+        ProviderChoice::Microsoft,
         ProviderChoice::ICloud,
         ProviderChoice::Fastmail,
         ProviderChoice::OtherImap,
-        ProviderChoice::Microsoft,
         ProviderChoice::Resend,
         ProviderChoice::Gmail,
     ];
@@ -84,10 +84,10 @@ impl ProviderChoice {
     pub fn protocol(self) -> &'static str {
         match self {
             Self::ICloud => "App password · IMAP",
-            Self::Fastmail => "App password · IMAP",
+            Self::Fastmail => "App password · IMAP · Sieve",
             Self::OtherImap => "Manual · Custom server",
-            Self::Microsoft => "Sign in · Microsoft Graph",
-            Self::Resend => "API key · Resend Receiving",
+            Self::Microsoft => "OAuth · Microsoft Graph",
+            Self::Resend => "API key · Resend",
             Self::Gmail => "Coming soon · after Google's review",
         }
     }
@@ -142,7 +142,7 @@ pub struct AddAccount {
 impl Default for AddAccount {
     fn default() -> Self {
         Self {
-            choice: ProviderChoice::OtherImap,
+            choice: ProviderChoice::Microsoft,
             form: false,
             email: TextEdit::new(""),
             password: TextEdit::new(""),
@@ -389,6 +389,10 @@ pub struct AppState {
     pub compose_window: Option<rune::WindowHandle>,
     /// Renders the interactive Send States Spec Board (`compose-06` scene).
     pub compose_spec_board: bool,
+    /// Synced and device settings preferences (Appearance, Privacy, Routing, Signatures, Accounts).
+    pub prefs: crate::settings::Prefs,
+    /// Active keyboard shortcut map (preset + custom overrides).
+    pub keymap: crate::keys::Keymap,
 }
 
 impl AppState {
@@ -461,6 +465,8 @@ impl AppState {
             sending_inline: None,
             compose_window: None,
             compose_spec_board: false,
+            prefs: crate::settings::Prefs::default(),
+            keymap: crate::keys::Keymap::default(),
         }
     }
 
@@ -504,7 +510,11 @@ impl AppState {
 
     /// Opens Settings at `section` and loads what it shows.
     pub fn open_settings(&mut self, section: crate::settings::Section) {
-        self.settings = Some(crate::settings::Settings::new(section));
+        let mut st = crate::settings::Settings::new(section);
+        if let Some(sig) = self.prefs.signatures.first() {
+            st.select_signature(sig);
+        }
+        self.settings = Some(st);
         if !self.sample {
             crate::worker::settings_opened(section);
         }
@@ -513,11 +523,80 @@ impl AppState {
     /// The sample account for headless scenes.
     pub fn sample_me(&mut self) {
         self.me = serde_json::from_value(serde_json::json!({
-            "user": {"id": "u-sample", "email": "me@alexrivera.example", "name": "Alex Rivera"},
+            "user": {"id": "u-sample", "email": "me@alexrivera.example", "name": "Alex Rivera", "created_at": "2026-12-01T00:00:00Z"},
             "plan": "free", "plan_limits": {"devices": 2, "mailboxes": 3, "provider_rules": 10},
             "founder": false, "devices_used": 2
         }))
         .ok();
+    }
+
+    /// Installs the keymap loaded from the vault (Settings > Keyboard: preset + overrides). The
+    /// onboarding preset (device `pref.keymap`) is the fallback when nothing was customised.
+    pub fn set_keymap_loaded(&mut self, keymap: crate::keys::Keymap) {
+        if keymap == crate::keys::Keymap::default() && self.onboarding.preset != crate::keys::Preset::Penmail {
+            self.keymap = crate::keys::Keymap::for_preset(self.onboarding.preset);
+        } else {
+            self.onboarding.preset = keymap.preset();
+            self.keymap = keymap;
+        }
+    }
+
+    /// Picks a keymap preset (onboarding personalize, the shortcuts sheet's Gmail toggle,
+    /// Settings > Keyboard) and saves it both ways: device `pref.keymap` and the synced keymap.
+    pub fn set_keymap_preset(&mut self, preset: crate::keys::Preset) {
+        self.onboarding.preset = preset;
+        self.keymap = crate::keys::Keymap::for_preset(preset);
+        if !self.sample {
+            crate::onboarding::save_preset(self);
+            crate::worker::save_setting(crate::settings::setting_keys::KEYMAP, self.keymap.to_saved());
+        }
+    }
+
+    /// Removes a connected mailbox: cancels sync, deletes Keychain credentials, clears local cache,
+    /// updates vault tombstones, and refreshes UI state.
+    pub fn remove_account(&mut self, id: &AccountId) {
+        let email = self.account(id).map(|a| a.email.clone()).unwrap_or_default();
+        self.accounts.retain(|a| &a.id != id);
+        self.syncing_accounts.remove(id);
+        self.sync_errors.retain(|(a, _)| a != id);
+        if self.folder == Folder::Account(id.clone()) {
+            self.folder = Folder::AllInboxes;
+        }
+        if let Some(st) = &mut self.settings {
+            if st.confirm_remove_account.as_ref() == Some(id) {
+                st.confirm_remove_account = None;
+            }
+            if st.detail_account.as_ref() == Some(id) {
+                st.detail_account = None;
+                st.section = crate::settings::Section::Accounts;
+            }
+            st.loaded.account_stats.remove(id);
+            st.loaded.identities.remove(id);
+        }
+        if self.sample {
+            self.items.retain(|it| &it.meta.account != id);
+            self.sample_items.retain(|it| &it.meta.account != id);
+            self.unread = self.items.iter().filter(|it| it.meta.unread()).count() as u32;
+            self.selected = if self.items.is_empty() { None } else { Some(0) };
+            self.body = self.items.first().map(crate::sample::body).unwrap_or_default();
+            self.notice = Some((format!("Removed {email}"), false));
+            return;
+        }
+        self.notice = Some((format!("Removing {email}…"), false));
+        crate::worker::remove_account(id.clone());
+    }
+
+    /// Reorders accounts in memory and persists the new order to SQLite and the vault.
+    pub fn reorder_account(&mut self, from: usize, to: usize) {
+        if from >= self.accounts.len() || to >= self.accounts.len() || from == to {
+            return;
+        }
+        let acct = self.accounts.remove(from);
+        self.accounts.insert(to, acct);
+        if !self.sample {
+            let ids: Vec<AccountId> = self.accounts.iter().map(|a| a.id.clone()).collect();
+            crate::worker::reorder_accounts(ids);
+        }
     }
 
     /// A vault sync finished; changes from other Macs are in the store.
@@ -535,6 +614,13 @@ impl AppState {
             ));
         }
         if applied.changes > 0 {
+            if let Some(ctx) = crate::worker::ctx()
+                && let Some(store) = crate::worker::open_store(&ctx)
+            {
+                let (prefs, keymap) = crate::worker::load_prefs(&store);
+                self.prefs = prefs;
+                self.set_keymap_loaded(keymap);
+            }
             self.reload_from_store();
         }
     }
@@ -1814,8 +1900,7 @@ impl AppState {
     }
 
     /// Updates the configured undo-send delay (Off / 5 / 10 / 20 / 30 s) and persists it.
-    /// Exposed by Settings -> Compose (Package E) and tested in unit tests.
-    #[allow(dead_code)]
+    /// Settings > Privacy & sending (E) and `penmail.json` import.
     pub fn set_undo_send_secs(&mut self, secs: u16) {
         let valid = if crate::compose::UNDO_SEND_CHOICES.contains(&secs) { secs } else { crate::compose::UNDO_SECS as u16 };
         self.undo_send_secs = valid;

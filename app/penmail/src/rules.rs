@@ -306,6 +306,53 @@ pub fn change(next: Vec<Rule>) {
 
 // ───────────────────────────── the local runner ─────────────────────────────
 
+fn apply_rules_to_message(
+    store: &mut Store,
+    mailboxes: &[pm_core::Mailbox],
+    m: &pm_core::MessageMeta,
+    rules: &[Rule],
+    now: i64,
+) -> Vec<i64> {
+    let facts = pm_rules::Facts {
+        from: m.from.as_ref().map(|f| format!("{} <{}>", f.name.clone().unwrap_or_default(), f.email)).unwrap_or_default(),
+        to: m.to.iter().chain(&m.cc).map(|a| a.email.clone()).collect(),
+        subject: m.subject.clone(),
+        has_attachment: m.has_attachments,
+        list_id: None,
+    };
+    let mut ops = Vec::new();
+    for r in rules {
+        if !r.matches(&facts) {
+            continue;
+        }
+        for a in &r.actions {
+            use pm_core::MailAction as M;
+            use pm_rules::Action as A;
+            let action = match a {
+                A::MarkRead => Some(M::Seen { on: true }),
+                A::Star => Some(M::Flagged { on: true }),
+                A::Archive => Some(M::MoveToRole { role: pm_core::MailboxRole::Archive }),
+                A::Delete => Some(M::MoveToRole { role: pm_core::MailboxRole::Trash }),
+                A::Move(f) => mailboxes
+                    .iter()
+                    .find(|b| b.remote_name.eq_ignore_ascii_case(f) || b.name.eq_ignore_ascii_case(f))
+                    .map(|b| M::MoveTo { mailbox: b.id.clone() }),
+                // Labels, forwards and cross-account moves on devices come later.
+                _ => None,
+            };
+            if let Some(act) = action
+                && let Ok(op_id) = store.apply_action(&m.id, &act, now)
+            {
+                ops.push(op_id);
+            }
+        }
+        if r.actions.iter().any(|a| matches!(a, pm_rules::Action::Move(_) | pm_rules::Action::Archive | pm_rules::Action::Delete)) {
+            break;
+        }
+    }
+    ops
+}
+
 /// Applies device-run rules to new inbox mail of `account` (iCloud, Resend, IMAP without Sieve,
 /// and cross-account rules), through the same op log as the person's own actions.
 pub fn run_local(store: &mut Store, account: &Account, new: &[pm_core::MessageMeta], now: i64) -> usize {
@@ -319,44 +366,158 @@ pub fn run_local(store: &mut Store, account: &Account, new: &[pm_core::MessageMe
     let mailboxes = store.mailboxes(&account.id).unwrap_or_default();
     let mut applied = 0;
     for m in new {
-        let facts = pm_rules::Facts {
-            from: m.from.as_ref().map(|f| format!("{} <{}>", f.name.clone().unwrap_or_default(), f.email)).unwrap_or_default(),
-            to: m.to.iter().chain(&m.cc).map(|a| a.email.clone()).collect(),
-            subject: m.subject.clone(),
-            has_attachment: m.has_attachments,
-            list_id: None,
-        };
-        for r in &rules {
-            if !r.matches(&facts) {
-                continue;
+        applied += apply_rules_to_message(store, &mailboxes, m, &rules, now).len();
+    }
+    applied
+}
+
+/// Retroactively applies every enabled rule to stored inbox mail for its mailbox, recording every
+/// change through the op log so the entire batch can be undone. Returns `(scanned, matched, op_ids)`.
+pub fn run_existing(
+    store: &mut Store,
+    rules: &[Rule],
+    now: i64,
+    mut on_progress: impl FnMut(usize, usize, usize),
+) -> (usize, usize, Vec<i64>) {
+    struct AccountRuleBatch {
+        rules: Vec<Rule>,
+        mailboxes: Vec<pm_core::Mailbox>,
+        msgs: Vec<pm_core::MessageMeta>,
+    }
+    let accounts = store.accounts().unwrap_or_default();
+    let mut work: Vec<AccountRuleBatch> = Vec::new();
+    let mut total = 0usize;
+    for a in accounts {
+        let key = mailbox_key(&a);
+        let acct_rules: Vec<Rule> = rules.iter().filter(|r| r.enabled && r.mailbox == key).cloned().collect();
+        if acct_rules.is_empty() {
+            continue;
+        }
+        let mailboxes = store.mailboxes(&a.id).unwrap_or_default();
+        let msgs = store.inbox_messages_for_account(&a.id).unwrap_or_default();
+        total += msgs.len();
+        if !msgs.is_empty() {
+            work.push(AccountRuleBatch { rules: acct_rules, mailboxes, msgs });
+        }
+    }
+    let mut scanned = 0usize;
+    let mut matched = 0usize;
+    let mut op_ids = Vec::new();
+    on_progress(0, total, 0);
+    for batch in work {
+        for m in &batch.msgs {
+            let ops = apply_rules_to_message(store, &batch.mailboxes, m, &batch.rules, now);
+            if !ops.is_empty() {
+                matched += 1;
+                op_ids.extend(ops);
             }
-            for a in &r.actions {
-                use pm_core::MailAction as M;
-                use pm_rules::Action as A;
-                let action = match a {
-                    A::MarkRead => Some(M::Seen { on: true }),
-                    A::Star => Some(M::Flagged { on: true }),
-                    A::Archive => Some(M::MoveToRole { role: pm_core::MailboxRole::Archive }),
-                    A::Delete => Some(M::MoveToRole { role: pm_core::MailboxRole::Trash }),
-                    A::Move(f) => mailboxes
-                        .iter()
-                        .find(|b| b.remote_name.eq_ignore_ascii_case(f) || b.name.eq_ignore_ascii_case(f))
-                        .map(|b| M::MoveTo { mailbox: b.id.clone() }),
-                    // Labels, forwards and cross-account moves on devices come later.
-                    _ => None,
-                };
-                if let Some(act) = action
-                    && store.apply_action(&m.id, &act, now).is_ok()
-                {
-                    applied += 1;
-                }
-            }
-            if r.actions.iter().any(|a| matches!(a, pm_rules::Action::Move(_) | pm_rules::Action::Archive | pm_rules::Action::Delete)) {
-                break;
+            scanned += 1;
+            if scanned.is_multiple_of(25) || scanned == total {
+                on_progress(scanned, total, matched);
             }
         }
     }
-    applied
+    (scanned, matched, op_ids)
+}
+
+/// Plus action: runs all enabled rules over stored inbox mail in the background with live progress
+/// and full op-log undo.
+pub fn apply_existing() {
+    let Some(c) = ctx() else { return };
+    let c2 = c.clone();
+    c.handle.update(|s, _| {
+        if let Some(st) = &mut s.settings {
+            st.loaded.apply_rules = crate::settings::ApplyRulesState { running: true, ..Default::default() };
+        }
+    });
+    c.rt.spawn(async move {
+        let c3 = c2.clone();
+        let now = crate::compose::now();
+        let result = tokio::task::spawn_blocking(move || {
+            let mut store = open_store(&c3)?;
+            let rules = load(&store);
+            let h = c3.handle.clone();
+            let out = run_existing(&mut store, &rules, now, move |scanned, total, matched| {
+                h.update(move |s, _| {
+                    if let Some(st) = &mut s.settings {
+                        st.loaded.apply_rules.scanned = scanned;
+                        st.loaded.apply_rules.total = total;
+                        st.loaded.apply_rules.matched = matched;
+                    }
+                });
+            });
+            Some(out)
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some((scanned, matched, op_ids)) = result {
+            if !op_ids.is_empty() {
+                crate::worker::kick_ops();
+            }
+            let msg = if matched == 0 {
+                format!("Checked {} messages · nothing matched", crate::settings::format_count(scanned as u64))
+            } else {
+                format!(
+                    "Applied rules to {} messages · {} updated",
+                    crate::settings::format_count(scanned as u64),
+                    crate::settings::format_count(matched as u64)
+                )
+            };
+            c2.handle.update(move |s, _| {
+                s.reload_from_store();
+                if let Some(st) = &mut s.settings {
+                    st.loaded.apply_rules = crate::settings::ApplyRulesState {
+                        running: false,
+                        scanned,
+                        total: scanned,
+                        matched,
+                        undo_ops: op_ids,
+                        done_message: Some(msg.clone()),
+                    };
+                }
+                s.notice = Some((msg, false));
+            });
+        } else {
+            c2.handle.update(|s, _| {
+                if let Some(st) = &mut s.settings {
+                    st.loaded.apply_rules.running = false;
+                }
+            });
+        }
+    });
+}
+
+/// Undoes every op recorded by the latest "Apply to existing mail" run.
+pub fn undo_applied(ops: Vec<i64>) {
+    let Some(c) = ctx() else { return };
+    let c2 = c.clone();
+    c.rt.spawn(async move {
+        let c3 = c2.clone();
+        let now = crate::compose::now();
+        let count = tokio::task::spawn_blocking(move || {
+            let Some(mut store) = open_store(&c3) else { return 0usize };
+            let mut undone = 0usize;
+            for id in ops.into_iter().rev() {
+                if store.undo_op(id, now).is_ok() {
+                    undone += 1;
+                }
+            }
+            undone
+        })
+        .await
+        .unwrap_or(0);
+        if count > 0 {
+            crate::worker::kick_ops();
+        }
+        c2.handle.update(move |s, _| {
+            s.reload_from_store();
+            if let Some(st) = &mut s.settings {
+                st.loaded.apply_rules = crate::settings::ApplyRulesState::default();
+            }
+            s.notice = Some((format!("Undid {count} rule action{}", if count == 1 { "" } else { "s" }), false));
+        });
+    });
 }
 
 #[cfg(test)]
@@ -450,5 +611,50 @@ mod tests {
         assert_eq!(row.placement, Placement::Sieve);
         assert_eq!(row.badge(), "Needs attention: changed at provider");
         assert_eq!(provider_count(&s), 1);
+    }
+
+    #[test]
+    fn apply_existing_runs_over_stored_inbox_mail_and_undoes_through_op_log() {
+        let mut s = Store::open_in_memory().unwrap();
+        let a = icloud();
+        s.upsert_account(&a).unwrap();
+        for (name, role) in [("INBOX", MailboxRole::Inbox), ("Receipts", MailboxRole::Other)] {
+            s.upsert_mailbox(&Mailbox {
+                id: MailboxId::for_remote(&a.id, name),
+                account: a.id.clone(),
+                remote_name: name.into(),
+                name: name.into(),
+                role,
+                uid_validity: Some(1),
+                unread: 0,
+                total: 0,
+            })
+            .unwrap();
+        }
+        let mut msgs = vec![
+            msg(&a, 1, "orders@apple.example", "Your receipt"),
+            msg(&a, 2, "mira@lakeside.example", "Lunch?"),
+            msg(&a, 3, "billing@apple.example", "Invoice #9"),
+        ];
+        s.upsert_messages(&mut msgs).unwrap();
+        let rules = vec![Rule {
+            id: "apple".into(),
+            name: "Apple receipts".into(),
+            enabled: true,
+            mailbox: mailbox_key(&a),
+            conditions: vec![pm_rules::Condition::From("@apple.example".into())],
+            actions: vec![pm_rules::Action::Move("Receipts".into())],
+        }];
+        let mut ticks = 0;
+        let (scanned, matched, ops) = run_existing(&mut s, &rules, 300, |_, _, _| ticks += 1);
+        assert_eq!(scanned, 3);
+        assert_eq!(matched, 2);
+        assert_eq!(ops.len(), 2);
+        assert!(ticks >= 2);
+        assert_eq!(s.inbox_messages_for_account(&a.id).unwrap().len(), 1);
+        for op in ops.into_iter().rev() {
+            s.undo_op(op, 305).unwrap();
+        }
+        assert_eq!(s.inbox_messages_for_account(&a.id).unwrap().len(), 3, "all moved mail restored");
     }
 }

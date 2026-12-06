@@ -1,36 +1,63 @@
-//! Settings, after the canvas frames "Account · 05 Settings · Account" (`LSaCJijTVc`), "06 Devices"
-//! (`f41hYnDz93`), "08 Plan" (`ytRNHhYIOg`) and "09 Rules" (`EgnQI--KFN`): a 240 pt sidebar of
-//! sections, a page header, and the section's content.
+//! Settings shell and shared layout primitives, after Doop frames `settings-01..09` and
+//! `account-05/06/08/09`: 38 pt titlebar with Inbox back link and `⌘F` filter, 240 pt sidebar
+//! with Quick jump, centred content pane with `panein` motion, and 24 pt status bar.
 
 mod account;
+mod account_detail;
+mod accounts;
+mod appearance;
 mod devices;
+mod identities;
+mod keyboard;
 mod plan;
 mod privacy;
 mod rules;
+mod signatures;
 
-use rune::{El, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, row, text};
+use rune::{Color, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, icon, row, text, text_input};
 
 use crate::icons;
-use crate::settings::Section;
+use crate::settings::{Section, filter_hits, format_bytes};
 use crate::state::AppState;
 use crate::theme::{Ink, mono, sans, size};
 use crate::ui::limit_sheet::plan_badge;
-use crate::ui::parts::{avatar, label};
+use crate::ui::parts::{Size, Tone, account_dot, avatar, button, kbd, label};
 
 pub(super) fn open(s: &mut AppState, sec: Section) {
     if let Some(st) = &mut s.settings {
         st.section = sec;
         st.form = None;
+        st.hue_picker_for = None;
+        st.detail_menu = None;
+        st.routing_default_menu = false;
+        st.sig_scope_menu = false;
+        st.kb_recording = None;
+        if sec == Section::Signatures
+            && st.sig_selected.is_none()
+            && let Some(sig) = s.prefs.signatures.first()
+        {
+            st.select_signature(sig);
+        }
     }
     if !s.sample {
         crate::worker::settings_opened(sec);
     }
 }
 
-fn nav_item(i: &Ink, s: &AppState, sec: Option<Section>, ic: &'static rune::Icon, name: &str, count: Option<String>) -> El {
+pub(super) fn open_account_detail(s: &mut AppState, id: pm_core::AccountId) {
+    let acct = s.account(&id).cloned();
+    if let (Some(st), Some(a)) = (&mut s.settings, acct) {
+        st.open_detail(&a);
+    }
+    if !s.sample {
+        crate::worker::settings_opened(Section::AccountDetail);
+    }
+}
+
+fn nav_item(i: &Ink, s: &AppState, sec: Option<Section>, key: &str, ic: &'static rune::Icon, name: &str, count: Option<String>) -> El {
     let active = sec.is_some() && s.settings.as_ref().map(|st| Some(st.section)) == Some(sec);
     let mut r = row()
-        .key(format!("set-{}", name.to_lowercase().replace([' ', '&'], "-")))
+        .key(key)
         .role("listitem")
         .label(name)
         .focusable(sec.is_some())
@@ -39,9 +66,9 @@ fn nav_item(i: &Ink, s: &AppState, sec: Option<Section>, ic: &'static rune::Icon
         .px(12.0)
         .gap(10.0)
         .center_y()
-        .fill(if active { i.accent_soft } else { rune::Color::TRANSPARENT })
+        .fill(if active { i.accent_soft } else { Color::TRANSPARENT })
         .hover_fill(if active { i.accent_soft } else { i.hover })
-        .border_sides([0.0, 0.0, 0.0, 2.0], if active { i.accent } else { rune::Color::TRANSPARENT })
+        .border_sides([0.0, 0.0, 0.0, 2.0], if active { i.accent } else { Color::TRANSPARENT })
         .child(icon(ic, 16.0).color(if active { i.accent } else { i.icon }))
         .child(
             text(name)
@@ -53,7 +80,8 @@ fn nav_item(i: &Ink, s: &AppState, sec: Option<Section>, ic: &'static rune::Icon
                 } else {
                     i.icon
                 })
-                .grow(1.0),
+                .grow(1.0)
+                .truncate(),
         );
     if let Some(n) = count {
         r = r.child(text(n).font(mono(size::XS)).color(if active { i.accent } else { i.muted }));
@@ -64,13 +92,54 @@ fn nav_item(i: &Ink, s: &AppState, sec: Option<Section>, ic: &'static rune::Icon
     r
 }
 
-fn nav_head(i: &Ink, t: &str) -> El {
-    row().w_full().pt(18.0).pb(6.0).px(20.0).child(label(t, i.muted))
+fn quick_jump_item(i: &Ink, s: &AppState, a: &pm_core::Account) -> El {
+    let active = s.settings.as_ref().is_some_and(|st| st.section == Section::AccountDetail && st.detail_account.as_ref() == Some(&a.id));
+    let failing = s.sync_errors.iter().any(|(id, _)| id == &a.id);
+    let id = a.id.clone();
+    let display = a.label();
+    let mut r = row()
+        .key(format!("set-qj-{}", a.id))
+        .role("listitem")
+        .label(display)
+        .focusable(true)
+        .h(28.0)
+        .mx(8.0)
+        .px(12.0)
+        .gap(10.0)
+        .center_y()
+        .fill(if active { i.accent_soft } else { Color::TRANSPARENT })
+        .hover_fill(if active { i.accent_soft } else { i.hover })
+        .border_sides([0.0, 0.0, 0.0, 2.0], if active { i.accent } else { Color::TRANSPARENT })
+        .on_press(move |s: &mut AppState| open_account_detail(s, id.clone()))
+        .child(row().w(16.0).center().child(account_dot(a.color, 8.0)))
+        .child(text(display).font(sans(size::SM, 400.0)).color(if active { i.ink } else { i.text }).grow(1.0).truncate());
+    if failing {
+        r = r.child(text("!").font(mono(size::XS)).color(i.warning));
+    }
+    r
+}
+
+fn nav_head(i: &Ink, t: &str, right: Option<String>) -> El {
+    let mut r = row().w_full().pt(16.0).pb(6.0).px(20.0).justify_between().center_y().child(label(t, i.muted));
+    if let Some(c) = right {
+        r = r.child(text(c).font(mono(size::XS)).color(i.icon));
+    }
+    r
 }
 
 fn sidebar(s: &AppState, i: &Ink) -> El {
-    let rules = s.settings.as_ref().map(|st| st.loaded.rules.len()).unwrap_or(0);
-    let devices = s.me.as_ref().map(|m| m.devices_used);
+    let query = s.settings.as_ref().map(|st| st.search.text.trim().to_owned()).unwrap_or_default();
+    let filtering = !query.is_empty();
+    let show = |sec: Section| !filtering || sec.matches_filter(&query);
+    let rules_count = s.settings.as_ref().map(|st| st.loaded.rules.len()).unwrap_or(0);
+    let devices_count = s
+        .settings
+        .as_ref()
+        .and_then(|st| st.loaded.devices.as_ref().map(|d| d.len() as u32))
+        .or_else(|| s.me.as_ref().map(|m| m.devices_used));
+    let routing_count = s.prefs.routing_rules.len();
+    let sig_count = s.prefs.signatures.len();
+    let kb_count = crate::keys::Command::ALL.len();
     let (name, initials) = match &s.me {
         Some(me) => (
             me.user.name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| me.user.email.clone()),
@@ -79,26 +148,149 @@ fn sidebar(s: &AppState, i: &Ink) -> El {
         None => ("Alex Rivera".into(), "AR".into()),
     };
     let plan = s.me.as_ref().map(|m| m.plan_name()).unwrap_or("Free");
+
+    let mut items = col().w_full().pb(10.0);
+
+    // Mailboxes group
+    let mb_any = show(Section::Accounts) || show(Section::Identities) || show(Section::Signatures) || show(Section::Rules);
+    if mb_any {
+        items = items.child(row().w_full().pt(6.0).pb(6.0).px(20.0).child(label("Mailboxes", i.muted)));
+        if show(Section::Accounts) {
+            items = items.child(nav_item(
+                i,
+                s,
+                Some(Section::Accounts),
+                Section::Accounts.nav_key(),
+                &icons::AT_SIGN,
+                "Accounts",
+                Some(s.accounts.len().to_string()),
+            ));
+        }
+        if show(Section::Identities) {
+            items = items.child(nav_item(
+                i,
+                s,
+                Some(Section::Identities),
+                Section::Identities.nav_key(),
+                &icons::GIT_BRANCH,
+                "Identities & routing",
+                (routing_count > 0).then(|| routing_count.to_string()),
+            ));
+        }
+        if show(Section::Signatures) {
+            items = items.child(nav_item(
+                i,
+                s,
+                Some(Section::Signatures),
+                Section::Signatures.nav_key(),
+                &icons::PEN,
+                "Signatures",
+                (sig_count > 0).then(|| sig_count.to_string()),
+            ));
+        }
+        if show(Section::Rules) {
+            items = items.child(nav_item(
+                i,
+                s,
+                Some(Section::Rules),
+                Section::Rules.nav_key(),
+                &icons::FILTER,
+                "Rules",
+                (rules_count > 0).then(|| rules_count.to_string()),
+            ));
+        }
+    }
+
+    // Preferences group (Notifications belongs to package G, shown inactive here)
+    let notif_match = !filtering || "notifications quiet hours vip sound banners".contains(&query.to_lowercase());
+    let pref_any = show(Section::Appearance) || notif_match || show(Section::Keyboard);
+    if pref_any {
+        items = items.child(nav_head(i, "Preferences", None));
+        if show(Section::Appearance) {
+            items =
+                items.child(nav_item(i, s, Some(Section::Appearance), Section::Appearance.nav_key(), &icons::MONITOR, "Appearance", None));
+        }
+        if notif_match {
+            items = items.child(nav_item(i, s, None, "set-notifications", &icons::BELL, "Notifications", None));
+        }
+        if show(Section::Keyboard) {
+            items = items.child(nav_item(
+                i,
+                s,
+                Some(Section::Keyboard),
+                Section::Keyboard.nav_key(),
+                &icons::KEYBOARD,
+                "Keyboard",
+                Some(kb_count.to_string()),
+            ));
+        }
+    }
+
+    // System group (Developer is deferred per lead decision #3)
+    if show(Section::Privacy) {
+        items = items.child(nav_head(i, "System", None)).child(nav_item(
+            i,
+            s,
+            Some(Section::Privacy),
+            Section::Privacy.nav_key(),
+            &icons::SHIELD,
+            "Privacy & advanced",
+            None,
+        ));
+    }
+
+    // Pentelic account group
+    let acc_any = show(Section::Account) || show(Section::Devices) || show(Section::Plan);
+    if acc_any {
+        items = items.child(nav_head(i, "Pentelic account", None));
+        if show(Section::Account) {
+            items = items.child(nav_item(i, s, Some(Section::Account), Section::Account.nav_key(), &icons::USER, "Account", None));
+        }
+        if show(Section::Devices) {
+            items = items.child(nav_item(
+                i,
+                s,
+                Some(Section::Devices),
+                Section::Devices.nav_key(),
+                &icons::LAPTOP,
+                "Devices",
+                devices_count.map(|d| d.to_string()),
+            ));
+        }
+        if show(Section::Plan) {
+            items = items.child(nav_item(i, s, Some(Section::Plan), Section::Plan.nav_key(), &icons::CARD, "Plan", None));
+        }
+    }
+
+    // Quick jump group (every connected mailbox)
+    let ql = query.to_lowercase();
+    let matching_accounts: Vec<&pm_core::Account> = s
+        .accounts
+        .iter()
+        .filter(|a| !filtering || a.email.to_lowercase().contains(&ql) || a.label().to_lowercase().contains(&ql))
+        .collect();
+    if !matching_accounts.is_empty() {
+        items = items.child(nav_head(i, "Quick jump", Some(matching_accounts.len().to_string())));
+        for a in matching_accounts {
+            items = items.child(quick_jump_item(i, s, a));
+        }
+    } else if filtering && !mb_any && !pref_any && !show(Section::Privacy) && !acc_any {
+        items =
+            items.child(row().w_full().px(20.0).pt(16.0).child(text("No matching settings").font(sans(size::XS, 400.0)).color(i.muted)));
+    }
+
     col()
         .key("settings-nav")
         .role("navigation")
         .label("Settings")
         .w(240.0)
         .h_full()
-        .pt(6.0)
+        .min_h(0.0)
+        .pt(8.0)
         .pb(8.0)
         .fill(i.bg)
         .border_sides([0.0, 1.0, 0.0, 0.0], i.border)
-        .child(nav_head(i, "Mailboxes"))
-        .child(nav_item(i, s, None, &icons::MAIL, "Accounts", Some(s.accounts.len().to_string())))
-        .child(nav_item(i, s, Some(Section::Rules), &icons::FILTER, "Rules", Some(rules.to_string()).filter(|n| n != "0")))
-        .child(nav_head(i, "System"))
-        .child(nav_item(i, s, Some(Section::Privacy), &icons::SHIELD, "Privacy & advanced", None))
-        .child(nav_head(i, "Pentelic account"))
-        .child(nav_item(i, s, Some(Section::Account), &icons::USER, "Account", None))
-        .child(nav_item(i, s, Some(Section::Devices), &icons::LAPTOP, "Devices", devices.map(|d| d.to_string())))
-        .child(nav_item(i, s, Some(Section::Plan), &icons::CARD, "Plan", None))
-        .child(el().grow(1.0))
+        .child(col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(items))
         .child(
             row()
                 .mx(8.0)
@@ -119,78 +311,602 @@ fn sidebar(s: &AppState, i: &Ink) -> El {
         )
 }
 
-fn sync_word(s: &AppState) -> &'static str {
+pub(super) fn sync_word(s: &AppState) -> &'static str {
     match (&s.vault, s.offline) {
         (_, Some(_)) => "offline",
         (crate::encryption::Vault::Ready, _) => "synced",
-        _ => "sync off",
+        _ => "local",
     }
 }
 
 pub(super) fn page_header(i: &Ink, eyebrow: &str, title: &str, subtitle: &str, right: El) -> El {
-    row()
-        .w_full()
-        .pb(20.0)
-        .items_end()
-        .justify_between()
-        .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
-        .child(
-            col()
-                .gap(6.0)
-                .child(label(eyebrow, i.muted))
-                .child(text(title).font(mono(size::XXL).tracking(-0.48)).color(i.ink))
-                .child(text(subtitle).font(sans(size::SM, 400.0)).color(i.muted)),
-        )
-        .child(right)
+    let mut copy = col().grow(1.0).min_w(0.0).gap(4.0);
+    if !eyebrow.is_empty() {
+        copy = copy.child(label(eyebrow, i.muted));
+    }
+    copy = copy
+        .child(text(title).font(mono(size::XXL).tracking(-0.48)).color(i.ink))
+        .child(text(subtitle).font(sans(size::SM, 400.0).lh(18.0)).color(i.muted).wrap());
+    row().w_full().pb(18.0).gap(20.0).items_end().justify_between().border_sides([0.0, 0.0, 1.0, 0.0], i.border).child(copy).child(right)
 }
 
 pub(super) fn sec_head(i: &Ink, title: &str, meta: &str) -> El {
     row()
         .w_full()
-        .pt(20.0)
-        .pb(10.0)
+        .pt(18.0)
+        .pb(8.0)
+        .gap(16.0)
+        .items_end()
         .justify_between()
         .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
         .child(label(title, i.muted))
         .child(text(meta).font(mono(size::XS)).color(i.icon))
 }
 
-/// A settings row: title, description, and a control on the right.
-pub(super) fn set_row(i: &Ink, title: &str, desc: &str, control: El) -> El {
+/// Compact section header (12 pt top gap) for dense multi-section pages like Account detail.
+pub(super) fn sec_head_sm(i: &Ink, title: &str, meta: &str) -> El {
     row()
         .w_full()
-        .py(12.0)
+        .pt(12.0)
+        .pb(6.0)
         .gap(16.0)
-        .center_y()
+        .items_end()
+        .justify_between()
         .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(3.0)
-                .child(text(title).font(sans(size::BASE, 400.0)).color(i.ink))
-                .child(text(desc).font(sans(size::SM, 400.0).lh(18.0)).color(i.muted).wrap()),
-        )
-        .child(control)
+        .child(label(title, i.muted))
+        .child(text(meta).font(mono(size::XS)).color(i.icon))
 }
 
-fn keys(s: &mut AppState, ev: &KeyEvent, _: &mut Tx) -> bool {
-    if ev.key == Key::Escape && s.settings.as_ref().is_some_and(|st| st.form.is_none()) {
+/// First section header directly below a card or page header (no extra top gap).
+pub(super) fn sec_head_tight(i: &Ink, title: &str, meta: &str) -> El {
+    row()
+        .w_full()
+        .pb(8.0)
+        .gap(16.0)
+        .items_end()
+        .justify_between()
+        .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+        .child(label(title, i.muted))
+        .child(text(meta).font(mono(size::XS)).color(i.icon))
+}
+
+/// Dense settings row (`data-dense="true"`, 9 pt vertical padding).
+pub(super) fn set_row_dense(i: &Ink, title: &str, desc: &str, control: El) -> El {
+    set_row_styled(i, title, desc, control, 9.0, i.emphasis, true)
+}
+
+/// Compact settings row (7 pt vertical padding) for tall multi-section detail pages.
+pub(super) fn set_row_compact(i: &Ink, title: &str, desc: &str, control: El) -> El {
+    set_row_styled(i, title, desc, control, 7.0, i.emphasis, true)
+}
+
+pub(super) fn set_row_styled(i: &Ink, title: &str, desc: &str, control: El, py: f32, title_color: Color, border_bottom: bool) -> El {
+    let mut r = row().w_full().py(py).gap(20.0).center_y();
+    if border_bottom {
+        r = r.border_sides([0.0, 0.0, 1.0, 0.0], i.border);
+    }
+    r.child(
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(2.0)
+            .child(text(title).font(sans(size::MD, 500.0)).color(title_color))
+            .child(text(desc).font(sans(size::SM, 400.0).lh(18.0)).color(i.muted).wrap()),
+    )
+    .child(control)
+}
+
+/// Dropdown button matching canvas `SetSelect`.
+pub(super) fn select_btn(i: &Ink, key: &str, value: &str, width: Option<f32>, small: bool) -> El {
+    let h = if small { 26.0 } else { 30.0 };
+    let px = if small { 8.0 } else { 10.0 };
+    let fs = if small { size::XS } else { size::SM };
+    let mut b = row()
+        .key(key)
+        .role("button")
+        .label(value)
+        .focusable(true)
+        .h(h)
+        .px(px)
+        .gap(10.0)
+        .center_y()
+        .justify_between()
+        .fill(i.subtle)
+        .hover_fill(i.hover)
+        .border(1.0, i.border)
+        .press_scale(0.98)
+        .child(text(value).font(sans(fs, 400.0)).color(i.emphasis).truncate().grow(1.0))
+        .child(icon(&icons::CHEVRON_DOWN, 14.0).color(i.icon));
+    if let Some(w) = width {
+        b = b.w(w);
+    } else {
+        b = b.min_w(if small { 116.0 } else { 168.0 });
+    }
+    b
+}
+
+/// Inline segmented button strip (canvas `.seg` / `.seg-btn`).
+pub(super) type SegmentedItem<'a> = (&'a str, &'a str, bool, Box<dyn Fn(&mut AppState)>);
+
+pub(super) fn segmented(i: &Ink, key: &str, items: Vec<SegmentedItem<'_>>, mono_labels: bool) -> El {
+    let mut r = row().key(key).fill(i.bg).border(1.0, i.border);
+    let len = items.len();
+    for (idx, (k, label_text, active, action)) in items.into_iter().enumerate() {
+        let mut btn = row()
+            .key(k)
+            .role("button")
+            .label(label_text)
+            .focusable(true)
+            .h(26.0)
+            .px(if mono_labels { 10.0 } else { 12.0 })
+            .center()
+            .fill(if active { i.border } else { Color::TRANSPARENT })
+            .hover_fill(if active { i.border } else { i.hover })
+            .on_press(move |s: &mut AppState| action(s))
+            .child(
+                text(label_text)
+                    .font(if mono_labels {
+                        rune::TextStyle::new(size::XS, if active { 600.0 } else { 400.0 }).mono().features("'calt' 0")
+                    } else {
+                        sans(size::XS, if active { 500.0 } else { 400.0 })
+                    })
+                    .color(if active { i.ink } else { i.muted }),
+            );
+        if idx + 1 < len {
+            btn = btn.border_sides([0.0, 1.0, 0.0, 0.0], i.border);
+        }
+        r = r.child(btn);
+    }
+    r
+}
+
+fn edit_filter(s: &mut AppState) -> &mut TextEdit {
+    let AppState { settings, search, .. } = s;
+    match settings.as_mut() {
+        Some(st) => &mut st.search,
+        None => search,
+    }
+}
+
+fn filter_banner(s: &AppState, i: &Ink) -> El {
+    let query = s.settings.as_ref().map(|st| st.search.text.trim().to_owned()).unwrap_or_default();
+    if query.is_empty() {
+        return el();
+    }
+    let hits = filter_hits(&query);
+    if hits.is_empty() {
+        return row()
+            .key("settings-filter-empty")
+            .w_full()
+            .mb(14.0)
+            .px(14.0)
+            .py(10.0)
+            .justify_between()
+            .center_y()
+            .fill(i.subtle)
+            .border(1.0, i.border)
+            .child(text(format!("No settings matching \"{query}\"")).font(sans(size::SM, 400.0)).color(i.muted))
+            .child(button(i, "filter-reset", "Clear filter", None, Tone::Quiet, Size::Sm).on_press(|s: &mut AppState| {
+                if let Some(st) = &mut s.settings {
+                    st.search = TextEdit::new("");
+                }
+            }));
+    }
+    let mut chips = row().gap(6.0).wrap();
+    for (n, (sec, lbl)) in hits.into_iter().take(6).enumerate() {
+        let active = s.settings.as_ref().is_some_and(|st| st.section == sec);
+        chips = chips.child(
+            row()
+                .key(format!("sf-hit-{n}"))
+                .role("button")
+                .label(format!("{} · {lbl}", sec.title()))
+                .focusable(true)
+                .h(24.0)
+                .px(8.0)
+                .gap(6.0)
+                .center_y()
+                .fill(if active { i.accent_soft } else { i.bg })
+                .hover_fill(i.hover)
+                .border(1.0, if active { i.accent } else { i.border_strong })
+                .on_press(move |s: &mut AppState| open(s, sec))
+                .child(text(sec.title()).font(mono(size::XS)).color(if active { i.accent } else { i.muted }))
+                .child(text("·").font(mono(size::XS)).color(i.icon))
+                .child(text(lbl).font(sans(size::XS, 400.0)).color(i.ink)),
+        );
+    }
+    col()
+        .key("settings-filter-hits")
+        .w_full()
+        .mb(16.0)
+        .px(14.0)
+        .py(10.0)
+        .gap(8.0)
+        .fill(i.subtle)
+        .border(1.0, i.border)
+        .border_sides([1.0, 1.0, 1.0, 2.0], i.accent)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(label(format!("Matches for \"{query}\""), i.muted))
+                .child(text("Click to jump · Esc clears").font(mono(size::XS)).color(i.icon)),
+        )
+        .child(chips)
+}
+
+fn confirm_remove_account_sheet(s: &AppState, i: &Ink, id: &pm_core::AccountId) -> [El; 2] {
+    let Some(a) = s.account(id) else { return [el(), el()] };
+    let email = a.email.clone();
+    let provider = crate::settings::provider_display_name(a);
+    let cache = s
+        .settings
+        .as_ref()
+        .and_then(|st| st.loaded.account_stats.get(id))
+        .map(|st| format_bytes(st.local_bytes))
+        .unwrap_or_else(|| "local".into());
+    let remove_id = id.clone();
+    let close = |s: &mut AppState| {
+        if let Some(st) = &mut s.settings {
+            st.confirm_remove_account = None;
+        }
+    };
+    let panel = col()
+        .key("remove-account-sheet")
+        .role("alertdialog")
+        .label(format!("Remove {email}?"))
+        .modal(true, close)
+        .w(480.0)
+        .fill(i.surface)
+        .border(1.0, i.border_strong)
+        .shadow(12.0, 32.0, i.shadow)
+        .child(
+            col()
+                .padding(28.0)
+                .child(label("Remove mailbox", i.danger))
+                .child(text(format!("Remove {email}?")).font(mono(size::XL).tracking(-0.4)).color(i.ink).mt(12.0))
+                .child(
+                    text(format!(
+                        "Penmail will stop syncing {email}, clear its {cache} local cache, and remove its credentials from this Mac's Keychain. Your mail on {provider} is never touched."
+                    ))
+                    .font(sans(size::SM, 400.0).lh(20.0))
+                    .color(i.muted)
+                    .wrap()
+                    .mt(8.0),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .px(28.0)
+                .py(14.0)
+                .gap(8.0)
+                .justify_end()
+                .fill(i.bg)
+                .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
+                .child(button(i, "remove-acct-cancel", "Cancel", Some("esc"), Tone::Ghost, Size::Md).on_press(close))
+                .child(button(i, "remove-acct-confirm", "Remove account", None, Tone::Danger, Size::Md).on_press(
+                    move |s: &mut AppState| {
+                        s.remove_account(&remove_id);
+                    },
+                )),
+        );
+    crate::motion::overlay(
+        "remove-acct-layer",
+        i,
+        0.45,
+        |p| col().items_center().justify_center().child(p),
+        panel,
+        crate::motion::sheet_in,
+        (0.5, 0.5),
+    )
+}
+
+fn confirm_delete_account_sheet(s: &AppState, i: &Ink) -> [El; 2] {
+    let email = s.me.as_ref().map(|m| m.user.email.clone()).unwrap_or_else(|| "your Pentelic account".into());
+    let close = |s: &mut AppState| {
+        if let Some(st) = &mut s.settings {
+            st.confirm_delete_account = false;
+        }
+    };
+    let panel = col()
+        .key("delete-account-sheet")
+        .role("alertdialog")
+        .label("Delete your Pentelic account?")
+        .modal(true, close)
+        .w(480.0)
+        .fill(i.surface)
+        .border(1.0, i.border_strong)
+        .shadow(12.0, 32.0, i.shadow)
+        .child(
+            col()
+                .padding(28.0)
+                .child(label("Danger zone", i.danger))
+                .child(text("Delete your Pentelic account?").font(mono(size::XL).tracking(-0.4)).color(i.ink).mt(12.0))
+                .child(
+                    text(format!(
+                        "This permanently deletes {email}, your encrypted synced setup, and your device list from Pentelic. Your mailboxes and email on your providers are never touched."
+                    ))
+                    .font(sans(size::SM, 400.0).lh(20.0))
+                    .color(i.muted)
+                    .wrap()
+                    .mt(8.0),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .px(28.0)
+                .py(14.0)
+                .gap(8.0)
+                .justify_end()
+                .fill(i.bg)
+                .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
+                .child(button(i, "delete-acct-cancel", "Cancel", Some("esc"), Tone::Ghost, Size::Md).on_press(close))
+                .child(button(i, "delete-acct-confirm", "Delete account", None, Tone::Danger, Size::Md).on_press(|s: &mut AppState| {
+                    if let Some(st) = &mut s.settings {
+                        st.confirm_delete_account = false;
+                    }
+                    if s.sample {
+                        s.settings = None;
+                        s.me = None;
+                        s.phase = crate::state::Phase::Welcome;
+                        return;
+                    }
+                    crate::worker::delete_account();
+                })),
+        );
+    crate::motion::overlay(
+        "delete-acct-layer",
+        i,
+        0.45,
+        |p| col().items_center().justify_center().child(p),
+        panel,
+        crate::motion::sheet_in,
+        (0.5, 0.5),
+    )
+}
+
+fn keys(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.settings.as_ref().is_some_and(|st| st.section == Section::Keyboard && st.kb_recording.is_some()) {
+        return keyboard::handle_record_key(s, ev);
+    }
+    if ev.is_command('f') {
+        tx.focus("settings-filter", true);
+        return true;
+    }
+    if ev.is_command('n')
+        && let Some(sec) = s.settings.as_ref().map(|st| st.section)
+    {
+        match sec {
+            Section::Accounts => {
+                s.open_add_account();
+                return true;
+            }
+            Section::Rules => {
+                if let Some(st) = &mut s.settings {
+                    st.form = Some(crate::settings::RuleForm::default());
+                }
+                return true;
+            }
+            Section::Signatures => {
+                signatures::start_new_signature(s);
+                return true;
+            }
+            _ => {}
+        }
+    }
+    if ev.key == Key::Escape {
+        let Some(st) = &mut s.settings else { return false };
+        if st.confirm_remove_account.is_some() {
+            st.confirm_remove_account = None;
+            return true;
+        }
+        if st.confirm_delete_account {
+            st.confirm_delete_account = false;
+            return true;
+        }
+        if st.hue_picker_for.is_some() || st.detail_menu.is_some() || st.routing_default_menu || st.sig_scope_menu {
+            st.hue_picker_for = None;
+            st.detail_menu = None;
+            st.routing_default_menu = false;
+            st.sig_scope_menu = false;
+            return true;
+        }
+        if st.form.is_some() {
+            st.form = None;
+            return true;
+        }
+        if st.routing_builder_open || st.routing_test_open || st.detail_adding_alias || st.sig_adding {
+            st.routing_builder_open = false;
+            st.routing_test_open = false;
+            st.detail_adding_alias = false;
+            st.sig_adding = false;
+            return true;
+        }
+        if !st.search.text.is_empty() {
+            st.search = TextEdit::new("");
+            return true;
+        }
+        if st.section == Section::AccountDetail {
+            st.section = Section::Accounts;
+            st.detail_account = None;
+            return true;
+        }
         s.settings = None;
         return true;
     }
     false
 }
 
+fn status_copy(s: &AppState, i: &Ink) -> (Color, String, String, &'static str) {
+    let Some(st) = &s.settings else {
+        return (i.success, String::new(), "Settings".into(), "Esc inbox");
+    };
+    let center = match st.section {
+        Section::AccountDetail => {
+            let email = st.detail_account.as_ref().and_then(|id| s.account(id)).map(|a| a.email.as_str()).unwrap_or("Account");
+            format!("Settings · Accounts / {email}")
+        }
+        sec => format!("Settings · {}", sec.title()),
+    };
+    if let Some((msg, err)) = &s.notice {
+        return (if *err { i.warning } else { i.success }, msg.clone(), center, "Esc inbox · ⌘F filter");
+    }
+    match st.section {
+        Section::Accounts => {
+            let err_n = s.sync_errors.len();
+            let ok_n = s.accounts.len().saturating_sub(err_n);
+            if err_n > 0 {
+                (i.warning, format!("{ok_n} synced · {err_n} needs reconnect"), center, "Esc inbox · ⌘F filter")
+            } else {
+                (i.success, format!("{ok_n} synced · {}", sync_word(s)), center, "Esc inbox · ⌘F filter")
+            }
+        }
+        Section::AccountDetail => {
+            let prov =
+                st.detail_account.as_ref().and_then(|id| s.account(id)).map(crate::settings::provider_display_name).unwrap_or("Mailbox");
+            (i.success, format!("synced · {prov}"), center, "Esc back · ⌘F filter")
+        }
+        Section::Appearance => {
+            let ap = &s.prefs.appearance;
+            (
+                i.success,
+                format!("{} · theme {} · {}px {}", sync_word(s), s.appearance.as_str(), ap.font_size, ap.reading_font.label()),
+                center,
+                "Esc inbox · ⌘F filter",
+            )
+        }
+        Section::Signatures => {
+            (i.success, format!("{} · {} signatures configured", sync_word(s), s.prefs.signatures.len()), center, "Esc inbox · ⌘F filter")
+        }
+        Section::Keyboard => {
+            let conflicts = s.keymap.conflicts().len();
+            let rec = st.kb_recording.is_some();
+            if conflicts > 0 && rec {
+                (i.warning, format!("{conflicts} conflict · recording shortcut"), center, "Esc cancel · ? cheatsheet")
+            } else if rec {
+                (i.accent, "Recording shortcut…".into(), center, "Esc cancel · ? cheatsheet")
+            } else if conflicts > 0 {
+                (i.warning, format!("{conflicts} shortcut conflict"), center, "Esc inbox · ⌘F filter")
+            } else {
+                (
+                    i.success,
+                    format!("Preset {} · {} shortcuts", s.keymap.preset().name(), crate::keys::Command::ALL.len()),
+                    center,
+                    "Esc inbox · ⌘F filter",
+                )
+            }
+        }
+        Section::Privacy => {
+            let total = format_bytes(st.loaded.storage.total_bytes());
+            (i.success, format!("{} · {total} local · undo {}s", sync_word(s), s.undo_send_secs), center, "Esc inbox · ⌘F filter")
+        }
+        Section::Rules => {
+            let at = st.loaded.rules.iter().filter(|r| r.placement.at_provider()).count();
+            let att = st.loaded.rules.iter().filter(|r| r.needs_attention()).count();
+            if att > 0 {
+                (i.warning, format!("{} · {at} rules at provider · {att} needs repair", sync_word(s)), center, "Esc inbox · ⌘F filter")
+            } else {
+                (i.success, format!("{} · {at} rules at provider", sync_word(s)), center, "Esc inbox · ⌘F filter")
+            }
+        }
+        _ => (
+            i.success,
+            format!(
+                "{} · {} mailbox{} · setup sync {}",
+                sync_word(s),
+                s.accounts.len(),
+                if s.accounts.len() == 1 { "" } else { "es" },
+                if matches!(s.vault, crate::encryption::Vault::Ready) { "on" } else { "off" }
+            ),
+            center,
+            "Esc inbox · ⌘F filter",
+        ),
+    }
+}
+
 pub fn view(s: &AppState, i: &Ink) -> El {
     let Some(st) = &s.settings else { return el() };
     let body = match st.section {
+        Section::Accounts => accounts::accounts(s, i),
+        Section::AccountDetail => account_detail::account_detail(s, i),
+        Section::Identities => identities::identities(s, i),
+        Section::Signatures => signatures::signatures(s, i),
+        Section::Rules => rules::rules(s, i),
+        Section::Appearance => appearance::appearance(s, i),
+        Section::Keyboard => keyboard::keyboard(s, i),
+        Section::Privacy => privacy::privacy(s, i),
         Section::Account => account::account(s, i),
         Section::Devices => devices::devices(s, i),
         Section::Plan => plan::plan(s, i),
-        Section::Rules => rules::rules(s, i),
-        Section::Privacy => privacy::privacy(s, i),
     };
+    let breadcrumb = match st.section {
+        Section::AccountDetail => {
+            let email = st.detail_account.as_ref().and_then(|id| s.account(id)).map(|a| a.email.as_str()).unwrap_or("Account");
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    row()
+                        .key("detail-back")
+                        .role("button")
+                        .label("Back to Accounts")
+                        .focusable(true)
+                        .h(24.0)
+                        .px(6.0)
+                        .gap(4.0)
+                        .center_y()
+                        .hover_fill(i.hover)
+                        .on_press(|s: &mut AppState| open(s, Section::Accounts))
+                        .child(icon(&icons::CHEVRON_LEFT, 13.0).color(i.muted))
+                        .child(label("Settings · Accounts", i.muted)),
+                )
+                .child(text("/").font(mono(size::XS)).color(i.icon))
+                .child(label(email, i.emphasis))
+        }
+        sec => label(format!("Settings · {}", sec.title()), i.muted),
+    };
+    let filter_box = row()
+        .w(236.0)
+        .h(26.0)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .fill(i.subtle)
+        .border(1.0, if !st.search.text.is_empty() { i.accent } else { i.border })
+        .child(icon(&icons::SEARCH, 14.0).color(i.icon))
+        .child(
+            text_input(&st.search, sans(size::XS, 400.0))
+                .single_line()
+                .key("settings-filter")
+                .label("Filter settings")
+                .placeholder("Filter settings", i.icon)
+                .caret_color(i.accent)
+                .color(i.ink)
+                .grow(1.0)
+                .min_w(0.0)
+                .on_edit(edit_filter),
+        )
+        .child(if st.search.text.is_empty() {
+            kbd(i, "⌘F")
+        } else {
+            row()
+                .key("settings-filter-clear")
+                .role("button")
+                .label("Clear filter")
+                .focusable(true)
+                .size(18.0, 18.0)
+                .center()
+                .hover_fill(i.hover)
+                .on_press(|s: &mut AppState| {
+                    if let Some(st) = &mut s.settings {
+                        st.search = TextEdit::new("");
+                    }
+                })
+                .child(icon(&icons::CLOSE, 12.0).color(i.muted))
+        });
+
     let top = row()
         .key("settings-bar")
         .h(38.0)
@@ -200,26 +916,40 @@ pub fn view(s: &AppState, i: &Ink) -> El {
         .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
         .window_drag()
         .child(
-            row().w(240.0).h_full().px(16.0).justify_end().center_y().border_sides([0.0, 1.0, 0.0, 0.0], i.border).child(
+            row().w(240.0).h_full().pl(16.0).pr(10.0).justify_end().center_y().border_sides([0.0, 1.0, 0.0, 0.0], i.border).child(
                 row()
                     .key("settings-back")
                     .role("button")
                     .label("Back to inbox")
                     .focusable(true)
+                    .h(26.0)
+                    .px(8.0)
                     .gap(6.0)
                     .center_y()
+                    .hover_fill(i.hover)
                     .on_press(|s: &mut AppState| s.settings = None)
                     .child(icon(&icons::ARROW_LEFT, 14.0).color(i.muted))
-                    .child(text("Inbox").font(sans(size::SM, 400.0)).color(i.muted)),
+                    .child(text("Inbox").font(sans(size::XS, 400.0)).color(i.muted)),
             ),
         )
-        .child(row().px(20.0).child(label(format!("Settings · {}", st.section.title()), i.muted)));
+        .child(row().grow(1.0).min_w(0.0).h_full().px(20.0).center_y().justify_between().child(breadcrumb).child(filter_box));
+
+    let max_w = match st.section {
+        Section::Rules => 1040.0,
+        Section::Signatures | Section::Privacy => 980.0,
+        _ => 960.0,
+    };
+    let pane_key = match st.section {
+        Section::AccountDetail => format!("settings-pane-detail-{}", st.detail_account.as_ref().map(|a| a.as_str()).unwrap_or("")),
+        sec => format!("settings-pane-{}", sec.title()),
+    };
+    let content = col().w_full().max_w(max_w).child(filter_banner(s, i)).child(body);
     let main = col().grow(1.0).min_w(0.0).h_full().fill(i.surface).scroll(ScrollSpec { stick_bottom: false }).child(
         // `panein`: each section rises 4 pt and fades in over `--dur-pane` (keyed by section).
-        col().w_full().items_center().py(28.0).px(40.0).child(crate::motion::pane_in(
-            body.max_w(if st.section == Section::Rules { 1040.0 } else { 880.0 }).key(format!("settings-pane-{}", st.section.title())),
-        )),
+        col().w_full().items_center().py(22.0).px(40.0).child(crate::motion::pane_in(content.key(pane_key))),
     );
+
+    let (dot_color, left_text, center_text, right_text) = status_copy(s, i);
     let status = row()
         .h(24.0)
         .w_full()
@@ -229,15 +959,16 @@ pub fn view(s: &AppState, i: &Ink) -> El {
         .fill(i.bg)
         .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
         .child(
-            text(s.notice.as_ref().map(|n| n.0.clone()).unwrap_or_else(|| {
-                format!("{} · {} mailbox{}", sync_word(s), s.accounts.len(), if s.accounts.len() == 1 { "" } else { "es" })
-            }))
-            .font(mono(size::XS))
-            .color(i.muted),
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(el().size(6.0, 6.0).radius(3.0).fill(dot_color))
+                .child(text(left_text).font(mono(size::XS)).color(if dot_color == i.warning { i.warning } else { i.muted })),
         )
-        .child(text(format!("Settings · {}", st.section.title())).font(mono(size::XS)).color(i.muted))
-        .child(text("Esc inbox").font(mono(size::XS)).color(i.muted));
-    col()
+        .child(text(center_text).font(mono(size::XS)).color(i.muted))
+        .child(text(right_text).font(mono(size::XS)).color(i.muted));
+
+    let mut shell = col()
         .key("settings")
         .w_full()
         .h_full()
@@ -245,5 +976,13 @@ pub fn view(s: &AppState, i: &Ink) -> El {
         .on_key(keys)
         .child(top)
         .child(row().w_full().grow(1.0).min_h(0.0).child(sidebar(s, i)).child(main))
-        .child(status)
+        .child(status);
+
+    if let Some(id) = &st.confirm_remove_account {
+        shell = shell.children(confirm_remove_account_sheet(s, i, id));
+    }
+    if st.confirm_delete_account {
+        shell = shell.children(confirm_delete_account_sheet(s, i));
+    }
+    shell
 }

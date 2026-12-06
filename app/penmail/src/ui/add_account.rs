@@ -23,15 +23,16 @@ pub(crate) fn tile(s: &AppState, i: &Ink, n: usize, p: ProviderChoice) -> El {
     if avail {
         right = right.child(kbd(i, &(n + 1).to_string()));
     }
-    let t = col()
+    let mut t = col()
         .key(format!("provider-{n}"))
         .role("button")
         .label(format!("{}, {}", p.name(), p.protocol()))
         .focusable(avail)
         .grow(1.0)
         .min_w(0.0)
-        .gap(20.0)
-        .padding(20.0)
+        .gap(16.0)
+        .px(16.0)
+        .py(16.0)
         .fill(if selected {
             i.accent_soft
         } else if avail {
@@ -54,6 +55,9 @@ pub(crate) fn tile(s: &AppState, i: &Ink, n: usize, p: ProviderChoice) -> El {
                 .child(text(p.name()).font(sans(size::BASE, 500.0)).color(i.ink).truncate().opacity(if avail { 1.0 } else { 0.45 }))
                 .child(text(p.protocol()).font(mono(size::XS)).color(if selected { i.emphasis } else { i.muted }).truncate()),
         );
+    if !avail {
+        t = t.border_dash(4.0, 3.0);
+    }
     if avail {
         t.on_press(move |s: &mut AppState| choose(s, p)).on_double_press(move |s: &mut AppState| {
             choose(s, p);
@@ -151,7 +155,7 @@ fn picker(s: &AppState, i: &Ink) -> El {
         );
     col()
         .w_full()
-        .max_w(864.0)
+        .max_w(912.0)
         .on_key(picker_key)
         .child(label(eyebrow, i.muted))
         .child(text("Add a mailbox").font(mono(size::XXXL).tracking(-0.64).lh(36.0)).color(i.ink).mt(10.0))
@@ -175,8 +179,8 @@ pub(crate) fn gmail_note(i: &Ink) -> El {
         .gap(12.0)
         .fill(i.subtle)
         .border(1.0, i.border)
-        .border_sides([1.0, 1.0, 1.0, 2.0], i.border_strong)
-        .child(icon(&icons::ALERT, 16.0).color(i.icon).mt(2.0))
+        .child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(2.0).fill(i.border_strong))
+        .child(icon(&icons::GOOGLE, 16.0).opacity(0.75).mt(2.0))
         .child(
             text("Gmail needs Google's security review before we can switch it on. We'll let you know in the app when it's ready. Until then, any address can forward to an IMAP or Microsoft mailbox.")
                 .font(sans(size::SM, 400.0).lh(19.0))

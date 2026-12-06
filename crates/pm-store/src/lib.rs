@@ -128,6 +128,23 @@ impl Coverage {
     }
 }
 
+/// Disk usage breakdown for Settings -> Privacy & advanced.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StorageStats {
+    /// Main SQLite database (messages and FTS5 index).
+    pub index_bytes: u64,
+    /// Encrypted raw message and attachment cache under `bodies/`.
+    pub files_bytes: u64,
+    /// SQLite WAL, SHM, and other metadata files in the data directory.
+    pub meta_bytes: u64,
+}
+
+impl StorageStats {
+    pub fn total_bytes(self) -> u64 {
+        self.index_bytes + self.files_bytes + self.meta_bytes
+    }
+}
+
 /// One row of the unified message list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListItem {
@@ -330,6 +347,69 @@ impl Store {
                 let _ = std::fs::remove_file(dir.join(p));
             }
         }
+        Ok(())
+    }
+
+    /// Persists the account display order (Settings -> Accounts drag-to-reorder).
+    pub fn reorder_accounts(&mut self, ids: &[AccountId]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for (pos, id) in ids.iter().enumerate() {
+            tx.execute("UPDATE accounts SET position = ?1 WHERE id = ?2", params![pos as i64, id.as_str()])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Summary metrics for an account: `(stored_messages, local_bytes, last_synced_at)`.
+    pub fn account_stats(&self, id: &AccountId) -> Result<(u64, u64, Option<i64>)> {
+        let (count, bytes): (i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM messages WHERE account_id = ?1 AND hidden_by IS NULL",
+            [id.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let synced_at: Option<i64> =
+            self.conn.query_row("SELECT MAX(synced_at) FROM mailboxes WHERE account_id = ?1", [id.as_str()], |r| r.get(0))?;
+        Ok((count.max(0) as u64, bytes.max(0) as u64, synced_at))
+    }
+
+    /// Disk usage under `data_dir`: SQLite DB, cached `bodies/`, and WAL/SHM metadata.
+    pub fn storage_stats(&self, data_dir: &Path) -> StorageStats {
+        let file_len = |p: PathBuf| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        let index_bytes = file_len(data_dir.join("penmail.db"));
+        let mut files_bytes = 0u64;
+        if let Ok(entries) = std::fs::read_dir(data_dir.join("bodies")) {
+            for entry in entries.flatten() {
+                if let Ok(md) = entry.metadata()
+                    && md.is_file()
+                {
+                    files_bytes = files_bytes.saturating_add(md.len());
+                }
+            }
+        }
+        let meta_bytes = file_len(data_dir.join("penmail.db-wal")).saturating_add(file_len(data_dir.join("penmail.db-shm")));
+        StorageStats { index_bytes, files_bytes, meta_bytes }
+    }
+
+    /// Truncates the WAL and runs SQLite `VACUUM` to reclaim unused pages.
+    pub fn compact(&self) -> Result<()> {
+        self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
+        Ok(())
+    }
+
+    /// All non-hidden inbox messages for one account, newest first (for retroactive rule runs).
+    pub fn inbox_messages_for_account(&self, account: &AccountId) -> Result<Vec<MessageMeta>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {MSG_COLS} FROM messages m
+             JOIN mailboxes b ON b.id = m.mailbox_id
+             WHERE m.account_id = ?1 AND b.role = 'inbox' AND m.hidden_by IS NULL
+             ORDER BY m.date DESC"
+        ))?;
+        Ok(st.query_map([account.as_str()], message_row)?.collect::<Result<_, _>>()?)
+    }
+
+    /// Removes every `kv` entry starting with `prefix`.
+    pub fn delete_kv_prefix(&self, prefix: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM kv WHERE substr(key, 1, length(?1)) = ?1", [prefix])?;
         Ok(())
     }
 

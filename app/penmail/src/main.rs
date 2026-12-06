@@ -65,12 +65,15 @@ fn scenes() -> &'static [Scene] {
         ("compose-follow-up", sample_inbox::compose_follow_up),
         ("add", |s| {
             sample::inbox(s);
+            s.sample_me();
+            s.accounts.truncate(1);
             s.open_add_account();
-            s.add.choice = state::ProviderChoice::ICloud;
+            s.add.choice = state::ProviderChoice::Microsoft;
         }),
         ("add-imap", |s| {
             sample::inbox(s);
             s.open_add_account();
+            s.add.choice = state::ProviderChoice::OtherImap;
             s.add.form = true;
             s.add.email = rune::TextEdit::new("support@fernhill.example");
             s.add.password = rune::TextEdit::new("abcd-efgh-ijkl-mnop");
@@ -415,6 +418,20 @@ fn scenes() -> &'static [Scene] {
             sample::inbox(s);
             s.approval =
                 Some(encryption::Approval { id: "p1".into(), device: "Studio Mac mini".into(), code: Some("482917".into()), busy: false });
+        }),
+        ("settings-accounts", |s| sample::settings(s, settings::Section::Accounts)),
+        ("settings-account-detail", |s| sample::settings(s, settings::Section::AccountDetail)),
+        ("settings-identities", |s| sample::settings(s, settings::Section::Identities)),
+        ("settings-signatures", |s| sample::settings(s, settings::Section::Signatures)),
+        ("settings-appearance", |s| sample::settings(s, settings::Section::Appearance)),
+        ("settings-keyboard", |s| {
+            sample::settings(s, settings::Section::Keyboard);
+            // Showcase recording + conflict + custom rebind states matching settings-07.
+            s.keymap.rebind(keys::Command::Snooze, keys::Binding::plain('e'));
+            s.keymap.rebind(keys::Command::Forward, keys::Binding::plain('w'));
+            if let Some(st) = &mut s.settings {
+                st.kb_recording = Some(keys::Command::Reply);
+            }
         }),
         ("settings-account", |s| sample::settings(s, settings::Section::Account)),
         ("settings-devices", |s| sample::settings(s, settings::Section::Devices)),

@@ -13,7 +13,7 @@ pub mod keys {
     pub const LAST_PING_DAY: &str = "account.last_ping_day";
     /// Opt-in crash reports (Settings → Privacy). Off unless set to "true".
     pub const CRASH_REPORTS: &str = "pref.crash_reports";
-    /// "Approve new devices from this Mac" (Settings → Devices). On unless set to "false".
+    /// "Approve new devices from this Mac" (Settings -> Devices). On unless set to "false".
     pub const APPROVE_DEVICES: &str = "pref.approve_devices";
     /// Theme preference (Settings > Appearance): "dark", "light" or "system".
     pub const APPEARANCE: &str = "pref.appearance";
@@ -29,6 +29,12 @@ pub mod keys {
     pub const RECENT_SEARCHES: &str = "pref.recent_searches";
     /// Undo-send delay in seconds: 0 (Off), 5, 10 (default), 20, or 30. Exposed in Settings (E).
     pub const UNDO_SEND_SECS: &str = "pref.undo_send_secs";
+    /// On-device AI summaries (Settings -> Privacy). On by default where available.
+    pub const AI_SUMMARIES: &str = "pref.ai_summaries";
+    /// Keep local index synced in background (Settings -> Accounts). On unless set to "false".
+    pub const BACKGROUND_SYNC: &str = "pref.background_sync";
+    /// Locally recorded signed-out devices from the last 30 days (Settings -> Devices).
+    pub const SIGNED_OUT_DEVICES: &str = "account.signed_out_devices";
 }
 
 /// `/me` as last seen, and when.
@@ -136,6 +142,14 @@ pub mod features {
     pub const TEMPLATES: (&str, &str) = (
         "Templates and snippets",
         "Insert reusable responses with ; shortcuts and auto-filled recipient variables. Penmail Plus adds templates, send later, follow-up reminders and smart folders across your mailboxes.",
+    );
+    pub const APPLY_RULES: (&str, &str) = (
+        "Apply rules to existing mail",
+        "Run your rules retroactively over messages already in your inboxes, with full undo. Penmail Plus adds retroactive rules, cross-account rules, send later and templates.",
+    );
+    pub const APP_ICONS: (&str, &str) = (
+        "Alternate app icons",
+        "Choose Light paper or Pixel for your Dock icon. Penmail Plus adds extra themes and app icons, unlimited mailboxes, send later and templates.",
     );
 }
 

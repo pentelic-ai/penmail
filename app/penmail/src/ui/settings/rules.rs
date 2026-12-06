@@ -7,9 +7,61 @@ use crate::settings::{RuleFilter, THEN, WHEN};
 use crate::state::AppState;
 use crate::theme::{Ink, LABEL, account_hue, mono, sans, size};
 use crate::ui::limit_sheet::meter;
-use crate::ui::parts::{Size, Tone, button, chip, disabled, toggle};
+use crate::ui::parts::{ProgressSize, Size, Tone, button, chip, chip_warn, disabled, progress, toggle};
 
 use super::{page_header, sec_head};
+
+fn trigger_apply_existing(s: &mut AppState) {
+    let is_plus = s.me.as_ref().is_some_and(|m| m.is_plus());
+    if !is_plus {
+        let (name, blurb) = crate::account::features::APPLY_RULES;
+        s.limit = Some(crate::account::Limit::Feature { name, blurb });
+        return;
+    }
+    if s.sample {
+        let total = s.items.len();
+        let enabled = s.settings.as_ref().map(|st| st.loaded.rules.iter().filter(|r| r.rule.enabled).count()).unwrap_or(0);
+        let matched = if enabled == 0 { 0 } else { total.min(4) };
+        if let Some(st) = &mut s.settings {
+            st.loaded.apply_rules = crate::settings::ApplyRulesState {
+                running: false,
+                scanned: total,
+                total,
+                matched,
+                undo_ops: if matched > 0 { vec![1] } else { vec![] },
+                done_message: Some(format!("Applied rules to {matched} of {total} inbox messages.")),
+            };
+        }
+        return;
+    }
+    if let Some(st) = &mut s.settings {
+        if st.loaded.apply_rules.running {
+            return;
+        }
+        st.loaded.apply_rules = crate::settings::ApplyRulesState { running: true, ..Default::default() };
+    }
+    crate::rules::apply_existing();
+}
+
+fn undo_apply_existing(s: &mut AppState) {
+    let ops = match &mut s.settings {
+        Some(st) => {
+            let ops = std::mem::take(&mut st.loaded.apply_rules.undo_ops);
+            st.loaded.apply_rules.done_message = None;
+            st.loaded.apply_rules.matched = 0;
+            ops
+        }
+        None => return,
+    };
+    if ops.is_empty() {
+        return;
+    }
+    if s.sample {
+        s.toast("Undid applied rule actions");
+        return;
+    }
+    crate::rules::undo_applied(ops);
+}
 
 fn set_filter(f: RuleFilter) -> impl Fn(&mut AppState) + 'static {
     move |s: &mut AppState| {
@@ -43,7 +95,7 @@ pub(super) fn rules(s: &AppState, i: &Ink) -> El {
                 .on_press(set_filter(RuleFilter::OnDevices)),
         )
         .child(
-            chip(i, "Needs attention", Some(att as u32), att > 0, st.filter == RuleFilter::Attention)
+            chip_warn(i, "Needs attention", Some(att as u32), att > 0, st.filter == RuleFilter::Attention)
                 .key("rf-attention")
                 .on_press(set_filter(RuleFilter::Attention)),
         );
@@ -166,6 +218,19 @@ pub(super) fn rules(s: &AppState, i: &Ink) -> El {
         "Penmail tags the rules it installs, so it can tell them from yours and put them back if they change."
     };
     let attn = if att > 0 { format!("{att} needs attention") } else { String::new() };
+    let apply_busy = st.loaded.apply_rules.running;
+    let header_actions = row()
+        .gap(8.0)
+        .center_y()
+        .child(
+            button(i, "rules-apply-existing", if apply_busy { "Applying…" } else { "Apply to existing mail" }, None, Tone::Ghost, Size::Sm)
+                .on_press(trigger_apply_existing),
+        )
+        .child(button(i, "new-rule", "New rule", Some("⌘N"), Tone::Ink, Size::Sm).on_press(|s: &mut AppState| {
+            if let Some(st) = &mut s.settings {
+                st.form = Some(crate::settings::RuleForm::default());
+            }
+        }));
     let mut content = col()
         .w_full()
         .child(page_header(
@@ -173,13 +238,61 @@ pub(super) fn rules(s: &AppState, i: &Ink) -> El {
             "Mailboxes",
             "Rules",
             "Penmail installs each rule as your provider's own, so it runs 24/7 even when your Mac is asleep.",
-            button(i, "new-rule", "New rule", Some("⌘N"), Tone::Ink, Size::Sm).on_press(|s: &mut AppState| {
-                if let Some(st) = &mut s.settings {
-                    st.form = Some(crate::settings::RuleForm::default());
-                }
-            }),
+            header_actions,
         ))
         .child(row().w_full().pt(20.0).justify_between().items_end().child(chips).child(lim.w(300.0)));
+    if st.loaded.apply_rules.running {
+        let ar = &st.loaded.apply_rules;
+        let frac = if ar.total == 0 { 0.0 } else { ar.scanned as f32 / ar.total as f32 };
+        content = content.child(
+            col()
+                .key("rules-apply-progress")
+                .mt(14.0)
+                .w_full()
+                .px(16.0)
+                .py(12.0)
+                .gap(8.0)
+                .fill(i.bg)
+                .border(1.0, i.border_strong)
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .center_y()
+                        .child(text("Applying rules to existing inbox mail…").font(sans(size::SM, 500.0)).color(i.ink))
+                        .child(
+                            text(format!("{} / {} scanned · {} matched", ar.scanned, ar.total, ar.matched))
+                                .font(mono(size::XS))
+                                .color(i.muted),
+                        ),
+                )
+                .child(progress(i, "rules-apply-bar", "Applying rules", frac, i.accent, ProgressSize::Sm)),
+        );
+    } else if let Some(msg) = &st.loaded.apply_rules.done_message {
+        let has_undo = !st.loaded.apply_rules.undo_ops.is_empty();
+        let mut bar = row()
+            .key("rules-apply-done")
+            .mt(14.0)
+            .w_full()
+            .px(16.0)
+            .py(10.0)
+            .gap(12.0)
+            .center_y()
+            .fill(i.bg)
+            .border(1.0, i.border_strong)
+            .child(icon(&icons::CHECK, 14.0).color(i.success))
+            .child(text(msg.clone()).font(sans(size::SM, 400.0)).color(i.emphasis).grow(1.0));
+        if has_undo {
+            bar = bar.child(button(i, "rules-apply-undo", "Undo", None, Tone::Ghost, Size::Sm).on_press(undo_apply_existing));
+        }
+        bar = bar.child(button(i, "rules-apply-dismiss", "Dismiss", None, Tone::Quiet, Size::Sm).on_press(|s: &mut AppState| {
+            if let Some(st) = &mut s.settings {
+                st.loaded.apply_rules.done_message = None;
+                st.loaded.apply_rules.undo_ops.clear();
+            }
+        }));
+        content = content.child(bar);
+    }
     if let Some(f) = &st.form {
         content = content.child(rule_form(s, i, f));
     }

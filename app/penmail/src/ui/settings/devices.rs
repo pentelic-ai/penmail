@@ -3,13 +3,13 @@
 use rune::{El, col, el, icon, row, text};
 
 use crate::icons;
-use crate::settings::Section;
+use crate::settings::{Section, SignedOutDevice};
 use crate::state::AppState;
 use crate::theme::{Ink, mono, sans, size};
 use crate::ui::limit_sheet::{meter, plan_badge};
 use crate::ui::parts::{Size, Tone, button, toggle};
 
-use super::{open, page_header, sec_head, set_row};
+use super::{open, page_header, sec_head, set_row_dense};
 
 fn ago(ts: Option<&str>, now: i64) -> String {
     let Some(t) = ts.and_then(|t| time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok()) else {
@@ -24,9 +24,21 @@ fn ago(ts: Option<&str>, now: i64) -> String {
     }
 }
 
+fn device_icon(model: Option<&str>) -> &'static rune::Icon {
+    let m = model.unwrap_or("").to_ascii_lowercase();
+    if m.contains("mini") {
+        &icons::MAC_MINI
+    } else if m.contains("imac") || m.contains("studio") || m.contains("display") {
+        &icons::MONITOR
+    } else {
+        &icons::LAPTOP
+    }
+}
+
 pub(super) fn devices(s: &AppState, i: &Ink) -> El {
     let st = s.settings.as_ref();
     let list = st.and_then(|st| st.loaded.devices.clone()).unwrap_or_default();
+    let signed_out = st.map(|st| st.loaded.signed_out_devices.clone()).unwrap_or_default();
     let limit = s.me.as_ref().and_then(|m| m.plan_limits.devices);
     let plan = s.me.as_ref().map(|m| m.plan_name()).unwrap_or("Free");
     let used = list.len() as u32;
@@ -39,27 +51,34 @@ pub(super) fn devices(s: &AppState, i: &Ink) -> El {
                 .w_full()
                 .px(20.0)
                 .py(16.0)
-                .gap(32.0)
+                .gap(28.0)
                 .center_y()
                 .fill(i.bg)
                 .border(1.0, i.border)
                 .child(
                     meter(i, "Devices", &format!("{used} of {l} devices on {plan}"), if l == 0 { 1.0 } else { used as f32 / l as f32 })
-                        .w(400.0),
+                        .grow(1.0)
+                        .min_w(240.0),
                 )
                 .child(el().w(1.0).h(32.0).fill(i.border))
                 .child(
-                    text(if used >= l {
-                        "To add another, sign one out or move to Plus."
-                    } else {
-                        "Each device keeps its own mailbox passwords in its Keychain."
-                    })
-                    .font(sans(size::SM, 400.0))
-                    .color(i.text)
-                    .grow(1.0)
-                    .wrap(),
-                )
-                .child(button(i, "see-plus", "See Plus", None, Tone::Ghost, Size::Sm).on_press(|s: &mut AppState| open(s, Section::Plan))),
+                    row()
+                        .gap(12.0)
+                        .center_y()
+                        .child(
+                            text(if used >= l {
+                                "To add another, sign one out or move to Plus."
+                            } else {
+                                "Each device keeps its own mailbox passwords in its Keychain."
+                            })
+                            .font(sans(size::SM, 400.0))
+                            .color(i.muted),
+                        )
+                        .child(
+                            button(i, "see-plus", "See Plus", None, Tone::Ghost, Size::Sm)
+                                .on_press(|s: &mut AppState| open(s, Section::Plan)),
+                        ),
+                ),
         );
     }
     body = body.child(sec_head(i, "Signed in", &format!("{used} device{}", if used == 1 { "" } else { "s" })));
@@ -67,13 +86,14 @@ pub(super) fn devices(s: &AppState, i: &Ink) -> El {
         body = body.child(text(e).font(sans(size::SM, 400.0)).color(i.warning).mt(12.0));
     }
     for d in list {
-        let model = [d.model.clone(), d.os.clone(), d.app_version.clone().map(|v| format!("Penmail {v}"))]
+        let model_text = [d.model.clone(), d.os.clone(), d.app_version.clone().map(|v| format!("Penmail {v}"))]
             .into_iter()
             .flatten()
             .filter(|x| !x.is_empty())
             .collect::<Vec<_>>()
             .join(" · ");
         let id = d.id.clone();
+        let dev_for_remove = d.clone();
         let confirm = st.and_then(|st| st.confirm_remove.clone()).as_deref() == Some(d.id.as_str());
         let control = if d.current {
             button(i, "this-mac-sign-out", "Sign out", None, Tone::Quiet, Size::Sm).on_press(|s: &mut AppState| s.confirm_sign_out = true)
@@ -90,9 +110,28 @@ pub(super) fn devices(s: &AppState, i: &Ink) -> El {
                         if let Some(st) = &mut s.settings {
                             st.confirm_remove = None;
                         }
-                        if !s.sample {
-                            crate::worker::remove_device(id.clone());
+                        if s.sample {
+                            let now_s = s.now_secs();
+                            if let Some(st) = &mut s.settings {
+                                if let Some(list) = &mut st.loaded.devices {
+                                    list.retain(|x| x.id != dev_for_remove.id);
+                                }
+                                st.loaded.signed_out_devices.insert(
+                                    0,
+                                    SignedOutDevice {
+                                        id: dev_for_remove.id.clone(),
+                                        name: dev_for_remove.name.clone(),
+                                        model: dev_for_remove.model.clone(),
+                                        os: dev_for_remove.os.clone(),
+                                        app_version: dev_for_remove.app_version.clone(),
+                                        signed_out_at: "Signed out just now".into(),
+                                        revoked_unix: now_s,
+                                    },
+                                );
+                            }
+                            return;
                         }
+                        crate::worker::remove_device(dev_for_remove.clone());
                     },
                 ))
         } else {
@@ -116,7 +155,7 @@ pub(super) fn devices(s: &AppState, i: &Ink) -> El {
                         .center()
                         .fill(i.bg)
                         .border(1.0, i.border_strong)
-                        .child(icon(&icons::LAPTOP, 16.0).color(i.emphasis)),
+                        .child(icon(device_icon(d.model.as_deref()), 16.0).color(i.emphasis)),
                 )
                 .child(
                     col()
@@ -136,21 +175,62 @@ pub(super) fn devices(s: &AppState, i: &Ink) -> El {
                                 el()
                             },
                         ))
-                        .child(text(model).font(mono(size::XS)).color(i.muted)),
+                        .child(text(model_text).font(mono(size::XS)).color(i.muted)),
                 )
                 .child(
                     text(if d.current { "Active now".to_owned() } else { ago(d.last_seen_at.as_deref(), now) })
                         .font(mono(size::XS))
                         .color(if d.current { i.success } else { i.muted })
-                        .w(200.0),
+                        .w(180.0),
                 )
-                .child(row().w(200.0).justify_end().child(control)),
+                .child(row().w(180.0).justify_end().child(control)),
         );
     }
+
+    if !signed_out.is_empty() {
+        body = body.child(sec_head(i, "Signed out", "Last 30 days"));
+        for d in signed_out {
+            let model_text = [d.model.clone(), d.os.clone(), d.app_version.clone().map(|v| format!("Penmail {v}"))]
+                .into_iter()
+                .flatten()
+                .filter(|x| !x.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            body = body.child(
+                row()
+                    .key(format!("device-signed-out-{}", d.id))
+                    .w_full()
+                    .py(14.0)
+                    .gap(14.0)
+                    .center_y()
+                    .opacity(0.6)
+                    .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+                    .child(
+                        row()
+                            .size(32.0, 32.0)
+                            .center()
+                            .fill(i.bg)
+                            .border(1.0, i.border_strong)
+                            .child(icon(device_icon(d.model.as_deref()), 16.0).color(i.emphasis)),
+                    )
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(4.0)
+                            .child(text(d.name).font(sans(size::BASE, 400.0)).color(i.ink))
+                            .child(text(model_text).font(mono(size::XS)).color(i.muted)),
+                    )
+                    .child(text(d.signed_out_at).font(mono(size::XS)).color(i.muted).w(180.0))
+                    .child(row().w(180.0).justify_end().child(text("Removed").font(mono(size::XS)).color(i.muted))),
+            );
+        }
+    }
+
     let approve_on = s.approve_devices;
     body = body
         .child(sec_head(i, "New devices", "End-to-end encrypted"))
-        .child(set_row(
+        .child(set_row_dense(
             i,
             "Approve new devices from this Mac",
             "A new device shows a 6-digit code. Approve it here when both codes match.",
@@ -161,7 +241,7 @@ pub(super) fn devices(s: &AppState, i: &Ink) -> El {
                 }
             }),
         ))
-        .child(set_row(
+        .child(set_row_dense(
             i,
             "Signing out a device",
             "Its slot frees up right away. It stops syncing next time it goes online; mail already on it stays there.",

@@ -108,6 +108,21 @@ impl Density {
     fn parse(s: &str) -> Option<Density> {
         Density::ALL.into_iter().find(|d| d.id() == s)
     }
+
+    /// The message list's density (A's `pref.density`, the one stored value).
+    pub const fn list(self) -> crate::inbox_view::Density {
+        match self {
+            Density::Comfortable => crate::inbox_view::Density::Standard,
+            Density::Compact => crate::inbox_view::Density::Compact,
+        }
+    }
+
+    pub const fn of_list(d: crate::inbox_view::Density) -> Self {
+        match d {
+            crate::inbox_view::Density::Standard => Density::Comfortable,
+            crate::inbox_view::Density::Compact => Density::Compact,
+        }
+    }
 }
 
 pub const fn preset_id(p: Preset) -> &'static str {
@@ -334,7 +349,10 @@ pub fn covers_reader(s: &AppState) -> bool {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Saved {
     pub onboarding: Option<String>,
+    /// Legacy `setting.density` (comfortable | compact), read once to seed `pref.density`.
     pub density: Option<String>,
+    /// The list already has its own `pref.density`.
+    pub list_density: bool,
     pub keymap: Option<String>,
 }
 
@@ -344,6 +362,7 @@ impl Saved {
         Saved {
             onboarding: store.kv(kv::ONBOARDING).ok().flatten(),
             density: setting(kv::DENSITY),
+            list_density: store.kv(crate::account::keys::DENSITY).ok().flatten().is_some(),
             keymap: store.kv(kv::KEYMAP).ok().flatten(),
         }
     }
@@ -371,9 +390,26 @@ pub fn resume(s: &mut AppState) {
 }
 
 pub fn apply(s: &mut AppState, saved: &Saved) {
+    // Older builds kept onboarding's density as `setting.density`; it seeds the list's
+    // `pref.density` once, then that one pref is the source.
+    if let Some(d) = saved.density.as_deref().and_then(Density::parse)
+        && !saved.list_density
+    {
+        s.inbox.density = d.list();
+        s.inbox.show_preview = d == Density::Comfortable;
+        if !s.sample {
+            crate::worker::set_pref(crate::account::keys::DENSITY, d.list().as_str());
+        }
+    }
     let o = &mut s.onboarding;
-    o.density = saved.density.as_deref().and_then(Density::parse).unwrap_or_default();
-    o.preset = saved.keymap.as_deref().and_then(parse_preset).unwrap_or_default();
+    o.density = Density::of_list(s.inbox.density);
+    if let Some(p) = saved.keymap.as_deref().and_then(parse_preset) {
+        o.preset = p;
+        if s.keymap.preset() != p && s.keymap == crate::keys::Keymap::default() {
+            s.keymap = crate::keys::Keymap::for_preset(p);
+        }
+    }
+    let o = &mut s.onboarding;
     o.flow = decide(saved.onboarding.as_deref(), s.accounts.len());
     o.checked_for = None;
     if o.flow == Some(Step::Providers) {
@@ -473,14 +509,18 @@ fn check_credentials(accounts: Vec<Account>) {
 
 // ───────────────────────────── personalize ─────────────────────────────
 
-/// Writes the personalize choices: appearance and density sync through the vault; the keymap
-/// preset stays on this Mac.
-pub fn save_choices(s: &AppState) {
+/// Writes the personalize choices. Density is the message list's own pref (`pref.density`, the
+/// same one Settings > Appearance and the list's toggle write); the appearance also syncs through
+/// the vault; the keymap preset is saved on this Mac and as the synced keymap.
+pub fn save_choices(s: &mut AppState) {
+    let (density, preset) = (s.onboarding.density, s.onboarding.preset);
+    s.set_density(density.list());
+    s.set_keymap_preset(preset);
     if s.sample {
         return;
     }
     let Some(ctx) = crate::worker::ctx() else { return };
-    let (look, density, preset) = (s.appearance, s.onboarding.density, s.onboarding.preset);
+    let look = s.appearance;
     let c = ctx.clone();
     ctx.rt.spawn_blocking(move || {
         let Some(store) = crate::worker::open_store(&c) else { return };
@@ -490,9 +530,7 @@ pub fn save_choices(s: &AppState) {
             }
             crate::vault::set_setting(&store, k, &serde_json::Value::String(v.to_owned())).is_ok()
         };
-        let changed = put(kv::APPEARANCE, look.as_str()) | put(kv::DENSITY, density.id());
-        let _ = store.set_kv(kv::KEYMAP, preset_id(preset));
-        if changed {
+        if put(kv::APPEARANCE, look.as_str()) {
             crate::sync::kick();
         }
     });
@@ -520,7 +558,11 @@ pub fn keymap(s: &AppState) -> keys::Keymap {
 /// Keycaps for `cmd`, preferring its single key ("E") over a ⌘ chord.
 pub fn caps(km: &keys::Keymap, cmd: Command) -> Vec<String> {
     let all = km.bindings_for(cmd);
-    all.iter().find(|b| matches!(b, keys::Binding::Single(keys::KeyMatch::Plain(_)))).or(all.first()).map(|b| b.caps()).unwrap_or_default()
+    all.iter()
+        .find(|b| matches!(b, keys::Binding::Single { key: keys::KeyMatch::Plain { .. } }))
+        .or(all.first())
+        .map(|b| b.caps())
+        .unwrap_or_default()
 }
 
 // ───────────────────────────── keys ─────────────────────────────
@@ -942,9 +984,20 @@ mod tests {
             assert_eq!(parse_preset(preset_id(p)), Some(p));
         }
         let mut s = AppState::new();
-        apply(&mut s, &Saved { onboarding: Some("personalize".into()), density: Some("compact".into()), keymap: Some("gmail".into()) });
+        apply(
+            &mut s,
+            &Saved {
+                onboarding: Some("personalize".into()),
+                density: Some("compact".into()),
+                list_density: false,
+                keymap: Some("gmail".into()),
+            },
+        );
         assert_eq!(s.onboarding.flow, Some(Step::Providers));
         assert_eq!((s.onboarding.density, s.onboarding.preset), (Density::Compact, Preset::Gmail));
+        // One density: the legacy synced value seeded the message list's own pref.
+        assert_eq!(s.inbox.density, crate::inbox_view::Density::Compact);
+        assert_eq!(s.keymap.preset(), Preset::Gmail);
     }
 
     #[test]

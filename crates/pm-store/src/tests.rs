@@ -985,3 +985,43 @@ fn drafts_persist_markdown_and_attachments_and_templates_crud() {
     assert!(s.delete_template("t1").unwrap());
     assert!(s.templates().unwrap().is_empty());
 }
+
+#[test]
+fn settings_store_reorder_stats_compact_and_kv_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Store::open(dir.path(), StoreKey::from_bytes([7; 32])).unwrap();
+    let a1 = account("acc-1", "one@fernhill.example");
+    let a2 = account("acc-2", "two@northwind.example");
+    s.upsert_account(&a1).unwrap();
+    s.upsert_account(&a2).unwrap();
+    let mb = inbox("acc-1");
+    s.upsert_mailbox(&mb).unwrap();
+    let mut m = msg("acc-1", 1, "Hello", "<m1@fernhill.example>", &[], 1_000);
+    m.size = 4096;
+    s.upsert_messages(&mut [m]).unwrap();
+
+    // Reorder accounts swaps order persistently.
+    s.reorder_accounts(&[a2.id.clone(), a1.id.clone()]).unwrap();
+    let ids: Vec<String> = s.accounts().unwrap().into_iter().map(|a| a.id.to_string()).collect();
+    assert_eq!(ids, vec!["acc-2", "acc-1"]);
+
+    // Account stats + inbox message listing.
+    let (count, bytes, _synced_at) = s.account_stats(&a1.id).unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(bytes, 4096);
+    assert_eq!(s.inbox_messages_for_account(&a1.id).unwrap().len(), 1);
+
+    // Storage stats and SQLite compaction.
+    let stats = s.storage_stats(dir.path());
+    assert!(stats.total_bytes() > 0);
+    s.compact().unwrap();
+
+    // KV prefix cleanup removes only matching keys.
+    s.set_kv("acct.acc-1.a", "1").unwrap();
+    s.set_kv("acct.acc-1.b", "2").unwrap();
+    s.set_kv("acct.acc-2.a", "3").unwrap();
+    s.delete_kv_prefix("acct.acc-1.").unwrap();
+    assert_eq!(s.kv("acct.acc-1.a").unwrap(), None);
+    assert_eq!(s.kv("acct.acc-1.b").unwrap(), None);
+    assert_eq!(s.kv("acct.acc-2.a").unwrap().as_deref(), Some("3"));
+}

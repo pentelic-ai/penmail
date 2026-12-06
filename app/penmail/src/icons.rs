@@ -276,6 +276,19 @@ lucide!(
     r#"<path d="M22 13V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v12c0 1.1.9 2 2 2h8"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/><path d="m16 19 2 2 4-4"/>"#
 );
 lucide!(MINUS, "pm-minus", r#"<line x1="5" y1="12" x2="19" y2="12"/>"#);
+lucide!(AT_SIGN, "pm-at-sign", r#"<circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"/>"#);
+lucide!(
+    GIT_BRANCH,
+    "pm-git-branch",
+    r#"<line x1="6" x2="6" y1="3" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>"#
+);
+lucide!(
+    MONITOR,
+    "pm-monitor",
+    r#"<rect width="20" height="14" x="2" y="3"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/>"#
+);
+lucide!(CHEVRON_LEFT, "pm-chevron-left", r#"<path d="m15 18-6-6 6-6"/>"#);
+lucide!(MAC_MINI, "pm-mac-mini", r#"<rect width="20" height="8" x="2" y="8"/><path d="M6 12h.01"/>"#);
 
 /// The Penmail mark (brand kit `mark.svg`): pocket at full ink, flap at 70%, lip at 20%.
 pub static MARK: Icon = Icon {
@@ -310,6 +323,34 @@ pub static ICLOUD: Icon = Icon {
     name: "pm-icloud",
     view: 24.0,
     body: r#"<path fill="currentColor" d="M13.762 4.29a6.5 6.5 0 0 0-5.669 3.332a3.6 3.6 0 0 0-1.523-.336a3.62 3.62 0 0 0-3.564 3.05A4.47 4.47 0 0 0 0 14.598a4.48 4.48 0 0 0 4.465 4.48h15.383A4.16 4.16 0 0 0 24 14.93a4.15 4.15 0 0 0-3.775-4.13a6.51 6.51 0 0 0-6.463-6.51"/>"#,
+};
+
+/// Fastmail's circular navy, blue and gold emblem.
+pub static FASTMAIL: Icon = Icon {
+    name: "pm-fastmail",
+    view: 0.0,
+    body: r##"<svg viewBox="0 0 64 64"><circle cx="32" cy="32" r="30" fill="#173963"/><path fill="#4578E6" d="M32 2a30 30 0 0 1 29.8 26.8C54 22.5 43.8 19 32 19c-9.8 0-18.3 4.2-23.4 11A30 30 0 0 1 32 2z"/><path fill="#F5B731" d="M57.6 47.6A30 30 0 0 1 12.6 54.8c8.8-3.8 16.5-10 22.8-18.2 7.5 1.8 15.2 5.4 22.2 11z"/><circle cx="29" cy="31" r="11" fill="#FFFFFF"/><circle cx="31.5" cy="31" r="5.5" fill="#173963"/></svg>"##,
+};
+
+/// Google's multicolor G mark (for the "Gmail coming soon" info banner on account-11).
+pub static GOOGLE: Icon = Icon {
+    name: "pm-google",
+    view: 0.0,
+    body: r##"<svg viewBox="0 0 256 262"><path fill="#4285F4" d="M255.878 133.451c0-10.734-.871-18.567-2.756-26.69H130.55v48.448h71.947c-1.45 12.04-9.283 30.172-26.69 42.356l-.244 1.622 38.755 30.023 2.685.268c24.659-22.774 38.875-56.282 38.875-96.027"/><path fill="#34A853" d="M130.55 261.1c35.248 0 64.839-11.605 86.453-31.622l-41.196-31.913c-11.024 7.688-25.82 13.055-45.257 13.055-34.523 0-63.824-22.773-74.269-54.25l-1.531.13-40.298 31.187-.527 1.465C35.393 231.798 79.49 261.1 130.55 261.1"/><path fill="#FBBC05" d="M56.281 156.37c-2.756-8.123-4.351-16.827-4.351-25.82 0-8.994 1.595-17.697 4.206-25.82l-.073-1.73L15.26 71.312l-1.335.635C5.077 89.644 0 109.517 0 130.55s5.077 40.905 13.925 58.602l42.356-32.782"/><path fill="#EB4335" d="M130.55 50.479c24.514 0 41.05 10.589 50.479 19.438l36.844-35.974C195.245 12.91 165.798 0 130.55 0 79.49 0 35.393 29.301 13.925 71.947l42.211 32.783c10.59-31.477 39.891-54.251 74.414-54.251"/></svg>"##,
+};
+
+/// Penmail app icon variant 1/2: bold geometric 'P' pen-nib mark (settings-05).
+pub static APP_ICON_NIB: Icon = Icon {
+    name: "pm-app-nib",
+    view: 24.0,
+    body: r##"<path fill-rule="evenodd" clip-rule="evenodd" fill="currentColor" d="M5.5 3H13.6C17.2 3 19.5 5.1 19.5 8.4C19.5 11.7 17.2 13.8 13.6 13.8H9V17.4L7.25 21.4L5.5 17.4V3ZM9 6V10.8H13.1C15 10.8 16.1 9.9 16.1 8.4C16.1 6.9 15 6 13.1 6H9Z"/><circle cx="7.25" cy="15.3" r="1.25" fill="#6B8FFF"/>"##,
+};
+
+/// Penmail app icon variant 3: crisp 14x14 pixel bitmap 'P.' mark (settings-05).
+pub static APP_ICON_PIXEL: Icon = Icon {
+    name: "pm-app-pixel",
+    view: 14.0,
+    body: r##"<rect x="3" y="2" width="2" height="10" fill="currentColor"/><rect x="5" y="2" width="4" height="2" fill="currentColor"/><rect x="9" y="3" width="2" height="4" fill="currentColor"/><rect x="5" y="6" width="4" height="2" fill="currentColor"/><rect x="7" y="4" width="1" height="1" fill="#6B8FFF"/><rect x="10" y="10" width="2" height="2" fill="#6B8FFF"/>"##,
 };
 
 #[cfg(test)]
