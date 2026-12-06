@@ -16,7 +16,7 @@
 //! - **Rate limit:** Resend allows a few requests a second; 429 waits out `retry-after`.
 
 use async_trait::async_trait;
-use pm_core::{AccountId, Address, Flags, Mailbox, MailboxId, MailboxRole, MessageId, MessageMeta, ThreadId};
+use pm_core::{AccountId, Address, Attachment, Flags, Mailbox, MailboxId, MailboxRole, MessageId, MessageMeta, ThreadId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -176,15 +176,16 @@ impl ResendProvider {
 
     /// Walks a list newest-first, starting after `after` (older than it) or from the top, and
     /// stops at `stop` (a stored id: everything below is known), after `max` messages, or at the
-    /// end. Returns (messages, reached the oldest, the newest id seen).
+    /// end. Returns (messages, attachments, reached the oldest, the newest id seen).
     async fn collect(
         &self,
         mailbox: &Mailbox,
         after: Option<&str>,
         stop: Option<&str>,
         max: usize,
-    ) -> Result<(Vec<MessageMeta>, bool, Option<String>)> {
+    ) -> Result<(Vec<MessageMeta>, Vec<(MessageId, Vec<Attachment>)>, bool, Option<String>)> {
         let mut out = Vec::new();
+        let mut atts = Vec::new();
         let mut cursor = after.map(|a| format!("&after={a}")).unwrap_or_default();
         let mut newest = None;
         loop {
@@ -199,15 +200,22 @@ impl ResendProvider {
             }
             for e in &l.data {
                 if stop == Some(e.id.as_str()) {
-                    return Ok((out, false, newest));
+                    return Ok((out, atts, false, newest));
                 }
                 if self.mine(&mailbox.remote_name, e) {
-                    out.push(self.meta(&mailbox.id, e));
+                    let mm = self.meta(&mailbox.id, e);
+                    if let Some(list) = &e.attachments {
+                        let parsed = parse_resend_attachments(&mm.id, list);
+                        if !parsed.is_empty() {
+                            atts.push((mm.id.clone(), parsed));
+                        }
+                    }
+                    out.push(mm);
                 }
             }
             match l.data.last() {
                 Some(last) if l.has_more && out.len() < max => cursor = format!("&after={}", last.id),
-                _ => return Ok((out, !l.has_more, newest)),
+                _ => return Ok((out, atts, !l.has_more, newest)),
             }
         }
     }
@@ -262,6 +270,22 @@ pub fn send_body(msg: &Outgoing) -> Value {
     body
 }
 
+/// Parses Resend's JSON `attachments` array into Penmail [`Attachment`] records.
+pub fn parse_resend_attachments(msg_id: &MessageId, list: &[Value]) -> Vec<Attachment> {
+    list.iter()
+        .enumerate()
+        .map(|(idx, v)| {
+            let id = v["id"].as_str().map(str::to_owned).unwrap_or_else(|| format!("resend-{idx}"));
+            let filename = v["filename"].as_str().unwrap_or("attachment").to_owned();
+            let content_type = v["content_type"].as_str().unwrap_or("application/octet-stream").to_ascii_lowercase();
+            let size = v["size"].as_u64().unwrap_or(0);
+            let content_id = v["content_id"].as_str().map(crate::parse::bare_id).filter(|s| !s.is_empty());
+            let inline = v["content_disposition"].as_str().is_some_and(|d| d.eq_ignore_ascii_case("inline"));
+            Attachment { id: id.clone(), message: msg_id.clone(), filename, content_type, size, content_id, inline, part_id: Some(id) }
+        })
+        .collect()
+}
+
 /// A minimal RFC 5322 source from a received email's JSON, when the raw download isn't there.
 fn rebuild(e: &Value) -> Vec<u8> {
     let h = |k: &str| e[k].as_str().unwrap_or("").replace(['\r', '\n'], " ");
@@ -273,6 +297,17 @@ fn rebuild(e: &Value) -> Vec<u8> {
         h("subject"),
         h("message_id")
     );
+    if let Some(auth) = e.get("authentication").and_then(Value::as_object) {
+        let mut parts = Vec::new();
+        for key in ["spf", "dkim", "dmarc"] {
+            if let Some(val) = auth.get(key).and_then(Value::as_str) {
+                parts.push(format!("{key}={val}"));
+            }
+        }
+        if !parts.is_empty() {
+            out.push_str(&format!("Authentication-Results: resend; {}\r\n", parts.join("; ")));
+        }
+    }
     match (e["html"].as_str(), e["text"].as_str()) {
         (_, Some(t)) if !t.is_empty() => out.push_str(&format!("Content-Type: text/plain; charset=utf-8\r\n\r\n{t}")),
         (Some(html), _) => out.push_str(&format!("Content-Type: text/html; charset=utf-8\r\n\r\n{html}")),
@@ -304,8 +339,8 @@ impl Provider for ResendProvider {
     }
 
     async fn fetch_recent(&self, mailbox: &Mailbox, limit: u32) -> Result<FetchBatch> {
-        let (messages, _, _) = self.collect(mailbox, None, None, limit as usize).await?;
-        Ok(FetchBatch { messages, ..FetchBatch::default() })
+        let (messages, attachments, _, _) = self.collect(mailbox, None, None, limit as usize).await?;
+        Ok(FetchBatch { messages, attachments, ..FetchBatch::default() })
     }
 
     async fn sync_deltas(&self, reqs: &[DeltaRequest], window: u32) -> Result<Vec<Delta>> {
@@ -314,12 +349,13 @@ impl Provider for ResendProvider {
             // New mail is everything above the newest id seen last time.
             let mode = if r.token.is_some() { SyncMode::Token } else { SyncMode::Full };
             let max = if r.token.is_some() { usize::MAX } else { window as usize };
-            let (messages, reached_end, newest) = self.collect(&r.mailbox, None, r.token.as_deref(), max).await?;
+            let (messages, attachments, reached_end, newest) = self.collect(&r.mailbox, None, r.token.as_deref(), max).await?;
             let mut d = Delta { mode, token: newest.or_else(|| r.token.clone()), ..Delta::default() };
             if mode == SyncMode::Full {
                 d.backfill_done = Some(reached_end);
             }
             d.messages = messages;
+            d.attachments = attachments;
             out.push(d);
         }
         Ok(out)
@@ -329,8 +365,8 @@ impl Provider for ResendProvider {
         let Some(oldest) = req.oldest_remote_id.clone() else {
             return Ok(Delta { backfill_done: Some(true), ..Delta::default() });
         };
-        let (messages, reached_end, _) = self.collect(&req.mailbox, Some(&oldest), None, batch as usize).await?;
-        Ok(Delta { messages, backfill_done: Some(reached_end), ..Delta::default() })
+        let (messages, attachments, reached_end, _) = self.collect(&req.mailbox, Some(&oldest), None, batch as usize).await?;
+        Ok(Delta { messages, attachments, backfill_done: Some(reached_end), ..Delta::default() })
     }
 
     async fn fetch_raw(&self, msg: &MessageMeta) -> Result<Vec<u8>> {
@@ -348,6 +384,36 @@ impl Provider for ResendProvider {
             }
         }
         Ok(rebuild(&e))
+    }
+
+    async fn fetch_attachments(&self, msg: &MessageMeta) -> Result<Vec<Attachment>> {
+        let id = msg.remote_id.as_deref().ok_or_else(|| Error::Other("Resend: message has no id".into()))?;
+        let path = format!("/emails/receiving/{id}/attachments");
+        let v: Value = self.get(&path).await?.json().await.map_err(|e| Error::Other(format!("Resend: {e}")))?;
+        let list = v["data"].as_array().cloned().unwrap_or_default();
+        Ok(parse_resend_attachments(&msg.id, &list))
+    }
+
+    async fn fetch_attachment(&self, msg: &MessageMeta, att: &Attachment) -> Result<Vec<u8>> {
+        let id = msg.remote_id.as_deref().ok_or_else(|| Error::Other("Resend: message has no id".into()))?;
+        let att_id = att.part_id.as_deref().unwrap_or(&att.id);
+        let path = format!("/emails/receiving/{id}/attachments/{att_id}");
+        if let Ok(res) = self.get(&path).await
+            && let Ok(v) = res.json::<Value>().await
+            && let Some(u) = v["download_url"].as_str()
+            && let Ok(dl) = self.http.get(u).send().await
+            && dl.status().is_success()
+            && let Ok(bytes) = dl.bytes().await
+        {
+            return Ok(bytes.to_vec());
+        }
+        let raw = self.fetch_raw(msg).await?;
+        let parts = crate::parse::attachments(&msg.id, &raw);
+        parts
+            .into_iter()
+            .find(|(a, _)| a.filename == att.filename || a.id == att.id)
+            .map(|(_, b)| b)
+            .ok_or_else(|| Error::Other(format!("Resend: attachment {} not found", att.filename)))
     }
 
     async fn send(&self, msg: &Outgoing) -> Result<String> {

@@ -9,11 +9,12 @@
 
 use std::time::Duration;
 
+use async_imap::imap_proto::{BodyContentCommon, BodyContentSinglePart, BodyStructure, ContentEncoding, MessageSection, SectionPath};
 use async_imap::types::{Fetch, NameAttribute};
 use async_imap::{Client, Session};
 use async_trait::async_trait;
 use futures::TryStreamExt;
-use pm_core::{AccountId, Flags, ImapSettings, Mailbox, MailboxId, MailboxRole, MessageMeta, Security};
+use pm_core::{AccountId, Attachment, Flags, ImapSettings, Mailbox, MailboxId, MailboxRole, MessageId, MessageMeta, Security};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio_native_tls::TlsStream;
@@ -314,6 +315,8 @@ impl Provider for ImapProvider {
             batch.present_uids = h.uids;
             batch.messages = h.messages;
             batch.bodies = h.bodies;
+            batch.attachments = h.attachments;
+            batch.auth_results = h.auth_results;
             Ok(batch)
         })
         .await?;
@@ -357,6 +360,8 @@ impl Provider for ImapProvider {
                 let h = self.headers(&mut s, mailbox, uidv, &take.join(","), true).await?;
                 d.messages = h.messages;
                 d.bodies = h.bodies;
+                d.attachments = h.attachments;
+                d.auth_results = h.auth_results;
             }
             d.backfill_done.get_or_insert(false);
             Ok(d)
@@ -378,6 +383,57 @@ impl Provider for ImapProvider {
         .await?;
         let _ = s.logout().await;
         Ok(raw)
+    }
+
+    async fn fetch_attachment(&self, msg: &MessageMeta, att: &Attachment) -> Result<Vec<u8>> {
+        if let Some(section) = att.part_id.as_deref()
+            && let Some(nums) = parse_section_nums(section)
+        {
+            let mut s = self.session().await?;
+            let remote = remote_name(&msg.mailbox, &self.account);
+            let fetched = timed("FETCH PART", async {
+                s.examine(&remote).await.map_err(imap_err)?;
+                let query = format!("(UID BODY.PEEK[{section}.MIME] BODY.PEEK[{section}])");
+                let fetches: Vec<Fetch> =
+                    s.uid_fetch(msg.uid.to_string(), &query).await.map_err(imap_err)?.try_collect().await.map_err(imap_err)?;
+                let mime_path = SectionPath::Part(nums.clone(), Some(MessageSection::Mime));
+                let body_path = SectionPath::Part(nums, None);
+                for f in &fetches {
+                    if let Some(body) = f.section(&body_path) {
+                        let mime = f.section(&mime_path).unwrap_or(b"Content-Type: application/octet-stream\r\n\r\n");
+                        let mut combined = Vec::with_capacity(mime.len() + 4 + body.len());
+                        combined.extend_from_slice(mime);
+                        if !combined.ends_with(b"\r\n\r\n") && !combined.ends_with(b"\n\n") {
+                            combined.extend_from_slice(b"\r\n");
+                        }
+                        combined.extend_from_slice(body);
+                        if let Some(parsed) = mail_parser::MessageParser::new().parse(&combined)
+                            && let Some(part) = parsed.root().parts().next()
+                        {
+                            return Ok(Some(part.decoded().into_owned()));
+                        }
+                        return Ok(Some(body.to_vec()));
+                    }
+                }
+                Ok::<Option<Vec<u8>>, Error>(None)
+            })
+            .await?;
+            let _ = s.logout().await;
+            if let Some(bytes) = fetched {
+                return Ok(bytes);
+            }
+        }
+        let raw = self.fetch_raw(msg).await?;
+        let parts = parse::attachments(&msg.id, &raw);
+        parts
+            .into_iter()
+            .find(|(a, _)| {
+                a.id == att.id
+                    || (att.content_id.is_some() && a.content_id == att.content_id)
+                    || (!att.filename.is_empty() && a.filename == att.filename)
+            })
+            .map(|(_, b)| b)
+            .ok_or_else(|| Error::Imap(format!("attachment {} not found", att.filename)))
     }
 
     async fn send(&self, msg: &Outgoing) -> Result<String> {
@@ -426,26 +482,30 @@ impl Provider for ImapProvider {
 struct Headers {
     messages: Vec<MessageMeta>,
     bodies: Vec<(pm_core::MessageId, Vec<u8>, String)>,
+    attachments: Vec<(pm_core::MessageId, Vec<Attachment>)>,
+    auth_results: Vec<(pm_core::MessageId, String)>,
     uids: Vec<u32>,
 }
 
 impl ImapProvider {
-    /// Headers, flags and sizes for `set` (sequence numbers, or UIDs when `by_uid`), plus whole
-    /// sources of the small ones: snippets, an instant reader and body search without partial
-    /// fetches (which some servers format incorrectly).
+    /// Headers, flags, BODYSTRUCTURE and sizes for `set` (sequence numbers, or UIDs when `by_uid`),
+    /// plus whole sources of the small ones: snippets, an instant reader and body search without
+    /// partial fetches (which some servers format incorrectly).
     async fn headers(&self, s: &mut ImapSession, mailbox: &Mailbox, uid_validity: u32, set: &str, by_uid: bool) -> Result<Headers> {
-        const Q: &str = "(UID FLAGS RFC822.SIZE INTERNALDATE BODY.PEEK[HEADER])";
+        const Q: &str = "(UID FLAGS RFC822.SIZE INTERNALDATE BODYSTRUCTURE BODY.PEEK[HEADER])";
         let fetches: Vec<Fetch> = if by_uid {
             s.uid_fetch(set, Q).await.map_err(imap_err)?.try_collect().await.map_err(imap_err)?
         } else {
             s.fetch(set, Q).await.map_err(imap_err)?.try_collect().await.map_err(imap_err)?
         };
-        let mut h = Headers { messages: Vec::new(), bodies: Vec::new(), uids: Vec::new() };
+        let mut h =
+            Headers { messages: Vec::new(), bodies: Vec::new(), attachments: Vec::new(), auth_results: Vec::new(), uids: Vec::new() };
         for f in &fetches {
             let Some(uid) = f.uid else { continue };
             h.uids.push(uid);
             let Some(head) = f.header() else { continue };
-            h.messages.push(parse::imap_meta(
+            let parsed_head = parse::parse(head);
+            let mut m = parse::imap_meta(
                 &self.account,
                 &mailbox.id,
                 uid_validity,
@@ -455,7 +515,20 @@ impl ImapProvider {
                 flags_of(f),
                 f.size.unwrap_or(0),
                 f.internal_date().map(|d| d.timestamp()),
-            ));
+            );
+            if let Some(auth) = parsed_head.auth_results {
+                h.auth_results.push((m.id.clone(), auth));
+            }
+            if let Some(bs) = f.bodystructure() {
+                let atts = parse_bodystructure(&m.id, bs);
+                if atts.iter().any(|a| !a.inline) {
+                    m.has_attachments = true;
+                }
+                if !atts.is_empty() {
+                    h.attachments.push((m.id.clone(), atts));
+                }
+            }
+            h.messages.push(m);
         }
         let small: Vec<String> = h.messages.iter().filter(|m| m.size > 0 && m.size <= PREFETCH_MAX).map(|m| m.uid.to_string()).collect();
         if !small.is_empty() {
@@ -511,6 +584,8 @@ impl ImapProvider {
                 let h = self.headers(s, &r.mailbox, uidv, &set.join(","), true).await?;
                 d.messages = h.messages;
                 d.bodies = h.bodies;
+                d.attachments = h.attachments;
+                d.auth_results = h.auth_results;
             }
         }
         let Some(lowest) = r.lowest_uid else {
@@ -596,9 +671,99 @@ impl ImapProvider {
         d.present = Some(h.uids);
         d.messages = h.messages;
         d.bodies = h.bodies;
+        d.attachments = h.attachments;
+        d.auth_results = h.auth_results;
         d.backfill_done = Some(first == 1);
         Ok(d)
     }
+}
+
+/// Extracts incoming attachment metadata from an IMAP `BODYSTRUCTURE` tree (RFC 3501 §7.4.2).
+pub fn parse_bodystructure(msg_id: &MessageId, bs: &BodyStructure<'_>) -> Vec<Attachment> {
+    let mut out = Vec::new();
+    walk_bodystructure(msg_id, bs, "", false, &mut out);
+    out
+}
+
+fn walk_bodystructure(msg_id: &MessageId, bs: &BodyStructure<'_>, prefix: &str, in_related: bool, out: &mut Vec<Attachment>) {
+    match bs {
+        BodyStructure::Multipart { common, bodies, .. } => {
+            let related = in_related || common.ty.subtype.eq_ignore_ascii_case("related");
+            for (idx, child) in bodies.iter().enumerate() {
+                let part_num = if prefix.is_empty() { format!("{}", idx + 1) } else { format!("{prefix}.{}", idx + 1) };
+                walk_bodystructure(msg_id, child, &part_num, related, out);
+            }
+        }
+        BodyStructure::Basic { common, other, .. } | BodyStructure::Text { common, other, .. } => {
+            let section = if prefix.is_empty() { "1".to_owned() } else { prefix.to_owned() };
+            if let Some(att) = attachment_from_part(msg_id, &section, common, other, in_related) {
+                out.push(att);
+            }
+        }
+        BodyStructure::Message { common, other, body, .. } => {
+            let section = if prefix.is_empty() { "1".to_owned() } else { prefix.to_owned() };
+            if let Some(att) = attachment_from_part(msg_id, &section, common, other, in_related) {
+                out.push(att);
+            } else {
+                walk_bodystructure(msg_id, body, &section, in_related, out);
+            }
+        }
+    }
+}
+
+fn attachment_from_part(
+    msg_id: &MessageId,
+    section: &str,
+    common: &BodyContentCommon<'_>,
+    other: &BodyContentSinglePart<'_>,
+    in_related: bool,
+) -> Option<Attachment> {
+    let ty = common.ty.ty.to_ascii_lowercase();
+    let sub = common.ty.subtype.to_ascii_lowercase();
+    let content_type = format!("{ty}/{sub}");
+    let disp_ty = common.disposition.as_ref().map(|d| d.ty.to_ascii_lowercase());
+    let disp_filename = common
+        .disposition
+        .as_ref()
+        .and_then(|d| d.params.as_ref())
+        .and_then(|ps| ps.iter().find(|(k, _)| k.eq_ignore_ascii_case("filename")).map(|(_, v)| v.to_string()));
+    let ct_name =
+        common.ty.params.as_ref().and_then(|ps| ps.iter().find(|(k, _)| k.eq_ignore_ascii_case("name")).map(|(_, v)| v.to_string()));
+    let filename = disp_filename.or(ct_name);
+    let content_id = other.id.as_deref().map(parse::bare_id).filter(|s| !s.is_empty());
+
+    let is_plain_or_html = ty == "text" && matches!(sub.as_str(), "plain" | "html");
+    let explicit_attachment = disp_ty.as_deref() == Some("attachment");
+    let explicit_inline = disp_ty.as_deref() == Some("inline");
+    let is_calendar = content_type == "text/calendar" || content_type == "application/ics";
+    if is_plain_or_html && !explicit_attachment && filename.is_none() {
+        return None;
+    }
+    if !explicit_attachment && !explicit_inline && !is_calendar && filename.is_none() && content_id.is_none() && ty == "text" {
+        return None;
+    }
+
+    let inline = !explicit_attachment && (explicit_inline || (in_related && content_id.is_some()));
+    let decoded_size = match other.transfer_encoding {
+        ContentEncoding::Base64 => (u64::from(other.octets) * 3) / 4,
+        _ => u64::from(other.octets),
+    };
+    let name = filename.unwrap_or_else(|| if is_calendar { "invite.ics".into() } else { format!("part-{section}.{sub}") });
+    Some(Attachment {
+        id: section.to_owned(),
+        message: msg_id.clone(),
+        filename: name,
+        content_type,
+        size: decoded_size,
+        content_id,
+        inline,
+        part_id: Some(section.to_owned()),
+    })
+}
+
+fn parse_section_nums(section: &str) -> Option<Vec<u32>> {
+    let nums: std::result::Result<Vec<u32>, _> = section.split('.').map(str::parse::<u32>).collect();
+    nums.ok().filter(|v| !v.is_empty())
 }
 
 /// What the server can do, from CAPABILITY.
@@ -843,5 +1008,104 @@ mod tests {
     fn debug_hides_the_password() {
         let p = ImapProvider::new(AccountId::new("a"), ImapSettings::guess("a@b.example").unwrap(), "hunter2".into());
         assert!(!format!("{p:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn parses_bodystructure_attachments_and_inline_parts() {
+        use async_imap::imap_proto::{ContentDisposition, ContentType};
+        use std::borrow::Cow;
+
+        let text = BodyStructure::Text {
+            common: BodyContentCommon {
+                ty: ContentType { ty: Cow::Borrowed("TEXT"), subtype: Cow::Borrowed("PLAIN"), params: None },
+                disposition: None,
+                language: None,
+                location: None,
+            },
+            other: BodyContentSinglePart {
+                id: None,
+                md5: None,
+                octets: 200,
+                description: None,
+                transfer_encoding: ContentEncoding::SevenBit,
+            },
+            lines: 5,
+            extension: None,
+        };
+        let inline_png = BodyStructure::Basic {
+            common: BodyContentCommon {
+                ty: ContentType {
+                    ty: Cow::Borrowed("IMAGE"),
+                    subtype: Cow::Borrowed("PNG"),
+                    params: Some(vec![(Cow::Borrowed("name"), Cow::Borrowed("role-matrix.png"))]),
+                },
+                disposition: Some(ContentDisposition {
+                    ty: Cow::Borrowed("INLINE"),
+                    params: Some(vec![(Cow::Borrowed("filename"), Cow::Borrowed("role-matrix.png"))]),
+                }),
+                language: None,
+                location: None,
+            },
+            other: BodyContentSinglePart {
+                id: Some(Cow::Borrowed("<img1@brightwater.example>")),
+                md5: None,
+                octets: 245_760,
+                description: None,
+                transfer_encoding: ContentEncoding::Base64,
+            },
+            extension: None,
+        };
+        let pdf = BodyStructure::Basic {
+            common: BodyContentCommon {
+                ty: ContentType { ty: Cow::Borrowed("APPLICATION"), subtype: Cow::Borrowed("PDF"), params: None },
+                disposition: Some(ContentDisposition {
+                    ty: Cow::Borrowed("ATTACHMENT"),
+                    params: Some(vec![(Cow::Borrowed("filename"), Cow::Borrowed("Brightwater-MSA-2027-v3.pdf"))]),
+                }),
+                language: None,
+                location: None,
+            },
+            other: BodyContentSinglePart {
+                id: None,
+                md5: None,
+                octets: 2_000_000,
+                description: None,
+                transfer_encoding: ContentEncoding::Base64,
+            },
+            extension: None,
+        };
+        let root = BodyStructure::Multipart {
+            common: BodyContentCommon {
+                ty: ContentType { ty: Cow::Borrowed("MULTIPART"), subtype: Cow::Borrowed("MIXED"), params: None },
+                disposition: None,
+                language: None,
+                location: None,
+            },
+            bodies: vec![
+                BodyStructure::Multipart {
+                    common: BodyContentCommon {
+                        ty: ContentType { ty: Cow::Borrowed("MULTIPART"), subtype: Cow::Borrowed("RELATED"), params: None },
+                        disposition: None,
+                        language: None,
+                        location: None,
+                    },
+                    bodies: vec![text, inline_png],
+                    extension: None,
+                },
+                pdf,
+            ],
+            extension: None,
+        };
+        let atts = parse_bodystructure(&MessageId::new("m1"), &root);
+        assert_eq!(atts.len(), 2);
+        assert_eq!(atts[0].filename, "role-matrix.png");
+        assert_eq!(atts[0].part_id.as_deref(), Some("1.2"));
+        assert!(atts[0].inline);
+        assert_eq!(atts[0].content_id.as_deref(), Some("img1@brightwater.example"));
+        assert_eq!(atts[0].size, 184_320);
+        assert_eq!(atts[1].filename, "Brightwater-MSA-2027-v3.pdf");
+        assert_eq!(atts[1].part_id.as_deref(), Some("2"));
+        assert!(!atts[1].inline);
+        assert_eq!(atts[1].size, 1_500_000);
     }
 }

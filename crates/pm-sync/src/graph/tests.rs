@@ -506,3 +506,73 @@ fn send_later_sets_the_deferred_send_time() {
         "PidTagDeferredSendTime: Exchange holds it in the Outbox until then"
     );
 }
+
+#[tokio::test]
+async fn lists_and_downloads_graph_attachments() {
+    let (server, p, _) = setup().await;
+    Mock::given(method("GET"))
+        .and(path("/me/messages/AAMkAGm1/attachments"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [
+                {
+                    "id": "att-1",
+                    "name": "Brightwater-MSA-2027-v3.pdf",
+                    "contentType": "application/pdf",
+                    "size": 1468006,
+                    "isInline": false,
+                    "contentId": null
+                },
+                {
+                    "id": "att-2",
+                    "name": "logo.png",
+                    "contentType": "image/png",
+                    "size": 4096,
+                    "isInline": true,
+                    "contentId": "<logo@bw>"
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/me/messages/AAMkAGm1/attachments/att-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "att-1",
+            "name": "Brightwater-MSA-2027-v3.pdf",
+            "contentType": "application/pdf",
+            "size": 8,
+            "contentBytes": "JVBERi0xLjc="
+        })))
+        .mount(&server)
+        .await;
+
+    let msg = MessageMeta {
+        id: message_id(&AccountId::new("acc"), "AAMkAGm1"),
+        account: AccountId::new("acc"),
+        mailbox: MailboxId::new("acc/AQMkAInbox"),
+        uid: 0,
+        remote_id: Some("AAMkAGm1".into()),
+        message_id: None,
+        in_reply_to: None,
+        references: vec![],
+        thread: ThreadId::new("conv:1"),
+        from: None,
+        to: vec![],
+        cc: vec![],
+        subject: "MSA".into(),
+        snippet: String::new(),
+        date: 0,
+        flags: Flags::default(),
+        size: 0,
+        has_attachments: true,
+    };
+    let atts = p.fetch_attachments(&msg).await.unwrap();
+    assert_eq!(atts.len(), 2);
+    assert_eq!(atts[0].filename, "Brightwater-MSA-2027-v3.pdf");
+    assert!(!atts[0].inline);
+    assert_eq!(atts[1].content_id.as_deref(), Some("logo@bw"));
+    assert!(atts[1].inline);
+
+    let bytes = p.fetch_attachment(&msg, &atts[0]).await.unwrap();
+    assert_eq!(bytes, b"%PDF-1.7");
+}

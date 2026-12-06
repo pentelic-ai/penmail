@@ -5,10 +5,16 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod attachment;
+pub mod auth;
+pub mod calendar;
 pub mod compose;
 mod error;
 mod ids;
 
+pub use attachment::{Attachment, format_size};
+pub use auth::{AuthResults, AuthTone, AuthVerdict};
+pub use calendar::{CalendarInvite, RsvpStatus};
 pub use error::{Error, Result};
 pub use ids::{AccountId, MailboxId, MessageId, ThreadId};
 

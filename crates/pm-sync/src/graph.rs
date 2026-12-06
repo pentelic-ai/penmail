@@ -17,7 +17,8 @@
 pub mod oauth;
 
 use async_trait::async_trait;
-use pm_core::{AccountId, Address, Flags, Mailbox, MailboxId, MailboxRole, MessageId, MessageMeta, ThreadId};
+use base64::Engine as _;
+use pm_core::{AccountId, Address, Attachment, Flags, Mailbox, MailboxId, MailboxRole, MessageId, MessageMeta, ThreadId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -90,6 +91,30 @@ struct FlagStatus {
 }
 
 #[derive(Debug, Deserialize)]
+struct GHeader {
+    name: String,
+    value: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GAttachment {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    content_type: Option<String>,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    is_inline: bool,
+    #[serde(default)]
+    content_id: Option<String>,
+    #[serde(default)]
+    content_bytes: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GMessage {
     id: String,
@@ -109,6 +134,8 @@ struct GMessage {
     flag: Option<FlagStatus>,
     has_attachments: Option<bool>,
     is_draft: Option<bool>,
+    #[serde(default)]
+    internet_message_headers: Vec<GHeader>,
 }
 
 fn addr(r: &Recipient) -> Option<Address> {
@@ -269,7 +296,19 @@ impl GraphProvider {
                 if m.removed.is_some() {
                     d.removed_ids.push(message_id(&self.account, &m.id));
                 } else {
-                    d.messages.push(meta(&self.account, &mailbox.id, m));
+                    let mm = meta(&self.account, &mailbox.id, m);
+                    if let Some(auth) = m
+                        .internet_message_headers
+                        .iter()
+                        .find(|h| {
+                            h.name.eq_ignore_ascii_case("Authentication-Results")
+                                || h.name.eq_ignore_ascii_case("X-MS-Exchange-Authentication-Results")
+                        })
+                        .map(|h| h.value.clone())
+                    {
+                        d.auth_results.push((mm.id.clone(), auth));
+                    }
+                    d.messages.push(mm);
                 }
             }
             delta_link = p.delta.or(delta_link);
@@ -439,6 +478,39 @@ impl Provider for GraphProvider {
     async fn fetch_raw(&self, msg: &MessageMeta) -> Result<Vec<u8>> {
         let id = msg.remote_id.as_deref().ok_or_else(|| Error::Other("Graph: message has no id".into()))?;
         let res = self.call(reqwest::Method::GET, &format!("/me/messages/{id}/$value"), None).await?;
+        Ok(check(res).await?.bytes().await.map_err(|e| Error::Other(format!("Graph: {e}")))?.to_vec())
+    }
+
+    async fn fetch_attachments(&self, msg: &MessageMeta) -> Result<Vec<Attachment>> {
+        let id = msg.remote_id.as_deref().ok_or_else(|| Error::Other("Graph: message has no id".into()))?;
+        let path = format!("/me/messages/{id}/attachments?$select=id,name,contentType,size,isInline,contentId");
+        let page: Page<GAttachment> = self.get_json(&path).await?;
+        Ok(page
+            .value
+            .into_iter()
+            .map(|a| Attachment {
+                id: a.id.clone(),
+                message: msg.id.clone(),
+                filename: a.name.unwrap_or_else(|| "attachment".into()),
+                content_type: a.content_type.unwrap_or_else(|| "application/octet-stream".into()).to_ascii_lowercase(),
+                size: a.size,
+                content_id: a.content_id.as_deref().map(crate::parse::bare_id).filter(|s| !s.is_empty()),
+                inline: a.is_inline,
+                part_id: Some(a.id),
+            })
+            .collect())
+    }
+
+    async fn fetch_attachment(&self, msg: &MessageMeta, att: &Attachment) -> Result<Vec<u8>> {
+        let id = msg.remote_id.as_deref().ok_or_else(|| Error::Other("Graph: message has no id".into()))?;
+        let att_id = att.part_id.as_deref().unwrap_or(&att.id);
+        let got: GAttachment = self.get_json(&format!("/me/messages/{id}/attachments/{att_id}")).await?;
+        if let Some(b64) = got.content_bytes {
+            return base64::engine::general_purpose::STANDARD
+                .decode(b64.trim())
+                .map_err(|e| Error::Other(format!("Graph attachment base64: {e}")));
+        }
+        let res = self.call(reqwest::Method::GET, &format!("/me/messages/{id}/attachments/{att_id}/$value"), None).await?;
         Ok(check(res).await?.bytes().await.map_err(|e| Error::Other(format!("Graph: {e}")))?.to_vec())
     }
 

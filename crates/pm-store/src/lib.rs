@@ -19,8 +19,8 @@ pub mod query;
 use std::path::{Path, PathBuf};
 
 use pm_core::{
-    Account, AccountId, Address, Draft, DraftKind, DraftState, Flags, Identity, ImapSettings, MailAction, Mailbox, MailboxId, MailboxRole,
-    MessageId, MessageMeta, ProviderKind, ThreadId,
+    Account, AccountId, Address, Attachment, Draft, DraftKind, DraftState, Flags, Identity, ImapSettings, MailAction, Mailbox, MailboxId,
+    MailboxRole, MessageId, MessageMeta, ProviderKind, ThreadId,
 };
 use pm_crypto::VaultKey;
 use pm_crypto::keychain::{Scope, SecretStore};
@@ -299,12 +299,20 @@ impl Store {
         self.accounts()?.into_iter().find(|a| &a.id == id).ok_or_else(|| Error::NotFound(format!("account {id}")))
     }
 
-    /// Removes an account with its mailboxes, messages, identities and cached bodies.
+    /// Removes an account with its mailboxes, messages, identities, cached bodies and attachments.
     pub fn delete_account(&self, id: &AccountId) -> Result<()> {
-        let paths: Vec<String> = {
+        let mut paths: Vec<String> = {
             let mut st = self.conn.prepare("SELECT body_path FROM messages WHERE account_id = ?1 AND body_path IS NOT NULL")?;
             st.query_map([id.as_str()], |r| r.get(0))?.collect::<Result<_, _>>()?
         };
+        {
+            let mut st = self.conn.prepare(
+                "SELECT a.cache_path FROM attachments a JOIN messages m ON m.id = a.message_id
+                 WHERE m.account_id = ?1 AND a.cache_path IS NOT NULL",
+            )?;
+            let att_paths: Vec<String> = st.query_map([id.as_str()], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            paths.extend(att_paths);
+        }
         self.conn.execute("DELETE FROM accounts WHERE id = ?1", [id.as_str()])?;
         if let Some(dir) = &self.bodies {
             for p in paths {
@@ -496,13 +504,22 @@ impl Store {
         Ok(n)
     }
 
-    /// Deletes one stored message (with its cached body).
+    /// Deletes one stored message (with its cached body and cached attachments).
     pub fn delete_message(&self, id: &MessageId) -> Result<usize> {
         let path: Option<String> =
             self.conn.query_row("SELECT body_path FROM messages WHERE id = ?1", [id.as_str()], |r| r.get(0)).optional()?.flatten();
+        let att_paths: Vec<String> = {
+            let mut st = self.conn.prepare("SELECT cache_path FROM attachments WHERE message_id = ?1 AND cache_path IS NOT NULL")?;
+            st.query_map([id.as_str()], |r| r.get(0))?.collect::<Result<_, _>>()?
+        };
         let n = self.conn.execute("DELETE FROM messages WHERE id = ?1", [id.as_str()])?;
-        if let (Some(dir), Some(p)) = (&self.bodies, path) {
-            let _ = std::fs::remove_file(dir.join(p));
+        if let Some(dir) = &self.bodies {
+            if let Some(p) = path {
+                let _ = std::fs::remove_file(dir.join(p));
+            }
+            for p in att_paths {
+                let _ = std::fs::remove_file(dir.join(p));
+            }
         }
         Ok(n)
     }
@@ -801,6 +818,149 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
+    }
+
+    // ───────────────────────────── attachments and auth ─────────────────────────────
+
+    /// Upserts attachment metadata for `message`, keeping any cached file paths already on disk.
+    pub fn put_attachments(&self, message: &MessageId, attachments: &[Attachment]) -> Result<()> {
+        if attachments.is_empty() {
+            return Ok(());
+        }
+        for (pos, a) in attachments.iter().enumerate() {
+            self.conn.execute(
+                "INSERT INTO attachments (message_id, att_id, filename, content_type, size, content_id, is_inline, part_id, position)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(message_id, att_id) DO UPDATE SET
+                   filename = CASE WHEN ?3 <> '' THEN ?3 ELSE filename END,
+                   content_type = CASE WHEN ?4 <> '' THEN ?4 ELSE content_type END,
+                   size = CASE WHEN ?5 > 0 THEN ?5 ELSE size END,
+                   content_id = COALESCE(?6, content_id),
+                   is_inline = ?7,
+                   part_id = COALESCE(?8, part_id),
+                   position = ?9",
+                params![message.as_str(), a.id, a.filename, a.content_type, a.size as i64, a.content_id, a.inline, a.part_id, pos as i64,],
+            )?;
+        }
+        if attachments.iter().any(|a| !a.inline) {
+            self.conn.execute("UPDATE messages SET has_attachments = 1 WHERE id = ?1", [message.as_str()])?;
+        }
+        Ok(())
+    }
+
+    /// Stored attachment metadata for `message`, in display order.
+    pub fn attachments(&self, message: &MessageId) -> Result<Vec<Attachment>> {
+        let mut st = self.conn.prepare(
+            "SELECT att_id, filename, content_type, size, content_id, is_inline, part_id
+             FROM attachments WHERE message_id = ?1 ORDER BY position, att_id",
+        )?;
+        let rows = st.query_map([message.as_str()], |r| {
+            Ok(Attachment {
+                id: r.get(0)?,
+                message: message.clone(),
+                filename: r.get(1)?,
+                content_type: r.get(2)?,
+                size: r.get::<_, i64>(3)?.max(0) as u64,
+                content_id: r.get(4)?,
+                inline: r.get(5)?,
+                part_id: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Seals and caches one attachment's raw bytes under `bodies/att/`, updating `cache_path` and size.
+    pub fn put_attachment_bytes(&self, message: &MessageId, att_id: &str, bytes: &[u8]) -> Result<()> {
+        let Some(dir) = &self.bodies else {
+            return Ok(());
+        };
+        let rel = attachment_rel_path(message, att_id);
+        let path = dir.join(&rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let aad = attachment_aad(message, att_id);
+        let sealed = pm_crypto::seal(&self.key.0, bytes, aad.as_bytes())?;
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, sealed)?;
+        std::fs::rename(&tmp, &path)?;
+        self.conn.execute(
+            "UPDATE attachments SET cache_path = ?3, size = ?4 WHERE message_id = ?1 AND att_id = ?2",
+            params![message.as_str(), att_id, rel, bytes.len() as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Decrypts and returns one attachment's cached bytes, if present on disk.
+    pub fn attachment_bytes(&self, message: &MessageId, att_id: &str) -> Result<Option<Vec<u8>>> {
+        let Some(dir) = &self.bodies else {
+            return Ok(None);
+        };
+        let rel: Option<String> = self
+            .conn
+            .query_row("SELECT cache_path FROM attachments WHERE message_id = ?1 AND att_id = ?2", params![message.as_str(), att_id], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .flatten();
+        let Some(rel) = rel else { return Ok(None) };
+        let aad = attachment_aad(message, att_id);
+        match std::fs::read(dir.join(rel)) {
+            Ok(sealed) => Ok(Some(pm_crypto::open(&self.key.0, &sealed, aad.as_bytes())?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Stores the raw `Authentication-Results` header for a message.
+    pub fn set_auth_results(&self, message: &MessageId, raw_header: Option<&str>) -> Result<()> {
+        self.conn.execute("UPDATE messages SET auth_results = ?2 WHERE id = ?1", params![message.as_str(), raw_header])?;
+        Ok(())
+    }
+
+    /// The stored `Authentication-Results` header for a message, if known.
+    pub fn auth_results(&self, message: &MessageId) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT auth_results FROM messages WHERE id = ?1", [message.as_str()], |r| r.get(0)).optional()?.flatten())
+    }
+
+    // ───────────────────────────── remote image allowlist (vault-synced) ─────────────────────────────
+
+    /// Lowercase sender addresses and domains allowed to load remote images automatically.
+    /// Stored under `setting.remote_image_allowlist` so the vault syncs it across Macs.
+    pub fn remote_image_allowlist(&self) -> Result<Vec<String>> {
+        Ok(self.kv_json::<Vec<String>>("setting.remote_image_allowlist")?.unwrap_or_default())
+    }
+
+    /// Adds a sender address or domain (e.g. `"stripe.com"`) to the remote-image allowlist.
+    pub fn allow_remote_images_for(&self, sender_or_domain: &str) -> Result<Vec<String>> {
+        let entry = sender_or_domain.trim().to_ascii_lowercase();
+        let mut list = self.remote_image_allowlist()?;
+        if !entry.is_empty() && !list.contains(&entry) {
+            list.push(entry);
+            list.sort();
+            self.set_kv_json("setting.remote_image_allowlist", &list)?;
+        }
+        Ok(list)
+    }
+
+    /// Removes a sender address or domain from the remote-image allowlist.
+    pub fn remove_remote_images_for(&self, sender_or_domain: &str) -> Result<Vec<String>> {
+        let entry = sender_or_domain.trim().to_ascii_lowercase();
+        let mut list = self.remote_image_allowlist()?;
+        let before = list.len();
+        list.retain(|x| x != &entry);
+        if list.len() != before {
+            self.set_kv_json("setting.remote_image_allowlist", &list)?;
+        }
+        Ok(list)
+    }
+
+    /// Whether `from_email` (exact address or its domain) is on the remote-image allowlist.
+    pub fn remote_images_allowed(&self, from_email: &str) -> Result<bool> {
+        let addr = from_email.trim().to_ascii_lowercase();
+        let domain = addr.rsplit_once('@').map(|(_, d)| d).unwrap_or("");
+        let list = self.remote_image_allowlist()?;
+        Ok(list.iter().any(|allowed| allowed == &addr || (!domain.is_empty() && allowed == domain)))
     }
 
     // ───────────────────────────── mail actions (the op log) ─────────────────────────────
@@ -1466,6 +1626,16 @@ fn resolve_thread(conn: &Connection, m: &MessageMeta) -> rusqlite::Result<Thread
 fn body_rel_path(id: &MessageId) -> String {
     let h: String = pm_crypto::sha256(id.as_str().as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
     format!("{}/{}.eml.pmv", &h[..2], &h[2..])
+}
+
+fn attachment_aad(id: &MessageId, att_id: &str) -> String {
+    format!("att:{}:{att_id}", id.as_str())
+}
+
+fn attachment_rel_path(id: &MessageId, att_id: &str) -> String {
+    let key = attachment_aad(id, att_id);
+    let h: String = pm_crypto::sha256(key.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    format!("att/{}/{}.bin.pmv", &h[..2], &h[2..])
 }
 
 #[cfg(test)]

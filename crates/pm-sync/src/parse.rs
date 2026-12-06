@@ -1,7 +1,10 @@
 //! Turning RFC 5322 headers and bodies into Penmail's types with `mail-parser`.
 
-use mail_parser::{AddressList, MessageParser};
-use pm_core::{AccountId, Address, Flags, MailboxId, MessageId, MessageMeta, ThreadId, snippet_of};
+use base64::Engine as _;
+use mail_parser::{AddressList, HeaderName, MessageParser};
+use pm_core::{
+    AccountId, Address, Attachment, AuthResults, CalendarInvite, Flags, MailboxId, MessageId, MessageMeta, ThreadId, snippet_of,
+};
 
 pub const SNIPPET: usize = 180;
 
@@ -29,6 +32,7 @@ pub struct Parsed {
     pub date: Option<i64>,
     pub snippet: String,
     pub has_attachments: bool,
+    pub auth_results: Option<String>,
 }
 
 /// Parses a header block, or a whole message.
@@ -39,6 +43,7 @@ pub fn parse(raw: &[u8]) -> Parsed {
     let m = msg.root();
     let h = m.headers();
     let snippet = m.body_preview(SNIPPET * 2).map(|t| snippet_of(&t, SNIPPET)).unwrap_or_default();
+    let auth_results = extract_auth_header(h);
     Parsed {
         message_id: h.message_id().map(bare_id),
         in_reply_to: h.in_reply_to().and_then(|l| l.first().map(bare_id)),
@@ -50,7 +55,32 @@ pub fn parse(raw: &[u8]) -> Parsed {
         date: h.date().map(|d| d.to_timestamp()),
         snippet,
         has_attachments: m.has_attachments(),
+        auth_results,
     }
+}
+
+fn extract_auth_header(h: mail_parser::Headers<'_>) -> Option<String> {
+    let mut vals: Vec<String> = Vec::new();
+    for name in [HeaderName::AuthenticationResults, HeaderName::ArcAuthenticationResults, HeaderName::XMsExchangeAuthenticationResults] {
+        for hdr in h.all(name) {
+            let s = String::from_utf8_lossy(hdr.raw_value()).trim().to_owned();
+            if !s.is_empty() {
+                vals.push(s);
+            }
+        }
+        if !vals.is_empty() {
+            break;
+        }
+    }
+    (!vals.is_empty()).then(|| vals.join("\n"))
+}
+
+/// Parses SPF/DKIM/DMARC verdicts from a raw message's `Authentication-Results` headers.
+pub fn auth_results(raw: &[u8]) -> Option<AuthResults> {
+    let p = parse(raw);
+    let hdr = p.auth_results.as_deref()?;
+    let res = AuthResults::parse(hdr);
+    (!res.is_empty()).then_some(res)
 }
 
 /// Builds the stored metadata for an IMAP message.
@@ -122,6 +152,108 @@ pub fn body(raw: &[u8]) -> Body {
     Body { text, html }
 }
 
+/// Extracts every attachment and inline media part (metadata + decoded bytes) from a raw RFC 5322 message.
+pub fn attachments(message_id: &MessageId, raw: &[u8]) -> Vec<(Attachment, Vec<u8>)> {
+    let Some(msg) = MessageParser::new().parse(raw) else {
+        return Vec::new();
+    };
+    let m = msg.root();
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    for part in m.parts() {
+        if part.is_multipart() {
+            continue;
+        }
+        let is_cal = part.is_content_type("text", "calendar") || part.is_content_type("application", "ics");
+        let is_media = matches!(part.kind(), mail_parser::PartKind::Binary | mail_parser::PartKind::InlineBinary);
+        if !part.is_attachment() && !is_media && !is_cal {
+            continue;
+        }
+        let ct = part
+            .content_type()
+            .map(|c| match c.subtype() {
+                Some(sub) => format!("{}/{sub}", c.ctype()).to_ascii_lowercase(),
+                None => c.ctype().to_ascii_lowercase(),
+            })
+            .unwrap_or_else(|| "application/octet-stream".into());
+        let bytes = part.decoded().into_owned();
+        let filename = part.attachment_name().map(str::to_owned).unwrap_or_else(|| {
+            if ct == "text/calendar" {
+                "invite.ics".into()
+            } else {
+                let ext = ct.split_once('/').map(|(_, s)| s).unwrap_or("bin");
+                format!("attachment-{}.{ext}", idx + 1)
+            }
+        });
+        let content_id = part.content_id().map(bare_id).filter(|s| !s.is_empty());
+        let explicit_att = part.content_disposition().is_some_and(|d| d.ctype().eq_ignore_ascii_case("attachment"));
+        let inline = !explicit_att && (part.is_inline() || content_id.is_some());
+        let att = Attachment {
+            id: format!("mime-{idx}"),
+            message: message_id.clone(),
+            filename,
+            content_type: ct,
+            size: bytes.len() as u64,
+            content_id,
+            inline,
+            part_id: Some(format!("mime-{idx}")),
+        };
+        idx += 1;
+        out.push((att, bytes));
+    }
+    out
+}
+
+/// Finds and parses the first `text/calendar` part or `.ics` attachment in a raw RFC 5322 message.
+pub fn calendar_invite(raw: &[u8]) -> Option<CalendarInvite> {
+    let msg = MessageParser::new().parse(raw)?;
+    let root = msg.root();
+    // Check attachments first, then any text/calendar MIME part in the tree.
+    for part in root.attachments() {
+        let is_cal = part.is_content_type("text", "calendar")
+            || part.is_content_type("application", "ics")
+            || part.attachment_name().is_some_and(|n| n.to_ascii_lowercase().ends_with(".ics"));
+        if is_cal {
+            let decoded = part.decoded();
+            if let Ok(s) = std::str::from_utf8(&decoded)
+                && let Some(inv) = CalendarInvite::parse_ics(s)
+            {
+                return Some(inv);
+            }
+        }
+    }
+    for part in root.parts() {
+        if part.is_content_type("text", "calendar") {
+            let decoded = part.decoded();
+            if let Ok(s) = std::str::from_utf8(&decoded)
+                && let Some(inv) = CalendarInvite::parse_ics(s)
+            {
+                return Some(inv);
+            }
+        }
+    }
+    None
+}
+
+/// Rewrites `cid:<id>` image references in HTML to `data:<mime>;base64,...` URIs so inline
+/// attachments render inside WKWebView with `baseURL: nil` without any network loads.
+pub fn resolve_cid_images(html: &str, parts: &[(Attachment, Vec<u8>)]) -> String {
+    let mut out = html.to_owned();
+    for (att, bytes) in parts {
+        let Some(cid) = att.content_id.as_deref() else { continue };
+        if !att.content_type.starts_with("image/") || bytes.is_empty() {
+            continue;
+        }
+        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let data_uri = format!("data:{};base64,{b64}", att.content_type);
+        let needle = format!("cid:{cid}");
+        if out.contains(&needle) {
+            out = out.replace(&needle, &data_uri);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -184,5 +316,51 @@ Hi Alex,\r\n\r\nEvery time I click Export it spins.\r\n> earlier\r\n";
     fn garbage_does_not_panic() {
         let _ = parse(b"\x00\xff\xfe not a message");
         let _ = body(b"");
+    }
+
+    #[test]
+    fn extracts_attachments_auth_results_cid_and_calendar_invite() {
+        let raw = b"From: Jordan Lee <jlee@brightwater.example>\r\n\
+To: Alex Rivera <alex@northwind.example>\r\n\
+Subject: Kickoff + MSA\r\n\
+Authentication-Results: mx.northwind.example; spf=pass; dkim=pass; dmarc=pass\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=\"bnd\"\r\n\
+\r\n\
+--bnd\r\n\
+Content-Type: text/html; charset=utf-8\r\n\
+\r\n\
+<p>See <img src=\"cid:logo@bw\"></p>\r\n\
+--bnd\r\n\
+Content-Type: image/png; name=\"logo.png\"\r\n\
+Content-ID: <logo@bw>\r\n\
+Content-Disposition: inline; filename=\"logo.png\"\r\n\
+Content-Transfer-Encoding: base64\r\n\
+\r\n\
+iVBORw0KGgo=\r\n\
+--bnd\r\n\
+Content-Type: application/pdf; name=\"msa.pdf\"\r\n\
+Content-Disposition: attachment; filename=\"msa.pdf\"\r\n\
+Content-Transfer-Encoding: base64\r\n\
+\r\n\
+JVBERi0xLjc=\r\n\
+--bnd\r\n\
+Content-Type: text/calendar; method=REQUEST; name=\"invite.ics\"\r\n\
+Content-Disposition: attachment; filename=\"invite.ics\"\r\n\
+\r\n\
+BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:k1@bw\r\nSUMMARY:Kickoff\r\nDTSTART:20261207T150000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n\
+--bnd--\r\n";
+        let auth = auth_results(raw).expect("auth");
+        assert_eq!(auth.badge(), Some(("SPF · DKIM pass".into(), pm_core::AuthTone::Pass)));
+        let id = MessageId::new("m1");
+        let atts = attachments(&id, raw);
+        assert_eq!(atts.len(), 3);
+        assert!(atts.iter().any(|(a, b)| a.filename == "msa.pdf" && b == b"%PDF-1.7" && !a.inline));
+        assert!(atts.iter().any(|(a, _)| a.filename == "logo.png" && a.inline && a.content_id.as_deref() == Some("logo@bw")));
+        let b = body(raw);
+        let resolved = resolve_cid_images(b.html.as_deref().unwrap(), &atts);
+        assert!(resolved.contains("data:image/png;base64,iVBORw0KGgo="));
+        let inv = calendar_invite(raw).expect("invite");
+        assert_eq!(inv.summary, "Kickoff");
     }
 }

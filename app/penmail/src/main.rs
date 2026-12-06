@@ -13,8 +13,10 @@ mod crash;
 mod encryption;
 mod icons;
 mod keys;
+mod macos;
 mod motion;
 mod palette;
+mod reader_state;
 mod rules;
 mod sample;
 mod settings;
@@ -248,6 +250,11 @@ fn scenes() -> &'static [Scene] {
             s.sample = true;
             s.phase = Phase::Inbox;
         }),
+        ("reading-01", sample::reading_01),
+        ("reading-04", sample::reading_04),
+        ("reading-05", sample::reading_05),
+        ("reading-06", sample::reading_06),
+        ("reading-09", sample::reading_09),
     ]
 }
 
@@ -324,6 +331,9 @@ fn poll_reader(s: &mut AppState) -> bool {
             && !s.confirm_sign_out
             && !s.vault.needs_screen()
             && s.approval.is_none()
+            && s.reader.reading_mode.is_none()
+            && s.reader.quick_look.is_none()
+            && !s.reader.overflow_open
         {
             s.body.html.as_ref().and(s.body.id.clone())
         } else {
@@ -331,13 +341,15 @@ fn poll_reader(s: &mut AppState) -> bool {
         };
         let theme = reader_theme(s.is_dark());
         pm_render::reader::set_theme(theme);
+        let allow_remote = s.remote_images_allowed();
         pm_render::reader::set_visible(want.is_some());
-        if want.is_some() && (s.shown != want || s.shown_theme != Some(theme)) {
+        if want.is_some() && (s.shown != want || s.shown_theme != Some(theme) || s.reader.shown_allow_remote != allow_remote) {
             if let Some(html) = &s.body.html {
-                pm_render::reader::load_body(html, theme);
+                pm_render::reader::load_body_with_remote_images(html, theme, allow_remote);
             }
             s.shown = want;
             s.shown_theme = Some(theme);
+            s.reader.shown_allow_remote = allow_remote;
         }
         let f = pm_render::reader::has_focus();
         if f != s.reader_focused {
@@ -475,7 +487,10 @@ fn main() -> std::process::ExitCode {
                     }
                 });
             })
-            .on_window_released(|_| pm_render::reader::detach())
+            .on_window_released(|_| {
+                pm_render::reader::detach();
+                macos::quicklook::cleanup_temp();
+            })
             .on_frame_drawn(|rt| {
                 pm_render::reader::set_theme(reader_theme(rt.state.effective_dark(rt.env.system_dark)));
                 match rt.presented("reader-slot") {

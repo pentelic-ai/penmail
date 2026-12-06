@@ -6,7 +6,7 @@ use crate::icons;
 use crate::motion;
 use crate::state::AppState;
 use crate::theme::{Ink, sans, size};
-use crate::ui::parts::{icon_button, kbd, label};
+use crate::ui::parts::{icon_button, icon_button_active, kbd, label};
 
 use super::{LIST_W, SIDEBAR_W};
 
@@ -35,11 +35,11 @@ pub(super) fn toolbar(s: &AppState, i: &Ink) -> El {
         .child(field)
         .child(if s.searching() { kbd(i, "esc") } else { kbd(i, "/") });
     let thread = s.selected_item().map(|it| it.thread_count).unwrap_or(0);
-    let thread_label = match thread {
+    let thread_label = s.reader.toolbar_label_override.clone().unwrap_or_else(|| match thread {
         0 => String::new(),
         1 => "Message".into(),
         n => format!("Thread · {n} messages"),
-    };
+    });
     row()
         .key("toolbar")
         .h(38.0)
@@ -105,7 +105,16 @@ pub(super) fn toolbar(s: &AppState, i: &Ink) -> El {
                 .child(star_button(s, i))
                 .child(icon_button(i, "unread", "Mark unread", &icons::MAIL).on_press(AppState::toggle_read))
                 .child(icon_button(i, "move", "Move to", &icons::FOLDER).on_press(AppState::open_move))
-                .child(icon_button(i, "trash", "Delete", &icons::TRASH).on_press(AppState::delete)),
+                .child(icon_button(i, "trash", "Delete", &icons::TRASH).on_press(AppState::delete))
+                .child(el().w(1.0).h(16.0).mx(6.0).fill(i.border))
+                .child(
+                    icon_button_active(i, "reading-mode", "Reading mode", &icons::BOOK_OPEN, s.reader.reading_mode.is_some())
+                        .on_press(AppState::toggle_reading_mode),
+                )
+                .child(
+                    icon_button_active(i, "reader-overflow", "More message actions", &icons::ELLIPSIS, s.reader.overflow_open)
+                        .on_press(|s: &mut AppState| s.reader.overflow_open = !s.reader.overflow_open),
+                ),
         )
 }
 

@@ -18,9 +18,9 @@ mod sanitize;
 #[cfg(target_os = "macos")]
 pub mod reader;
 
-pub use sanitize::{Options, Sanitized, sanitize};
+pub use sanitize::{BlockedImage, Options, Sanitized, is_tracker_url, sanitize};
 
-/// The Content-Security-Policy every rendered message carries.
+/// The Content-Security-Policy every rendered message carries when remote images are blocked.
 pub const CSP: &str =
     "default-src 'none'; img-src data: cid:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none'";
 
@@ -53,6 +53,18 @@ impl Theme {
     }
 }
 
+/// Content-Security-Policy when the person explicitly allows remote images for a message or
+/// allowlisted sender: scripts, frames, forms, fonts and styles stay blocked.
+pub const CSP_ALLOW_REMOTE_IMAGES: &str =
+    "default-src 'none'; img-src data: cid: https: http:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none'";
+
+/// Document wrapper options for [`document_with_options`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DocumentOptions {
+    pub remote_images: bool,
+    pub theme: Theme,
+}
+
 /// Wraps sanitized body HTML in a full document for the reader using the light base style.
 /// Prefer [`document_for`] so the reader follows the app's live Dark/Light theme.
 pub fn document(body_html: &str) -> String {
@@ -64,14 +76,20 @@ pub fn document(body_html: &str) -> String {
 /// that fits the pane. HTML mail that specifies its own paper background (e.g. newsletters) keeps
 /// its authored canvas while unstyled HTML replies adapt seamlessly to Dark and Light.
 pub fn document_for(body_html: &str, theme: Theme) -> String {
-    let scheme = theme.color_scheme();
-    let css = match theme {
+    document_with_options(body_html, DocumentOptions { remote_images: false, theme })
+}
+
+/// Wraps sanitized body HTML with explicit remote-image and appearance options.
+pub fn document_with_options(body_html: &str, opts: DocumentOptions) -> String {
+    let csp = if opts.remote_images { CSP_ALLOW_REMOTE_IMAGES } else { CSP };
+    let scheme = opts.theme.color_scheme();
+    let css = match opts.theme {
         Theme::Dark => DARK_CSS,
         Theme::Light => LIGHT_CSS,
     };
     format!(
         "<!doctype html><html><head><meta charset=\"utf-8\">\
-<meta http-equiv=\"Content-Security-Policy\" content=\"{CSP}\">\
+<meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\">\
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
 <meta name=\"color-scheme\" content=\"{scheme}\">\
 <style>{css}</style></head><body>{body_html}</body></html>"

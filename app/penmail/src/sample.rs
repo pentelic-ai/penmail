@@ -216,6 +216,7 @@ pub fn inbox(s: &mut AppState) {
     s.unread = s.items.iter().filter(|i| i.meta.unread()).count() as u32;
     s.selected = Some(0);
     s.body = body(&s.items[0]);
+    apply_reader(s, 0);
     s.last_sync = Some(std::time::SystemTime::now());
 }
 
@@ -238,6 +239,30 @@ pub fn big_inbox(s: &mut AppState, n: usize) {
     s.unread = s.items.iter().filter(|i| i.meta.unread()).count() as u32;
     s.selected = Some(0);
     s.body = body(&s.items[0]);
+    apply_reader(s, 0);
+}
+
+/// Applies per-message reader metadata (tags, auth badge, attachments) for the sample inbox.
+pub fn apply_reader(s: &mut AppState, idx: usize) {
+    s.reader.reset_for_message();
+    let Some(it) = s.items.get(idx) else { return };
+    s.reader.auth = Some(pm_core::AuthResults::from_verdicts(Some("pass"), Some("pass"), Some("pass")));
+    if it.meta.subject == "Can't export report to PDF" {
+        s.reader.tags = vec![
+            crate::reader_state::ReaderTag { label: "Customer".into(), dot: true },
+            crate::reader_state::ReaderTag { label: "Urgent".into(), dot: false },
+        ];
+        s.reader.attachments = vec![pm_core::Attachment {
+            id: "att-export-error".into(),
+            message: it.meta.id.clone(),
+            filename: "export-error.png".into(),
+            content_type: "image/png".into(),
+            size: 218 * 1024,
+            content_id: None,
+            inline: false,
+            part_id: Some("2".into()),
+        }];
+    }
 }
 
 /// Settings sample data: devices and rules after the canvas frames.
@@ -341,4 +366,442 @@ pub fn settings(s: &mut AppState, section: crate::settings::Section) {
     st.loaded.rules_checked = Some(now() - 120);
     s.clock_now = Some(now());
     s.settings = Some(st);
+}
+
+/// `reading-01-long-thread`: 6-message customer thread with participants stack, collapsed gap,
+/// quote folding (`14 lines hidden`), 3 inline image preview cards, ICS invite card, and link card.
+pub fn reading_01(s: &mut AppState) {
+    use crate::reader_state::{CollapseGap, InlineImagePreview, InlineSchematic, LinkCard, Participant, ReaderTag};
+    inbox(s);
+    s.select(2);
+    if let Some(it) = s.items.get_mut(2) {
+        it.thread_count = 6;
+        it.meta.from = Some(Address::new(Some("Jordan Lee"), "jordan@brightwater.example"));
+        it.meta.to = vec![Address::new(None, "support@fernhill.example")];
+        it.meta.cc = vec![Address::new(None, "cmorales@brightwater.example"), Address::new(None, "kliu@brightwater.example")];
+        it.meta.subject = "Re: Portal access for new team members".into();
+        it.meta.flags.seen = true;
+    }
+    let msg_id = s.items[2].meta.id.clone();
+    let base_meta = s.items[2].meta.clone();
+    let mk_earlier = |n: u32, name: &str, email: &str, snippet: &str, days_ago: i64| MessageMeta {
+        id: MessageId::new(format!("{msg_id}-e-{n}")),
+        from: Some(Address::new(Some(name), email)),
+        to: vec![Address::new(None, "support@fernhill.example")],
+        snippet: snippet.into(),
+        date: NOW - days_ago * 86_400,
+        ..base_meta.clone()
+    };
+
+    let quoted = "\
+On Thu, Dec 3, 2026 at 4:18 PM, Alex Rivera <support@fernhill.example> wrote:\n\
+> Hi Jordan and Kevin,\n\
+>\n\
+> Both seats are staged in Fernhill under Brightwater Partners.\n\
+> Waiting on role template sign-off before I send the invite emails.\n\
+>\n\
+> Role template options:\n\
+> - Standard intake (read/write queue, read-only matters)\n\
+> - Litigation associate (full queue + matter uploads)\n\
+> - Partner admin (billing + seat management)\n\
+>\n\
+> Let me know which template to mirror and I will activate Monday morning.\n\
+>\n\
+> Best, Alex";
+
+    s.body = Body {
+        id: Some(msg_id.clone()),
+        html: None,
+        text: Some(format!(
+            "Thanks Alex, mirror Casey's permissions for both hires and we're set. I grabbed screenshots of the intake workspace layout they'll use on day one below.\n\n\
+Dropped a quick 30-minute kickoff for Monday morning so we can test document upload before the Lakeside intake opens.\n\n\
+{quoted}"
+        )),
+        blocked_images: 0,
+        earlier: vec![
+            mk_earlier(
+                0,
+                "Jordan Lee",
+                "jordan@brightwater.example",
+                "We have two new team members joining our litigation group Monday. Can we provision portal seats?",
+                4,
+            ),
+            mk_earlier(
+                3,
+                "Kevin Liu",
+                "kliu@brightwater.example",
+                "Confirmed bar numbers and office emails: m.brooks@ and t.osei@brightwater.example.",
+                1,
+            ),
+            mk_earlier(
+                4,
+                "You",
+                "support@fernhill.example",
+                "Both seats are staged in Fernhill under Brightwater Partners. Waiting on role template sign-off.",
+                1,
+            ),
+        ],
+    };
+
+    s.reader.reset_for_message();
+    s.reader.auth = Some(pm_core::AuthResults::from_verdicts(Some("pass"), Some("pass"), Some("pass")));
+    s.reader.tags = vec![ReaderTag { label: "Customer".into(), dot: true }, ReaderTag { label: "Brightwater Partners".into(), dot: false }];
+    s.reader.participants = vec![
+        Participant { initials: "JL".into(), name: "Jordan Lee".into() },
+        Participant { initials: "CM".into(), name: "Casey Morales".into() },
+        Participant { initials: "KL".into(), name: "Kevin Liu".into() },
+        Participant { initials: "AR".into(), name: "Alex Rivera".into() },
+    ];
+    s.reader.collapse_gap = Some(CollapseGap {
+        count: 2,
+        names: "You, Casey Morales".into(),
+        dates: "Tue - Wed".into(),
+        messages: vec![
+            mk_earlier(
+                1,
+                "You",
+                "support@fernhill.example",
+                "Happy to get both seats staged today. Send over their emails and role template preference.",
+                3,
+            ),
+            mk_earlier(
+                2,
+                "Casey Morales",
+                "cmorales@brightwater.example",
+                "Looping in Kevin for bar numbers. Mirror my intake + document queue permissions.",
+                2,
+            ),
+        ],
+    });
+    s.reader.inline_previews = vec![
+        InlineImagePreview {
+            att_id: "att-role-matrix".into(),
+            filename: "role-matrix.png".into(),
+            size_label: "184 KB".into(),
+            schematic: InlineSchematic::RoleMatrix,
+        },
+        InlineImagePreview {
+            att_id: "att-intake-ws".into(),
+            filename: "intake-workspace.png".into(),
+            size_label: "312 KB".into(),
+            schematic: InlineSchematic::IntakeWorkspace,
+        },
+        InlineImagePreview {
+            att_id: "att-seat-usage".into(),
+            filename: "seat-usage.png".into(),
+            size_label: "142 KB".into(),
+            schematic: InlineSchematic::SeatUsage,
+        },
+    ];
+    s.reader.attachments = vec![
+        pm_core::Attachment {
+            id: "att-role-matrix".into(),
+            message: msg_id.clone(),
+            filename: "role-matrix.png".into(),
+            content_type: "image/png".into(),
+            size: 184 * 1024,
+            content_id: Some("role-matrix".into()),
+            inline: true,
+            part_id: Some("2".into()),
+        },
+        pm_core::Attachment {
+            id: "att-intake-ws".into(),
+            message: msg_id.clone(),
+            filename: "intake-workspace.png".into(),
+            content_type: "image/png".into(),
+            size: 312 * 1024,
+            content_id: Some("intake-workspace".into()),
+            inline: true,
+            part_id: Some("3".into()),
+        },
+        pm_core::Attachment {
+            id: "att-seat-usage".into(),
+            message: msg_id.clone(),
+            filename: "seat-usage.png".into(),
+            content_type: "image/png".into(),
+            size: 142 * 1024,
+            content_id: Some("seat-usage".into()),
+            inline: true,
+            part_id: Some("4".into()),
+        },
+    ];
+    let ics = "\
+BEGIN:VCALENDAR\r\n\
+VERSION:2.0\r\n\
+METHOD:REQUEST\r\n\
+BEGIN:VEVENT\r\n\
+UID:bw-kickoff-20261207@brightwater.example\r\n\
+SUMMARY:Brightwater New hire Access Kickoff\r\n\
+DTSTART;TZID=America/New_York:20261207T100000\r\n\
+DTEND;TZID=America/New_York:20261207T103000\r\n\
+LOCATION:Video Call\r\n\
+ORGANIZER;CN=Jordan Lee:mailto:jordan@brightwater.example\r\n\
+ATTENDEE;CN=Alex Rivera;PARTSTAT=NEEDS-ACTION:mailto:support@fernhill.example\r\n\
+ATTENDEE;CN=Casey Morales;PARTSTAT=ACCEPTED:mailto:cmorales@brightwater.example\r\n\
+ATTENDEE;CN=Kevin Liu;PARTSTAT=ACCEPTED:mailto:kliu@brightwater.example\r\n\
+ATTENDEE;CN=Jordan Lee;PARTSTAT=ACCEPTED:mailto:jordan@brightwater.example\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n";
+    s.reader.invite = pm_core::CalendarInvite::parse_ics(ics);
+    s.reader.link_card = Some(LinkCard {
+        title: "New hire Role Templates and Matter Permissions".into(),
+        url_display: "docs.fernhill.example/admin/roles-permissions · Updated 2d ago".into(),
+        url: "https://docs.fernhill.example/admin/roles-permissions".into(),
+    });
+}
+
+/// `reading-04-forward-split` (Package B reader parts): deploy alert with inline code spans,
+/// structured terminal build log code block, deployment meta footer, and collapsible forwarded card.
+pub fn reading_04(s: &mut AppState) {
+    use crate::reader_state::{ForwardedExcerpt, ReaderTag};
+    inbox(s);
+    if let Some(a) = s.accounts.get_mut(2) {
+        a.provider = ProviderKind::Resend;
+    }
+    s.select(3);
+    if let Some(it) = s.items.get_mut(3) {
+        it.meta.from = Some(Address::new(Some("Deploy bot"), "alerts@deploy.harbor.example"));
+        it.meta.subject = "Deployment failed on harbor-web (main)".into();
+        it.meta.flags.seen = true;
+    }
+    let msg_id = s.items[3].meta.id.clone();
+    s.body = Body {
+        id: Some(msg_id),
+        html: None,
+        text: Some(
+            "Production deployment `#418` for `harbor-web` on branch `main` failed during `next build`. The previous healthy container remains live.\n\n\
+```build.log · commit 8f3a1c2 · hel1 | exit code 1 · 18.4s\n\
+08:02:11 Creating an optimized production build...\n\
+08:02:19 Linting and checking validity of types...\n\
+08:02:27 Failed to compile.\n\
+08:02:27 ./src/app/page.tsx:42:19 Type error: Type 'string | undefined' is not assignable to type 'MailboxId'.\n\
+08:02:27 Next.js build worker exited with code 1\n\
+```"
+                .into(),
+        ),
+        blocked_images: 0,
+        earlier: Vec::new(),
+    };
+    s.reader.reset_for_message();
+    s.reader.auth = Some(pm_core::AuthResults::from_verdicts(Some("pass"), Some("pass"), Some("pass")));
+    s.reader.tags = vec![ReaderTag { label: "Deploys".into(), dot: false }, ReaderTag { label: "Production".into(), dot: false }];
+    s.reader.route_accent_hue = Some(5);
+    s.reader.route_provider_override = Some("Resend Inboxes".into());
+    s.reader.toolbar_label_override = Some("Alert · Forwarding".into());
+    s.reader.deploy_meta = Some((
+        "Container harbor-web-prod · previous #417 live".into(),
+        "Open deployment #418".into(),
+        "https://deploy.harbor.example/deployments/418".into(),
+    ));
+    s.reader.forwarded_excerpt = Some(ForwardedExcerpt {
+        sender: "Deploy bot".into(),
+        when: "Today 8:02".into(),
+        arrived_at: "alerts@harbor.example".into(),
+        preview: "Deployment failed on harbor-web (main) · ./src/app/page.tsx:42:19 Type error".into(),
+        full_body: "Build #418 failed on commit 8f3a1c2 during `next build`.\nType error in ./src/app/page.tsx:42:19: Type 'string | undefined' is not assignable to type 'MailboxId'.".into(),
+    });
+}
+
+/// `reading-05-reading-mode`: distraction-free full-window Newsreader editorial Reading Mode.
+pub fn reading_05(s: &mut AppState) {
+    use crate::reader_state::{ReadingMode, ReadingSection};
+    inbox(s);
+    if let Some(a) = s.accounts.get_mut(2) {
+        a.provider = ProviderKind::Resend;
+    }
+    s.select(4);
+    if let Some(it) = s.items.get_mut(4) {
+        it.meta.from = Some(Address::new(Some("Sam Okafor"), "changelog@harbor.example"));
+        it.meta.subject = "Inbound webhooks, live DNS checks, and batch templates".into();
+        it.meta.date = NOW - 86_400;
+        it.account_email = "hello@harbor.example".into();
+        it.account_color = 4;
+    }
+    s.reader.reset_for_message();
+    s.reader.reading_mode = Some(ReadingMode {
+        font_size: 19.0,
+        scroll_pct: 0.44,
+        section_index: 2,
+        eyebrow: "Harbor Changelog · December 2026".into(),
+        short_title: "Harbor Changelog December".into(),
+        read_minutes: 6,
+        sections: vec![
+            ReadingSection::Paragraph(
+                "December ships three upgrades requested most by teams routing high-volume transactional and inbound mail through Harbor Inboxes. Every change is live across US-East, EU-West, and Tokyo with zero config migrations required.".into(),
+            ),
+            ReadingSection::Heading { number: Some("01".into()), title: "Real-time inbound webhooks".into() },
+            ReadingSection::Paragraph(
+                "Receiving mail used to mean polling an IMAP folder every thirty seconds and hoping attachments stayed intact. Starting today, Harbor dispatches signed webhook payloads within 180 milliseconds of SMTP acceptance, complete with parsed headers, thread references, and verified SPF and DKIM results.".into(),
+            ),
+            ReadingSection::Blockquote {
+                quote: "\u{201c}We moved four thousand daily support threads onto inbound webhooks and cut median reply latency in half during the first week.\u{201d}".into(),
+                attribution: Some("Nina Okoro · Principal Infrastructure Engineer".into()),
+            },
+            ReadingSection::Heading { number: Some("02".into()), title: "Instant DNS propagation checks".into() },
+            ReadingSection::Paragraph(
+                "Domain verification now queries authoritative nameservers directly instead of waiting on cached recursive resolvers. Newly added MX and DKIM records settle in under ninety seconds across your primary DNS zones.".into(),
+            ),
+            ReadingSection::Heading { number: Some("03".into()), title: "Batch template previews".into() },
+            ReadingSection::Paragraph(
+                "Send up to five hundred localized messages in a single request with deterministic dry-run rendering and automatic bounce suppression.".into(),
+            ),
+            ReadingSection::Heading { number: Some("04".into()), title: "Audit logs and key rotation".into() },
+            ReadingSection::Paragraph(
+                "Scoped API keys now support zero-downtime dual rotation windows with per-domain delivery telemetry.".into(),
+            ),
+        ],
+    });
+}
+
+/// `reading-06-html-email`: dark-framed white-paper HTML receipt with tracker count and
+/// remote-image privacy controls (`Load images` + `Always for stripe.example`).
+pub fn reading_06(s: &mut AppState) {
+    use crate::reader_state::{HtmlCanvasPreview, ReaderTag};
+    inbox(s);
+    s.select(1);
+    if let Some(it) = s.items.get_mut(1) {
+        it.meta.from = Some(Address::new(Some("Stripe"), "notifications@stripe.example"));
+        it.meta.subject = "Your payout of $4,218.40 is on the way".into();
+        it.meta.flags.seen = true;
+    }
+    let msg_id = s.items[1].meta.id.clone();
+    s.body = Body {
+        id: Some(msg_id),
+        html: Some("<html><body><p>Payout of $4,218.40</p></body></html>".into()),
+        text: Some("Your payout of $4,218.40 is on the way. Expected to arrive Monday, Dec 7.".into()),
+        blocked_images: 1,
+        earlier: Vec::new(),
+    };
+    s.reader.reset_for_message();
+    s.reader.auth = Some(pm_core::AuthResults::from_verdicts(Some("pass"), Some("pass"), Some("pass")));
+    s.reader.blocked_trackers = 2;
+    s.reader.tags = vec![ReaderTag { label: "Receipts".into(), dot: false }, ReaderTag { label: "Stripe".into(), dot: false }];
+    s.reader.route_provider_override = Some("Northwind IMAP".into());
+    s.reader.toolbar_label_override = Some("Receipt · HTML canvas".into());
+    s.reader.reply_bar_prompt = Some("Forward receipt from".into());
+    s.reader.html_preview = Some(HtmlCanvasPreview {
+        brand: "stripe".into(),
+        ref_id: "Payout #po_1Q9xK2".into(),
+        blocked_banner_name: Some("stripe-payout-header.png".into()),
+        blocked_banner_dims: Some("600 x 120 · external".into()),
+        eyebrow: "Payout to Harbor Checking ···· 4412".into(),
+        amount: "$4,218.40".into(),
+        status_pill: "Arrives Mon, Dec 7".into(),
+        intro: "Your automatic payout for Northwind LLC is on the way to your bank account ending in 4412.".into(),
+        ledger: vec![
+            ("Gross volume (14 charges · Nov 28 - Dec 4)".into(), "$4,348.00".into(), false),
+            ("Processing fees".into(), "-$129.60".into(), false),
+            ("Refunds and adjustments".into(), "$0.00".into(), false),
+            ("Net payout to Harbor ···· 4412".into(), "$4,218.40".into(), true),
+        ],
+        cta_label: "View payout in Dashboard".into(),
+        cta_url: "https://dashboard.stripe.example/payouts/po_1Q9xK2".into(),
+        trace_id: "Trace ID 021000021984312".into(),
+        footer_left: "Automatic daily payout for Northwind LLC · Billing".into(),
+        footer_right: "Payout schedule · Support".into(),
+    });
+}
+
+/// `reading-09-attachments-quick-look`: 5 attachments grid (`20.5 MB`) behind scrim with the
+/// 900x640 Quick Look overlay open on `Brightwater-MSA-2027-v3.pdf` (page 1 of 4).
+pub fn reading_09(s: &mut AppState) {
+    use crate::reader_state::{QuickLook, QuickLookClause, QuickLookPage, ReaderTag};
+    inbox(s);
+    s.attachments_only = true;
+    if let Some(it) = s.items.get_mut(0) {
+        it.meta.from = Some(Address::new(Some("Jordan Lee"), "jordan@brightwater.example"));
+        it.meta.subject = "Q1 Retainer and Fernhill MSA (signed redlines)".into();
+        it.meta.snippet = "Attached the signed Q1 MSA redlines, screenshots, and full exhibits archive.".into();
+        it.meta.flags.seen = true;
+        it.meta.has_attachments = true;
+        it.thread_count = 2;
+    }
+    let msg_id = s.items[0].meta.id.clone();
+    s.body = Body {
+        id: Some(msg_id.clone()),
+        html: None,
+        text: Some(
+            "Hi Alex, attached are the final signed Q1 MSA redlines, our annotated screenshots, and the full exhibits bundle for Monday's migration.".into(),
+        ),
+        blocked_images: 0,
+        earlier: Vec::new(),
+    };
+    s.reader.reset_for_message();
+    s.reader.auth = Some(pm_core::AuthResults::from_verdicts(Some("pass"), Some("pass"), Some("pass")));
+    s.reader.tags = vec![ReaderTag { label: "Customer".into(), dot: true }, ReaderTag { label: "Contracts".into(), dot: false }];
+    s.reader.toolbar_label_override = Some("Thread · 5 attachments".into());
+
+    let mk_att = |id: &str, name: &str, ct: &str, size: u64| pm_core::Attachment {
+        id: id.into(),
+        message: msg_id.clone(),
+        filename: name.into(),
+        content_type: ct.into(),
+        size,
+        content_id: None,
+        inline: false,
+        part_id: Some(id.into()),
+    };
+    s.reader.attachments = vec![
+        mk_att("a1", "Brightwater-MSA-2027-v3.pdf", "application/pdf", 1_468_006),
+        mk_att("a2", "redlines-p4.png", "image/png", 412 * 1024),
+        mk_att("a3", "seat-schedule.png", "image/png", 286 * 1024),
+        mk_att("a4", "audit-trail.png", "image/png", 194 * 1024),
+        mk_att("a5", "exhibits-q1.zip", "application/zip", 19_084_083),
+    ];
+    s.reader.attachment_meta_overrides.insert("a1".into(), "PDF · 1.4 MB · 4 pages".into());
+    s.reader.attachment_meta_overrides.insert("a5".into(), "ZIP · 18.2 MB · 27 files".into());
+
+    let page1 = QuickLookPage {
+        doc_eyebrow: "Master Services Agreement".into(),
+        doc_code: "MSA-2027-BWP · Rev 3".into(),
+        title: "Fernhill Legal Portal and Managed Support Addendum".into(),
+        subtitle: "Between Northwind LLC (\"Provider\") and Brightwater Partners Group PLLC (\"Client\")".into(),
+        terms: vec![
+            ("Effective".into(), "Jan 1, 2027".into()),
+            ("Retainer".into(), "$6,400/mo".into()),
+            ("Seats".into(), "16 named".into()),
+            ("Billing".into(), "Net 15 ACH".into()),
+        ],
+        clauses: vec![
+            QuickLookClause {
+                heading: "1. Scope of Managed Portal Services".into(),
+                body: "Provider will maintain Client's dedicated Fernhill production workspace, including role-based new hire seat provisioning, encrypted document export queues, and daily automated PostgreSQL backups with 30-day point-in-time recovery.".into(),
+                redline_label: None,
+                redline_initials: None,
+            },
+            QuickLookClause {
+                heading: "2. Filing-Day Escalation and Response SLA".into(),
+                body: "For court-filing day export blockers reported to support@fernhill.example before 1:00 PM EST, Provider guarantees triage within 30 minutes and direct bundle delivery within 2 business hours.".into(),
+                redline_label: Some("Redline accepted · Sec 2.2".into()),
+                redline_initials: Some("Initialed JL / AR".into()),
+            },
+            QuickLookClause {
+                heading: "3. Invoicing and Renewal Terms".into(),
+                body: "Invoices issue on the first business day of each month from billing@northwind.example and are payable via ACH within fifteen (15) calendar days. Additional new hire seats prorate at $140 per month.".into(),
+                redline_label: None,
+                redline_initials: None,
+            },
+        ],
+        footer_left: "Confidential · Northwind LLC / Brightwater Partners".into(),
+    };
+    let page2 = QuickLookPage {
+        doc_eyebrow: "Master Services Agreement".into(),
+        doc_code: "MSA-2027-BWP · Rev 3".into(),
+        title: "Exhibit A: Named Seat Allocation & Role Templates".into(),
+        subtitle: "Brightwater Partners Group PLLC · 16 Named Portal Seats".into(),
+        terms: vec![
+            ("Admins".into(), "2 seats".into()),
+            ("Associates".into(), "10 seats".into()),
+            ("Paralegals".into(), "4 seats".into()),
+            ("Storage".into(), "2 TB vault".into()),
+        ],
+        clauses: vec![QuickLookClause {
+            heading: "4. Security & Zero-Knowledge Backups".into(),
+            body: "All exported case bundles and local caches are encrypted at rest with per-workspace keys held exclusively on Client devices.".into(),
+            redline_label: None,
+            redline_initials: None,
+        }],
+        footer_left: "Confidential · Northwind LLC / Brightwater Partners".into(),
+    };
+    s.reader.quick_look = Some(QuickLook::open(0, 4, vec![page1, page2]));
 }

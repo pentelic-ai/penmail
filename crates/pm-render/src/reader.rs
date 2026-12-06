@@ -45,7 +45,18 @@ pub const RULES: &str = r#"[
   {"trigger": {"url-filter": "^about:"}, "action": {"type": "ignore-previous-rules"}},
   {"trigger": {"url-filter": "^cid:"}, "action": {"type": "ignore-previous-rules"}}
 ]"#;
+/// Used only when the person explicitly chose "Load images" or allowlisted the sender: allows
+/// remote image fetches while still blocking scripts, stylesheets, fonts, frames and XHR.
+pub const RULES_ALLOW_IMAGES: &str = r#"[
+  {"trigger": {"url-filter": ".*"}, "action": {"type": "block"}},
+  {"trigger": {"url-filter": "^data:"}, "action": {"type": "ignore-previous-rules"}},
+  {"trigger": {"url-filter": "^about:"}, "action": {"type": "ignore-previous-rules"}},
+  {"trigger": {"url-filter": "^cid:"}, "action": {"type": "ignore-previous-rules"}},
+  {"trigger": {"url-filter": "^https://", "resource-type": ["image"]}, "action": {"type": "ignore-previous-rules"}},
+  {"trigger": {"url-filter": "^http://", "resource-type": ["image"]}, "action": {"type": "ignore-previous-rules"}}
+]"#;
 const RULES_ID: &str = "penmail-block-remote";
+const RULES_ALLOW_IMAGES_ID: &str = "penmail-allow-remote-images";
 
 type ExitHook = Option<Box<dyn Fn(bool)>>;
 
@@ -60,12 +71,15 @@ thread_local! {
 struct Reader {
     web: Retained<WKWebView>,
     delegate: Retained<Delegate>,
-    rules_ready: bool,
-    pending_html: Option<String>,
+    block_rules: Option<Retained<WKContentRuleList>>,
+    allow_image_rules: Option<Retained<WKContentRuleList>>,
+    active_allow_images: bool,
+    pending_load: Option<(String, bool)>,
     /// The last sanitized body fragment loaded through [`load_body`], kept so [`set_theme`] can
     /// re-wrap and reload it live without a restart.
     loaded_body: Option<String>,
     loaded_theme: Option<crate::Theme>,
+    loaded_allow_images: bool,
 }
 
 #[derive(Default)]
@@ -172,7 +186,17 @@ pub fn attach(ns_view: *mut std::ffi::c_void) {
         (web, delegate)
     };
     READER.with(|r| {
-        *r.borrow_mut() = Some(Reader { web, delegate, rules_ready: false, pending_html: None, loaded_body: None, loaded_theme: None });
+        *r.borrow_mut() = Some(Reader {
+            web,
+            delegate,
+            block_rules: None,
+            allow_image_rules: None,
+            active_allow_images: false,
+            pending_load: None,
+            loaded_body: None,
+            loaded_theme: None,
+            loaded_allow_images: false,
+        })
     });
     LAST.with(|l| l.set([0.0; 4]));
     compile_rules(mtm);
@@ -193,15 +217,16 @@ fn compile_rules(mtm: MainThreadMarker) {
         let Some(store) = WKContentRuleListStore::defaultStore(mtm) else {
             return;
         };
-        let block = block2::RcBlock::new(move |list: *mut WKContentRuleList, err: *mut NSError| {
+        let block_cb = block2::RcBlock::new(move |list: *mut WKContentRuleList, err: *mut NSError| {
             if let Some(list) = list.as_ref() {
+                let retained = Retained::retain(list as *const WKContentRuleList as *mut WKContentRuleList);
                 READER.with(|r| {
                     let mut r = r.borrow_mut();
                     let Some(r) = r.as_mut() else { return };
-                    r.web.configuration().userContentController().addContentRuleList(list);
-                    r.rules_ready = true;
-                    if let Some(html) = r.pending_html.take() {
-                        load_now(r, &html);
+                    r.block_rules = retained;
+                    apply_rules(r, r.active_allow_images);
+                    if let Some((html, allow)) = r.pending_load.take() {
+                        load_now(r, &html, allow);
                     }
                 });
             } else if let Some(err) = err.as_ref() {
@@ -212,12 +237,46 @@ fn compile_rules(mtm: MainThreadMarker) {
         store.compileContentRuleListForIdentifier_encodedContentRuleList_completionHandler(
             Some(&NSString::from_str(RULES_ID)),
             Some(&NSString::from_str(RULES)),
-            Some(&block),
+            Some(&block_cb),
+        );
+        let allow_cb = block2::RcBlock::new(move |list: *mut WKContentRuleList, err: *mut NSError| {
+            if let Some(list) = list.as_ref() {
+                let retained = Retained::retain(list as *const WKContentRuleList as *mut WKContentRuleList);
+                READER.with(|r| {
+                    let mut r = r.borrow_mut();
+                    let Some(r) = r.as_mut() else { return };
+                    r.allow_image_rules = retained;
+                    if r.active_allow_images {
+                        apply_rules(r, true);
+                    }
+                });
+            } else if let Some(err) = err.as_ref() {
+                eprintln!("reader: image allow rule list failed to compile: {}", err.localizedDescription());
+            }
+        });
+        store.compileContentRuleListForIdentifier_encodedContentRuleList_completionHandler(
+            Some(&NSString::from_str(RULES_ALLOW_IMAGES_ID)),
+            Some(&NSString::from_str(RULES_ALLOW_IMAGES)),
+            Some(&allow_cb),
         );
     }
 }
 
-fn load_now(r: &mut Reader, html: &str) {
+fn apply_rules(r: &mut Reader, allow_remote_images: bool) {
+    // SAFETY: main-thread WebKit call on a live WKUserContentController.
+    unsafe {
+        let ucc = r.web.configuration().userContentController();
+        ucc.removeAllContentRuleLists();
+        let chosen = if allow_remote_images { r.allow_image_rules.as_ref().or(r.block_rules.as_ref()) } else { r.block_rules.as_ref() };
+        if let Some(list) = chosen {
+            ucc.addContentRuleList(list);
+        }
+        r.active_allow_images = allow_remote_images;
+    }
+}
+
+fn load_now(r: &mut Reader, html: &str, allow_remote_images: bool) {
+    apply_rules(r, allow_remote_images);
     r.delegate.ivars().allow_next.set(true);
     // SAFETY: main-thread WebKit call on a live webview.
     unsafe { r.web.loadHTMLString_baseURL(&NSString::from_str(html), None) };
@@ -242,6 +301,14 @@ fn apply_theme(web: &WKWebView, theme: crate::Theme) {
     });
 }
 
+fn load_or_queue(r: &mut Reader, html: String, allow_remote_images: bool) {
+    if r.block_rules.is_some() {
+        load_now(r, &html, allow_remote_images);
+    } else {
+        r.pending_load = Some((html, allow_remote_images));
+    }
+}
+
 /// Updates the reader webview's background colour and native appearance to match `theme`.
 /// If a sanitized body was loaded via [`load_body`], re-wraps and reloads it live.
 pub fn set_theme(theme: crate::Theme) {
@@ -255,29 +322,42 @@ pub fn set_theme(theme: crate::Theme) {
         if let Some(body) = r.loaded_body.clone()
             && r.loaded_theme != Some(theme)
         {
-            let doc = crate::document_for(&body, theme);
+            let allow = r.loaded_allow_images;
+            let doc = crate::document_with_options(&body, crate::DocumentOptions { remote_images: allow, theme });
             r.loaded_theme = Some(theme);
-            if r.rules_ready { load_now(r, &doc) } else { r.pending_html = Some(doc) }
+            load_or_queue(r, doc, allow);
         }
     });
 }
 
-/// Shows a full HTML document (from [`crate::document`]) once the block list is in place.
+/// Shows a full HTML document (from [`crate::document`]) with all remote loads blocked.
 pub fn load(html: &str) {
+    load_with_remote_images(html, false);
+}
+
+/// Shows a full HTML document, optionally allowing remote image fetches (while still blocking
+/// scripts, stylesheets, fonts and frames).
+pub fn load_with_remote_images(html: &str, allow_remote_images: bool) {
     READER.with(|r| {
         let mut r = r.borrow_mut();
         let Some(r) = r.as_mut() else { return };
         r.loaded_body = None;
         r.loaded_theme = None;
-        if r.rules_ready { load_now(r, html) } else { r.pending_html = Some(html.to_owned()) }
+        load_or_queue(r, html.to_owned(), allow_remote_images);
     });
 }
 
-/// Wraps a sanitized HTML body fragment with `theme` and loads it into the reader, retaining
-/// the fragment so live theme switches reload automatically.
+/// Wraps a sanitized HTML body fragment with `theme` and loads it into the reader with remote
+/// loads blocked, retaining the fragment so live theme switches reload automatically.
 pub fn load_body(body_html: &str, theme: crate::Theme) {
+    load_body_with_remote_images(body_html, theme, false);
+}
+
+/// [`load_body`], optionally allowing remote image fetches (the person chose "Load images" or
+/// allowlisted the sender); scripts, stylesheets, fonts and frames stay blocked.
+pub fn load_body_with_remote_images(body_html: &str, theme: crate::Theme, allow_remote_images: bool) {
     let prev = THEME.with(|t| t.replace(theme));
-    let doc = crate::document_for(body_html, theme);
+    let doc = crate::document_with_options(body_html, crate::DocumentOptions { remote_images: allow_remote_images, theme });
     READER.with(|r| {
         let mut r = r.borrow_mut();
         let Some(r) = r.as_mut() else { return };
@@ -286,7 +366,8 @@ pub fn load_body(body_html: &str, theme: crate::Theme) {
         }
         r.loaded_body = Some(body_html.to_owned());
         r.loaded_theme = Some(theme);
-        if r.rules_ready { load_now(r, &doc) } else { r.pending_html = Some(doc) }
+        r.loaded_allow_images = allow_remote_images;
+        load_or_queue(r, doc, allow_remote_images);
     });
 }
 
@@ -401,6 +482,8 @@ mod tests {
         assert!(RULES.contains(r#""url-filter": ".*"}, "action": {"type": "block"}"#));
         // WebKit rejects disjunctions: one exception per scheme.
         assert!(!RULES.contains('|'));
+        assert!(!RULES_ALLOW_IMAGES.contains('|'));
+        assert!(RULES_ALLOW_IMAGES.contains(r#""resource-type": ["image"]"#));
     }
 
     #[test]
