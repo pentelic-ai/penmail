@@ -211,6 +211,7 @@ pub fn inbox(s: &mut AppState) {
     s.phase = Phase::Inbox;
     s.accounts = accounts();
     s.items = items(&s.accounts);
+    s.sample_items = s.items.clone();
     s.unread = s.items.iter().filter(|i| i.meta.unread()).count() as u32;
     s.selected = Some(0);
     s.body = body(&s.items[0]);

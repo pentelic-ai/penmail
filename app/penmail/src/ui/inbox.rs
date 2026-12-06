@@ -30,6 +30,16 @@ pub fn inbox(s: &AppState, _cx: &mut Cx<AppState>, i: &Ink) -> El {
 
 fn toolbar(s: &AppState, i: &Ink) -> El {
     let n = s.accounts.len();
+    let field = rune::text_input(&s.search, sans(size::SM, 400.0))
+        .single_line()
+        .key("search")
+        .label("Search mail")
+        .placeholder(format!("Search all {n} mailbox{}", if n == 1 { "" } else { "es" }), i.icon)
+        .color(i.ink)
+        .grow(1.0)
+        .min_w(0.0)
+        .on_edit(|s: &mut AppState| &mut s.search)
+        .on_input_key(search_key);
     let search = row()
         .grow(1.0)
         .h(26.0)
@@ -37,16 +47,10 @@ fn toolbar(s: &AppState, i: &Ink) -> El {
         .gap(8.0)
         .center_y()
         .fill(i.subtle)
-        .border(1.0, i.border)
-        .child(icon(&icons::SEARCH, 14.0).color(i.icon))
-        .child(
-            text(format!("Search all {n} mailbox{}", if n == 1 { "" } else { "es" }))
-                .font(sans(size::SM, 400.0))
-                .color(i.icon)
-                .grow(1.0)
-                .truncate(),
-        )
-        .child(kbd(i, "/"));
+        .border(1.0, if s.searching() { i.accent } else { i.border })
+        .child(icon(&icons::SEARCH, 14.0).color(if s.searching() { i.accent } else { i.icon }))
+        .child(field)
+        .child(if s.searching() { kbd(i, "esc") } else { kbd(i, "/") });
     let thread = s.selected_item().map(|it| it.thread_count).unwrap_or(0);
     let thread_label = match thread {
         0 => String::new(),
@@ -122,6 +126,29 @@ fn star_button(s: &AppState, i: &Ink) -> El {
         .hover_fill(i.hover)
         .on_press(AppState::toggle_star)
         .child(icon(&icons::STAR, 16.0).color(if on { i.warning } else { i.muted }))
+}
+
+/// Keys in the search field: every edit searches (live); Escape clears and goes back; Return or
+/// Down moves into the results.
+fn search_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    match ev.key {
+        Key::Escape => {
+            s.close_search();
+            tx.blur();
+            true
+        }
+        Key::Enter | Key::Down => {
+            if let Some(it) = s.selected_item().or(s.items.first()) {
+                let id = it.meta.id.to_string();
+                if s.selected.is_none() {
+                    s.select(0);
+                }
+                tx.focus(id, true);
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 // ───────────────────────────── sidebar ─────────────────────────────
@@ -431,6 +458,9 @@ fn list(s: &AppState, i: &Ink) -> El {
         dots = dots.child(account_dot(a.color, 8.0));
     }
     let n_acc = s.accounts.len();
+    if let crate::state::Folder::Search(q) = &s.folder {
+        return search_list(s, i, q);
+    }
     let head = col()
         .w_full()
         .pt(16.0)
@@ -509,6 +539,87 @@ fn list(s: &AppState, i: &Ink) -> El {
         .child(head)
         .child(coverage_bar(s, i))
         .child(body)
+}
+
+fn result_rows(s: &AppState) -> El {
+    let vis = s.visible();
+    col()
+        .key("rows")
+        .role("list")
+        .label("Results")
+        .w_full()
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            vis.len(),
+            ROW_H,
+            |s: &AppState, n| Cow::Owned(s.visible().get(n).map(|&k| s.items[k].meta.id.to_string()).unwrap_or_default()),
+            |s: &AppState, n| match s.visible().get(n) {
+                Some(&k) => msg_row(s, k),
+                None => el(),
+            },
+        )
+        .virtual_row_heights(|s: &AppState, n| {
+            let v = s.visible();
+            let now = now(s);
+            let k = v.get(n).copied()?;
+            let first = n == 0 || day_bucket(s.items[v[n - 1]].meta.date, now) != day_bucket(s.items[k].meta.date, now);
+            Some(if first { ROW_H + HEADER_H } else { ROW_H })
+        })
+        .reveal_selected(true)
+        .virtual_selected_row(s.selected_item().map(|it| it.meta.id.as_str()))
+        .on_key(list_key)
+}
+
+/// The list in search mode, after "Command · 03 Search": the operators as chips, the count,
+/// and the matches.
+fn search_list(s: &AppState, i: &Ink, q: &str) -> El {
+    let parsed = pm_store::query::parse(q);
+    let mut chips = row().mt(12.0).gap(6.0).wrap();
+    for c in parsed.chips() {
+        let (op, val) = c.split_once(':').unwrap_or((c.as_str(), ""));
+        chips = chips.child(
+            row()
+                .h(24.0)
+                .px(8.0)
+                .gap(2.0)
+                .center_y()
+                .fill(i.subtle)
+                .border(1.0, i.border_strong)
+                .child(text(format!("{op}:")).font(mono(size::XS)).color(i.muted))
+                .child(text(val.to_owned()).font(mono(size::XS)).color(i.ink)),
+        );
+    }
+    for w in &parsed.words {
+        chips = chips
+            .child(row().h(24.0).px(8.0).center_y().border(1.0, i.border).child(text(w.clone()).font(sans(size::XS, 400.0)).color(i.text)));
+    }
+    let n = s.items.len();
+    let head = col()
+        .w_full()
+        .pt(16.0)
+        .px(16.0)
+        .pb(12.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+        .child(
+            row().w_full().justify_between().items_end().child(text("Search").font(mono(size::XL).tracking(-0.4)).color(i.ink)).child(
+                text(format!("{}{n} result{} · local index", if n >= 500 { "500+ " } else { "" }, if n == 1 { "" } else { "s" }))
+                    .font(mono(size::XS))
+                    .color(i.muted),
+            ),
+        )
+        .child(chips);
+    let body = if s.items.is_empty() {
+        col().w_full().grow(1.0).center().gap(8.0).px(32.0).child(text("No matches").font(mono(size::MD)).color(i.emphasis)).child(
+            text("Try fewer words, or an operator: from: to: subject: has:attachment is:unread in:")
+                .font(sans(size::SM, 400.0))
+                .color(i.muted)
+                .wrap()
+                .align(rune::Align::Center),
+        )
+    } else {
+        col().key("list-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(result_rows(s))
+    };
+    col().key("list").w(LIST_W).h_full().min_h(0.0).fill(i.surface).border_sides([0.0, 1.0, 0.0, 1.0], i.border).child(head).child(body)
 }
 
 fn empty_list(s: &AppState, i: &Ink) -> El {

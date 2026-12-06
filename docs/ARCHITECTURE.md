@@ -19,7 +19,8 @@ app/penmail     Rune UI shell: screens, sheets, the background worker
 - **pm-core:** `Account`, `Mailbox`, `MessageMeta`, `Identity`, flags, ids and the shared error type. No I/O.
 - **pm-store:** one SQLite database per install, encrypted at rest with SQLCipher (CommonCrypto on macOS) under a 256-bit key kept in the Keychain on this device only.
   - Tables: `accounts` (server settings, never credentials), `mailboxes` (with UIDVALIDITY/UIDNEXT), `messages` (headers, flags, thread id, snippet) and `identities`.
-  - FTS5 indexes headers and snippets (`messages_fts`) and body text (`bodies_fts`, contentless).
+  - FTS5 indexes subject, sender, To/Cc and snippet (`messages_fts`, contentless, migration 5) and body text (`bodies_fts`, contentless). Neither keeps a plaintext copy outside the encrypted database.
+  - **Search** (`query::parse` + `Store::search_query`): free words match subject, people, snippet or body as prefixes. Operators: `from:` `to:` (also Cc) `subject:` `has:attachment` `is:unread` / `is:read` / `is:starred` `in:<role or folder>`. Values can be quoted, and a leading `-` negates. Input is always turned into quoted FTS5 phrases, so FTS syntax typed by the person is plain text.
   - Raw messages are files under `bodies/`, each sealed with XChaCha20-Poly1305.
   - Migrations are append-only, tracked by `PRAGMA user_version`.
   - Threads join by `References`/`In-Reply-To`, in either arrival order.
@@ -72,6 +73,7 @@ app/penmail     Rune UI shell: screens, sheets, the background worker
     - While an op is pending, sync doesn't overwrite that flag; after it lands, the server's flags rule again.
   - **Undo (`z`, ⌘Z):** an op not yet sent is cancelled and rolled back. A flag change already sent gets its inverse. A move already sent gets a `Restore`, which finds the message by Message-ID in the folder it landed in and moves it back.
   - Ops left running at a crash are requeued (every op is safe to repeat). Finished ops are pruned after 7 days.
+- **Search and the palette:** `/` or ⌘F focuses the toolbar search, which searches live as you type; Escape returns to where you were. Results replace the list, with the operators as chips (canvas `command-03`). ⌘K opens the command palette (canvas `command-01`): every action, folder and account by fuzzy name, plus "Search mail for …".
 - **Reader:** HTML mail renders in the native WKWebView laid over the `reader-slot` element. Plain-text mail is drawn by Rune, so it shows up in headless snapshots too. Nothing Rune draws can sit over the webview, so it is hidden while a sheet is open.
 - **Headless:** `penmail --scene <name> --snap out.png` renders a screen with sample data. Headless runs never start the worker, so they don't touch the network or the Keychain. `scripts/shots.sh` renders every scene into `docs/shots/`.
 
@@ -99,6 +101,6 @@ The vault key is a synchronizable (iCloud Keychain) item in the access group `P3
 
 ## What's next
 
-- **M2:** Microsoft Graph and Resend providers, search UI, snooze. (Compose, actions and incremental sync are in.)
+- **M2:** Microsoft Graph and Resend providers, snooze. (Compose, actions, incremental sync and search are in.)
 - **M3:** vault sync and recovery-key flow, devices, plan-limit UI, rules.
 - **M4:** Sparkle 2 updates and a signed, notarized DMG built locally (`scripts/bundle.sh`) and uploaded with `gh release create`.

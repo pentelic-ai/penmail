@@ -199,12 +199,14 @@ pub enum Folder {
     AllInboxes,
     Role(MailboxRole),
     Account(AccountId),
+    /// Search results for a query (as typed).
+    Search(String),
 }
 
 impl Folder {
     pub fn filter(&self) -> ListFilter {
         match self {
-            Folder::AllInboxes => ListFilter::AllInboxes,
+            Folder::AllInboxes | Folder::Search(_) => ListFilter::AllInboxes,
             Folder::Role(r) => ListFilter::Role(*r),
             Folder::Account(a) => ListFilter::AccountInbox(a.clone()),
         }
@@ -268,6 +270,16 @@ pub struct AppState {
     pub move_targets: Vec<(pm_core::MailboxId, String)>,
     /// How much of the inboxes is stored locally (the sync-coverage indicator).
     pub coverage: pm_store::Coverage,
+    /// The toolbar search field.
+    pub search: TextEdit,
+    /// Where to go back to when search closes.
+    pub before_search: Option<Folder>,
+    /// The ⌘K command palette, when open.
+    pub palette: Option<crate::palette::Palette>,
+    /// The keyboard shortcuts sheet (`?`).
+    pub shortcuts: bool,
+    /// The sample inbox, for searching headless scenes.
+    pub sample_items: Vec<ListItem>,
 }
 
 impl AppState {
@@ -303,6 +315,11 @@ impl AppState {
             notice: None,
             move_targets: Vec::new(),
             coverage: pm_store::Coverage::default(),
+            search: TextEdit::new(""),
+            before_search: None,
+            palette: None,
+            shortcuts: false,
+            sample_items: Vec::new(),
         }
     }
 
@@ -355,6 +372,7 @@ impl AppState {
             Folder::Role(MailboxRole::Drafts) => "Drafts".into(),
             Folder::Role(r) => format!("{r:?}"),
             Folder::Account(a) => self.account(a).map(|a| a.label().to_owned()).unwrap_or_else(|| "Inbox".into()),
+            Folder::Search(_) => "Search".into(),
         }
     }
 
@@ -363,6 +381,12 @@ impl AppState {
         self.selected = None;
         self.body = Body::default();
         if self.sample {
+            if !self.searching() {
+                self.items = self.sample_items.clone();
+                if !self.items.is_empty() {
+                    self.select(0);
+                }
+            }
             return;
         }
         self.reload_from_store();
@@ -377,7 +401,10 @@ impl AppState {
         let Some(store) = crate::worker::open_store(&ctx) else { return };
         self.accounts = store.accounts().unwrap_or_default();
         let keep = self.selected_item().map(|i| i.meta.id.clone());
-        self.items = store.list(&self.folder.filter(), 500).unwrap_or_default();
+        self.items = match &self.folder {
+            Folder::Search(q) => store.search_query(&pm_store::query::parse(q), 500).unwrap_or_default(),
+            f => store.list(&f.filter(), 500).unwrap_or_default(),
+        };
         self.unread = store.unread_inbox_count().unwrap_or(0);
         self.coverage = store.coverage_by_role(MailboxRole::Inbox).unwrap_or_default();
         self.selected =
@@ -430,6 +457,76 @@ impl AppState {
             }
         }
     }
+}
+
+// ───────────────────────────── search ─────────────────────────────
+
+impl AppState {
+    pub fn searching(&self) -> bool {
+        matches!(self.folder, Folder::Search(_))
+    }
+
+    /// Runs what's in the search field (live, as it's typed). An empty field shows the folder
+    /// it started from.
+    pub fn run_search(&mut self) {
+        let q = self.search.text.trim().to_owned();
+        if q.is_empty() {
+            if let Some(f) = self.before_search.take() {
+                self.set_folder(f);
+            }
+            return;
+        }
+        if !self.searching() {
+            self.before_search = Some(self.folder.clone());
+        }
+        self.folder = Folder::Search(q.clone());
+        self.selected = None;
+        self.body = Body::default();
+        if self.sample {
+            let parsed = pm_store::query::parse(&q);
+            self.items = self.sample_items.iter().filter(|i| sample_matches(&parsed, i)).cloned().collect();
+            if !self.items.is_empty() {
+                self.select(0);
+            }
+            return;
+        }
+        self.reload_from_store();
+    }
+
+    /// Escape in the field: clears it and goes back.
+    pub fn close_search(&mut self) {
+        self.search = TextEdit::new("");
+        if let Some(f) = self.before_search.take() {
+            self.set_folder(f);
+        } else if self.searching() {
+            self.set_folder(Folder::AllInboxes);
+        }
+    }
+
+    /// Search from the palette or a chip: puts `q` in the field and runs it.
+    pub fn search_for(&mut self, q: &str) {
+        self.search = TextEdit::new(q);
+        self.run_search();
+    }
+}
+
+/// The same matching as the store's search, for the sample inbox (headless scenes and tests).
+fn sample_matches(q: &pm_store::query::Query, i: &ListItem) -> bool {
+    let m = &i.meta;
+    let lc = |s: &str| s.to_lowercase();
+    let from = m.from.as_ref().map(|f| lc(&format!("{} {}", f.name.clone().unwrap_or_default(), f.email))).unwrap_or_default();
+    let to =
+        lc(&m.to.iter().chain(&m.cc).map(|a| format!("{} {}", a.name.clone().unwrap_or_default(), a.email)).collect::<Vec<_>>().join(" "));
+    let all = format!("{} {from} {to} {}", lc(&m.subject), lc(&m.snippet));
+    q.words.iter().all(|w| all.contains(&lc(w)))
+        && !q.not_words.iter().any(|w| all.contains(&lc(w)))
+        && q.from.iter().all(|v| from.contains(&lc(v)))
+        && q.to.iter().all(|v| to.contains(&lc(v)))
+        && q.subject.iter().all(|v| lc(&m.subject).contains(&lc(v)))
+        && q.has_attachment.is_none_or(|h| m.has_attachments == h)
+        && q.unread.is_none_or(|u| m.unread() == u)
+        && q.starred.is_none_or(|st| m.flags.flagged == st)
+        && q.folder.as_deref().is_none_or(|f| f == "inbox")
 }
 
 // ───────────────────────────── mail actions ─────────────────────────────
