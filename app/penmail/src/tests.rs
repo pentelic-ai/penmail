@@ -570,3 +570,105 @@ fn send_later_is_plus_with_a_calm_upsell() {
     assert!(rt.state.compose.is_none());
     assert!(rt.state.notice.as_ref().is_some_and(|(n, _)| n.starts_with("Scheduled for Tomorrow 09:00")), "{:?}", rt.state.notice);
 }
+
+#[test]
+fn shared_parts_and_new_icons_render() {
+    use crate::ui::parts::{
+        self, Banner, BannerLayout, BannerTone, MenuItem, MenuItemState, ProgressSize, ProviderBadgeSize, Size, Spin, TagTone, Tone,
+    };
+
+    fn showcase(_s: &AppState, _cx: &mut rune::Cx<AppState>) -> rune::El {
+        let i = crate::theme::ink();
+        let mut icons_row = rune::row().gap(4.0);
+        for ic in crate::icons::BRAND_07_ADDED {
+            icons_row = icons_row.child(rune::icon(ic, 16.0).color(i.emphasis));
+        }
+        rune::col()
+            .key("parts-showcase")
+            .w_full()
+            .h_full()
+            .gap(8.0)
+            .padding(16.0)
+            .fill(i.bg)
+            .child(
+                rune::row()
+                    .gap(8.0)
+                    .child(parts::button(&i, "btn-accent", "Connect", None, Tone::Accent, Size::Md))
+                    .child(parts::button(&i, "btn-danger", "Delete", None, Tone::Danger, Size::Sm))
+                    .child(parts::button_loading(&i, "btn-loading", "Sending", Tone::Ink, Size::Md))
+                    .child(parts::icon_button_active(&i, "ib-active", "Star", &crate::icons::STAR, true))
+                    .child(parts::toggle(&i, "tgl-on", "Toggle", true))
+                    .child(parts::spinner("spin-md", Spin::Md, i.accent)),
+            )
+            .child(parts::progress(&i, "prog-det", "Progress", 0.55, i.accent, ProgressSize::Sm))
+            .child(parts::progress_indeterminate(&i, "prog-ind", 200.0, i.warning, ProgressSize::Xs))
+            .child(parts::banner(
+                &i,
+                Banner {
+                    key: "bnr-warn",
+                    tone: BannerTone::Warning,
+                    layout: BannerLayout::Card,
+                    icon: &crate::icons::ALERT_TRIANGLE,
+                    title: "Auth expired",
+                    code: Some("AUTH EXPIRED"),
+                    detail: Some("Sign in again to resume syncing."),
+                    extra: None,
+                    actions: vec![parts::button(&i, "bnr-act", "Sign in", None, Tone::Ghost, Size::Sm)],
+                    dismiss: Some(parts::icon_button(&i, "bnr-x", "Dismiss", &crate::icons::CLOSE)),
+                },
+            ))
+            .child(parts::menu_item(
+                &i,
+                MenuItem {
+                    key: "mi-reply",
+                    lead: Some(rune::icon(&crate::icons::REPLY, 15.0).color(i.icon)),
+                    label: "Reply",
+                    sub: Some("alex@northwind.example"),
+                    shortcut: Some("R"),
+                    submenu: true,
+                    state: MenuItemState::Default,
+                },
+            ))
+            .child(parts::picker_item(&i, "pi-1", None, "Later today", Some("18:00"), Some("1"), true))
+            .child(
+                rune::row()
+                    .gap(6.0)
+                    .child(parts::tag(&i, "Needs reply", TagTone::Accent, true, true))
+                    .child(parts::tag(&i, "Retry", TagTone::Warning, true, false))
+                    .child(parts::tag(&i, "Verified", TagTone::Success, false, false))
+                    .child(parts::tag(&i, "Billing", TagTone::Account(2), true, false))
+                    .child(parts::provider_badge(&i, ProviderChoice::Microsoft, ProviderBadgeSize::Sm))
+                    .child(parts::provider_kind_badge(&i, pm_core::ProviderKind::Resend, ProviderBadgeSize::Md)),
+            )
+            .child(icons_row)
+    }
+
+    let mut s = AppState::new();
+    crate::sample::inbox(&mut s);
+    let mut rt = Runtime::new(s, showcase, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("btn-accent").is_some());
+    assert!(rt.find("btn-danger").is_some());
+    assert!(rt.find("btn-loading").is_some());
+    assert!(rt.find("ib-active").is_some());
+    assert!(rt.find("tgl-on").is_some());
+    assert!(rt.find("bnr-warn").is_some());
+    assert!(rt.find("mi-reply").is_some());
+    assert!(rt.find("pi-1").is_some());
+}
+
+#[test]
+fn keys_preset_swaps_bindings_end_to_end() {
+    let mut s = AppState::new();
+    crate::sample::inbox(&mut s);
+    let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
+    rt.on_key = Some(|s, ev, tx| crate::keys::handle_with(&crate::keys::Keymap::for_preset(crate::keys::Preset::Gmail), s, ev, tx));
+    rt.frame(0.0);
+    // In Gmail preset, `h` does not open snooze; `b` does.
+    key(&mut rt, "h");
+    assert_eq!(rt.state.sheet, None);
+    key(&mut rt, "b");
+    assert_eq!(rt.state.sheet, Some(Sheet::Snooze));
+}

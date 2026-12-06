@@ -1,11 +1,16 @@
-//! Shared pieces, after the canvas components: AccTitlebar, StatusBar, Button, Input, Kbd,
-//! AccountDot, Avatar, Chip.
+//! Shared pieces, after the canvas components: AccTitlebar, StatusBar, Button, IconButton,
+//! Input, Kbd, AccountDot, Avatar, Chip, Toggle, ProviderBadge, StSpinner, StProgress,
+//! StBanner, StMenuItem, InbMenuItem, InbTag, StSkeletonRow.
+
+// All shared parts live here for downstream packages, whether or not every screen uses them yet.
+#![allow(dead_code)]
 
 use rune::{Color, El, Icon, TextCase, TextEdit, Tx, col, el, icon, row, text, text_input};
 
+use crate::icons;
 use crate::motion;
-use crate::state::AppState;
-use crate::theme::{Ink, LABEL, mono, sans, size};
+use crate::state::{AppState, ProviderChoice};
+use crate::theme::{Ink, LABEL, account_hue, mono, sans, size};
 
 /// Uppercase mono label (`.label`).
 pub fn label(s: impl Into<String>, c: Color) -> El {
@@ -55,32 +60,44 @@ pub fn status_plain(i: &Ink, left: &str, right: &str) -> El {
 }
 
 /// Button tones (canvas `Button`).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tone {
     Ink,
     Ghost,
     Quiet,
+    Accent,
+    Danger,
 }
 
 /// Button sizes: sm 26, md 32, lg 44.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Size {
     Sm,
     Md,
     Lg,
 }
 
-pub fn button(i: &Ink, key: &str, label_text: &str, hint: Option<&str>, tone: Tone, sz: Size) -> El {
-    let (h, px, fs) = match sz {
+fn button_metrics(sz: Size) -> (f32, f32, f32) {
+    match sz {
         Size::Sm => (26.0, 12.0, size::SM),
         Size::Md => (32.0, 16.0, size::MD),
         Size::Lg => (44.0, 24.0, size::BASE),
-    };
-    let (fill, fg, border, hover) = match tone {
+    }
+}
+
+fn button_colors(i: &Ink, tone: Tone) -> (Color, Color, Color, Color) {
+    match tone {
         Tone::Ink => (i.ink, i.on_ink, Color::TRANSPARENT, i.emphasis),
         Tone::Ghost => (Color::TRANSPARENT, i.emphasis, i.border_strong, i.hover),
         Tone::Quiet => (Color::TRANSPARENT, i.text, Color::TRANSPARENT, i.hover),
-    };
+        Tone::Accent => (i.accent, i.on_accent, Color::TRANSPARENT, i.accent.alpha(0.9)),
+        Tone::Danger => (Color::TRANSPARENT, i.danger, i.danger, i.danger.alpha(0.12)),
+    }
+}
+
+pub fn button(i: &Ink, key: &str, label_text: &str, hint: Option<&str>, tone: Tone, sz: Size) -> El {
+    let (h, px, fs) = button_metrics(sz);
+    let (fill, fg, border, hover) = button_colors(i, tone);
     let mut b = row()
         .key(key)
         .role("button")
@@ -100,13 +117,33 @@ pub fn button(i: &Ink, key: &str, label_text: &str, hint: Option<&str>, tone: To
         .child(text(label_text).font(sans(fs, 500.0)).color(fg));
     if let Some(hint) = hint {
         let hint_el = if hint == "↵" {
-            icon(&crate::icons::ENTER, 14.0).color(fg.alpha(0.8))
+            icon(&icons::ENTER, 14.0).color(fg.alpha(0.8))
         } else {
             text(hint).font(mono(size::XS)).color(fg.alpha(0.72))
         };
         b = b.child(hint_el);
     }
     b
+}
+
+/// A loading button: same geometry and tone as [`button`], with a leading 2x2 spinner and
+/// interactions disabled while the action is in flight.
+pub fn button_loading(i: &Ink, key: &str, label_text: &str, tone: Tone, sz: Size) -> El {
+    let (h, px, fs) = button_metrics(sz);
+    let (fill, fg, border, _) = button_colors(i, tone);
+    row()
+        .key(key)
+        .role("button")
+        .label(label_text)
+        .disabled(true)
+        .h(h)
+        .px(px)
+        .gap(8.0)
+        .center_y()
+        .fill(fill)
+        .border(1.0, border)
+        .child(spinner(&format!("{key}-spin"), Spin::Sm, fg))
+        .child(text(label_text).font(sans(fs, 500.0)).color(fg))
 }
 
 /// A disabled look for a button: dimmed and inert.
@@ -201,23 +238,50 @@ pub fn chip(i: &Ink, label_text: &str, count: Option<u32>, dot: bool, selected: 
 
 /// A 28 pt icon button (canvas `IconButton`).
 pub fn icon_button(i: &Ink, key: &str, label_text: &str, ic: &'static Icon) -> El {
-    row()
+    icon_button_active(i, key, label_text, ic, false)
+}
+
+/// A 28 pt icon button with an `active` toggle state (canvas `IconButton[data-active="true"]`).
+pub fn icon_button_active(i: &Ink, key: &str, label_text: &str, ic: &'static Icon, active: bool) -> El {
+    let mut r = row()
         .key(key)
         .role("button")
         .label(label_text)
         .focusable(true)
         .size(28.0, 28.0)
         .center()
-        .hover_fill(i.hover)
+        .hover_fill(if active { i.accent_soft } else { i.hover })
         .press_scale(0.94)
         .press_motion(motion::out(motion::FAST), motion::out(motion::FAST))
-        .child(icon(ic, 16.0).color(i.muted))
+        .child(icon(ic, 16.0).color(if active { i.accent } else { i.muted }));
+    if active {
+        r = r.fill(i.accent_soft);
+    }
+    r
 }
 
-/// Loader sizes (canvas `StSpinner`): sm 12, lg 24 pt (md 16 is unused in the app).
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// A pill switch toggle (canvas `Toggle`): 32x18 track, 14x14 knob.
+pub fn toggle(i: &Ink, key: &str, label_text: &str, on: bool) -> El {
+    row()
+        .key(key)
+        .role("switch")
+        .label(label_text)
+        .checked(on)
+        .focusable(true)
+        .size(32.0, 18.0)
+        .px(2.0)
+        .center_y()
+        .radius(9.0)
+        .fill(if on { i.accent } else { i.border_strong })
+        .child(if on { el().grow(1.0) } else { el() })
+        .child(el().size(14.0, 14.0).radius(7.0).fill(i.ink))
+}
+
+/// Loader sizes (canvas `StSpinner`): sm 12, md 16, lg 24 pt.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Spin {
     Sm,
+    Md,
     Lg,
 }
 
@@ -226,6 +290,7 @@ pub enum Spin {
 pub fn spinner(key: &str, sz: Spin, c: Color) -> El {
     let (d, gap) = match sz {
         Spin::Sm => (12.0, 2.0),
+        Spin::Md => (16.0, 2.0),
         Spin::Lg => (24.0, 3.0),
     };
     let cell = (d - gap) / 2.0;
@@ -296,16 +361,297 @@ pub fn skeleton_row(i: &Ink, n: usize, w: f32) -> El {
         )
 }
 
-/// An indeterminate 2 pt progress bar (canvas `StProgress`): a 30 % segment sweeps across.
-pub fn progress_sweep(i: &Ink, key: &str, w: f32) -> El {
+/// Progress bar heights (canvas `StProgress`): xs 2 pt (default hairline), sm 4 pt.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProgressSize {
+    Xs,
+    Sm,
+}
+
+impl ProgressSize {
+    const fn height(self) -> f32 {
+        match self {
+            ProgressSize::Xs => 2.0,
+            ProgressSize::Sm => 4.0,
+        }
+    }
+}
+
+/// A determinate progress bar (canvas `StProgress`): 2 pt or 4 pt track in any tone/hue color.
+pub fn progress(i: &Ink, key: &str, label_text: &str, fill_frac: f32, bar_color: Color, sz: ProgressSize) -> El {
+    row()
+        .key(key)
+        .role("progressbar")
+        .label(label_text)
+        .w_full()
+        .h(sz.height())
+        .fill(i.border)
+        .child(el().h_full().w_frac(fill_frac.clamp(0.0, 1.0)).fill(bar_color))
+}
+
+/// An indeterminate progress bar (canvas `StProgress`): a 30 % segment sweeps across.
+pub fn progress_indeterminate(i: &Ink, key: &str, w: f32, bar_color: Color, sz: ProgressSize) -> El {
     row()
         .key(key)
         .role("progressbar")
         .w(w)
-        .h(2.0)
+        .h(sz.height())
         .fill(i.border)
         .clip_soft(0.0)
-        .child(el().h_full().w(w * 0.3).fill(i.accent).looping(motion::progress_sweep()))
+        .child(el().h_full().w(w * 0.3).fill(bar_color).looping(motion::progress_sweep()))
+}
+
+/// An indeterminate 2 pt accent progress bar (canvas `StProgress`).
+pub fn progress_sweep(i: &Ink, key: &str, w: f32) -> El {
+    progress_indeterminate(i, key, w, i.accent, ProgressSize::Xs)
+}
+
+/// Banner tone (canvas `StBanner`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BannerTone {
+    Warning,
+    Danger,
+    Info,
+    Neutral,
+}
+
+/// Banner layout (canvas `StBanner`): standalone bordered card or full-width pane banner.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BannerLayout {
+    Card,
+    Banner,
+}
+
+/// Fields for [`banner`] (canvas `StBanner`).
+pub struct Banner<'a> {
+    pub key: &'a str,
+    pub tone: BannerTone,
+    pub layout: BannerLayout,
+    pub icon: &'static Icon,
+    pub title: &'a str,
+    pub code: Option<&'a str>,
+    pub detail: Option<&'a str>,
+    pub extra: Option<El>,
+    pub actions: Vec<El>,
+    pub dismiss: Option<El>,
+}
+
+/// A status / error / notice banner or card (canvas `StBanner`).
+pub fn banner(i: &Ink, spec: Banner<'_>) -> El {
+    let (bg, rule, ic_color, code_fg, code_border) = match spec.tone {
+        BannerTone::Warning => (i.surface.mix(i.warning, 0.06), i.warning, i.warning, i.warning, i.border.mix(i.warning, 0.35)),
+        BannerTone::Danger => (i.surface.mix(i.danger, 0.06), i.danger, i.danger, i.danger, i.border.mix(i.danger, 0.35)),
+        BannerTone::Info => (i.surface.mix(i.accent, 0.07), i.accent, i.accent, i.accent, i.border.mix(i.accent, 0.35)),
+        BannerTone::Neutral => (i.subtle, i.border_strong, i.muted, i.muted, i.border),
+    };
+    let title_el = match spec.layout {
+        BannerLayout::Card => text(spec.title).font(mono(size::MD)).color(i.ink),
+        BannerLayout::Banner => text(spec.title).font(sans(size::SM, 500.0)).color(i.ink),
+    };
+    let mut head = row().w_full().gap(8.0).center_y().wrap().child(title_el);
+    if let Some(code) = spec.code {
+        head = head.child(row().h(18.0).px(6.0).center().fill(i.bg).border(1.0, code_border).child(label(code, code_fg)));
+    }
+    let mut body = col().grow(1.0).min_w(0.0).gap(if spec.layout == BannerLayout::Banner { 4.0 } else { 6.0 }).child(head);
+    if let Some(detail) = spec.detail {
+        body = body.child(text(detail).font(sans(size::SM, 400.0)).color(i.text).wrap());
+    }
+    if let Some(extra) = spec.extra {
+        body = body.child(extra.mt(if spec.layout == BannerLayout::Banner { 2.0 } else { 4.0 }));
+    }
+    if !spec.actions.is_empty() {
+        let mut act = row().gap(8.0).center_y().wrap().mt(if spec.layout == BannerLayout::Banner { 4.0 } else { 6.0 });
+        for a in spec.actions {
+            act = act.child(a);
+        }
+        body = body.child(act);
+    }
+    let mut r = row().key(spec.key).role("status").label(spec.title).w_full().gap(12.0).items_start().fill(bg);
+    r = match spec.layout {
+        BannerLayout::Card => r.padding(16.0).border(1.0, i.border),
+        BannerLayout::Banner => r.pt(10.0).pb(10.0).pr(12.0).pl(14.0).border_sides([0.0, 0.0, 1.0, 0.0], i.border),
+    };
+    r = r
+        .child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(2.0).fill(rule))
+        .child(row().size(16.0, 20.0).center().child(icon(spec.icon, 16.0).color(ic_color)))
+        .child(body);
+    if let Some(dismiss) = spec.dismiss {
+        r = r.child(dismiss);
+    }
+    r
+}
+
+/// Visual state for a context menu row (canvas `StMenuItem`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum MenuItemState {
+    #[default]
+    Default,
+    Hover,
+    Danger,
+    Disabled,
+}
+
+/// Fields for [`menu_item`] (canvas `StMenuItem`).
+pub struct MenuItem<'a> {
+    pub key: &'a str,
+    pub lead: Option<El>,
+    pub label: &'a str,
+    pub sub: Option<&'a str>,
+    pub shortcut: Option<&'a str>,
+    pub submenu: bool,
+    pub state: MenuItemState,
+}
+
+/// A 30 pt menu row for context menus and dropdowns (canvas `StMenuItem`).
+pub fn menu_item(i: &Ink, item: MenuItem<'_>) -> El {
+    let (fill, hover, fg, lead_color) = match item.state {
+        MenuItemState::Default => (Color::TRANSPARENT, i.hover, i.emphasis, i.icon),
+        MenuItemState::Hover => (i.hover, i.hover, i.ink, i.ink),
+        MenuItemState::Danger => (Color::TRANSPARENT, i.surface.mix(i.danger, 0.12), i.danger, i.danger),
+        MenuItemState::Disabled => (Color::TRANSPARENT, Color::TRANSPARENT, i.icon, i.icon),
+    };
+    let mut r = row()
+        .key(item.key)
+        .role("menuitem")
+        .label(item.label)
+        .focusable(item.state != MenuItemState::Disabled)
+        .w_full()
+        .h(30.0)
+        .px(10.0)
+        .gap(10.0)
+        .center_y()
+        .fill(fill)
+        .hover_fill(hover);
+    if item.state == MenuItemState::Disabled {
+        r = r.opacity(0.55).disabled(true);
+    }
+    if let Some(lead) = item.lead {
+        r = r.child(row().size(16.0, 16.0).center().color(lead_color).child(lead));
+    }
+    r = r.child(text(item.label).font(sans(size::SM, 400.0)).color(fg).grow(1.0).truncate());
+    if let Some(sub) = item.sub {
+        r = r.child(text(sub).font(mono(size::XS)).color(i.muted).ml(8.0));
+    }
+    if let Some(shortcut) = item.shortcut {
+        r = r.child(text(shortcut).font(mono(size::XS)).color(i.muted).ml(12.0));
+    }
+    if item.submenu {
+        r = r.child(icon(&icons::CHEVRON_RIGHT, 14.0).color(i.icon).ml(4.0));
+    }
+    r
+}
+
+/// A 32 pt picker row for snooze, move and identity popovers (canvas `InbMenuItem`).
+pub fn picker_item(
+    i: &Ink,
+    key: &str,
+    lead: Option<El>,
+    label_text: &str,
+    detail: Option<&str>,
+    kbd_hint: Option<&str>,
+    active: bool,
+) -> El {
+    let mut r = row()
+        .key(key)
+        .role("option")
+        .label(label_text)
+        .focusable(true)
+        .w_full()
+        .h(32.0)
+        .px(10.0)
+        .gap(10.0)
+        .center_y()
+        .fill(if active { i.accent_soft } else { Color::TRANSPARENT })
+        .hover_fill(if active { i.accent_soft } else { i.hover })
+        .border_sides([0.0, 0.0, 0.0, 2.0], if active { i.accent } else { Color::TRANSPARENT });
+    if let Some(lead) = lead {
+        r = r.child(row().size(16.0, 16.0).center().child(lead));
+    }
+    r = r.child(text(label_text).font(sans(size::SM, 400.0)).color(if active { i.ink } else { i.emphasis }).grow(1.0).truncate());
+    if let Some(detail) = detail {
+        r = r.child(text(detail).font(mono(size::XS)).color(i.muted));
+    }
+    if let Some(k) = kbd_hint {
+        r = r.child(kbd(i, k));
+    }
+    r
+}
+
+/// Tag tones (canvas `InbTag`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TagTone {
+    Default,
+    Accent,
+    Warning,
+    Success,
+    Account(u8),
+}
+
+/// A 20 pt square-cornered inline tag (canvas `InbTag`), with optional 6 pt dot and remove icon.
+pub fn tag(i: &Ink, label_text: &str, tone: TagTone, show_dot: bool, removable: bool) -> El {
+    let (fg, bg, border, dot_color, x_color) = match tone {
+        TagTone::Default => (i.muted, i.subtle, i.border, i.accent, i.muted),
+        TagTone::Accent => (i.ink, i.accent_soft, i.accent, i.accent, i.accent),
+        TagTone::Warning => (i.warning, i.subtle, i.border_strong, i.warning, i.muted),
+        TagTone::Success => (i.success, i.subtle, i.border_strong, i.success, i.muted),
+        TagTone::Account(hue) => (i.emphasis, i.subtle, i.border, account_hue(hue), i.muted),
+    };
+    let mut r = row().h(20.0).px(6.0).gap(5.0).center_y().fill(bg).border(1.0, border);
+    if show_dot {
+        r = r.child(el().size(6.0, 6.0).radius(3.0).fill(dot_color));
+    }
+    r = r.child(text(label_text).font(mono(size::XS)).color(fg));
+    if removable {
+        r = r.child(icon(&icons::CLOSE, 10.0).color(x_color).ml(1.0));
+    }
+    r
+}
+
+/// Provider badge sizes (canvas `ProviderBadge`): sm 20 (12 pt icon), md 32 (16), lg 48 (24).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProviderBadgeSize {
+    Sm,
+    Md,
+    Lg,
+}
+
+impl ProviderBadgeSize {
+    const fn dims(self) -> (f32, f32) {
+        match self {
+            ProviderBadgeSize::Sm => (20.0, 12.0),
+            ProviderBadgeSize::Md => (32.0, 16.0),
+            ProviderBadgeSize::Lg => (48.0, 24.0),
+        }
+    }
+}
+
+/// Square framed provider glyph (canvas `ProviderBadge`).
+pub fn provider_badge(i: &Ink, p: ProviderChoice, sz: ProviderBadgeSize) -> El {
+    let (ic, tint): (&'static Icon, Option<Color>) = match p {
+        ProviderChoice::ICloud => (&icons::ICLOUD, Some(i.ink)),
+        ProviderChoice::Fastmail => (&icons::MAIL, Some(crate::theme::c("#4C7BF3"))),
+        ProviderChoice::OtherImap => (&icons::SERVER, Some(i.emphasis)),
+        ProviderChoice::Microsoft => (&icons::MICROSOFT, None),
+        ProviderChoice::Resend => (&icons::RESEND, Some(i.ink)),
+        ProviderChoice::Gmail => (&icons::GMAIL, None),
+    };
+    let (box_sz, icon_sz) = sz.dims();
+    let mut g = icon(ic, icon_sz);
+    if let Some(t) = tint {
+        g = g.color(t);
+    }
+    row().size(box_sz, box_sz).center().fill(i.surface).border(1.0, i.border).child(g)
+}
+
+/// Provider badge from a stored account's [`pm_core::ProviderKind`] (for route bars and settings).
+pub fn provider_kind_badge(i: &Ink, kind: pm_core::ProviderKind, sz: ProviderBadgeSize) -> El {
+    let choice = match kind {
+        pm_core::ProviderKind::Graph => ProviderChoice::Microsoft,
+        pm_core::ProviderKind::Resend => ProviderChoice::Resend,
+        pm_core::ProviderKind::Imap => ProviderChoice::OtherImap,
+        pm_core::ProviderKind::Gmail => ProviderChoice::Gmail,
+    };
+    provider_badge(i, choice, sz)
 }
 
 /// Opens a URL in the browser; ignores failure (the link is shown to copy). `PENMAIL_NO_OPEN=1`
