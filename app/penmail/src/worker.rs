@@ -327,6 +327,7 @@ async fn launch(ctx: Arc<Ctx>) {
             ctx.handle.update(move |s, _| {
                 s.phase = Phase::Inbox;
                 s.reload_from_store();
+                crate::onboarding::resume(s);
             });
             for a in accounts {
                 spawn_account(&ctx, a);
@@ -431,9 +432,7 @@ pub fn finish_sign_in(attempt: SignIn, url: String) {
                     s.sign_in_error = None;
                     s.phase = Phase::Inbox;
                     s.reload_from_store();
-                    if s.accounts.is_empty() {
-                        s.open_add_account();
-                    }
+                    crate::onboarding::resume(s);
                 });
             }
             Err(pm_cloud::Error::DeviceLimit { limit }) => {
@@ -601,15 +600,21 @@ pub fn add_imap_account(new: NewImap) {
     let Some(ctx) = ctx() else { return };
     let c = ctx.clone();
     ctx.rt.spawn(async move {
-        let id = AccountId::new(pm_crypto::random_token(9).unwrap_or_else(|_| new.email.clone()));
+        let existing = c.existing(ProviderKind::Imap, &new.email).await;
+        let id = existing
+            .as_ref()
+            .map(|a| a.id.clone())
+            .unwrap_or_else(|| AccountId::new(pm_crypto::random_token(9).unwrap_or_else(|_| new.email.clone())));
         let provider = pm_sync::imap::ImapProvider::new(id.clone(), new.settings.clone(), new.password.clone());
         if let Err(e) = pm_sync::Provider::verify(&provider).await {
             let msg = e.to_string();
             c.handle.update(move |s, _| s.add.fail(msg));
             return;
         }
-        // Plan limits are the server's call.
-        if let Err(msg) = c.mailbox_allowed(&new.email).await {
+        // Plan limits are the server's call. A mailbox from another Mac's setup already counts.
+        if existing.is_none()
+            && let Err(msg) = c.mailbox_allowed(&new.email).await
+        {
             c.handle.update(move |s, _| s.add.fail(msg));
             return;
         }
@@ -620,8 +625,11 @@ pub fn add_imap_account(new: NewImap) {
                 id: id.clone(),
                 provider: ProviderKind::Imap,
                 email: new.email.clone(),
-                display_name: new.name.clone(),
-                color: store.next_account_color().map_err(|e| e.to_string())?,
+                display_name: new.name.clone().or_else(|| existing.as_ref().and_then(|a| a.display_name.clone())),
+                color: match &existing {
+                    Some(a) => a.color,
+                    None => store.next_account_color().map_err(|e| e.to_string())?,
+                },
                 imap: Some(new.settings.clone()),
                 aliases: vec![],
             };
@@ -646,15 +654,7 @@ pub fn add_imap_account(new: NewImap) {
         match saved {
             Ok(account) => {
                 let id = account.id.clone();
-                c.handle.update(move |s, tx| {
-                    s.add = state::AddAccount::default();
-                    s.sheet = None;
-                    s.reload_from_store();
-                    // `prov-*`: the new mailbox's row plays the connected moment.
-                    s.fx.connected = Some((id, s.fx.seq + 1));
-                    s.fx.next();
-                    tx.animated();
-                });
+                c.handle.update(move |s, tx| mailbox_added(s, tx, &id));
                 crate::sync::kick();
                 spawn_account(&c, account);
             }
@@ -678,12 +678,18 @@ pub fn add_resend_account(new: NewResend) {
     let c = ctx.clone();
     ctx.rt.spawn(async move {
         let res: Result<Account, String> = async {
-            let id = AccountId::new(pm_crypto::random_token(9).map_err(|e| e.to_string())?);
+            let existing = c.existing(ProviderKind::Resend, &new.email).await;
+            let id = match &existing {
+                Some(a) => a.id.clone(),
+                None => AccountId::new(pm_crypto::random_token(9).map_err(|e| e.to_string())?),
+            };
             let mut addresses = vec![new.email.clone()];
             addresses.extend(new.aliases.iter().cloned());
             let probe = pm_sync::resend::ResendProvider::new(id.clone(), new.key.clone(), addresses, reqwest::Client::new());
             pm_sync::Provider::verify(&probe).await.map_err(|e| e.to_string())?;
-            c.mailbox_allowed(&new.email).await?;
+            if existing.is_none() {
+                c.mailbox_allowed(&new.email).await?;
+            }
             let c2 = c.clone();
             tokio::task::spawn_blocking(move || -> Result<Account, String> {
                 let store = open_store(&c2).ok_or("couldn't open the local store")?;
@@ -691,8 +697,11 @@ pub fn add_resend_account(new: NewResend) {
                     id,
                     provider: ProviderKind::Resend,
                     email: new.email.clone(),
-                    display_name: None,
-                    color: store.next_account_color().map_err(|e| e.to_string())?,
+                    display_name: existing.as_ref().and_then(|a| a.display_name.clone()),
+                    color: match &existing {
+                        Some(a) => a.color,
+                        None => store.next_account_color().map_err(|e| e.to_string())?,
+                    },
                     imap: None,
                     aliases: new.aliases.clone(),
                 };
@@ -721,15 +730,7 @@ pub fn add_resend_account(new: NewResend) {
         match res {
             Ok(account) => {
                 let id = account.id.clone();
-                c.handle.update(move |s, tx| {
-                    s.add = state::AddAccount::default();
-                    s.sheet = None;
-                    s.reload_from_store();
-                    // `prov-*`: the new mailbox's row plays the connected moment.
-                    s.fx.connected = Some((id, s.fx.seq + 1));
-                    s.fx.next();
-                    tx.animated();
-                });
+                c.handle.update(move |s, tx| mailbox_added(s, tx, &id));
                 crate::sync::kick();
                 spawn_account(&c, account);
             }
@@ -772,16 +773,25 @@ pub fn add_microsoft_account(login_hint: Option<String>) {
             let email =
                 me["mail"].as_str().or(me["userPrincipalName"].as_str()).ok_or("Microsoft didn't say which mailbox this is")?.to_owned();
             let name = me["displayName"].as_str().map(str::to_owned);
-            c.mailbox_allowed(&email).await?;
+            let existing = c.existing(ProviderKind::Graph, &email).await;
+            if existing.is_none() {
+                c.mailbox_allowed(&email).await?;
+            }
             let c2 = c.clone();
             tokio::task::spawn_blocking(move || -> Result<Account, String> {
                 let store = open_store(&c2).ok_or("couldn't open the local store")?;
                 let account = Account {
-                    id: AccountId::new(pm_crypto::random_token(9).map_err(|e| e.to_string())?),
+                    id: match &existing {
+                        Some(a) => a.id.clone(),
+                        None => AccountId::new(pm_crypto::random_token(9).map_err(|e| e.to_string())?),
+                    },
                     provider: ProviderKind::Graph,
                     email: email.clone(),
-                    display_name: None,
-                    color: store.next_account_color().map_err(|e| e.to_string())?,
+                    display_name: existing.as_ref().and_then(|a| a.display_name.clone()),
+                    color: match &existing {
+                        Some(a) => a.color,
+                        None => store.next_account_color().map_err(|e| e.to_string())?,
+                    },
                     imap: None,
                     aliases: vec![],
                 };
@@ -806,15 +816,7 @@ pub fn add_microsoft_account(login_hint: Option<String>) {
         match res {
             Ok(account) => {
                 let id = account.id.clone();
-                c.handle.update(move |s, tx| {
-                    s.add = state::AddAccount::default();
-                    s.sheet = None;
-                    s.reload_from_store();
-                    // `prov-*`: the new mailbox's row plays the connected moment.
-                    s.fx.connected = Some((id, s.fx.seq + 1));
-                    s.fx.next();
-                    tx.animated();
-                });
+                c.handle.update(move |s, tx| mailbox_added(s, tx, &id));
                 crate::sync::kick();
                 spawn_account(&c, account);
             }
@@ -855,12 +857,46 @@ impl Ctx {
         Err(format!("Free includes {limit} mailboxes. Remove one, or move to Plus."))
     }
 
+    /// The account already in the store for this provider and address: a mailbox that arrived
+    /// with another Mac's setup, being reconnected on this one.
+    async fn existing(self: &Arc<Self>, provider: ProviderKind, email: &str) -> Option<Account> {
+        let (c, email) = (self.clone(), email.to_lowercase());
+        tokio::task::spawn_blocking(move || {
+            open_store(&c)?.accounts().ok()?.into_iter().find(|a| a.provider == provider && a.email.to_lowercase() == email)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     async fn handle_count(self: &Arc<Self>) -> u32 {
         let c = self.clone();
         tokio::task::spawn_blocking(move || open_store(&c).and_then(|s| s.accounts().ok()).map(|a| a.len() as u32).unwrap_or(0))
             .await
             .unwrap_or(0)
     }
+}
+
+/// A mailbox was saved: close the form and show it (onboarding moves on to the accounts step).
+fn mailbox_added(s: &mut AppState, tx: &mut rune::Tx, id: &AccountId) {
+    s.add = state::AddAccount::default();
+    s.sheet = None;
+    s.reload_from_store();
+    // `prov-*`: the new mailbox's row plays the connected moment.
+    s.fx.connected = Some((id.clone(), s.fx.seq + 1));
+    s.fx.next();
+    tx.animated();
+    crate::onboarding::added(s, Some(id));
+}
+
+/// Whether this Mac has the mailbox's password or token (a mailbox from another Mac's setup
+/// arrives without one).
+pub fn has_credentials(c: &Ctx, a: &Account) -> bool {
+    let user = match (&a.provider, &a.imap) {
+        (ProviderKind::Imap, Some(im)) => im.username.clone(),
+        _ => a.email.clone(),
+    };
+    c.secrets.get(&a.credential_service(), &user, Scope::Device).ok().flatten().is_some()
 }
 
 /// Syncs an account now, then keeps an IDLE on its inbox and re-syncs on every change.

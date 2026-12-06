@@ -341,6 +341,8 @@ pub struct AppState {
     pub sample_sent: Option<Compose>,
     /// Reading-pane state: attachments, Quick Look, Reading Mode, auth badge, invites, thread fold.
     pub reader: crate::reader_state::ReaderState,
+    /// First-run onboarding (`onboarding.rs`).
+    pub onboarding: crate::onboarding::Onboarding,
 }
 
 impl AppState {
@@ -399,6 +401,7 @@ impl AppState {
             approval: None,
             vault_synced_at: None,
             reader: crate::reader_state::ReaderState::default(),
+            onboarding: Default::default(),
         }
     }
 

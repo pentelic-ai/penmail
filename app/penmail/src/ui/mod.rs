@@ -7,6 +7,7 @@ pub mod encryption;
 pub mod inbox;
 pub mod limit_sheet;
 pub mod move_sheet;
+pub mod onboarding;
 pub mod palette;
 pub mod parts;
 pub mod quick_look;
@@ -37,6 +38,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         Phase::Waiting => welcome::waiting(s, &i),
         Phase::Inbox if matches!(s.vault, crate::encryption::Vault::Setup(_)) => encryption::setup(s, &i),
         Phase::Inbox if matches!(s.vault, crate::encryption::Vault::Unlock(_)) => encryption::unlock(s, &i),
+        Phase::Inbox if s.onboarding.screen() => onboarding::view(s, &i),
         Phase::Inbox if s.settings.is_some() => settings::view(s, &i),
         Phase::Inbox if s.reader.reading_mode.is_some() => reading_mode::view(s, &i),
         Phase::Inbox => inbox::inbox(s, cx, &i),
@@ -45,7 +47,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let (hover_in, hover_out) = (crate::motion::out(crate::motion::FAST), crate::motion::out(crate::motion::ROW));
     let mut root = col().key("root").w_full().h_full().fill(i.bg).hover_motion_within(hover_in, hover_out).child(screen);
     // The recovery key and unlock screens come first; sheets wait behind them.
-    let inbox = s.phase == Phase::Inbox && !s.vault.needs_screen() && s.settings.is_none();
+    let inbox = s.phase == Phase::Inbox && !s.vault.needs_screen() && s.settings.is_none() && !s.onboarding.screen();
     if inbox && s.sheet == Some(Sheet::AddAccount) {
         root = root.child(add_account::sheet(s, &i));
     }
@@ -76,6 +78,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         }
         if s.reader.overflow_open {
             root = root.child(reader_overflow_menu(s, &i));
+        }
+        if let Some(card) = onboarding::first_inbox::coach(s, &i) {
+            root = root.child(card);
         }
     }
     if s.phase == Phase::Inbox && !s.vault.needs_screen() && s.approval.is_some() {

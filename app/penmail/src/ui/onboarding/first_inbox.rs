@@ -1,0 +1,448 @@
+//! The first inbox (canvas "Onboarding · 09 First inbox", "States · 02 First sync", "States · 01
+//! Inbox zero"):
+//!
+//! - **First sync:** while mail is still arriving, the reading pane is the account sync queue
+//!   (per-mailbox progress, messages so far, "Go to inbox").
+//! - **Tour:** a three-step coach card anchored to the route bar, the list and the search field.
+//! - **Inbox zero:** All Inboxes with nothing in it: the illustration, the mailbox count, today's
+//!   quiet stats, the next snoozed threads and the four keys that matter. With no mailboxes yet it
+//!   is the "Add a mailbox" empty state instead.
+
+use rune::{Align, Beat, El, Side, col, el, icon, row, text};
+
+use crate::icons;
+use crate::keys::Command;
+use crate::motion::{self, Enter};
+use crate::onboarding::{self, Sync};
+use crate::state::AppState;
+use crate::theme::{Ink, account_hue, mono, pixel, sans, size};
+use crate::ui::parts::{self, Size, Tone, account_dot, button, kbd, label};
+
+// ───────────────────────────── first sync ─────────────────────────────
+
+/// The reading pane while the first sync runs (states-02).
+pub fn sync_panel(s: &AppState, i: &Ink) -> El {
+    let states: Vec<(usize, Sync)> = s.accounts.iter().enumerate().map(|(n, a)| (n, onboarding::sync_state(s, a))).collect();
+    let count = |f: fn(&Sync) -> bool| states.iter().filter(|(_, x)| f(x)).count();
+    let ready = count(|x| matches!(x, Sync::Synced { .. }));
+    let syncing = count(|x| matches!(x, Sync::Syncing { .. }));
+    let queued = count(|x| matches!(x, Sync::Queued | Sync::NeedsCredentials | Sync::Failed));
+    let total: u32 = s.onboarding.progress.iter().filter_map(|p| p.server).sum();
+    let indexed = s.onboarding.indexed;
+    let frac = if total > 0 { (indexed as f32 / total as f32).clamp(0.02, 1.0) } else { 0.0 };
+    let overall = col()
+        .w_full()
+        .mt(28.0)
+        .py(16.0)
+        .px(18.0)
+        .gap(12.0)
+        .fill(i.surface)
+        .border(1.0, i.border)
+        .child(
+            row()
+                .w_full()
+                .child(
+                    text(format!("{} messages on this Mac", onboarding::thousands(indexed)))
+                        .key("sync-indexed")
+                        .font(mono(size::SM))
+                        .color(i.ink)
+                        .grow(1.0),
+                )
+                .child(text(format!("{} of {} mailboxes active", syncing, s.accounts.len())).font(mono(size::XS)).color(i.muted)),
+        )
+        .child(if total > 0 {
+            row()
+                .w_full()
+                .h(4.0)
+                .fill(i.border)
+                .child(el().key("sync-overall").h_full().w_frac(frac).fill(i.accent).frame_motion(motion::spring(motion::PAGE)))
+        } else {
+            parts::progress_sweep(i, "sync-overall-sweep", 560.0)
+        });
+    let mut queue = col().key("sync-queue").w_full().mt(16.0).fill(i.surface).border(1.0, i.border).child(
+        row()
+            .h(36.0)
+            .w_full()
+            .px(16.0)
+            .center_y()
+            .justify_between()
+            .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+            .child(label("Account sync queue", i.muted))
+            .child(text(format!("{ready} ready · {syncing} syncing · {queued} queued")).font(mono(size::XS)).color(i.muted)),
+    );
+    for (k, (n, st)) in states.iter().enumerate() {
+        let a = &s.accounts[*n];
+        let right: El = match st {
+            Sync::Synced { stored } => row()
+                .gap(16.0)
+                .center_y()
+                .child(
+                    row()
+                        .w(120.0)
+                        .gap(6.0)
+                        .center_y()
+                        .child(icon(&icons::CHECK, 12.0).color(i.success))
+                        .child(text("synced").font(mono(size::XS)).color(i.success)),
+                )
+                .child(text(onboarding::thousands(*stored)).font(mono(size::XS)).color(i.emphasis).w(64.0).align(Align::End)),
+            Sync::Syncing { stored, server } => {
+                let f = server.filter(|n| *n > 0).map(|n| *stored as f32 / n as f32).unwrap_or(0.0);
+                row()
+                    .gap(16.0)
+                    .center_y()
+                    .child(
+                        row().w(120.0).h(2.0).fill(i.border).child(
+                            el().key(format!("q-bar-{k}"))
+                                .h_full()
+                                .w_frac(f.clamp(0.02, 1.0))
+                                .fill(account_hue(a.color))
+                                .frame_motion(motion::spring(motion::PAGE)),
+                        ),
+                    )
+                    .child(text(onboarding::thousands(*stored)).font(mono(size::XS)).color(i.emphasis).w(64.0).align(Align::End))
+            }
+            Sync::Queued => row()
+                .gap(16.0)
+                .center_y()
+                .child(text("queued").font(mono(size::XS)).color(i.muted).w(120.0))
+                .child(text("–").font(mono(size::XS)).color(i.muted).w(64.0).align(Align::End)),
+            Sync::NeedsCredentials | Sync::Failed => {
+                let id = a.id.clone();
+                row().gap(16.0).center_y().child(row().w(200.0).justify_end().child(
+                    button(i, &format!("q-fix-{k}"), "Fix", None, Tone::Ghost, Size::Sm).on_press(move |s: &mut AppState| {
+                        onboarding::reconnect(s, &id);
+                        s.onboarding.flow = Some(onboarding::Step::Providers);
+                    }),
+                ))
+            }
+        };
+        queue = queue.child(
+            row()
+                .h(36.0)
+                .w_full()
+                .px(16.0)
+                .gap(12.0)
+                .center_y()
+                .border_sides([if k > 0 { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0], i.border)
+                .child(account_dot(a.color, 6.0))
+                .child(text(a.email.clone()).font(mono(size::XS)).color(i.ink).w(240.0).truncate())
+                .child(text(onboarding::provider_name(a)).font(sans(size::SM, 400.0)).color(i.muted).grow(1.0).truncate())
+                .child(right)
+                .enter(motion::rise(4.0), motion::PANE)
+                .enter_delay(k as f32 * 0.05),
+        );
+    }
+    let mut foot = row()
+        .w_full()
+        .mt(20.0)
+        .center_y()
+        .justify_between()
+        .child(text("Local encrypted index · resumes by itself after sleep or a restart").font(mono(size::XS)).color(i.muted));
+    if s.onboarding.first_inbox() && s.onboarding.sync_panel {
+        foot = foot
+            .child(button(i, "sync-go-inbox", "Go to inbox", Some("esc"), Tone::Ghost, Size::Sm).on_press(onboarding::close_sync_panel));
+    }
+    let body = col()
+        .w_full()
+        .max_w(600.0)
+        .child(
+            row()
+                .gap(10.0)
+                .center_y()
+                .child(parts::spinner("sync-spin", parts::Spin::Sm, i.accent))
+                .child(label("Initial sync in progress", i.accent)),
+        )
+        .child(text("Your newest mail appears first").font(mono(size::XXL).tracking(-0.48)).color(i.ink).mt(14.0))
+        .child(
+            text("Penmail fetches your latest conversations first, so you can read and reply right away, while older threads and the search index fill in behind them.")
+                .font(sans(size::MD, 400.0).lh(21.0))
+                .color(i.muted)
+                .wrap()
+                .mt(10.0),
+        )
+        .child(overall)
+        .child(queue)
+        .child(foot);
+    col()
+        .key("sync-panel")
+        .role("status")
+        .label("Initial sync in progress")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .fill(i.surface)
+        .items_center()
+        .justify_center()
+        .px(40.0)
+        .child(body.enter(motion::rise(6.0), motion::PAGE))
+}
+
+// ───────────────────────────── the tour ─────────────────────────────
+
+/// `coachin`: the card rises in 6 pt.
+pub fn coach(s: &AppState, i: &Ink) -> Option<El> {
+    let n = onboarding::coach_step(s)?;
+    let it = s.selected_item()?;
+    let km = onboarding::keymap(s);
+    let key = |c: Command| onboarding::caps(&km, c).join(" ");
+    let (eyebrow, title, body, anchor, side): (&str, &str, String, &str, Side) = match n {
+        0 => (
+            "Route badge",
+            "This tells you which mailbox it landed in",
+            format!(
+                "Every thread shows its receiving address and account dot. Press {} to reply and Penmail sends from {} automatically.",
+                key(Command::Reply),
+                it.account_email
+            ),
+            "reader-route-bar",
+            Side::Bottom,
+        ),
+        1 => (
+            "Triage",
+            "Move through the list from the keyboard",
+            format!(
+                "{} and {} step through threads, {} archives, {} snoozes. {} undoes the last one.",
+                key(Command::NextMessage),
+                key(Command::PrevMessage),
+                key(Command::Archive),
+                key(Command::Snooze),
+                key(Command::Undo)
+            ),
+            "list",
+            Side::Right,
+        ),
+        _ => (
+            "Find anything",
+            "Search every mailbox at once",
+            format!(
+                "{} searches all of them on this Mac, even offline. {} opens the command palette for everything else.",
+                key(Command::FocusSearch),
+                key(Command::OpenPalette)
+            ),
+            "search",
+            Side::Bottom,
+        ),
+    };
+    let mut dots = row().gap(4.0).center_y();
+    for k in 0..3u8 {
+        dots = dots.child(
+            el().h(3.0)
+                .w(if k == n { 16.0 } else { 6.0 })
+                .fill(if k == n { i.accent } else { i.border_strong })
+                .frame_motion(motion::spring(motion::ROW)),
+        );
+    }
+    let card = col()
+        .key(format!("coach-{n}"))
+        .role("dialog")
+        .label(title)
+        .w(480.0)
+        .fill(i.surface)
+        .border(1.0, i.border_strong)
+        .shadow(16.0, 48.0, i.shadow)
+        .child(
+            col()
+                .w_full()
+                .padding(20.0)
+                .gap(10.0)
+                .child(label(format!("Quick tour · {eyebrow}"), i.accent))
+                .child(text(title).font(mono(size::MD)).color(i.ink))
+                .child(text(body).font(sans(size::SM, 400.0).lh(20.0)).color(i.text).wrap()),
+        )
+        .child(
+            row()
+                .w_full()
+                .h(48.0)
+                .px(20.0)
+                .gap(12.0)
+                .center_y()
+                .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
+                .child(dots)
+                .child(text(format!("{} of 3", n + 1)).font(mono(size::XS)).color(i.muted).grow(1.0))
+                .child(button(i, "coach-skip", "Skip tour", None, Tone::Quiet, Size::Sm).on_press(onboarding::coach_skip))
+                .child(
+                    button(i, "coach-next", if n < 2 { "Next" } else { "Done" }, Some("↵"), Tone::Ink, Size::Sm)
+                        .default_button()
+                        .on_press(onboarding::coach_next),
+                ),
+        )
+        .anchored(anchor, side, Align::Start, 12.0)
+        .enter(motion::rise(6.0), motion::PANE);
+    Some(card)
+}
+
+// ───────────────────────────── inbox zero ─────────────────────────────
+
+/// `nib-glow`: the accent pixel at the pen's nib breathes.
+const NIB: &[Beat] = motion::NIB_GLOW;
+
+/// The list and reader's place when All Inboxes is empty (states-01), or the first-run empty
+/// state when there are no mailboxes.
+pub fn zero(s: &AppState, i: &Ink) -> El {
+    let rise = |e: El, n: f32| e.enter(motion::rise(6.0), 0.38).enter_delay(n * 0.09);
+    let n = s.accounts.len();
+    let (title, body) = if n == 0 {
+        (
+            "No mailboxes yet".to_owned(),
+            "Add your first mailbox to bring its mail here: Microsoft 365, iCloud, Fastmail, any IMAP server or Resend. Gmail is coming soon.".to_owned(),
+        )
+    } else {
+        let kinds = providers(s);
+        (
+            format!("Inbox zero across {n} mailbox{}", if n == 1 { "" } else { "es" }),
+            format!("Every message across {kinds} is filed or answered."),
+        )
+    };
+    let mut c = col()
+        .key(format!("zero-{}", n.min(1)))
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .fill(i.surface)
+        .items_center()
+        .justify_center()
+        .px(48.0)
+        .child(rise(illustration(i), 0.0))
+        .child(rise(text(title).font(mono(size::XXL).tracking(-0.48)).color(i.ink).mt(28.0), 1.0))
+        .child(rise(text(body).font(sans(size::MD, 400.0).lh(21.0)).color(i.muted).max_w(480.0).wrap().align(Align::Center).mt(10.0), 2.0));
+    if n == 0 {
+        c = c.child(rise(
+            button(i, "empty-add", "Add a mailbox", Some("⌘⇧N"), Tone::Ink, Size::Md).mt(24.0).on_press(AppState::open_add_account),
+            3.0,
+        ));
+    } else {
+        c = c.child(rise(stats(s, i).mt(24.0), 3.0));
+        if !s.onboarding.zero.next.is_empty() {
+            c = c.child(rise(next_up(s, i).mt(32.0), 4.0));
+        }
+    }
+    let km = onboarding::keymap(s);
+    let mut hints = row().gap(28.0).center_y().mt(32.0);
+    for (cmd, what) in [
+        (Command::Compose, "New message"),
+        (Command::FocusSearch, "Search archive"),
+        (Command::GoSnoozed, "Snoozed"),
+        (Command::OpenPalette, "Command palette"),
+    ] {
+        let caps = if cmd == Command::OpenPalette { vec!["⌘".to_owned(), "K".to_owned()] } else { onboarding::caps(&km, cmd) };
+        let mut k = row().gap(3.0);
+        for cap in caps {
+            k = k.child(kbd(i, &cap));
+        }
+        hints = hints.child(row().gap(8.0).center_y().child(k).child(text(what).font(sans(size::SM, 400.0)).color(i.text)));
+    }
+    c.child(rise(hints, 5.0))
+}
+
+fn providers(s: &AppState) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    for a in &s.accounts {
+        let n = match onboarding::choice_for(a) {
+            crate::state::ProviderChoice::Microsoft => "Microsoft 365",
+            crate::state::ProviderChoice::Resend => "Resend",
+            crate::state::ProviderChoice::ICloud => "iCloud",
+            crate::state::ProviderChoice::Fastmail => "Fastmail",
+            crate::state::ProviderChoice::Gmail => "Google Workspace",
+            crate::state::ProviderChoice::OtherImap => "IMAP",
+        };
+        if !names.contains(&n) {
+            names.push(n);
+        }
+    }
+    match names.as_slice() {
+        [] => "your mailboxes".into(),
+        [one] => (*one).into(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// The envelope stack and pen (states-01), drawn from the frame's SVG with the theme's colours,
+/// with the pixel numeral watermark and the breathing nib.
+fn illustration(i: &Ink) -> El {
+    col().w(280.0).h(144.0).center().child(
+        el().size(260.0, 140.0)
+            .clip_soft(0.0)
+            // The drawing is 260×140 inside a square 260 pt icon box, centred: lift it 60 pt.
+            .child(rune::icon(art(i), 260.0).pin(Some(0.0), Some(-60.0), None, None))
+            .child(motion::looped(el().pin(Some(169.0), Some(113.0), None, None).size(3.0, 3.0).fill(i.accent), NIB))
+            .child(text("00").font(pixel(size::XL4)).color(i.border_strong).opacity(0.72).pin(None, Some(4.0), Some(16.0), None)),
+    )
+}
+
+/// The drawing in `i`'s colours. Rune icons are static, so each palette's is built once and kept.
+fn art(i: &Ink) -> &'static rune::Icon {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Vec<(String, &'static rune::Icon)>> = Mutex::new(Vec::new());
+    let hex = |c: rune::Color| c.hex()[..7].to_owned();
+    let (b, bs, bg, su, sf, em, ink) =
+        (hex(i.border), hex(i.border_strong), hex(i.bg), hex(i.subtle), hex(i.surface), hex(i.emphasis), hex(i.ink));
+    let id = format!("{b}{bs}{bg}{su}{sf}{em}{ink}");
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, icon)) = cache.iter().find(|(k, _)| *k == id) {
+        return icon;
+    }
+    let svg = format!(
+        r##"<svg viewBox="0 -60 260 260" fill="none"><g stroke="{b}" stroke-width="1"><path d="M4 12h8M8 8v8M248 12h8M252 8v8M4 128h8M8 124v8M248 128h8M252 124v8"/></g><line x1="24" y1="116" x2="236" y2="116" stroke="{b}"/><rect x="46" y="46" width="120" height="70" fill="{bg}" stroke="{b}" stroke-width="1.25"/><rect x="38" y="38" width="120" height="70" fill="{su}" stroke="{bs}" stroke-width="1.25"/><rect x="30" y="30" width="120" height="70" fill="{sf}" stroke="{em}" stroke-width="1.25"/><polyline points="30,30 90,70 150,30" stroke="{em}" stroke-width="1.25"/><line x1="30" y1="100" x2="74" y2="62" stroke="{b}"/><line x1="150" y1="100" x2="106" y2="62" stroke="{b}"/><g transform="translate(184 105) rotate(-35)"><rect x="0" y="-4.5" width="56" height="9" fill="{su}" stroke="{ink}" stroke-width="1.25"/><line x1="38" y1="-4.5" x2="38" y2="4.5" stroke="{bs}"/><line x1="42" y1="-4.5" x2="42" y2="4.5" stroke="{bs}"/><path d="M40 -7.5H54V-4.5" stroke="{em}" stroke-width="1.25"/><polygon points="0,-4.5 -14,0 0,4.5" fill="{sf}" stroke="{ink}" stroke-width="1.25"/><line x1="-12" y1="0" x2="-4" y2="0" stroke="{em}"/></g></svg>"##
+    );
+    let name: &'static str = Box::leak(format!("pm-inbox-zero-{}", cache.len()).into_boxed_str());
+    let icon: &'static rune::Icon = Box::leak(Box::new(rune::Icon::svg(name, Box::leak(svg.into_boxed_str()))));
+    cache.push((id, icon));
+    icon
+}
+
+fn stats(s: &AppState, i: &Ink) -> El {
+    let z = &s.onboarding.zero;
+    let n = s.accounts.len();
+    let num = |v: String| text(v).font(mono(size::XS)).color(i.ink);
+    let t = |v: &str| text(v.to_owned()).font(mono(size::XS)).color(i.muted);
+    row()
+        .key("zero-stats")
+        .py(10.0)
+        .px(16.0)
+        .gap(8.0)
+        .center_y()
+        .fill(i.subtle)
+        .border(1.0, i.border)
+        .child(parts::dot(i.success, None).mr(6.0))
+        .child(num(n.to_string()))
+        .child(t(if n == 1 { "mailbox synced" } else { "mailboxes synced" }))
+        .child(t("·"))
+        .child(num(z.snoozed.to_string()))
+        .child(t("snoozed"))
+        .child(el().w(1.0).h(14.0).fill(i.border).mx(6.0))
+        .child(t("unread"))
+        .child(num(s.unread.to_string()))
+}
+
+fn next_up(s: &AppState, i: &Ink) -> El {
+    let z = &s.onboarding.zero;
+    let now = s.now_secs();
+    let mut card = col().key("zero-next").w(540.0).fill(i.bg).border(1.0, i.border).child(
+        row()
+            .w_full()
+            .py(10.0)
+            .px(14.0)
+            .justify_between()
+            .fill(i.subtle)
+            .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+            .child(label("Next up · Snoozed", i.muted))
+            .child(text(format!("{} thread{}", z.snoozed, if z.snoozed == 1 { "" } else { "s" })).font(mono(size::XS)).color(i.muted)),
+    );
+    for (k, u) in z.next.iter().enumerate() {
+        let when = crate::snooze::until_label(u.until, now, s.snooze_offset());
+        card = card.child(
+            row()
+                .w_full()
+                .h(40.0)
+                .px(14.0)
+                .gap(12.0)
+                .center_y()
+                .border_sides([if k > 0 { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0], i.border)
+                .child(account_dot(u.color, 6.0))
+                .child(text(u.from.clone()).font(sans(size::SM, 400.0)).color(i.ink).w(110.0).truncate())
+                .child(text(u.subject.clone()).font(sans(size::SM, 400.0)).color(i.text).grow(1.0).truncate())
+                .child(text(when).font(mono(size::XS)).color(i.muted)),
+        );
+    }
+    card.on_press(|s: &mut AppState| s.set_folder(crate::state::Folder::Snoozed))
+}

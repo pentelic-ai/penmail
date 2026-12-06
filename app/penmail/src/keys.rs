@@ -607,9 +607,9 @@ pub fn execute(cmd: Command, s: &mut AppState, tx: &mut Tx) -> bool {
     true
 }
 
-/// Top-level key handler using the default Penmail keymap.
+/// Top-level key handler using the preset chosen on this Mac (`pref.keymap`, onboarding-07).
 pub fn handle(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    handle_with(&Keymap::default(), s, ev, tx)
+    handle_with(&Keymap::for_preset(s.onboarding.preset), s, ev, tx)
 }
 
 /// Top-level key handler parameterized by a [`Keymap`] so presets and custom overrides can swap
@@ -636,6 +636,9 @@ pub fn handle_with(keymap: &Keymap, s: &mut AppState, ev: &KeyEvent, tx: &mut Tx
     }
     if s.limit.is_some() || s.confirm_sign_out || s.vault.needs_screen() || s.approval.is_some() {
         return false;
+    }
+    if let Some(handled) = crate::onboarding::on_key(s, ev) {
+        return handled;
     }
     if s.phase == Phase::Inbox
         && let Some(cmd) = keymap.lookup(ev, Scope::Global)

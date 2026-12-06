@@ -13,7 +13,7 @@ fn badge(i: &Ink, p: ProviderChoice) -> El {
     provider_badge(i, p, ProviderBadgeSize::Lg).fill(i.bg)
 }
 
-fn tile(s: &AppState, i: &Ink, n: usize, p: ProviderChoice) -> El {
+pub(crate) fn tile(s: &AppState, i: &Ink, n: usize, p: ProviderChoice) -> El {
     let selected = s.add.choice == p && p.available();
     let avail = p.available();
     let mut right = row().gap(8.0).center_y();
@@ -64,14 +64,14 @@ fn tile(s: &AppState, i: &Ink, n: usize, p: ProviderChoice) -> El {
     }
 }
 
-fn choose(s: &mut AppState, p: ProviderChoice) {
+pub(crate) fn choose(s: &mut AppState, p: ProviderChoice) {
     if p.available() {
         s.add.choice = p;
         s.add.error = None;
     }
 }
 
-fn proceed(s: &mut AppState) {
+pub(crate) fn proceed(s: &mut AppState) {
     if s.add.choice.available() {
         s.add.form = true;
         s.add.prefill_servers();
@@ -131,23 +131,7 @@ fn picker(s: &AppState, i: &Ink) -> El {
         .gap(12.0)
         .child(row().w_full().gap(12.0).child(tile(s, i, 0, p[0])).child(tile(s, i, 1, p[1])).child(tile(s, i, 2, p[2])))
         .child(row().w_full().gap(12.0).child(tile(s, i, 3, p[3])).child(tile(s, i, 4, p[4])).child(tile(s, i, 5, p[5])));
-    let note = row()
-        .mt(16.0)
-        .w_full()
-        .py(14.0)
-        .px(16.0)
-        .gap(12.0)
-        .fill(i.subtle)
-        .border(1.0, i.border)
-        .border_sides([1.0, 1.0, 1.0, 2.0], i.border_strong)
-        .child(icon(&icons::ALERT, 16.0).color(i.icon).mt(2.0))
-        .child(
-            text("Gmail needs Google's security review before we can switch it on. We'll let you know in the app when it's ready. Until then, any address can forward to an IMAP or Microsoft mailbox.")
-                .font(sans(size::SM, 400.0).lh(19.0))
-                .color(i.text)
-                .wrap()
-                .grow(1.0),
-        );
+    let note = gmail_note(i).mt(16.0);
     let cont =
         button(i, "continue", &format!("Continue with {}", short_name(s.add.choice)), Some("↵"), Tone::Ink, Size::Md).on_press(proceed);
     let footer = row()
@@ -182,7 +166,27 @@ fn picker(s: &AppState, i: &Ink) -> El {
         .child(footer)
 }
 
-fn short_name(p: ProviderChoice) -> &'static str {
+/// The Gmail "coming soon" note under the provider tiles (account-11, onboarding-02).
+pub(crate) fn gmail_note(i: &Ink) -> El {
+    row()
+        .w_full()
+        .py(14.0)
+        .px(16.0)
+        .gap(12.0)
+        .fill(i.subtle)
+        .border(1.0, i.border)
+        .border_sides([1.0, 1.0, 1.0, 2.0], i.border_strong)
+        .child(icon(&icons::ALERT, 16.0).color(i.icon).mt(2.0))
+        .child(
+            text("Gmail needs Google's security review before we can switch it on. We'll let you know in the app when it's ready. Until then, any address can forward to an IMAP or Microsoft mailbox.")
+                .font(sans(size::SM, 400.0).lh(19.0))
+                .color(i.text)
+                .wrap()
+                .grow(1.0),
+        )
+}
+
+pub(crate) fn short_name(p: ProviderChoice) -> &'static str {
     match p {
         ProviderChoice::ICloud => "iCloud",
         ProviderChoice::Fastmail => "Fastmail",
@@ -474,7 +478,7 @@ fn resend(s: &AppState, i: &Ink) -> El {
         )
 }
 
-fn form(s: &AppState, i: &Ink) -> El {
+pub(crate) fn form(s: &AppState, i: &Ink) -> El {
     if s.add.choice == ProviderChoice::Microsoft {
         return microsoft(s, i);
     }
