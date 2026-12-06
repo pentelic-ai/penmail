@@ -15,11 +15,16 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Fetch the pinned Rune git dependency with the system git (faster, handles large repos).
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  # Tests never touch the runner's Keychain.
+  PENMAIL_KEYCHAIN: memory
 
 jobs:
   ci:
     name: ci
     runs-on: macos-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
 
@@ -33,13 +38,21 @@ jobs:
             echo "::notice title=CI skipped::No Cargo.toml at the repository root yet, so there is nothing to build or test."
           fi
 
-      # Reads rust-toolchain.toml when present, otherwise installs stable.
-      # Also caches ~/.cargo and target/ (via Swatinem/rust-cache).
+      # Reads rust-toolchain.toml (Rune's pinned toolchain) and caches ~/.cargo and target/
+      # (via Swatinem/rust-cache).
       - name: Install Rust toolchain and cache cargo
         if: steps.detect.outputs.rust == 'true'
         uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           components: rustfmt, clippy
+          cache-on-failure: true
+
+      - name: Rune pins agree
+        if: steps.detect.outputs.rust == 'true'
+        run: |
+          rev=$(grep -m1 -o 'rev = "[0-9a-f]*"' Cargo.toml | cut -d'"' -f2)
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/rune/$rev/Cargo.toml" -o "$RUNNER_TEMP/rune-Cargo.toml"
+          python3 scripts/check_rune_pins.py --rune-manifest "$RUNNER_TEMP/rune-Cargo.toml"
 
       - name: cargo fmt
         if: steps.detect.outputs.rust == 'true'
@@ -47,8 +60,9 @@ jobs:
 
       - name: cargo clippy
         if: steps.detect.outputs.rust == 'true'
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      # Network-dependent tests (GreenMail, the real Keychain) are #[ignore]d.
       - name: cargo test
         if: steps.detect.outputs.rust == 'true'
-        run: cargo test
+        run: cargo test --workspace --locked
