@@ -1,0 +1,636 @@
+//! Penmail's local store.
+//!
+//! - **Metadata** (accounts, mailboxes, message headers and flags, identities) in one SQLite
+//!   database, encrypted at rest with SQLCipher (CommonCrypto on macOS). Header and body text are
+//!   indexed with FTS5 for local search.
+//! - **Bodies** (the raw RFC 5322 message) as files under `bodies/`, each sealed with
+//!   XChaCha20-Poly1305 under the same 256-bit store key.
+//! - The store key is a device-only Keychain item ([`StoreKey::load_or_create`]). It never
+//!   leaves the Mac and is not part of the vault.
+//!
+//! Credentials are never stored here.
+//!
+//! One [`Store`] is one SQLite connection (WAL mode). Open one per thread: the UI reads on its
+//! own and each sync worker writes on its own.
+
+mod migrations;
+
+use std::path::{Path, PathBuf};
+
+use pm_core::{
+    Account, AccountId, Address, Flags, Identity, ImapSettings, Mailbox, MailboxId, MailboxRole, MessageId, MessageMeta, ProviderKind,
+    ThreadId,
+};
+use pm_crypto::VaultKey;
+use pm_crypto::keychain::{Scope, SecretStore};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+
+pub use migrations::MIGRATIONS;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("database: {0}")]
+    Sql(#[from] rusqlite::Error),
+    #[error("body cache: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("crypto: {0}")]
+    Crypto(#[from] pm_crypto::Error),
+    #[error("data: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("the database is newer than this Penmail (schema {found}, this build knows {known})")]
+    TooNew { found: usize, known: usize },
+    #[error("not found: {0}")]
+    NotFound(String),
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+impl From<Error> for pm_core::Error {
+    fn from(e: Error) -> Self {
+        match e {
+            Error::NotFound(s) => pm_core::Error::NotFound(s),
+            other => pm_core::Error::Storage(other.to_string()),
+        }
+    }
+}
+
+/// The 256-bit key for the database and body cache.
+#[derive(Debug, Clone)]
+pub struct StoreKey(VaultKey);
+
+const STORE_KEY_SERVICE: &str = "ai.pentelic.penmail.store-key";
+
+impl StoreKey {
+    pub fn from_bytes(b: [u8; 32]) -> Self {
+        Self(VaultKey::from_bytes(b))
+    }
+
+    pub fn generate() -> Result<Self> {
+        Ok(Self(VaultKey::generate()?))
+    }
+
+    /// Reads the store key from the Keychain (device scope), making one on first run.
+    pub fn load_or_create(secrets: &dyn SecretStore, account: &str) -> Result<Self> {
+        if let Some(b) = secrets.get(STORE_KEY_SERVICE, account, Scope::Device)? {
+            return Ok(Self(VaultKey::from_slice(&b)?));
+        }
+        let k = Self::generate()?;
+        secrets.set(STORE_KEY_SERVICE, account, k.0.as_bytes(), Scope::Device)?;
+        Ok(k)
+    }
+
+    fn sqlcipher_pragma(&self) -> String {
+        let hex: String = self.0.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        format!("PRAGMA key = \"x'{hex}'\";")
+    }
+}
+
+/// Where a mailbox's IMAP sync stands (for incremental fetches).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SyncState {
+    pub uid_validity: Option<u32>,
+    pub uid_next: Option<u32>,
+    pub highest_modseq: Option<u64>,
+}
+
+/// One row of the unified message list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListItem {
+    pub meta: MessageMeta,
+    pub account_color: u8,
+    /// The receiving address ("→ support@fernhill.example").
+    pub account_email: String,
+    pub thread_count: u32,
+}
+
+/// Which messages a list shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListFilter {
+    /// Every account's inbox.
+    AllInboxes,
+    /// One account's inbox.
+    AccountInbox(AccountId),
+    /// One mailbox.
+    Mailbox(MailboxId),
+    /// Every mailbox with a role (Sent, Drafts …) across accounts.
+    Role(MailboxRole),
+}
+
+#[derive(Debug)]
+pub struct Store {
+    conn: Connection,
+    key: StoreKey,
+    bodies: Option<PathBuf>,
+}
+
+impl Store {
+    /// Opens (creating if needed) the store in `dir`: `dir/penmail.db` and `dir/bodies/`.
+    pub fn open(dir: &Path, key: StoreKey) -> Result<Self> {
+        std::fs::create_dir_all(dir.join("bodies"))?;
+        let conn = Connection::open(dir.join("penmail.db"))?;
+        conn.execute_batch(&key.sqlcipher_pragma())?;
+        let mut s = Self { conn, key, bodies: Some(dir.join("bodies")) };
+        s.prepare()?;
+        Ok(s)
+    }
+
+    /// An in-memory store with no body cache directory, for tests and headless runs.
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        let mut s = Self { conn, key: StoreKey::generate()?, bodies: None };
+        s.prepare()?;
+        Ok(s)
+    }
+
+    fn prepare(&mut self) -> Result<()> {
+        self.conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;",
+        )?;
+        self.migrate()
+    }
+
+    /// The schema version this database is at.
+    pub fn schema_version(&self) -> Result<usize> {
+        Ok(self.conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? as usize)
+    }
+
+    fn migrate(&mut self) -> Result<()> {
+        let at = self.schema_version()?;
+        if at > MIGRATIONS.len() {
+            return Err(Error::TooNew { found: at, known: MIGRATIONS.len() });
+        }
+        for (i, sql) in MIGRATIONS.iter().enumerate().skip(at) {
+            let tx = self.conn.transaction()?;
+            tx.execute_batch(sql)?;
+            tx.execute_batch(&format!("PRAGMA user_version = {}", i + 1))?;
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    // ───────────────────────────── accounts ─────────────────────────────
+
+    pub fn upsert_account(&self, a: &Account) -> Result<()> {
+        let settings = a.imap.as_ref().map(serde_json::to_string).transpose()?;
+        self.conn.execute(
+            "INSERT INTO accounts (id, provider, email, display_name, color, settings, position, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, (SELECT COUNT(*) FROM accounts), strftime('%s','now'))
+             ON CONFLICT(id) DO UPDATE SET provider = ?2, email = ?3, display_name = ?4, color = ?5, settings = ?6",
+            params![a.id.as_str(), a.provider.as_str(), a.email, a.display_name, a.color, settings],
+        )?;
+        Ok(())
+    }
+
+    pub fn accounts(&self) -> Result<Vec<Account>> {
+        let mut st =
+            self.conn.prepare("SELECT id, provider, email, display_name, color, settings FROM accounts ORDER BY position, created_at")?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, u8>(4)?,
+                r.get::<_, Option<String>>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, provider, email, display_name, color, settings) = row?;
+            let imap: Option<ImapSettings> = settings.as_deref().map(serde_json::from_str).transpose()?;
+            out.push(Account {
+                id: AccountId::new(id),
+                provider: ProviderKind::parse(&provider).unwrap_or(ProviderKind::Imap),
+                email,
+                display_name,
+                color,
+                imap,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn account(&self, id: &AccountId) -> Result<Account> {
+        self.accounts()?.into_iter().find(|a| &a.id == id).ok_or_else(|| Error::NotFound(format!("account {id}")))
+    }
+
+    /// Removes an account with its mailboxes, messages, identities and cached bodies.
+    pub fn delete_account(&self, id: &AccountId) -> Result<()> {
+        let paths: Vec<String> = {
+            let mut st = self.conn.prepare("SELECT body_path FROM messages WHERE account_id = ?1 AND body_path IS NOT NULL")?;
+            st.query_map([id.as_str()], |r| r.get(0))?.collect::<Result<_, _>>()?
+        };
+        self.conn.execute("DELETE FROM accounts WHERE id = ?1", [id.as_str()])?;
+        if let Some(dir) = &self.bodies {
+            for p in paths {
+                let _ = std::fs::remove_file(dir.join(p));
+            }
+        }
+        Ok(())
+    }
+
+    /// The next unused account hue (0..8).
+    pub fn next_account_color(&self) -> Result<u8> {
+        let used: Vec<u8> = self.accounts()?.iter().map(|a| a.color).collect();
+        Ok((0..8u8).find(|c| !used.contains(c)).unwrap_or((used.len() % 8) as u8))
+    }
+
+    // ───────────────────────────── mailboxes ─────────────────────────────
+
+    /// Inserts or updates a mailbox, keeping its sync state.
+    pub fn upsert_mailbox(&self, m: &Mailbox) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO mailboxes (id, account_id, remote_name, name, role, uid_validity, unread, total)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET name = ?4, role = ?5, unread = ?7, total = ?8",
+            params![m.id.as_str(), m.account.as_str(), m.remote_name, m.name, m.role.as_str(), m.uid_validity, m.unread, m.total],
+        )?;
+        Ok(())
+    }
+
+    pub fn mailboxes(&self, account: &AccountId) -> Result<Vec<Mailbox>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, account_id, remote_name, name, role, uid_validity, unread, total FROM mailboxes
+             WHERE account_id = ?1
+             ORDER BY CASE role WHEN 'inbox' THEN 0 WHEN 'drafts' THEN 1 WHEN 'sent' THEN 2 WHEN 'archive' THEN 3
+                               WHEN 'junk' THEN 5 WHEN 'trash' THEN 6 WHEN 'other' THEN 7 ELSE 4 END, remote_name",
+        )?;
+        let rows = st.query_map([account.as_str()], mailbox_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn mailbox_by_role(&self, account: &AccountId, role: MailboxRole) -> Result<Option<Mailbox>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, account_id, remote_name, name, role, uid_validity, unread, total FROM mailboxes
+                 WHERE account_id = ?1 AND role = ?2 LIMIT 1",
+                params![account.as_str(), role.as_str()],
+                mailbox_row,
+            )
+            .optional()?)
+    }
+
+    /// Deletes mailboxes of `account` the server no longer lists.
+    pub fn retain_mailboxes(&self, account: &AccountId, keep: &[MailboxId]) -> Result<usize> {
+        let existing = self.mailboxes(account)?;
+        let mut n = 0;
+        for m in existing.iter().filter(|m| !keep.contains(&m.id)) {
+            n += self.conn.execute("DELETE FROM mailboxes WHERE id = ?1", [m.id.as_str()])?;
+        }
+        Ok(n)
+    }
+
+    pub fn sync_state(&self, mailbox: &MailboxId) -> Result<SyncState> {
+        Ok(self
+            .conn
+            .query_row("SELECT uid_validity, uid_next, highest_modseq FROM mailboxes WHERE id = ?1", [mailbox.as_str()], |r| {
+                Ok(SyncState {
+                    uid_validity: r.get(0)?,
+                    uid_next: r.get(1)?,
+                    highest_modseq: r.get::<_, Option<i64>>(2)?.map(|v| v as u64),
+                })
+            })
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    /// Records sync progress. A new UIDVALIDITY drops every message stored under the old one.
+    pub fn set_sync_state(&self, mailbox: &MailboxId, s: SyncState) -> Result<()> {
+        let old = self.sync_state(mailbox)?;
+        if old.uid_validity.is_some() && old.uid_validity != s.uid_validity {
+            self.conn.execute("DELETE FROM messages WHERE mailbox_id = ?1", [mailbox.as_str()])?;
+        }
+        self.conn.execute(
+            "UPDATE mailboxes SET uid_validity = ?2, uid_next = ?3, highest_modseq = ?4, synced_at = strftime('%s','now') WHERE id = ?1",
+            params![mailbox.as_str(), s.uid_validity, s.uid_next, s.highest_modseq.map(|v| v as i64)],
+        )?;
+        Ok(())
+    }
+
+    /// Recounts a mailbox's unread and total from stored messages.
+    pub fn recount(&self, mailbox: &MailboxId) -> Result<()> {
+        self.conn.execute(
+            "UPDATE mailboxes SET
+               total = (SELECT COUNT(*) FROM messages WHERE mailbox_id = ?1),
+               unread = (SELECT COUNT(*) FROM messages WHERE mailbox_id = ?1 AND (flags & 1) = 0)
+             WHERE id = ?1",
+            [mailbox.as_str()],
+        )?;
+        Ok(())
+    }
+
+    // ───────────────────────────── messages ─────────────────────────────
+
+    /// Inserts or updates messages in one transaction. Threads are resolved here: a message
+    /// joins the thread of any stored message it references, else starts its own.
+    pub fn upsert_messages(&mut self, msgs: &mut [MessageMeta]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for m in msgs.iter_mut() {
+            m.thread = resolve_thread(&tx, m)?;
+            tx.execute(
+                "INSERT INTO messages (id, account_id, mailbox_id, uid, remote_id, message_id, in_reply_to, refs, thread_id,
+                    from_name, from_email, to_json, cc_json, subject, snippet, date, flags, size, has_attachments)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                 ON CONFLICT(id) DO UPDATE SET flags = ?17, snippet = CASE WHEN ?15 <> '' THEN ?15 ELSE snippet END",
+                params![
+                    m.id.as_str(),
+                    m.account.as_str(),
+                    m.mailbox.as_str(),
+                    m.uid,
+                    m.remote_id,
+                    m.message_id,
+                    m.in_reply_to,
+                    serde_json::to_string(&m.references)?,
+                    m.thread.as_str(),
+                    m.from.as_ref().and_then(|a| a.name.clone()),
+                    m.from.as_ref().map(|a| a.email.clone()),
+                    serde_json::to_string(&m.to)?,
+                    serde_json::to_string(&m.cc)?,
+                    m.subject,
+                    m.snippet,
+                    m.date,
+                    m.flags.bits(),
+                    m.size,
+                    m.has_attachments,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_flags(&self, id: &MessageId, flags: Flags) -> Result<()> {
+        self.conn.execute("UPDATE messages SET flags = ?2 WHERE id = ?1", params![id.as_str(), flags.bits()])?;
+        Ok(())
+    }
+
+    /// Deletes stored messages of `mailbox` whose UIDs aren't in `keep` (expunged on the server).
+    pub fn retain_uids(&self, mailbox: &MailboxId, keep: &[u32]) -> Result<usize> {
+        let mut st = self.conn.prepare("SELECT id, uid FROM messages WHERE mailbox_id = ?1")?;
+        let stored: Vec<(String, u32)> = st.query_map([mailbox.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        let mut n = 0;
+        for (id, uid) in stored {
+            if !keep.contains(&uid) {
+                n += self.conn.execute("DELETE FROM messages WHERE id = ?1", [id])?;
+            }
+        }
+        Ok(n)
+    }
+
+    pub fn message(&self, id: &MessageId) -> Result<MessageMeta> {
+        self.conn
+            .query_row(&format!("SELECT {MSG_COLS} FROM messages m WHERE m.id = ?1"), [id.as_str()], message_row)
+            .optional()?
+            .ok_or_else(|| Error::NotFound(format!("message {id}")))
+    }
+
+    /// The newest messages for a list, newest first.
+    pub fn list(&self, filter: &ListFilter, limit: usize) -> Result<Vec<ListItem>> {
+        let (cond, arg): (&str, String) = match filter {
+            ListFilter::AllInboxes => ("mb.role = 'inbox'", String::new()),
+            ListFilter::AccountInbox(a) => ("mb.role = 'inbox' AND m.account_id = ?2", a.to_string()),
+            ListFilter::Mailbox(id) => ("m.mailbox_id = ?2", id.to_string()),
+            ListFilter::Role(r) => ("mb.role = ?2", r.as_str().to_owned()),
+        };
+        let sql = format!(
+            "SELECT {MSG_COLS}, a.color, a.email,
+                    (SELECT COUNT(*) FROM messages t WHERE t.thread_id = m.thread_id)
+             FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id JOIN accounts a ON a.id = m.account_id
+             WHERE {cond} AND (m.flags & 16) = 0
+             ORDER BY m.date DESC LIMIT ?1"
+        );
+        let mut st = self.conn.prepare(&sql)?;
+        let map = |r: &Row<'_>| {
+            Ok(ListItem {
+                meta: message_row(r)?,
+                account_color: r.get(MSG_N)?,
+                account_email: r.get(MSG_N + 1)?,
+                thread_count: r.get(MSG_N + 2)?,
+            })
+        };
+        let rows = if arg.is_empty() { st.query_map(params![limit as i64], map)? } else { st.query_map(params![limit as i64, arg], map)? };
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Every stored message of a thread, oldest first.
+    pub fn thread(&self, thread: &ThreadId) -> Result<Vec<MessageMeta>> {
+        let mut st = self.conn.prepare(&format!("SELECT {MSG_COLS} FROM messages m WHERE m.thread_id = ?1 ORDER BY m.date"))?;
+        Ok(st.query_map([thread.as_str()], message_row)?.collect::<Result<_, _>>()?)
+    }
+
+    /// Unread count across every inbox.
+    pub fn unread_inbox_count(&self) -> Result<u32> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id WHERE mb.role = 'inbox' AND (m.flags & 1) = 0",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Full-text search over headers, snippets and cached bodies. Every word must match, as a
+    /// prefix; FTS5 operators in the input are treated as plain text.
+    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<MessageMeta>> {
+        let q = fts_query(query);
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT {MSG_COLS} FROM messages m WHERE m.rowid IN (
+                 SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?1
+                 UNION SELECT rowid FROM bodies_fts WHERE bodies_fts MATCH ?1)
+             ORDER BY m.date DESC LIMIT ?2"
+        );
+        let mut st = self.conn.prepare(&sql)?;
+        Ok(st.query_map(params![q, limit as i64], message_row)?.collect::<Result<_, _>>()?)
+    }
+
+    // ───────────────────────────── bodies ─────────────────────────────
+
+    /// Stores a message's raw source (encrypted) and indexes its text for search.
+    pub fn put_body(&self, id: &MessageId, raw: &[u8], text: &str) -> Result<()> {
+        let rowid: i64 = self
+            .conn
+            .query_row("SELECT rowid FROM messages WHERE id = ?1", [id.as_str()], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| Error::NotFound(format!("message {id}")))?;
+        let rel = body_rel_path(id);
+        if let Some(dir) = &self.bodies {
+            let path = dir.join(&rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let sealed = pm_crypto::seal(&self.key.0, raw, id.as_str().as_bytes())?;
+            let tmp = path.with_extension("tmp");
+            std::fs::write(&tmp, sealed)?;
+            std::fs::rename(&tmp, &path)?;
+            self.conn.execute("UPDATE messages SET body_path = ?2 WHERE id = ?1", params![id.as_str(), rel])?;
+        }
+        self.conn.execute("DELETE FROM bodies_fts WHERE rowid = ?1", [rowid])?;
+        self.conn.execute("INSERT INTO bodies_fts (rowid, body) VALUES (?1, ?2)", params![rowid, text])?;
+        Ok(())
+    }
+
+    /// The raw source of a message, if cached.
+    pub fn body(&self, id: &MessageId) -> Result<Option<Vec<u8>>> {
+        let Some(dir) = &self.bodies else {
+            return Ok(None);
+        };
+        let rel: Option<String> =
+            self.conn.query_row("SELECT body_path FROM messages WHERE id = ?1", [id.as_str()], |r| r.get(0)).optional()?.flatten();
+        let Some(rel) = rel else { return Ok(None) };
+        match std::fs::read(dir.join(rel)) {
+            Ok(sealed) => Ok(Some(pm_crypto::open(&self.key.0, &sealed, id.as_str().as_bytes())?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    // ───────────────────────────── identities ─────────────────────────────
+
+    pub fn upsert_identity(&self, i: &Identity) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO identities (account_id, email, name, signature, is_default) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(account_id, email) DO UPDATE SET name = ?3, signature = ?4, is_default = ?5",
+            params![i.account.as_str(), i.email, i.name, i.signature, i.is_default],
+        )?;
+        Ok(self.conn.query_row(
+            "SELECT id FROM identities WHERE account_id = ?1 AND email = ?2",
+            params![i.account.as_str(), i.email],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn identities(&self, account: &AccountId) -> Result<Vec<Identity>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, account_id, email, name, signature, is_default FROM identities WHERE account_id = ?1 ORDER BY is_default DESC, email",
+        )?;
+        let rows = st.query_map([account.as_str()], |r| {
+            Ok(Identity {
+                id: r.get(0)?,
+                account: AccountId::new(r.get::<_, String>(1)?),
+                email: r.get(2)?,
+                name: r.get(3)?,
+                signature: r.get(4)?,
+                is_default: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The identity to reply as for a message: the account identity whose address the message
+    /// was sent to, else the account's default.
+    pub fn reply_identity(&self, msg: &MessageMeta) -> Result<Option<Identity>> {
+        let ids = self.identities(&msg.account)?;
+        let to: Vec<&str> = msg.to.iter().chain(&msg.cc).map(|a| a.email.as_str()).collect();
+        Ok(ids
+            .iter()
+            .find(|i| to.iter().any(|t| t.eq_ignore_ascii_case(&i.email)))
+            .or_else(|| ids.iter().find(|i| i.is_default))
+            .or(ids.first())
+            .cloned())
+    }
+}
+
+const MSG_COLS: &str = "m.id, m.account_id, m.mailbox_id, m.uid, m.remote_id, m.message_id, m.in_reply_to, m.refs, m.thread_id,
+     m.from_name, m.from_email, m.to_json, m.cc_json, m.subject, m.snippet, m.date, m.flags, m.size, m.has_attachments";
+const MSG_N: usize = 19;
+
+fn json_col<T: serde::de::DeserializeOwned + Default>(r: &Row<'_>, i: usize) -> rusqlite::Result<T> {
+    let s: String = r.get(i)?;
+    Ok(serde_json::from_str(&s).unwrap_or_default())
+}
+
+fn message_row(r: &Row<'_>) -> rusqlite::Result<MessageMeta> {
+    let from_email: Option<String> = r.get(10)?;
+    let from_name: Option<String> = r.get(9)?;
+    Ok(MessageMeta {
+        id: MessageId::new(r.get::<_, String>(0)?),
+        account: AccountId::new(r.get::<_, String>(1)?),
+        mailbox: MailboxId::new(r.get::<_, String>(2)?),
+        uid: r.get(3)?,
+        remote_id: r.get(4)?,
+        message_id: r.get(5)?,
+        in_reply_to: r.get(6)?,
+        references: json_col(r, 7)?,
+        thread: ThreadId::new(r.get::<_, String>(8)?),
+        from: from_email.map(|e| Address { name: from_name, email: e }),
+        to: json_col(r, 11)?,
+        cc: json_col(r, 12)?,
+        subject: r.get(13)?,
+        snippet: r.get(14)?,
+        date: r.get(15)?,
+        flags: Flags::from_bits(r.get(16)?),
+        size: r.get(17)?,
+        has_attachments: r.get(18)?,
+    })
+}
+
+fn mailbox_row(r: &Row<'_>) -> rusqlite::Result<Mailbox> {
+    Ok(Mailbox {
+        id: MailboxId::new(r.get::<_, String>(0)?),
+        account: AccountId::new(r.get::<_, String>(1)?),
+        remote_name: r.get(2)?,
+        name: r.get(3)?,
+        role: MailboxRole::parse(&r.get::<_, String>(4)?),
+        uid_validity: r.get(5)?,
+        unread: r.get(6)?,
+        total: r.get(7)?,
+    })
+}
+
+/// Finds the thread a message belongs to: the thread of the first stored message whose
+/// Message-ID is in its References/In-Reply-To, or of a stored reply that references it, else
+/// a new thread named after its own (or root) Message-ID.
+fn resolve_thread(conn: &Connection, m: &MessageMeta) -> rusqlite::Result<ThreadId> {
+    let mut refs: Vec<&str> = m.references.iter().map(String::as_str).collect();
+    if let Some(irt) = m.in_reply_to.as_deref()
+        && !refs.contains(&irt)
+    {
+        refs.push(irt);
+    }
+    for r in &refs {
+        let found: Option<String> = conn
+            .query_row(
+                "SELECT thread_id FROM messages WHERE message_id = ?1 AND account_id = ?2 LIMIT 1",
+                params![r, m.account.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(t) = found {
+            return Ok(ThreadId::new(t));
+        }
+    }
+    if let Some(own) = m.message_id.as_deref() {
+        let found: Option<String> = conn
+            .query_row(
+                "SELECT thread_id FROM messages WHERE account_id = ?2 AND (in_reply_to = ?1 OR instr(refs, json_quote(?1)) > 0) LIMIT 1",
+                params![own, m.account.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(t) = found {
+            return Ok(ThreadId::new(t));
+        }
+    }
+    Ok(ThreadId::new(refs.first().copied().or(m.message_id.as_deref()).unwrap_or(m.id.as_str())))
+}
+
+fn body_rel_path(id: &MessageId) -> String {
+    let h: String = pm_crypto::sha256(id.as_str().as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    format!("{}/{}.eml.pmv", &h[..2], &h[2..])
+}
+
+/// Turns what a person typed into a safe FTS5 query: each word quoted, as a prefix.
+fn fts_query(input: &str) -> String {
+    input
+        .split_whitespace()
+        .map(|w| w.chars().filter(|c| *c != '"').collect::<String>())
+        .filter(|w| !w.is_empty())
+        .map(|w| format!("\"{w}\"*"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod tests;
