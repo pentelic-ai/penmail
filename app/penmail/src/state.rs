@@ -185,6 +185,16 @@ impl AddAccount {
             s.smtp.port = p;
             s.smtp.security = if p == 465 { Security::Tls } else { Security::StartTls };
         }
+        // The dev (staging) build talks plaintext to local test servers on loopback (GreenMail,
+        // Dovecot); production never does.
+        if cfg!(feature = "dev") {
+            for (e, tls_port) in [(&mut s.imap, 993), (&mut s.smtp, 465)] {
+                let loopback = matches!(e.host.as_str(), "127.0.0.1" | "localhost" | "::1");
+                if loopback && e.port != tls_port && e.port != 143 && e.port != 587 {
+                    e.security = Security::Plain;
+                }
+            }
+        }
         Some(s)
     }
 
