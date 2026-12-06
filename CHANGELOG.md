@@ -36,6 +36,13 @@ The first public beta: a keyboard-first Mac mail client for people with too many
     lives in a Snoozed folder until it wakes.
   - `?` shows every shortcut, and `g` chords jump between folders.
 
+- **Plan limits and devices** (#13, #16): when the plan's device or mailbox limit is reached, a
+  clear sheet shows what Plus adds and how to free a slot. Adds sign out, and a grace period for
+  plan checks while offline.
+- **Encrypted synced setup, groundwork** (#13, #14): pairing crypto for approving a new Mac from
+  another device, and the end-to-end encrypted vault engine. Screens come later.
+
 ### Changed
 
 - Sample data uses neutral, made-up names and addresses (#3, #12).
+- The welcome screen no longer mentions passkeys (#15).
