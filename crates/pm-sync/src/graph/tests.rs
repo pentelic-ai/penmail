@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use pm_core::{AccountId, Address, MailAction, MailboxRole};
-use pm_crypto::keychain::{Memory, Scope, SecretStore, Shared};
+use pm_crypto::keychain::{Memory, Scope, Shared};
 use wiremock::matchers::{body_partial_json, header, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
