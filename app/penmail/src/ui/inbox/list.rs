@@ -66,9 +66,19 @@ pub(super) fn list(s: &AppState, i: &Ink) -> El {
                 .items_end()
                 .child(text(s.folder_title()).font(mono(size::XL).tracking(-0.4)).color(i.ink).truncate())
                 .child(
-                    text(format!("{} unread · {n_acc} account{}", s.unread, if n_acc == 1 { "" } else { "s" }))
-                        .font(mono(size::XS))
-                        .color(i.muted),
+                    row()
+                        .child(crate::ui::parts::rolling_number(
+                            "head-unread",
+                            i64::from(s.unread),
+                            mono(size::XS),
+                            i.muted,
+                            s.fx.unread_rose,
+                        ))
+                        .child(
+                            text(format!(" unread · {n_acc} account{}", if n_acc == 1 { "" } else { "s" }))
+                                .font(mono(size::XS))
+                                .color(i.muted),
+                        ),
                 ),
         )
         .child(
@@ -79,9 +89,11 @@ pub(super) fn list(s: &AppState, i: &Ink) -> El {
                     s.unread_only = false;
                     s.attachments_only = false;
                 }))
-                .child(chip(i, "Unread", Some(n_unread), false, s.unread_only).key("chip-unread").on_press(|s: &mut AppState| {
-                    s.unread_only = !s.unread_only;
-                }))
+                .child(crate::ui::parts::chip_rolling(i, "chip-unread", "Unread", n_unread, s.fx.unread_rose, s.unread_only).on_press(
+                    |s: &mut AppState| {
+                        s.unread_only = !s.unread_only;
+                    },
+                ))
                 .child(chip(i, "Attachments", None, false, s.attachments_only).key("chip-attach").on_press(|s: &mut AppState| {
                     s.attachments_only = !s.attachments_only;
                 })),

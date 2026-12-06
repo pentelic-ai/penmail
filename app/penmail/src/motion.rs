@@ -383,6 +383,32 @@ pub struct Fx {
     /// The error knock's second tap is owed, 140 ms after the first.
     pub knock: bool,
     pub knock_at: Option<std::time::Instant>,
+    /// Rows the last sync brought in at the top (`arrive-row`).
+    pub arrived: Vec<pm_core::MessageId>,
+    /// Whether the unread count last went up (its digits roll up) or down.
+    pub unread_rose: bool,
+    /// When (on the window's clock, `Tx::clock`) a Copy button last copied: it reads "Copied"
+    /// for `COPIED_HOLD` (`check-icon`).
+    pub copied_at: Option<f64>,
+}
+
+/// How long a Copy button holds "Copied" before turning back (motion-05: 1.4 s).
+pub const COPIED_HOLD: f64 = 1.4;
+
+/// Clears the copy buttons' "Copied" once the hold is up; call from `poll`.
+pub fn expire_copied(s: &mut crate::state::AppState, tx: &mut rune::Tx) -> bool {
+    let Some(at) = s.fx.copied_at else { return false };
+    let left = at + COPIED_HOLD - tx.clock();
+    if left > 0.0 {
+        tx.wake_after_key(rune::WakeKey::new(5), std::time::Duration::from_secs_f64(left));
+        return false;
+    }
+    s.fx.copied_at = None;
+    s.copied = false;
+    if let crate::encryption::Vault::Setup(st) = &mut s.vault {
+        st.copied = false;
+    }
+    true
 }
 
 impl Fx {
@@ -414,6 +440,9 @@ pub fn row_exit(exit: RowExit) -> Option<(Transition, Anim)> {
         }
     }
 }
+
+/// `arrive-flash`: the 2 pt accent hairline over a new row, fading over 600 ms.
+pub const ARRIVE_FLASH: &[Beat] = &[Beat::new(0.0), Beat::new(0.12), Beat::new(HERO as f64).opacity(0.0).easing(EASE_OUT)];
 
 /// `star-pop`: a 0.84 press, a 1.15 fill peak on `--ease-pop`, then rest.
 pub const STAR_ON: &[Beat] = &[

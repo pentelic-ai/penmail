@@ -30,6 +30,7 @@ fn copy_key(s: &mut AppState, tx: &mut Tx) {
     {
         tx.copy(k.display());
         st.copied = true;
+        s.fx.copied_at = Some(tx.clock());
     }
 }
 
@@ -134,11 +135,17 @@ fn grid(i: &Ink, groups: &[String]) -> El {
     c
 }
 
-/// The square checkbox (canvas `AccCheck`).
+/// The square checkbox (canvas `AccCheck`): the box fills over `--dur-row` (`chk-box`) and the
+/// tick draws on (`chk-draw`).
 fn check(i: &Ink, on: bool) -> El {
-    let b =
-        row().size(16.0, 16.0).center().border(1.0, if on { i.accent } else { i.border_strong }).fill(if on { i.accent } else { i.subtle });
-    if on { b.child(icon(&icons::CHECK, 12.0).color(i.ink)) } else { b }
+    let b = row()
+        .key("check-box")
+        .size(16.0, 16.0)
+        .center()
+        .border(1.0, if on { i.accent } else { i.border_strong })
+        .fill(if on { i.accent } else { i.subtle })
+        .motion(crate::motion::spring(crate::motion::ROW));
+    if on { b.child(crate::motion::draw_on(icon(&icons::CHECK, 12.0).color(i.ink).key("check-tick"))) } else { b }
 }
 
 pub fn setup(s: &AppState, i: &Ink) -> El {
@@ -149,7 +156,7 @@ pub fn setup(s: &AppState, i: &Ink) -> El {
         .w_full()
         .gap(8.0)
         .center_y()
-        .child(button(i, "copy-key", if st.copied { "Copied" } else { "Copy" }, Some("⌘C"), Tone::Ghost, Size::Sm).on_press_tx(copy_key))
+        .child(crate::ui::parts::copy_button(i, "copy-key", "Copy", st.copied, Some("⌘C"), Size::Sm).on_press_tx(copy_key))
         .child(button(i, "save-key", "Save as file", Some("⌘S"), Tone::Ghost, Size::Sm).on_press_tx(save_key))
         .child(el().grow(1.0))
         .child(

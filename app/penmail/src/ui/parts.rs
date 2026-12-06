@@ -126,6 +126,82 @@ pub fn button(i: &Ink, key: &str, label_text: &str, hint: Option<&str>, tone: To
     b
 }
 
+/// A copy button (`copy-icon` → `check-icon`, motion-05): "Copy" with a copy glyph, morphing
+/// once pressed into "Copied" with a tick that pops in on `--ease-pop` while the old glyph
+/// shrinks to .65 and fades. Holds until the caller resets `copied`.
+pub fn copy_button(i: &Ink, key: &str, idle: &str, copied: bool, hint: Option<&str>, sz: Size) -> El {
+    let (h, px, fs) = button_metrics(sz);
+    let (fill, fg, border, hover) = button_colors(i, Tone::Ghost);
+    let glyph = |ic: &'static Icon, k: &str| {
+        icon(ic, 14.0)
+            .color(if copied { i.success } else { fg })
+            .key(k.to_owned())
+            .transition(rune::Transition::scale(0.65).allow_small_scale())
+            .transition_motion(motion::pop(motion::PANE), motion::out(motion::FAST))
+    };
+    let label_text = if copied { "Copied" } else { idle };
+    let mut b = row()
+        .key(key)
+        .role("button")
+        .label(label_text)
+        .focusable(true)
+        .h(h)
+        .px(px)
+        .gap(8.0)
+        .center_y()
+        .fill(fill)
+        .hover_fill(hover)
+        .border(1.0, border)
+        .focus_ring(2.0, 2.0, i.accent)
+        .press_scale(0.98)
+        .press_motion(motion::out(motion::FAST), motion::out(motion::FAST))
+        .motion_intent(rune::MotionIntent::OVERSHOOT)
+        .child(row().size(14.0, 14.0).center().child(if copied { glyph(&icons::CHECK, "copied") } else { glyph(&icons::COPY, "copy") }))
+        .child(
+            text(label_text)
+                .key(label_text.to_owned())
+                .font(sans(fs, 500.0))
+                .color(fg)
+                .transition(rune::Transition::roll(rune::Edge::Bottom))
+                .transition_motion(motion::out(motion::ROW), motion::out(motion::FAST)),
+        );
+    if let Some(hint) = hint {
+        b = b.child(text(hint).font(mono(size::XS)).color(fg.alpha(0.72)));
+    }
+    b
+}
+
+/// A number that rolls digit by digit when it changes (the odometer in `motion-06`, `tick-1`,
+/// `tick-2`): each digit sits in its own clipped slot of tabular OpenMono, and a digit that
+/// changes rolls out as its replacement rolls in, up when the number grows and down when it
+/// shrinks, over `--dur-row`. Digits that don't change hold still; the right edge stays put.
+pub fn rolling_number(key: &str, n: i64, font: rune::TextStyle, c: Color, rising: bool) -> El {
+    let s = n.to_string();
+    let (enter, leave) = if rising { (rune::Edge::Bottom, rune::Edge::Top) } else { (rune::Edge::Top, rune::Edge::Bottom) };
+    let mut r = row().key(key).role("text").label(s.clone());
+    // Keyed by place from the right, so 9 → 10 keeps the ones wheel and adds a tens one.
+    let len = s.chars().count();
+    for (k, ch) in s.chars().enumerate() {
+        let place = len - 1 - k;
+        r = r.child(
+            row()
+                .key(format!("{key}-p{place}"))
+                .clip_soft(0.0)
+                .child_exit(rune::Transition::roll(leave))
+                .child_exit_motion(motion::out(motion::ROW))
+                .child(
+                    text(ch.to_string())
+                        .key(format!("{key}-p{place}-{ch}"))
+                        .font(font)
+                        .color(c)
+                        .transition(rune::Transition::roll(enter))
+                        .transition_motion(motion::out(motion::ROW), motion::out(motion::ROW)),
+                ),
+        );
+    }
+    r
+}
+
 /// A loading button: same geometry and tone as [`button`], with a leading 2x2 spinner and
 /// interactions disabled while the action is in flight.
 pub fn button_loading(i: &Ink, key: &str, label_text: &str, tone: Tone, sz: Size) -> El {
@@ -198,6 +274,9 @@ pub fn kbd(i: &Ink, k: &str) -> El {
         .fill(i.hover)
         .border_sides([1.0, 1.0, 2.0, 1.0], i.border_strong)
         .radius(3.0)
+        // `kbd-depress`: a clicked keycap sinks 1 pt into its lip.
+        .press_offset(0.0, 1.0)
+        .press_motion(motion::out(motion::FAST), motion::out(motion::FAST))
         .child(text(k).font(mono(size::XS)).color(i.text))
 }
 
@@ -236,6 +315,23 @@ pub fn chip(i: &Ink, label_text: &str, count: Option<u32>, dot: bool, selected: 
     c
 }
 
+/// [`chip`] whose count rolls (`tick-*`). `rising` is whether it just went up.
+pub fn chip_rolling(i: &Ink, key: &str, label_text: &str, count: u32, rising: bool, selected: bool) -> El {
+    row()
+        .key(key)
+        .h(24.0)
+        .px(8.0)
+        .gap(6.0)
+        .center_y()
+        .fill(if selected { i.accent_soft } else { i.subtle })
+        .border(1.0, if selected { i.accent } else { i.border })
+        .motion(motion::spring(motion::FAST))
+        .press_scale(0.97)
+        .press_motion(motion::out(motion::FAST), motion::out(motion::FAST))
+        .child(text(label_text).font(sans(size::XS, 400.0)).color(if selected { i.ink } else { i.text }))
+        .child(rolling_number(&format!("{key}-n"), i64::from(count), mono(size::XS), i.muted, rising))
+}
+
 /// A 28 pt icon button (canvas `IconButton`).
 pub fn icon_button(i: &Ink, key: &str, label_text: &str, ic: &'static Icon) -> El {
     icon_button_active(i, key, label_text, ic, false)
@@ -260,7 +356,8 @@ pub fn icon_button_active(i: &Ink, key: &str, label_text: &str, ic: &'static Ico
     r
 }
 
-/// A pill switch toggle (canvas `Toggle`): 32x18 track, 14x14 knob.
+/// A pill switch toggle (canvas `Toggle`): 32x18 track, 14x14 knob. The knob slides 14 pt on
+/// `--dur-row` (`tgl-knob-move`) as the track's colour eases (`tgl-track`); press dips it.
 pub fn toggle(i: &Ink, key: &str, label_text: &str, on: bool) -> El {
     row()
         .key(key)
@@ -273,8 +370,17 @@ pub fn toggle(i: &Ink, key: &str, label_text: &str, on: bool) -> El {
         .center_y()
         .radius(9.0)
         .fill(if on { i.accent } else { i.border_strong })
-        .child(if on { el().grow(1.0) } else { el() })
-        .child(el().size(14.0, 14.0).radius(7.0).fill(i.ink))
+        .motion(motion::spring(motion::ROW))
+        .press_scale(0.96)
+        .press_motion(motion::out(motion::FAST), motion::out(motion::FAST))
+        .child(
+            el().key("knob")
+                .size(14.0, 14.0)
+                .radius(7.0)
+                .fill(i.ink)
+                .offset(if on { 14.0 } else { 0.0 }, 0.0)
+                .offset_motion(motion::spring(motion::ROW)),
+        )
 }
 
 /// Loader sizes (canvas `StSpinner`): sm 12, md 16, lg 24 pt.

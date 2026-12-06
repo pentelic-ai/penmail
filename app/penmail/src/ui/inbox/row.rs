@@ -79,7 +79,8 @@ pub(super) fn msg_row(s: &AppState, idx: usize) -> El {
     };
     let star_fx = s.fx.star_for(&m.id);
     let read_fx = s.fx.read_for(&m.id);
-    memo(m.id.as_str(), (on, unread, m.flags.bits(), header, it.thread_count, star_fx, read_fx), || {
+    let arrived = s.fx.arrived.contains(&m.id).then_some(s.fx.seq);
+    memo(m.id.as_str(), (on, unread, m.flags.bits(), header, it.thread_count, star_fx, read_fx, arrived), || {
         let from = m.from.as_ref().map(|f| f.display().to_owned()).unwrap_or_else(|| "(no sender)".into());
         // `sender-dim` / `subject-dim`: colours cross-fade over `--dur-row` when read changes.
         let fade = motion::spring(motion::ROW);
@@ -164,7 +165,20 @@ pub(super) fn msg_row(s: &AppState, idx: usize) -> El {
         let r = col().w_full().h(ROW_H + if header.is_some() { HEADER_H } else { 0.0 }).child(head).child(r.key("msg"));
         // `rowin`: a row new to the list (back from undo, new mail) rises 4 pt and fades in as
         // the stack opens room for it. Rows a scroll remounts and the first frame never play it.
-        r.enter(motion::rise(4.0), motion::PANE)
+        match arrived {
+            // `arrive-row` / `arrive-flash`: new mail drops in from −10 pt under a 2 pt accent
+            // hairline that fades over 600 ms, as the list makes room below it.
+            Some(n) => r
+                .child(
+                    el().key(format!("arrive-{n}"))
+                        .pin(Some(0.0), Some(0.0), Some(0.0), None)
+                        .h(2.0)
+                        .fill(i.accent)
+                        .sequence(rune::Sequence::new(motion::ARRIVE_FLASH)),
+                )
+                .enter(motion::rise(-10.0), motion::PANE),
+            None => r.enter(motion::rise(4.0), motion::PANE),
+        }
     })
 }
 

@@ -558,6 +558,15 @@ pub fn handle(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 /// Top-level key handler parameterized by a [`Keymap`] so presets and custom overrides can swap
 /// bindings without changing dispatch logic.
 pub fn handle_with(keymap: &Keymap, s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    // Sample runs (headless recordings): F12 plays a new message arriving.
+    if s.sample && ev.key == Key::Function(12) {
+        if s.reload_arrivals() {
+            // At the top of the list, new mail slides in where the reader is looking; scrolled
+            // down, the anchor holds and nothing jumps.
+            tx.scroll_to("list-scroll", 0.0, 0.0);
+        }
+        return true;
+    }
     if s.phase == Phase::Welcome && ev.key == Key::Enter && !ev.mods.cmd {
         return false;
     }
