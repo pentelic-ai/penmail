@@ -179,6 +179,76 @@ fn later_menu(s: &AppState, i: &Ink) -> El {
     )
 }
 
+/// The follow-up reminder picker (Plus, lead decision 6): "remind me if no reply in N days".
+fn follow_up_menu(s: &AppState, i: &Ink, c: &Compose) -> El {
+    let plus = s.me.as_ref().is_some_and(|m| m.is_plus());
+    let mut list = col()
+        .key("compose-follow-up-menu")
+        .role("listbox")
+        .label("Follow-up reminder")
+        .w(300.0)
+        .fill(i.bg)
+        .border(1.0, i.border_strong)
+        .shadow(16.0, 40.0, i.shadow)
+        .anchored("compose-follow-up", Side::Top, Align::End, 12.0)
+        .child(
+            row()
+                .w_full()
+                .h(32.0)
+                .px(14.0)
+                .center_y()
+                .justify_between()
+                .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+                .child(label("Remind if no reply", i.muted))
+                .child(if plus {
+                    label("esc", i.icon)
+                } else {
+                    row().h(18.0).px(6.0).center().border(1.0, i.accent).child(text("Plus").font(mono(size::XS)).color(i.accent))
+                }),
+        );
+    let choices: &[(Option<u32>, &str, &str)] = &[
+        (None, "Off", ""),
+        (Some(1), "If no reply in 1 day", "24h"),
+        (Some(2), "If no reply in 2 days", "2d"),
+        (Some(3), "If no reply in 3 days", "3d"),
+        (Some(5), "If no reply in 5 days", "5d"),
+        (Some(7), "If no reply in 7 days", "1w"),
+        (Some(14), "If no reply in 14 days", "2w"),
+    ];
+    for (n, &(days, title, detail)) in choices.iter().enumerate() {
+        let active = c.follow_up_days == days;
+        let ic = if days.is_none() { &icons::MINUS } else { &icons::BELL };
+        list = list.child(
+            row()
+                .key(format!("follow-up-opt-{n}"))
+                .role("option")
+                .label(title)
+                .focusable(true)
+                .w_full()
+                .h(30.0)
+                .px(14.0)
+                .gap(10.0)
+                .center_y()
+                .fill(if active { i.accent_soft } else { rune::Color::TRANSPARENT })
+                .hover_fill(if active { i.accent_soft } else { i.hover })
+                .border_sides([0.0, 0.0, 0.0, 2.0], if active { i.accent } else { rune::Color::TRANSPARENT })
+                .on_press(move |s: &mut AppState| s.set_compose_follow_up(days))
+                .child(icon(ic, 14.0).color(if active { i.accent } else { i.muted }))
+                .child(text(title).font(sans(size::SM, 400.0)).color(if active { i.ink } else { i.emphasis }).grow(1.0))
+                .child(text(detail).font(mono(size::XS)).color(i.muted)),
+        );
+    }
+    list.child(
+        col().w_full().px(14.0).py(10.0).border_sides([1.0, 0.0, 0.0, 0.0], i.border).child(
+            text("Resurfaces unread in your inbox if nobody replies by then. Cancels automatically when a reply lands.")
+                .font(sans(size::XS, 400.0).lh(16.0))
+                .color(i.muted)
+                .wrap()
+                .w(272.0),
+        ),
+    )
+}
+
 fn from_menu(i: &Ink, c: &Compose) -> El {
     let mut list = col()
         .key("compose-from-menu")
@@ -405,10 +475,40 @@ pub fn window(s: &AppState, i: &Ink) -> [El; 2] {
         _ => text("draft · not sent").font(mono(size::XS)).color(i.icon),
     };
     let send = button(i, "compose-send", "Send", Some("⌘ ↵"), Tone::Ink, Size::Sm).on_press(AppState::send_compose);
+    let follow_up = match c.follow_up_days {
+        Some(days) => row()
+            .key("compose-follow-up")
+            .role("button")
+            .label(format!("Remind if no reply in {days} days"))
+            .focusable(true)
+            .h(26.0)
+            .px(8.0)
+            .gap(6.0)
+            .center_y()
+            .fill(i.accent_soft)
+            .border(1.0, i.accent)
+            .on_press(|s: &mut AppState| {
+                if let Some(c) = s.compose.as_mut() {
+                    c.follow_up_open = !c.follow_up_open;
+                    c.from_open = false;
+                    c.later_open = false;
+                }
+            })
+            .child(icon(&icons::BELL, 13.0).color(i.accent))
+            .child(text(format!("No reply · {days}d")).font(mono(size::XS)).color(i.ink)),
+        None => icon_button(i, "compose-follow-up", "Remind if no reply", &icons::BELL).on_press(|s: &mut AppState| {
+            if let Some(c) = s.compose.as_mut() {
+                c.follow_up_open = !c.follow_up_open;
+                c.from_open = false;
+                c.later_open = false;
+            }
+        }),
+    };
     let later = icon_button(i, "compose-later", "Send later", &icons::CLOCK).on_press(|s: &mut AppState| {
         if let Some(c) = s.compose.as_mut() {
             c.later_open = !c.later_open;
             c.from_open = false;
+            c.follow_up_open = false;
         }
     });
     let bar = row()
@@ -421,6 +521,7 @@ pub fn window(s: &AppState, i: &Ink) -> [El; 2] {
         .child(text(format!("Undo for {UNDO_SECS}s after sending")).font(mono(size::XS)).color(i.muted))
         .child(el().grow(1.0))
         .child(status.key("compose-status"))
+        .child(follow_up)
         .child(later)
         .child(send);
     let panel = col()
@@ -429,10 +530,11 @@ pub fn window(s: &AppState, i: &Ink) -> [El; 2] {
         .label(c.title())
         .modal(false, |s: &mut AppState| {
             if let Some(c) = s.compose.as_mut()
-                && (c.from_open || c.later_open)
+                && (c.from_open || c.later_open || c.follow_up_open)
             {
                 c.from_open = false;
                 c.later_open = false;
+                c.follow_up_open = false;
                 return;
             }
             s.close_compose();
@@ -459,6 +561,9 @@ pub fn window(s: &AppState, i: &Ink) -> [El; 2] {
     }
     if c.later_open {
         layer = layer.child(crate::motion::menu_up(later_menu(s, i)));
+    }
+    if c.follow_up_open {
+        layer = layer.child(crate::motion::menu_up(follow_up_menu(s, i, c)));
     }
     [scrim, layer]
 }

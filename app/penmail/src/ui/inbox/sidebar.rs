@@ -1,15 +1,19 @@
-//! The 240 pt inbox sidebar: New message button, folders, accounts and account footer.
+//! The inbox sidebar: 240 pt expanded navigation (primary views, accounts with expandable
+//! folder trees and drag-to-reorder, smart views, user footer) and the 56 pt collapsed icon rail
+//! with live hover tooltips (`inbox-unified`, `inbox-03`, `inbox-07`, `inbox-08`).
 
-use pm_core::MailboxRole;
-use rune::{El, TextCase, col, el, icon, row, text};
+use pm_core::{Account, MailboxRole};
+use pm_store::SmartView;
+use rune::{Align, Color, El, ScrollSpec, Side, Transition, col, el, icon, row, text};
 
 use crate::icons;
-use crate::motion;
+use crate::inbox_view::{RailHover, TreeNode, build_account_tree};
+use crate::motion::{self, Enter};
 use crate::state::{AppState, Folder};
 use crate::theme::{Ink, LABEL, mono, sans, size};
-use crate::ui::parts::{account_dot, avatar, label};
+use crate::ui::parts::{self, TagTone, account_dot, avatar, icon_button, kbd, label};
 
-use super::SIDEBAR_W;
+use super::{RAIL_W, SIDEBAR_W};
 
 pub(super) fn side_item(i: &Ink, key: String, lead: El, label_text: &str, count: Option<u32>, active: bool, folder: Folder) -> El {
     let mut r = row()
@@ -23,9 +27,8 @@ pub(super) fn side_item(i: &Ink, key: String, lead: El, label_text: &str, count:
         .px(12.0)
         .gap(10.0)
         .center_y()
-        .fill(if active { i.accent_soft } else { rune::Color::TRANSPARENT })
+        .fill(if active { i.accent_soft } else { Color::TRANSPARENT })
         .hover_fill(if active { i.accent_soft } else { i.hover })
-        .border_sides([0.0, 0.0, 0.0, 2.0], if active { i.accent } else { rune::Color::TRANSPARENT })
         .on_press(move |s: &mut AppState| s.set_folder(folder.clone()))
         .child(row().w(16.0).center().child(lead))
         .child(text(label_text).font(sans(size::SM, 400.0)).color(if active { i.ink } else { i.text }).grow(1.0).truncate());
@@ -35,18 +38,657 @@ pub(super) fn side_item(i: &Ink, key: String, lead: El, label_text: &str, count:
     r
 }
 
-fn section(i: &Ink, title: &str, right: Option<String>) -> El {
+fn section_accounts(s: &AppState, i: &Ink) -> El {
+    let filtering = !s.inbox.account_filter.is_empty();
+    let count_text =
+        if filtering { format!("{} / {}", s.inbox.account_filter.len(), s.accounts.len()) } else { s.accounts.len().to_string() };
+    let count_color = if filtering { i.accent } else { i.icon };
+    let add_btn = row()
+        .key("add-account")
+        .role("button")
+        .label("Add mailbox")
+        .help("Add mailbox")
+        .focusable(true)
+        .size(16.0, 16.0)
+        .center()
+        .hover_fill(i.hover)
+        .on_press(AppState::open_add_account)
+        .child(icon(&icons::PLUS, 11.0).color(i.icon.alpha(0.55)));
     row()
+        .w_full()
+        .pt(16.0)
+        .pb(6.0)
+        .pl(20.0)
+        .pr(16.0)
+        .center_y()
+        .justify_between()
+        .child(label("Accounts", i.muted))
+        .child(row().gap(4.0).center_y().child(text(count_text).font(LABEL).color(count_color)).child(add_btn))
+}
+
+fn section_smart(s: &AppState, i: &Ink, count: usize) -> El {
+    if s.inbox.smart_views_collapsed {
+        return row()
+            .key("toggle-smart-views")
+            .role("button")
+            .label("Smart views")
+            .focusable(true)
+            .w_full()
+            .pt(14.0)
+            .pb(4.0)
+            .pl(18.0)
+            .pr(20.0)
+            .gap(8.0)
+            .center_y()
+            .hover_fill(i.hover)
+            .on_press(|s: &mut AppState| s.inbox.smart_views_collapsed = false)
+            .child(icon(&icons::CHEVRON_RIGHT, 12.0).color(i.icon))
+            .child(label("Smart views", i.muted).grow(1.0))
+            .child(text(count.to_string()).font(LABEL).color(i.icon));
+    }
+    row()
+        .key("toggle-smart-views")
+        .role("button")
+        .label("Smart views")
         .w_full()
         .pt(18.0)
         .pb(6.0)
         .px(20.0)
+        .center_y()
         .justify_between()
-        .child(label(title, i.muted))
-        .child(right.map(|r| text(r).font(LABEL).color(i.icon)).unwrap_or_else(el))
+        .on_press(|s: &mut AppState| s.inbox.smart_views_collapsed = true)
+        .child(label("Smart views", i.muted))
+}
+
+fn account_unread(s: &AppState, a: &Account) -> u32 {
+    if let Some(&n) = s.inbox.account_unreads.get(&a.id) {
+        return n;
+    }
+    let src = if s.sample && !s.sample_items.is_empty() { &s.sample_items } else { &s.items };
+    src.iter().filter(|it| it.meta.account == a.id && it.meta.unread()).count() as u32
+}
+
+fn account_row(s: &AppState, i: &Ink, a: &Account, tree_mode: bool) -> El {
+    let f = Folder::Account(a.id.clone());
+    let active = s.folder == f;
+    let expanded = s.inbox.expanded_accounts.contains(&a.id);
+    let unread = account_unread(s, a);
+    let count = if unread > 0 { Some(unread) } else { None };
+    let failing = s.sync_errors.iter().any(|(id, _)| id == &a.id);
+    let lead_el = match &s.fx.connected {
+        // `prov-*` (motion-06): the mailbox that just connected draws its ring and pops a tick
+        // over its dot, then settles back to the dot.
+        Some((id, n)) if id == &a.id && !failing => row()
+            .key(format!("connected-slot-{n}"))
+            .fill(Color::TRANSPARENT)
+            .size(14.0, 14.0)
+            .center()
+            .child(motion::once(account_dot(a.color, 8.0).key(format!("connected-dot-{n}")), motion::CONNECTED_DOT))
+            .child(motion::connected_badge(14.0, i.success, i.success, *n).pin(Some(0.0), Some(0.0), None, None)),
+        _ if failing => icon(&icons::ALERT, 12.0).color(i.warning),
+        _ => account_dot(a.color, 8.0),
+    };
+
+    let filtering = !s.inbox.account_filter.is_empty();
+    let in_filter = filtering && s.inbox.account_filter.contains(&a.id);
+    let dimmed = filtering && !in_filter;
+
+    if tree_mode {
+        let acct_id = a.id.clone();
+        let chev_id = a.id.clone();
+        let chev = row()
+            .key(format!("chev-{}", a.id))
+            .role("button")
+            .label(if expanded { "Collapse folders" } else { "Expand folders" })
+            .size(16.0, 20.0)
+            .center()
+            .on_press(move |s: &mut AppState| s.toggle_expand_account(chev_id.clone()))
+            .child(icon(if expanded { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT }, 12.0).color(if expanded {
+                i.muted
+            } else {
+                i.icon
+            }));
+        let mut r = row()
+            .key(format!("f-acct-{}", a.id))
+            .role("listitem")
+            .label(a.label())
+            .focusable(true)
+            .h(30.0)
+            .mx(8.0)
+            .pl(8.0)
+            .pr(12.0)
+            .gap(8.0)
+            .center_y()
+            .fill(if active {
+                i.accent_soft
+            } else if in_filter {
+                i.subtle
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover_fill(if active { i.accent_soft } else { i.hover })
+            .border_sides([0.0, 0.0, 0.0, 2.0], if active { i.accent } else { Color::TRANSPARENT })
+            .on_press(move |s: &mut AppState| {
+                if s.inbox.expanded_accounts.contains(&acct_id) {
+                    s.set_folder(Folder::Account(acct_id.clone()));
+                } else {
+                    s.toggle_expand_account(acct_id.clone());
+                }
+            })
+            .child(chev)
+            .child(lead_el)
+            .child(
+                text(a.label())
+                    .font(sans(size::SM, if expanded || in_filter { 500.0 } else { 400.0 }))
+                    .color(if active || expanded || in_filter { i.ink } else { i.text })
+                    .grow(1.0)
+                    .truncate(),
+            );
+        if let Some(n) = count {
+            r = r.child(text(n.to_string()).font(mono(size::XS)).color(if active { i.accent } else { i.muted }));
+        }
+        return if dimmed { r.opacity(0.5) } else { r };
+    }
+
+    let acct_id = a.id.clone();
+    let mut r = row()
+        .key(format!("f-acct-{}", a.id))
+        .role("listitem")
+        .label(a.label())
+        .focusable(true)
+        .focus_selected(active)
+        .h(30.0)
+        .mx(8.0)
+        .px(12.0)
+        .gap(10.0)
+        .center_y()
+        .fill(if active {
+            i.accent_soft
+        } else if in_filter {
+            i.subtle
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(if active { i.accent_soft } else { i.hover })
+        .on_press(move |s: &mut AppState| {
+            if !s.inbox.account_filter.is_empty() {
+                s.toggle_account_filter(acct_id.clone());
+            } else if s.folder == Folder::Account(acct_id.clone()) {
+                s.toggle_expand_account(acct_id.clone());
+            } else {
+                s.set_folder(Folder::Account(acct_id.clone()));
+            }
+        })
+        .child(row().w(16.0).center().child(lead_el))
+        .child(
+            text(a.label())
+                .font(sans(size::SM, if in_filter { 500.0 } else { 400.0 }))
+                .color(if active || in_filter { i.ink } else { i.text })
+                .grow(1.0)
+                .truncate(),
+        );
+    if let Some(n) = count {
+        r = r.child(text(n.to_string()).font(mono(size::XS)).color(if active { i.accent } else { i.muted }));
+    }
+    if dimmed { r.opacity(0.5) } else { r }
+}
+
+fn drop_line(i: &Ink) -> El {
+    row()
+        .key("tree-drop-line")
+        .ml(26.0)
+        .mr(14.0)
+        .my(4.0)
+        .h(2.0)
+        .fill(i.accent)
+        .child(el().pin(Some(-3.0), Some(-2.0), None, None).size(6.0, 6.0).radius(3.0).fill(i.accent))
+}
+
+fn tree_item(s: &AppState, i: &Ink, a: &Account, node: &TreeNode, idx: usize) -> El {
+    let mb = &node.mailbox;
+    let active = matches!(&s.folder, Folder::Mailbox { mailbox, .. } if mailbox == &mb.id);
+    let dragging = s.inbox.dragging_folder.as_ref().is_some_and(|(_, id)| id == &mb.id);
+    let hovered = s.inbox.hover_tree_folder.as_ref() == Some(&mb.id);
+    let drop_target = s.inbox.drop_target_folder.as_ref() == Some(&mb.id);
+    let pl = if node.indent >= 2 { 42.0 } else { 28.0 };
+
+    let provider_label = match a.provider {
+        pm_core::ProviderKind::Graph => "Microsoft 365 folder",
+        pm_core::ProviderKind::Resend => "Resend folder",
+        pm_core::ProviderKind::Imap => "IMAP folder",
+        pm_core::ProviderKind::Gmail => "Folder",
+    };
+    let breadcrumb = format!("{} / {provider_label}", a.email);
+    let target_folder = Folder::Mailbox { account: a.id.clone(), mailbox: mb.id.clone(), name: mb.name.clone(), breadcrumb };
+
+    let fill = if dragging {
+        i.surface
+    } else if active || drop_target {
+        i.accent_soft
+    } else if hovered {
+        i.hover
+    } else {
+        Color::TRANSPARENT
+    };
+
+    let mut r = row()
+        .key(format!("tree-mb-{}", mb.id))
+        .role("treeitem")
+        .label(mb.name.clone())
+        .focusable(true)
+        .focus_selected(active)
+        .h(28.0)
+        .mx(8.0)
+        .pl(pl)
+        .pr(12.0)
+        .gap(8.0)
+        .center_y()
+        .fill(fill)
+        .hover_fill(if active || dragging { fill } else { i.hover })
+        .on_press(move |s: &mut AppState| {
+            if let Some(msg_id) = s.inbox.dragging_message.take() {
+                s.inbox.drop_target_folder = None;
+                if let Folder::Mailbox { mailbox, .. } = &target_folder {
+                    s.move_message_to_folder(msg_id, mailbox.clone());
+                }
+                return;
+            }
+            s.set_folder(target_folder.clone());
+        });
+
+    if dragging {
+        r = r.border(1.0, i.accent).shadow(10.0, 24.0, i.shadow);
+    } else if drop_target {
+        r = r.border(1.0, i.accent);
+    } else {
+        r = r.border_sides([0.0, 0.0, 0.0, 2.0], if active { i.accent } else { Color::TRANSPARENT });
+    }
+
+    // Vertical tree hairline guide (`El::pin` is `(left, top, right, bottom)`).
+    if !dragging && !(hovered && node.draggable) {
+        let guide_x = if node.indent >= 2 { 26.0 } else { 14.0 };
+        r = r.child(el().pin(Some(guide_x), Some(0.0), None, Some(0.0)).w(1.0).fill(i.border));
+    }
+
+    // 6-dot drag grip handle tucked in the left indent gutter so folder icons stay aligned.
+    if dragging || (hovered && node.draggable) {
+        r = r.child(
+            el().pin(Some(6.0), Some(8.0), None, None).size(12.0, 12.0).child(icon(&icons::GRIP_VERTICAL, 12.0).color(if dragging {
+                i.accent
+            } else {
+                i.icon
+            })),
+        );
+    }
+
+    if let Some(hue) = node.tag_hue {
+        let tag_el = parts::tag(i, &mb.name, TagTone::Account(hue), true, false);
+        r = r.child(row().grow(1.0).min_w(0.0).child(tag_el));
+    } else {
+        let ic = if mb.role == MailboxRole::Inbox {
+            &icons::INBOX
+        } else if node.indent >= 2 {
+            &icons::TAG
+        } else {
+            &icons::FOLDER
+        };
+        let ic_sz = if node.indent >= 2 { 13.0 } else { 14.0 };
+        r = r.child(row().size(14.0, 14.0).center().child(icon(ic, ic_sz).color(if active { i.accent } else { i.icon }))).child(
+            text(mb.name.clone()).font(sans(size::SM, 400.0)).color(if active || dragging { i.ink } else { i.text }).grow(1.0).truncate(),
+        );
+    }
+
+    if mb.unread > 0 {
+        r = r.child(text(mb.unread.to_string()).font(mono(size::XS)).color(if active { i.accent } else { i.muted }));
+    }
+
+    if node.draggable {
+        let drag_acct = a.id.clone();
+        let drag_mb = mb.id.clone();
+        let hover_mb = mb.id.clone();
+        r = r
+            .on_hover_change(move |s: &mut AppState, inside, _| {
+                if inside {
+                    s.inbox.hover_tree_folder = Some(hover_mb.clone());
+                } else if s.inbox.hover_tree_folder.as_ref() == Some(&hover_mb) {
+                    s.inbox.hover_tree_folder = None;
+                }
+            })
+            .on_drag(move |s: &mut AppState, drag, _| match drag.phase {
+                rune::Phase::Down => {
+                    s.inbox.dragging_folder = Some((drag_acct.clone(), drag_mb.clone()));
+                }
+                rune::Phase::Move => {
+                    let dy = drag.y - drag.start_y;
+                    let delta = (dy / 28.0).round() as isize;
+                    let target = (idx as isize + delta).max(0) as usize;
+                    s.inbox.drop_before_folder = Some((drag_acct.clone(), target));
+                }
+                rune::Phase::Up => {
+                    if let Some((_, target)) = s.inbox.drop_before_folder.take()
+                        && target != idx
+                    {
+                        s.reorder_folder(drag_acct.clone(), drag_mb.clone(), target);
+                    }
+                    s.inbox.dragging_folder = None;
+                }
+            });
+    }
+    r
+}
+
+fn user_identity(s: &AppState) -> (String, String) {
+    match &s.me {
+        Some(me) => {
+            let n = me.user.name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| me.user.email.clone());
+            let init = pm_core::Address::new(me.user.name.as_deref(), me.user.email.clone()).initials();
+            (n, init)
+        }
+        None if s.sample => ("Alex Rivera".into(), "AR".into()),
+        None => ("Pentelic account".into(), "P".into()),
+    }
+}
+
+fn smart_view_count(s: &AppState, sv: SmartView) -> Option<u32> {
+    if let Some(&n) = s.inbox.smart_counts.get(&sv) {
+        return (n > 0).then_some(n);
+    }
+    if sv == SmartView::FollowUps {
+        let n = s.inbox.active_follow_up_count();
+        return (n > 0).then_some(n);
+    }
+    let own = s.own_emails();
+    let src = if s.sample && !s.sample_items.is_empty() { &s.sample_items } else { &s.items };
+    let n = src.iter().filter(|it| pm_store::matches_smart_view(sv, it, &own)).count() as u32;
+    (n > 0).then_some(n)
+}
+
+fn smart_views_list(s: &AppState) -> Vec<SmartView> {
+    let mut views = vec![SmartView::Customers, SmartView::Receipts, SmartView::DeploysAlerts];
+    // Always show Follow-ups in live mode and whenever follow-ups exist or are selected.
+    if !s.sample || !s.inbox.follow_ups.is_empty() || s.folder == Folder::SmartView(SmartView::FollowUps) {
+        views.push(SmartView::FollowUps);
+    }
+    views
+}
+
+fn smart_view_icon(sv: SmartView) -> &'static rune::Icon {
+    match sv {
+        SmartView::Customers => &icons::USERS,
+        SmartView::Receipts => &icons::RECEIPT,
+        SmartView::DeploysAlerts => &icons::BELL,
+        SmartView::FollowUps => &icons::REFRESH,
+    }
+}
+
+/// The 56 pt collapsed icon rail (`inbox-08-collapsed-rail.html`).
+fn collapsed_rail(s: &AppState, i: &Ink) -> El {
+    let is = |f: &Folder| &s.folder == f;
+    let rail_item = |key: String, h: f32, ic: El, active: bool, badge_dot: bool, hover_info: RailHover, folder: Folder| -> El {
+        let h_info = hover_info.clone();
+        let h_key = key.clone();
+        let is_hovered = s.inbox.rail_hover.as_ref().is_some_and(|rh| rh.key == key);
+        let fill = if active {
+            i.accent_soft
+        } else if is_hovered {
+            i.hover
+        } else {
+            Color::TRANSPARENT
+        };
+        let mut r = row()
+            .key(key)
+            .role("listitem")
+            .label(hover_info.label.clone())
+            .help(hover_info.label.clone())
+            .focusable(true)
+            .focus_selected(active)
+            .size(36.0, h)
+            .center()
+            .fill(fill)
+            .hover_fill(if active { i.accent_soft } else { i.hover })
+            .border_sides([0.0, 0.0, 0.0, 2.0], if active { i.accent } else { Color::TRANSPARENT })
+            .on_press(move |s: &mut AppState| s.set_folder(folder.clone()))
+            .on_hover_change(move |s: &mut AppState, inside, _| {
+                if inside {
+                    s.inbox.rail_hover = Some(h_info.clone());
+                } else if s.inbox.rail_hover.as_ref().is_some_and(|rh| rh.key == h_key) {
+                    s.inbox.rail_hover = None;
+                }
+            })
+            .child(ic);
+        if badge_dot {
+            r = r.child(el().pin(None, Some(6.0), Some(6.0), None).size(5.0, 5.0).radius(2.5).fill(i.accent).border(1.0, i.bg));
+        }
+        r
+    };
+
+    let new_btn = row()
+        .key("new-message")
+        .role("button")
+        .label("New message")
+        .help("New message")
+        .focusable(true)
+        .size(36.0, 34.0)
+        .mb(10.0)
+        .center()
+        .fill(i.ink)
+        .press_scale(0.96)
+        .on_press(AppState::open_new_message)
+        .child(icon(&icons::PLUS, 16.0).color(i.on_ink));
+
+    let ic_for = |glyph: &'static rune::Icon, active: bool| icon(glyph, 16.0).color(if active { i.accent } else { i.icon });
+
+    let primary = col()
+        .w_full()
+        .items_center()
+        .child(rail_item(
+            "f-all".into(),
+            32.0,
+            ic_for(&icons::INBOX, is(&Folder::AllInboxes)),
+            is(&Folder::AllInboxes),
+            false,
+            RailHover {
+                key: "f-all".into(),
+                label: "All Inboxes".into(),
+                unread: (s.unread > 0).then_some(s.unread),
+                dot_hue: None,
+                shortcut: Some("G I".into()),
+                y_hint: 94,
+            },
+            Folder::AllInboxes,
+        ))
+        .child(rail_item(
+            "f-needs-reply".into(),
+            32.0,
+            ic_for(&icons::REPLY, is(&Folder::NeedsReply)),
+            is(&Folder::NeedsReply),
+            s.inbox.needs_reply_count > 0,
+            RailHover {
+                key: "f-needs-reply".into(),
+                label: "Needs reply".into(),
+                unread: (s.inbox.needs_reply_count > 0).then_some(s.inbox.needs_reply_count),
+                dot_hue: None,
+                shortcut: Some("G N".into()),
+                y_hint: 126,
+            },
+            Folder::NeedsReply,
+        ))
+        .child(rail_item(
+            "f-snoozed".into(),
+            32.0,
+            ic_for(&icons::CLOCK, is(&Folder::Snoozed)),
+            is(&Folder::Snoozed),
+            s.inbox.snoozed_count > 0,
+            RailHover {
+                key: "f-snoozed".into(),
+                label: "Snoozed".into(),
+                unread: (s.inbox.snoozed_count > 0).then_some(s.inbox.snoozed_count),
+                dot_hue: None,
+                shortcut: Some("G S".into()),
+                y_hint: 158,
+            },
+            Folder::Snoozed,
+        ))
+        .child(rail_item(
+            "f-starred".into(),
+            32.0,
+            ic_for(&icons::STAR, is(&Folder::Starred)),
+            is(&Folder::Starred),
+            false,
+            RailHover {
+                key: "f-starred".into(),
+                label: "Starred".into(),
+                unread: (s.inbox.starred_count > 0).then_some(s.inbox.starred_count),
+                dot_hue: None,
+                shortcut: None,
+                y_hint: 190,
+            },
+            Folder::Starred,
+        ))
+        .child(rail_item(
+            "f-sent".into(),
+            32.0,
+            ic_for(&icons::SEND, is(&Folder::Role(MailboxRole::Sent))),
+            is(&Folder::Role(MailboxRole::Sent)),
+            false,
+            RailHover {
+                key: "f-sent".into(),
+                label: "Sent".into(),
+                unread: None,
+                dot_hue: None,
+                shortcut: Some("G T".into()),
+                y_hint: 222,
+            },
+            Folder::Role(MailboxRole::Sent),
+        ))
+        .child(rail_item(
+            "f-drafts".into(),
+            32.0,
+            ic_for(&icons::FILE, is(&Folder::Role(MailboxRole::Drafts))),
+            is(&Folder::Role(MailboxRole::Drafts)),
+            s.inbox.drafts_count > 0,
+            RailHover {
+                key: "f-drafts".into(),
+                label: "Drafts".into(),
+                unread: (s.inbox.drafts_count > 0).then_some(s.inbox.drafts_count),
+                dot_hue: None,
+                shortcut: Some("G D".into()),
+                y_hint: 254,
+            },
+            Folder::Role(MailboxRole::Drafts),
+        ));
+
+    let mut accts = col().w_full().items_center();
+    for (idx, a) in s.accounts.iter().enumerate() {
+        let f = Folder::Account(a.id.clone());
+        let unread = account_unread(s, a);
+        let key = format!("f-acct-{}", a.id);
+        let shortcut = (idx < 8).then(|| format!("⌘{}", idx + 1));
+        accts = accts.child(rail_item(
+            key.clone(),
+            28.0,
+            account_dot(a.color, 8.0),
+            s.folder == f,
+            false,
+            RailHover {
+                key,
+                label: a.label().to_owned(),
+                unread: (unread > 0).then_some(unread),
+                dot_hue: Some(a.color),
+                shortcut,
+                y_hint: 300 + (idx as u32) * 28,
+            },
+            f,
+        ));
+    }
+
+    let mut smarts = col().w_full().items_center();
+    for (idx, sv) in smart_views_list(s).into_iter().enumerate() {
+        let f = Folder::SmartView(sv);
+        let cnt = smart_view_count(s, sv);
+        let key = format!("f-smart-{}", sv.slug());
+        smarts = smarts.child(rail_item(
+            key.clone(),
+            30.0,
+            ic_for(smart_view_icon(sv), s.folder == f),
+            s.folder == f,
+            cnt.is_some(),
+            RailHover { key, label: sv.title().to_owned(), unread: cnt, dot_hue: None, shortcut: None, y_hint: 540 + (idx as u32) * 30 },
+            f,
+        ));
+    }
+
+    let (_, initials) = user_identity(s);
+    let footer = col()
+        .w(36.0)
+        .pt(10.0)
+        .gap(8.0)
+        .items_center()
+        .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
+        .child(avatar(i, &initials, 24.0))
+        .child(
+            icon_button(i, "open-settings", "Settings", &icons::GEAR)
+                .on_press(|s: &mut AppState| s.open_settings(crate::settings::Section::Account)),
+        );
+
+    col()
+        .key("sidebar")
+        .role("navigation")
+        .label("Primary rail")
+        .w(RAIL_W)
+        .h_full()
+        .min_h(0.0)
+        .pt(12.0)
+        .pb(8.0)
+        .items_center()
+        .fill(i.bg)
+        .frame_motion(motion::spring(motion::PAGE))
+        .width_leads()
+        .child(new_btn)
+        .child(primary)
+        .child(el().w(24.0).h(1.0).my(6.0).fill(i.border))
+        .child(accts)
+        .child(el().w(24.0).h(1.0).my(8.0).fill(i.border))
+        .child(smarts)
+        .child(el().grow(1.0))
+        .child(footer)
+}
+
+/// Floating hover tooltip anchored to a rail item (`inbox-08-collapsed-rail.html`).
+pub(super) fn rail_tooltip(s: &AppState, i: &Ink) -> Option<El> {
+    if !s.inbox.sidebar_collapsed {
+        return None;
+    }
+    let h = s.inbox.rail_hover.as_ref()?;
+    let mut tip = row()
+        .key(format!("rail-tip-{}", h.key))
+        .role("tooltip")
+        .h(30.0)
+        .px(10.0)
+        .gap(8.0)
+        .center_y()
+        .fill(i.hover)
+        .border(1.0, i.border_strong)
+        .shadow(16.0, 40.0, i.shadow)
+        .anchored(&h.key, Side::Right, Align::Center, 10.0)
+        .enter(Transition::offset(-4.0, 0.0).combined(Transition::opacity()), 0.14);
+    if let Some(hue) = h.dot_hue {
+        tip = tip.child(account_dot(hue, 6.0));
+    }
+    tip = tip.child(text(h.label.clone()).font(sans(size::XS, 500.0)).color(i.ink));
+    if let Some(n) = h.unread {
+        tip = tip.child(text(format!("· {n} unread")).font(mono(size::XS)).color(i.muted));
+    }
+    if let Some(sc) = &h.shortcut {
+        tip = tip.child(kbd(i, sc));
+    }
+    Some(tip)
 }
 
 pub(super) fn sidebar(s: &AppState, i: &Ink) -> El {
+    if s.inbox.sidebar_collapsed {
+        return collapsed_rail(s, i);
+    }
     let lead = |ic: &'static rune::Icon, active: bool| icon(ic, 16.0).color(if active { i.accent } else { i.icon });
     let is = |f: &Folder| &s.folder == f;
     let new = row()
@@ -61,36 +703,49 @@ pub(super) fn sidebar(s: &AppState, i: &Ink) -> El {
         .gap(8.0)
         .center_y()
         .fill(i.ink)
+        .press_scale(0.98)
         .on_press(AppState::open_new_message)
         .child(icon(&icons::PLUS, 16.0).color(i.on_ink))
         .child(text("New message").font(sans(size::SM, 500.0)).color(i.on_ink).grow(1.0))
         .child(text("C").font(mono(size::XS)).color(i.on_ink.alpha(0.6)));
-    let mut nav = col()
-        .key("sidebar-items")
-        .w(SIDEBAR_W)
-        .h_full()
-        .min_h(0.0)
-        .pt(12.0)
-        .pb(8.0)
-        .fill(i.bg)
-        .child(new)
+
+    let mut items = col()
+        .w_full()
         .child(side_item(
             i,
             "f-all".into(),
             lead(&icons::INBOX, is(&Folder::AllInboxes)),
             "All Inboxes",
-            Some(s.unread),
+            None,
             is(&Folder::AllInboxes),
             Folder::AllInboxes,
+        ))
+        .child(side_item(
+            i,
+            "f-needs-reply".into(),
+            lead(&icons::REPLY, is(&Folder::NeedsReply)),
+            "Needs reply",
+            Some(s.inbox.needs_reply_count),
+            is(&Folder::NeedsReply),
+            Folder::NeedsReply,
         ))
         .child(side_item(
             i,
             "f-snoozed".into(),
             lead(&icons::CLOCK, is(&Folder::Snoozed)),
             "Snoozed",
-            None,
+            Some(s.inbox.snoozed_count),
             is(&Folder::Snoozed),
             Folder::Snoozed,
+        ))
+        .child(side_item(
+            i,
+            "f-starred".into(),
+            lead(&icons::STAR, is(&Folder::Starred)),
+            "Starred",
+            None,
+            is(&Folder::Starred),
+            Folder::Starred,
         ))
         .child(side_item(
             i,
@@ -106,113 +761,100 @@ pub(super) fn sidebar(s: &AppState, i: &Ink) -> El {
             "f-drafts".into(),
             lead(&icons::FILE, is(&Folder::Role(MailboxRole::Drafts))),
             "Drafts",
-            None,
+            Some(s.inbox.drafts_count),
             is(&Folder::Role(MailboxRole::Drafts)),
             Folder::Role(MailboxRole::Drafts),
         ))
-        .child(section(i, "Accounts", Some(s.accounts.len().to_string())));
+        .child(section_accounts(s, i));
+
+    let tree_mode = !s.inbox.expanded_accounts.is_empty();
+
     for a in &s.accounts {
-        let f = Folder::Account(a.id.clone());
-        let unread = s.items.iter().filter(|it| it.meta.account == a.id && it.meta.unread()).count() as u32;
-        let count = if s.folder == Folder::AllInboxes || s.folder == f { Some(unread) } else { None };
-        let failing = s.sync_errors.iter().any(|(id, _)| id == &a.id);
-        let lead_el = match &s.fx.connected {
-            // `prov-*` (motion-06): the mailbox that just connected draws its ring and pops a tick
-            // over its dot, then settles back to the dot.
-            Some((id, n)) if id == &a.id && !failing => row()
-                .key(format!("connected-slot-{n}"))
-                .fill(rune::Color::TRANSPARENT)
-                .size(14.0, 14.0)
-                .center()
-                .child(motion::once(account_dot(a.color, 8.0).key(format!("connected-dot-{n}")), motion::CONNECTED_DOT))
-                .child(motion::connected_badge(14.0, i.success, i.success, *n).pin(Some(0.0), Some(0.0), None, None)),
-            _ if failing => icon(&icons::ALERT, 12.0).color(i.warning),
-            _ => account_dot(a.color, 8.0),
-        };
-        nav = nav.child(side_item(i, format!("f-acct-{}", a.id), lead_el, a.label(), count, s.folder == f, f.clone()));
-    }
-    nav = nav.child(
-        row()
-            .key("add-account")
-            .role("button")
-            .label("Add mailbox")
-            .focusable(true)
-            .h(30.0)
-            .mx(8.0)
-            .px(12.0)
-            .gap(10.0)
-            .center_y()
-            .hover_fill(i.hover)
-            .on_press(AppState::open_add_account)
-            .child(row().w(16.0).center().child(icon(&icons::PLUS, 14.0).color(i.icon)))
-            .child(text("Add mailbox").font(sans(size::SM, 400.0)).color(i.muted)),
-    );
-    let (name, initials) = match &s.me {
-        Some(me) => {
-            let n = me.user.name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| me.user.email.clone());
-            let init = pm_core::Address::new(me.user.name.as_deref(), me.user.email.clone()).initials();
-            (n, init)
+        items = items.child(account_row(s, i, a, tree_mode));
+        if s.inbox.expanded_accounts.contains(&a.id) {
+            let ord = s.inbox.folder_orders.get(&a.id).map(Vec::as_slice).unwrap_or(&[]);
+            let nodes = build_account_tree(a, &s.inbox.mailboxes, ord);
+            let mut tree = col().key(format!("tree-{}", a.id)).w_full().enter(motion::rise(-3.0), motion::ROW);
+            for (idx, node) in nodes.iter().enumerate() {
+                if s.inbox.drop_before_folder.as_ref() == Some(&(a.id.clone(), idx)) {
+                    tree = tree.child(drop_line(i));
+                }
+                tree = tree.child(tree_item(s, i, a, node, idx));
+            }
+            if s.inbox.drop_before_folder.as_ref() == Some(&(a.id.clone(), nodes.len())) {
+                tree = tree.child(drop_line(i));
+            }
+            items = items.child(tree);
         }
-        None if s.sample => ("Alex Rivera".into(), "AR".into()),
-        None => ("Pentelic account".into(), "P".into()),
-    };
-    let plan = s.me.as_ref().map(|m| if m.is_plus() { "Plus" } else { "Free" }).unwrap_or("Free");
-    let nav = nav.child(el().grow(1.0)).child(
-        row()
-            .key("me")
-            .mx(8.0)
-            .px(12.0)
-            .py(8.0)
-            .gap(10.0)
-            .center_y()
-            .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
-            .child(avatar(i, &initials, 24.0))
-            .child(text(name).font(sans(size::SM, 400.0)).color(i.emphasis).grow(1.0).truncate())
-            .child(text(plan).font(LABEL).text_case(TextCase::Uppercase).color(i.icon))
-            .child(
-                row()
-                    .key("open-settings")
-                    .role("button")
-                    .label("Settings")
-                    .focusable(true)
-                    .size(20.0, 20.0)
-                    .center()
-                    .child(icon(&icons::GEAR, 14.0).color(i.icon))
-                    .on_press(|s: &mut AppState| s.open_settings(crate::settings::Section::Account)),
-            )
-            .child(
-                row()
-                    .key("sign-out")
-                    .role("button")
-                    .label("Sign out")
-                    .focusable(true)
-                    .size(20.0, 20.0)
-                    .center()
-                    .child(icon(&icons::LOG_OUT, 14.0).color(i.icon))
-                    .on_press(|s: &mut AppState| s.confirm_sign_out = true),
-            ),
-    );
-    // `sb-width` / `sb-inner` (motion-04): the column springs 240 → 0 on `--dur-page`, width
-    // leading, while its items slide 16 pt left and fade; the list and reader take the room.
-    // The items keep their width, clipped, so nothing re-wraps on the way.
-    let hidden = s.sidebar_hidden;
+    }
+
+    let smarts = smart_views_list(s);
+    items = items.child(section_smart(s, i, smarts.len()));
+    if !s.inbox.smart_views_collapsed {
+        for sv in smarts {
+            let f = Folder::SmartView(sv);
+            let active = s.folder == f;
+            items = items.child(side_item(
+                i,
+                format!("f-smart-{}", sv.slug()),
+                lead(smart_view_icon(sv), active),
+                sv.title(),
+                smart_view_count(s, sv),
+                active,
+                f,
+            ));
+        }
+    }
+
+    let (name, initials) = user_identity(s);
+    let me_row = row()
+        .key("me")
+        .mx(8.0)
+        .px(10.0)
+        .py(8.0)
+        .gap(8.0)
+        .center_y()
+        .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
+        .child(avatar(i, &initials, 24.0))
+        .child(text(name).font(sans(size::SM, 400.0)).color(i.emphasis).grow(1.0).truncate())
+        .child(
+            row()
+                .key("open-settings")
+                .role("button")
+                .label("Settings")
+                .focusable(true)
+                .size(20.0, 20.0)
+                .center()
+                .hover_fill(i.hover)
+                .child(icon(&icons::GEAR, 14.0).color(i.icon))
+                .on_press(|s: &mut AppState| s.open_settings(crate::settings::Section::Account)),
+        )
+        .child(
+            row()
+                .key("sign-out")
+                .role("button")
+                .label("Sign out")
+                .focusable(true)
+                .size(18.0, 18.0)
+                .center()
+                .hover_fill(i.hover)
+                .child(icon(&icons::LOG_OUT, 13.0).color(i.icon.alpha(0.65)))
+                .on_press(|s: &mut AppState| s.confirm_sign_out = true),
+        );
+
     col()
         .key("sidebar")
         .role("navigation")
         .label("Mailboxes")
-        .w(if hidden { 0.0 } else { SIDEBAR_W })
+        .w(SIDEBAR_W)
         .h_full()
         .min_h(0.0)
+        .pt(12.0)
+        .pb(8.0)
         .fill(i.bg)
-        .clip_soft(0.0)
         .frame_motion(motion::spring(motion::PAGE))
         .width_leads()
-        .child({
-            let nav = nav
-                .offset(if hidden { -16.0 } else { 0.0 }, 0.0)
-                .offset_motion(motion::in_out(motion::PAGE))
-                .opacity(if hidden { 0.0 } else { 1.0 })
-                .opacity_motion(motion::in_out(if hidden { motion::ROW } else { motion::PAGE }));
-            if hidden { nav.inert() } else { nav }
-        })
+        .child(new)
+        .child(col().key("sidebar-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(items))
+        .child(me_row)
 }

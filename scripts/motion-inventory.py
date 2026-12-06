@@ -72,7 +72,7 @@ s("sendpulse", "todo", "sending", "package C's send-state machine: pulse the sen
 
 # ── Panes and navigation (motion-04) ─────────────────────────────────
 s("thread-in thread-prev", "done", "open / j / k", "the reader's article is keyed by message: the new one rises 6 pt and fades in over 240 ms while the old one fades out in 120 ms; the HTML webview follows the slot")
-s("sb-width sb-inner", "done", "toggle sidebar", "sidebar width springs 240→0 (`spring(PAGE)`, `width_leads`, clipped so nothing re-wraps), items slide −16 pt and fade; the toolbar's columns track it and the list and reader take the room")
+s("sb-width sb-inner", "done", "toggle sidebar", "⌘\\ collapses the sidebar to the 56 pt icon rail (package A, `inbox-08`): the column's width springs 240→56 (`spring(PAGE)`, `width_leads`) and the list and reader take the room")
 s("fm-sb fm-list fm-badge", "later", "focus mode", "distraction-free reading (sidebar and list slide out, 680 pt column) is package B's reading mode; wire it with the same `spring(PAGE)` width springs")
 s("pal-scrim scrimin", "done", "⌘K, sheets", "scrim opacity 0→1 over 200 ms, out 120 ms")
 s("pal-dialog palin", "done", "⌘K", "palette `motion::lift(-6, .98)` over 160 ms from the top third, out 120 ms")
@@ -83,7 +83,7 @@ s("cardin", "done", "sheets and cards", "`motion::sheet_in` on the limit, sign-o
 s("tipin", "done", "tooltips", "Rune tooltips (`help`) fade and slide 4 pt")
 s("mpop", "done", "menus", "anchored menus `motion::menu_in`; native macOS context menus animate themselves (package G)")
 s("treein chipin", "done", "filter chips", "chip fill/border cross-fade; account rows rise 3 pt")
-s("dockin", "later", "bulk select / minimized drafts", "bulk selection and minimized drafts aren't built yet")
+s("dockin", "done", "bulk select / minimized drafts", "floating bulk action bar rises 8 pt and fades in over `--dur-row` (`motion::rise(8)`)")
 s("warnin sumin bnrin qin heroin bargrow progin coachin panelin", "done", "banners", "banners and notices rise in (`rise(±3–6)`, 220–280 ms); offline banner uses `bnrin`")
 
 # ── Micro-interactions (motion-05) ───────────────────────────────────
@@ -133,6 +133,7 @@ kbd-depress kbd-tap kbd-hit j-tap k-tap arrive-row arrive-flash fadein fin fadeu
 prov-ring-draw prov-logo-out prov-check-pop sync-bar-1 sync-bar-2 sync-bar-3
 stepup stepdown archivego composelift cmdpop pkt-travel wireflow routehop coachin panelin
 flow-dash inbox-pulse conv-settled-up conv-settled-dn conv-mid-up conv-mid-dn conv-high-up conv-high-dn
+chipin dockin popin treein tipin heroin bargrow sb-width
 """.split())
 
 

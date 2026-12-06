@@ -88,6 +88,12 @@ fn earlier_row(s: &AppState, i: &Ink, m: &MessageMeta, now: i64) -> El {
 }
 
 pub(super) fn reader(s: &AppState, i: &Ink) -> El {
+    if !s.inbox.bulk_selected.is_empty() {
+        return super::panels::bulk_summary(s, i);
+    }
+    if s.folder == crate::state::Folder::SmartView(pm_store::SmartView::FollowUps) {
+        return super::panels::follow_up_reader(s, i);
+    }
     let Some(it) = s.selected_item() else {
         return col()
             .key("reader")
@@ -413,23 +419,30 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
     // `thread-in`: each message's article is its own keyed element, so opening another (J/K, a
     // click) rises the new one 6 pt into place over `--dur-pane` while the old one fades out
     // under it (`thread-prev`). The HTML webview follows the slot's drawn rect.
+    // Package A: cross-mailbox merged conversations (`inbox-06`) and the snoozed banner (`inbox-05`).
+    let merged = s.inbox.merged_mode.then(|| s.inbox.merged_info.get(&m.id)).flatten().filter(|c| c.is_cross_account());
+    let snooze_until = (s.folder == crate::state::Folder::Snoozed).then(|| s.inbox.snoozed_until.get(&m.id).copied()).flatten();
     let mut article = col().key(format!("reader-article-{}", m.id.as_str())).w_full().max_w(736.0).min_h(0.0);
     if let Some(mr) = meta_row {
         article = article.child(mr);
+    } else if let Some(tags) = super::panels::header_tags(s, i, it, merged) {
+        article = article.child(tags);
     }
-    article = article
-        .child(
-            text(if m.subject.is_empty() { "(no subject)".to_owned() } else { m.subject.clone() })
-                .key("reader-subject")
-                .font(mono(size::XL).tracking(-0.40).lh(26.0))
-                .color(i.ink)
-                .wrap(),
-        )
-        .child(route)
-        .children(summary_slot)
-        .children(privacy_bar)
-        .children(earlier_block)
-        .child(
+    article = article.child(
+        text(if m.subject.is_empty() { "(no subject)".to_owned() } else { m.subject.clone() })
+            .key("reader-subject")
+            .font(mono(size::XL).tracking(-0.40).lh(26.0))
+            .color(i.ink)
+            .wrap(),
+    );
+    if let Some(conv) = merged {
+        article = article.child(super::panels::merged_route_bar(s, i, conv)).child(super::panels::merged_timeline(s, i, conv));
+    } else {
+        article = article.child(route);
+        if let Some(until) = snooze_until {
+            article = article.child(super::panels::snooze_banner(s, i, it, until));
+        }
+        article = article.children(summary_slot).children(privacy_bar).children(earlier_block).child(
             col()
                 .key("reader-open-msg")
                 .w_full()
@@ -441,6 +454,7 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
                 .children(invite_section)
                 .children(link_section),
         );
+    }
 
     let dense = !s.reader.inline_previews.is_empty() || s.reader.invite.is_some();
     let scroll_pane = col()
@@ -458,7 +472,10 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
         .child(article.transition(motion::rise(6.0)).transition_motion(motion::out(motion::PANE), motion::out(motion::FAST)));
 
     // Docked-reply slot at bottom of reading pane (for Package C inline composer, or compact trigger bar).
-    let docked = docked_reply_slot(s, i, it.account_color, &it.account_email);
+    let docked = match merged.and_then(|conv| super::panels::merged_reply_bar(s, i, conv)) {
+        Some(bar) => Some(bar),
+        None => docked_reply_slot(s, i, it.account_color, &it.account_email),
+    };
 
     col().key("reader").grow(1.0).min_w(0.0).h_full().min_h(0.0).fill(i.surface).child(scroll_pane).children(docked)
 }

@@ -1,7 +1,9 @@
 //! The unified inbox, after "Inbox · Unified · Dark (anchor)" (`iswGr-U_BM`): sidebar 240,
 //! message list 400, reading pane, 38 pt toolbar row and 24 pt status bar.
 
+mod briefing;
 mod list;
+mod panels;
 mod reader;
 mod row;
 mod sidebar;
@@ -24,19 +26,28 @@ pub use row::{now, short_time};
 pub use status::coverage_label;
 
 pub(crate) const SIDEBAR_W: f32 = 240.0;
+pub(crate) const RAIL_W: f32 = 56.0;
 pub(crate) const LIST_W: f32 = 400.0;
 pub(crate) const ROW_H: f32 = 104.0;
+pub(crate) const NO_PREVIEW_ROW_H: f32 = 82.0;
+pub(crate) const COMPACT_ROW_H: f32 = 26.0;
 pub(crate) const HEADER_H: f32 = 30.0;
+pub(crate) const COMPACT_HEADER_H: f32 = 22.0;
+pub(crate) const SNOOZE_HEADER_H: f32 = 26.0;
 
 pub fn inbox(s: &AppState, _cx: &mut Cx<AppState>, i: &Ink) -> El {
-    col()
+    let mut shell = col()
         .w_full()
         .h_full()
         .fill(i.bg)
         .child(toolbar::toolbar(s, i))
         .child(offline_banner(s, i).unwrap_or_else(el))
         .child(hrow().w_full().grow(1.0).min_h(0.0).child(sidebar::sidebar(s, i)).child(panes(s, i)))
-        .child(status::status(s, i))
+        .child(status::status(s, i));
+    if let Some(tip) = sidebar::rail_tooltip(s, i) {
+        shell = shell.child(tip);
+    }
+    shell
 }
 
 /// The list and reader, or what takes their place: inbox zero (states-01) and the first-sync

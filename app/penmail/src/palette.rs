@@ -23,6 +23,11 @@ pub enum Cmd {
     AddMailbox,
     Shortcuts,
     ToggleTheme,
+    ToggleSidebar,
+    ToggleDensity,
+    TogglePreview,
+    ToggleMerged,
+    ToggleBulk,
 }
 
 /// One row: a group heading, a title, a hint and the shortcut.
@@ -73,11 +78,46 @@ pub fn commands(s: &AppState) -> Vec<Item> {
     add("Actions", "Compose new message", "Start a draft".into(), "C", Cmd::Compose);
     add("Actions", "Undo last action", String::new(), "Z", Cmd::Undo);
     add("Go to", "All Inboxes", format!("Unified view across {} mailboxes", s.accounts.len()), "G I", Cmd::Go(Folder::AllInboxes));
+    add("Go to", "Needs reply", "Threads awaiting your response".into(), "G N", Cmd::Go(Folder::NeedsReply));
     add("Go to", "Snoozed", String::new(), "G S", Cmd::Go(Folder::Snoozed));
+    add("Go to", "Starred", String::new(), "G L", Cmd::Go(Folder::Starred));
+    add("Go to", "Follow-ups", "Pending no-reply reminders".into(), "G F", Cmd::Go(Folder::SmartView(pm_store::SmartView::FollowUps)));
     add("Go to", "Sent", String::new(), "G T", Cmd::Go(Folder::Role(MailboxRole::Sent)));
     add("Go to", "Drafts", String::new(), "G D", Cmd::Go(Folder::Role(MailboxRole::Drafts)));
     add("Go to", "Archive", String::new(), "", Cmd::Go(Folder::Role(MailboxRole::Archive)));
+    add("Go to", "Smart view: Customers", String::new(), "", Cmd::Go(Folder::SmartView(pm_store::SmartView::Customers)));
+    add("Go to", "Smart view: Receipts", String::new(), "", Cmd::Go(Folder::SmartView(pm_store::SmartView::Receipts)));
+    add("Go to", "Smart view: Deploys & alerts", String::new(), "", Cmd::Go(Folder::SmartView(pm_store::SmartView::DeploysAlerts)));
     add("Go to", "Search all mailboxes", "from: to: subject: has:attachment is:unread in:".into(), "/", Cmd::Search(String::new()));
+    add(
+        "View",
+        if s.inbox.sidebar_collapsed { "Expand sidebar" } else { "Collapse sidebar" },
+        "Switch between full sidebar and 56 pt icon rail".into(),
+        "⌘ \\",
+        Cmd::ToggleSidebar,
+    );
+    add(
+        "View",
+        if s.inbox.density == crate::inbox_view::Density::Compact { "Standard list density" } else { "Compact list density" },
+        "Toggle single-line compact rows".into(),
+        "V",
+        Cmd::ToggleDensity,
+    );
+    add(
+        "View",
+        if s.inbox.show_preview { "Hide message previews" } else { "Show message previews" },
+        "Show or hide 2-line snippets in the list".into(),
+        "",
+        Cmd::TogglePreview,
+    );
+    add(
+        "View",
+        if s.inbox.merged_mode { "Show separate messages" } else { "Merge cross-mailbox conversations" },
+        "Combine related threads across accounts".into(),
+        "G M",
+        Cmd::ToggleMerged,
+    );
+    add("View", "Bulk select conversations", "Multi-select rows for batch actions".into(), "X", Cmd::ToggleBulk);
     for a in &s.accounts {
         add("Accounts", a.label(), a.email.clone(), "", Cmd::Go(Folder::Account(a.id.clone())));
     }
@@ -170,6 +210,11 @@ pub fn run(s: &mut AppState, cmd: Cmd, tx: &mut Tx) {
         Cmd::AddMailbox => s.open_add_account(),
         Cmd::Shortcuts => s.shortcuts = true,
         Cmd::ToggleTheme => s.toggle_theme(tx),
+        Cmd::ToggleSidebar => s.toggle_sidebar(),
+        Cmd::ToggleDensity => s.toggle_density(),
+        Cmd::TogglePreview => s.toggle_preview(),
+        Cmd::ToggleMerged => s.toggle_merged_mode(),
+        Cmd::ToggleBulk => s.toggle_bulk_mode(),
     }
 }
 

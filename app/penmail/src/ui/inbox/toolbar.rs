@@ -1,22 +1,107 @@
-//! The 38 pt inbox toolbar: sidebar toggle, search field, compose button and message actions.
+//! The 38 pt inbox toolbar: working sidebar toggle (`⌘\`), scoped search field, context mode /
+//! compose button, and message actions.
+
+use std::collections::HashSet;
 
 use rune::{El, Key, KeyEvent, Tx, el, icon, row};
 
 use crate::icons;
+use crate::inbox_view::{Density, snooze_return_pill};
 use crate::motion;
-use crate::state::AppState;
+use crate::state::{AppState, Folder};
 use crate::theme::{Ink, sans, size};
 use crate::ui::parts::{icon_button, icon_button_active, kbd, label};
 
-use super::{LIST_W, SIDEBAR_W};
+use super::row::now;
+use super::{LIST_W, RAIL_W, SIDEBAR_W};
+
+fn search_placeholder(s: &AppState) -> String {
+    let n = s.accounts.len();
+    if !s.inbox.account_filter.is_empty() {
+        let k = s.inbox.account_filter.len();
+        return format!("Search {k} filtered mailbox{}", if k == 1 { "" } else { "es" });
+    }
+    match &s.folder {
+        Folder::NeedsReply => "Filter Needs reply".into(),
+        Folder::Snoozed => "Search snoozed threads".into(),
+        Folder::Starred => "Search Starred".into(),
+        Folder::Mailbox { name, .. } => format!("Search folder:{name}"),
+        Folder::SmartView(sv) => format!("Search {}", sv.title()),
+        _ => format!("Search all {n} mailbox{}", if n == 1 { "" } else { "es" }),
+    }
+}
+
+fn reader_context_label(s: &AppState) -> String {
+    if !s.inbox.bulk_selected.is_empty() {
+        let n = s.inbox.bulk_selected.len();
+        let accts: HashSet<&pm_core::AccountId> =
+            s.items.iter().filter(|it| s.inbox.is_checked(&it.meta.id)).map(|it| &it.meta.account).collect();
+        return format!(
+            "Selection · {n} thread{} · {} account{}",
+            if n == 1 { "" } else { "s" },
+            accts.len(),
+            if accts.len() == 1 { "" } else { "s" }
+        );
+    }
+    if let Some(l) = &s.reader.toolbar_label_override {
+        return l.clone();
+    }
+    if let Folder::Mailbox { account, name, .. } = &s.folder {
+        let acct_lbl = s.account(account).map(|a| a.label()).unwrap_or("Mailbox");
+        let n = s.selected_item().map(|it| it.thread_count).unwrap_or(s.items.len() as u32);
+        return format!("{acct_lbl} / {name} · {n} message{}", if n == 1 { "" } else { "s" });
+    }
+    if s.folder == Folder::NeedsReply {
+        let vis = s.visible();
+        let pos = s.selected.and_then(|sel| vis.iter().position(|&v| v == sel)).map(|p| p + 1).unwrap_or(0);
+        return format!("Needs reply · {pos} of {}", vis.len());
+    }
+    if s.folder == Folder::Snoozed
+        && let Some(it) = s.selected_item()
+        && let Some(&until) = s.inbox.snoozed_until.get(&it.meta.id)
+    {
+        return format!("Snoozed · {}", snooze_return_pill(until, now(s), s.snooze_offset()));
+    }
+    if s.folder == Folder::SmartView(pm_store::SmartView::FollowUps) {
+        let selected = s
+            .inbox
+            .selected_follow_up
+            .as_deref()
+            .and_then(|id| s.inbox.follow_ups.iter().find(|f| f.id == id))
+            .or_else(|| s.inbox.follow_ups.first());
+        return match selected {
+            Some(f) if f.triggered || f.remind_at <= now(s) => "Follow-up · due".into(),
+            Some(_) => "Follow-up · waiting".into(),
+            None => "Follow-ups".into(),
+        };
+    }
+    if s.inbox.merged_mode
+        && let Some(it) = s.selected_item()
+        && let Some(conv) = s.inbox.merged_info.get(&it.meta.id)
+        && conv.is_cross_account()
+    {
+        return format!("Conversation · {} messages · {} mailboxes", conv.item.thread_count, conv.accounts.len());
+    }
+    if let Some(it) = s.selected_item() {
+        let own: Vec<String> = s.accounts.iter().map(|a| a.email.clone()).collect();
+        if pm_store::matches_smart_view(pm_store::SmartView::DeploysAlerts, it, &own) {
+            return format!("Deploy alert · {} message{}", it.thread_count.max(1), if it.thread_count <= 1 { "" } else { "s" });
+        }
+    }
+    let thread = s.selected_item().map(|it| it.thread_count).unwrap_or(0);
+    match thread {
+        0 => String::new(),
+        1 => "Message".into(),
+        n => format!("Thread · {n} messages"),
+    }
+}
 
 pub(super) fn toolbar(s: &AppState, i: &Ink) -> El {
-    let n = s.accounts.len();
     let field = rune::text_input(&s.search, sans(size::SM, 400.0))
         .single_line()
         .key("search")
         .label("Search mail")
-        .placeholder(format!("Search all {n} mailbox{}", if n == 1 { "" } else { "es" }), i.icon)
+        .placeholder(search_placeholder(s), i.icon)
         .caret_color(i.accent)
         .color(i.ink)
         .grow(1.0)
@@ -34,12 +119,107 @@ pub(super) fn toolbar(s: &AppState, i: &Ink) -> El {
         .child(icon(&icons::SEARCH, 14.0).color(if s.searching() { i.accent } else { i.icon }))
         .child(field)
         .child(if s.searching() { kbd(i, "esc") } else { kbd(i, "/") });
-    let thread = s.selected_item().map(|it| it.thread_count).unwrap_or(0);
-    let thread_label = s.reader.toolbar_label_override.clone().unwrap_or_else(|| match thread {
-        0 => String::new(),
-        1 => "Message".into(),
-        n => format!("Thread · {n} messages"),
-    });
+
+    let collapsed = s.inbox.sidebar_collapsed;
+    let toggle_btn = icon_button_active(
+        i,
+        "toggle-sidebar",
+        if collapsed { "Expand sidebar" } else { "Toggle sidebar" },
+        if collapsed { &icons::SIDEBAR_OPEN } else { &icons::SIDEBAR },
+        collapsed,
+    )
+    .help(if collapsed { "Expand sidebar (⌘\\)" } else { "Collapse sidebar (⌘\\)" })
+    .on_press(AppState::toggle_sidebar);
+
+    let list_action_btn = if s.inbox.bulk_mode || !s.inbox.bulk_selected.is_empty() {
+        icon_button_active(i, "toggle-bulk", "Exit bulk select", &icons::CHECK_SQUARE, true).on_press(AppState::toggle_bulk_mode)
+    } else if s.inbox.merged_mode && s.folder == Folder::AllInboxes {
+        icon_button_active(i, "toggle-merge", "Merged conversations", &icons::GIT_MERGE, true).on_press(AppState::toggle_merged_mode)
+    } else if s.folder == Folder::NeedsReply || s.inbox.density == Density::Compact {
+        icon_button_active(i, "toggle-density", "Toggle compact density", &icons::LIST_DENSE, s.inbox.density == Density::Compact)
+            .on_press(AppState::toggle_density)
+    } else {
+        icon_button(i, "compose", "New message", &icons::PEN).on_press(AppState::open_new_message)
+    };
+
+    let left_and_list = if collapsed {
+        // Unified 456 pt (56 + 400) left+list toolbar zone so macOS traffic lights stay unobstructed (`inbox-08`).
+        row()
+            .key("tb-left-collapsed")
+            .w(RAIL_W + LIST_W)
+            .h_full()
+            .pl(78.0)
+            .pr(12.0)
+            .gap(8.0)
+            .center_y()
+            .child(toggle_btn)
+            .child(search)
+            .child(list_action_btn)
+    } else {
+        row()
+            .key("tb-left-expanded")
+            .h_full()
+            .child(row().key("tb-sb").w(SIDEBAR_W).h_full().center_y().justify_end().pr(8.0).child(toggle_btn))
+            .child(
+                row()
+                    .key("tb-list")
+                    .w(LIST_W)
+                    .h_full()
+                    .pl(16.0)
+                    .pr(12.0)
+                    .gap(8.0)
+                    .center_y()
+                    .border_sides([0.0, 0.0, 0.0, 1.0], i.border)
+                    .child(search)
+                    .child(list_action_btn),
+            )
+    };
+
+    let snooze_active = s.folder == Folder::Snoozed || s.sheet == Some(crate::state::Sheet::Snooze);
+    let thread_label = reader_context_label(s);
+
+    let bulk_on = !s.inbox.bulk_selected.is_empty();
+    let mut right_bar = row()
+        .key("tb-reader")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .pl(16.0)
+        .pr(12.0)
+        .gap(2.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 0.0, 1.0], i.border)
+        .child(label(thread_label, i.muted).key("tb-ctx-label").grow(1.0).truncate());
+    if !bulk_on {
+        right_bar = right_bar
+            .child(icon_button(i, "reply", "Reply", &icons::REPLY).on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::Reply)))
+            .child(
+                icon_button(i, "reply-all", "Reply all", &icons::REPLY_ALL)
+                    .on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::ReplyAll)),
+            )
+            .child(
+                icon_button(i, "forward", "Forward", &icons::FORWARD)
+                    .on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::Forward)),
+            )
+            .child(el().key("tb-div").w(1.0).h(16.0).mx(6.0).fill(i.border));
+    }
+    right_bar = right_bar
+        .child(icon_button(i, "archive", "Archive", &icons::ARCHIVE).on_press(AppState::archive))
+        .child(snooze_button(s, i, snooze_active))
+        .child(star_button(s, i))
+        .child(icon_button(i, "unread", "Mark unread", &icons::MAIL).on_press(AppState::toggle_read))
+        .child(icon_button(i, "move", "Move to", &icons::FOLDER).on_press(AppState::open_move))
+        .child(icon_button(i, "trash", "Delete", &icons::TRASH).on_press(AppState::delete))
+        .child(el().w(1.0).h(16.0).mx(6.0).fill(i.border))
+        .child(
+            icon_button_active(i, "reading-mode", "Reading mode", &icons::BOOK_OPEN, s.reader.reading_mode.is_some())
+                .on_press(AppState::toggle_reading_mode),
+        )
+        .child(
+            icon_button_active(i, "reader-overflow", "More message actions", &icons::ELLIPSIS, s.reader.overflow_open)
+                .on_press(|s: &mut AppState| s.reader.overflow_open = !s.reader.overflow_open),
+        );
+
     row()
         .key("toolbar")
         .h(38.0)
@@ -47,75 +227,8 @@ pub(super) fn toolbar(s: &AppState, i: &Ink) -> El {
         .fill(i.bg)
         .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
         .window_drag()
-        // The toolbar's first column tracks the sidebar's width as it tucks away (`sb-width`).
-        .child(
-            row()
-                .key("toolbar-side")
-                .w(if s.sidebar_hidden { 76.0 } else { SIDEBAR_W })
-                .frame_motion(motion::spring(motion::PAGE))
-                .h_full()
-                .center_y()
-                .justify_end()
-                .pr(8.0)
-                .child(
-                    crate::ui::parts::icon_button_active(i, "toggle-sidebar", "Toggle sidebar", &icons::SIDEBAR, s.sidebar_hidden)
-                        .on_press(|s: &mut AppState| s.sidebar_hidden = !s.sidebar_hidden),
-                ),
-        )
-        .child(
-            row()
-                .key("toolbar-list")
-                // Keeps its right border over the list's while the sidebar tucks away.
-                .w(if s.sidebar_hidden { LIST_W - 76.0 } else { LIST_W })
-                .frame_motion(motion::spring(motion::PAGE))
-                .h_full()
-                .pl(16.0)
-                .pr(12.0)
-                .gap(8.0)
-                .center_y()
-                .border_sides([0.0, 0.0, 0.0, 1.0], i.border)
-                .child(search)
-                .child(icon_button(i, "compose", "New message", &icons::PEN).on_press(AppState::open_new_message)),
-        )
-        .child(
-            row()
-                .grow(1.0)
-                .min_w(0.0)
-                .h_full()
-                .pl(16.0)
-                .pr(12.0)
-                .gap(2.0)
-                .center_y()
-                .border_sides([0.0, 0.0, 0.0, 1.0], i.border)
-                .child(label(thread_label, i.muted).grow(1.0))
-                .child(
-                    icon_button(i, "reply", "Reply", &icons::REPLY).on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::Reply)),
-                )
-                .child(
-                    icon_button(i, "reply-all", "Reply all", &icons::REPLY_ALL)
-                        .on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::ReplyAll)),
-                )
-                .child(
-                    icon_button(i, "forward", "Forward", &icons::FORWARD)
-                        .on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::Forward)),
-                )
-                .child(el().w(1.0).h(16.0).mx(6.0).fill(i.border))
-                .child(icon_button(i, "archive", "Archive", &icons::ARCHIVE).on_press(AppState::archive))
-                .child(snooze_button(s, i))
-                .child(star_button(s, i))
-                .child(icon_button(i, "unread", "Mark unread", &icons::MAIL).on_press(AppState::toggle_read))
-                .child(icon_button(i, "move", "Move to", &icons::FOLDER).on_press(AppState::open_move))
-                .child(icon_button(i, "trash", "Delete", &icons::TRASH).on_press(AppState::delete))
-                .child(el().w(1.0).h(16.0).mx(6.0).fill(i.border))
-                .child(
-                    icon_button_active(i, "reading-mode", "Reading mode", &icons::BOOK_OPEN, s.reader.reading_mode.is_some())
-                        .on_press(AppState::toggle_reading_mode),
-                )
-                .child(
-                    icon_button_active(i, "reader-overflow", "More message actions", &icons::ELLIPSIS, s.reader.overflow_open)
-                        .on_press(|s: &mut AppState| s.reader.overflow_open = !s.reader.overflow_open),
-                ),
-        )
+        .child(left_and_list)
+        .child(right_bar)
 }
 
 fn star_button(s: &AppState, i: &Ink) -> El {
@@ -145,8 +258,8 @@ fn star_glyph(s: &AppState, i: &Ink, on: bool) -> El {
 }
 
 /// The toolbar clock: pops 1.12× with a ring as a snoozed row arrives (`snz-clock`, `snz-ring`).
-fn snooze_button(s: &AppState, i: &Ink) -> El {
-    let b = icon_button(i, "snooze", "Snooze", &icons::CLOCK).on_press(AppState::open_snooze);
+fn snooze_button(s: &AppState, i: &Ink, active: bool) -> El {
+    let b = icon_button_active(i, "snooze", "Snooze", &icons::CLOCK, active).on_press(AppState::open_snooze);
     let n = s.fx.snooze;
     if n == 0 {
         return b;

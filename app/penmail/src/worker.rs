@@ -115,21 +115,32 @@ pub fn kick_snoozes() {
     }
 }
 
-/// Wakes snoozed messages when their time comes (and at launch for any that came due while
-/// Penmail was closed).
+/// Wakes snoozed messages and due follow-up reminders when their time comes (and at launch for
+/// any that came due while Penmail was closed).
 async fn snooze_clock(ctx: Arc<Ctx>) {
     loop {
         let c = ctx.clone();
         let now = crate::compose::now();
-        let (woke, next) = tokio::task::spawn_blocking(move || {
-            let Some(mut store) = open_store(&c) else { return (0, None) };
-            (store.wake_due(now).map(|v| v.len()).unwrap_or(0), store.next_wake().ok().flatten())
+        let (woke, woke_fu, next) = tokio::task::spawn_blocking(move || {
+            let Some(mut store) = open_store(&c) else { return (0, 0, None) };
+            let woke = store.wake_due(now).map(|v| v.len()).unwrap_or(0);
+            let woke_fu = store.wake_due_follow_ups(now).map(|v| v.len()).unwrap_or(0);
+            let next_snz = store.next_wake().ok().flatten();
+            let next_fu = store.next_follow_up_wake().ok().flatten();
+            let next = match (next_snz, next_fu) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            (woke, woke_fu, next)
         })
         .await
         .unwrap_or_default();
         if woke > 0 {
             ctx.handle.update(move |s, _| s.snoozes_woke(woke));
             crate::sync::kick();
+        }
+        if woke_fu > 0 {
+            ctx.handle.update(move |s, _| s.follow_ups_woke(woke_fu));
         }
         let wait = match next {
             Some(t) => Duration::from_secs((t - crate::compose::now()).clamp(1, 3600) as u64),
@@ -267,12 +278,16 @@ async fn launch(ctx: Arc<Ctx>) {
             s.kv(crate::account::keys::CRASH_REPORTS).ok().flatten().as_deref() == Some("true"),
             s.kv(crate::account::keys::APPROVE_DEVICES).ok().flatten().as_deref() != Some("false"),
             s.kv(crate::account::keys::APPEARANCE).ok().flatten().and_then(|v| crate::theme::Appearance::parse(&v)),
+            s.kv(crate::account::keys::DENSITY).ok().flatten().as_deref().map(crate::inbox_view::Density::parse).unwrap_or_default(),
+            s.kv(crate::account::keys::PREVIEW).ok().flatten().as_deref() != Some("false"),
+            s.kv(crate::account::keys::SIDEBAR_COLLAPSED).ok().flatten().as_deref() == Some("true"),
+            s.kv(crate::account::keys::MERGED_CONVERSATIONS).ok().flatten().as_deref() == Some("true"),
         ))
     })
     .await
     .ok()
     .flatten();
-    if let Some((crash, approve, appearance)) = prefs {
+    if let Some((crash, approve, appearance, density, preview, collapsed, merged)) = prefs {
         let saved_appearance = if crate::theme::cli_appearance().is_none() { appearance } else { None };
         if let Some(a) = saved_appearance {
             ctx.handle.set_color_scheme(a.color_scheme());
@@ -284,13 +299,17 @@ async fn launch(ctx: Arc<Ctx>) {
                 s.appearance = a;
                 tx.set_color_scheme(a.color_scheme());
             }
+            s.inbox.density = density;
+            s.inbox.show_preview = preview;
+            s.inbox.sidebar_collapsed = collapsed;
+            s.inbox.merged_mode = merged;
         });
     }
     // A crash report from the last run goes out only when the person opted in; it's deleted
     // either way.
     let crashed = crate::crash::take(&ctx.data_dir);
     if let Some(report) = crashed
-        && prefs.is_some_and(|(crash, _, _)| crash)
+        && prefs.is_some_and(|(crash, ..)| crash)
         && let Ok(body) = serde_json::to_value(&report)
     {
         let _ = ctx.cloud.crash(&body).await;
@@ -537,6 +556,52 @@ pub fn set_color_scheme(scheme: rune::ColorScheme) {
     if let Some(ctx) = ctx() {
         ctx.handle.set_color_scheme(scheme);
     }
+}
+
+/// Saves a follow-up reminder and nudges the wake clock.
+pub fn save_follow_up(f: pm_store::FollowUp) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn_blocking(move || {
+        if let Some(s) = open_store(&c) {
+            let _ = s.put_follow_up(&f);
+        }
+        c.snoozes.notify_one();
+    });
+}
+
+/// Removes a follow-up reminder.
+pub fn delete_follow_up(id: String) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn_blocking(move || {
+        if let Some(s) = open_store(&c) {
+            let _ = s.delete_follow_up(&id);
+        }
+    });
+}
+
+/// Reschedules a follow-up reminder.
+pub fn reschedule_follow_up(id: String, remind_at: i64) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn_blocking(move || {
+        if let Some(s) = open_store(&c) {
+            let _ = s.reschedule_follow_up(&id, remind_at);
+        }
+        c.snoozes.notify_one();
+    });
+}
+
+/// Persists custom sidebar folder order for one account.
+pub fn save_folder_order(account: AccountId, order: Vec<pm_core::MailboxId>) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn_blocking(move || {
+        if let Some(s) = open_store(&c) {
+            let _ = s.set_folder_order(&account, &order);
+        }
+    });
 }
 
 pub fn sign_out() {
