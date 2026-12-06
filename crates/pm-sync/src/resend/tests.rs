@@ -259,6 +259,6 @@ fn send_later_uses_scheduled_at() {
         send_at: None,
     };
     assert!(super::send_body(&out).get("scheduled_at").is_none());
-    out.send_at = Some(1_796_461_200); // Mon 7 Dec 2026 09:00 UTC
-    assert_eq!(super::send_body(&out)["scheduled_at"], "2026-12-07T09:00:00Z");
+    out.send_at = Some(1_796_461_200); // Sat 5 Dec 2026 09:00 UTC
+    assert_eq!(super::send_body(&out)["scheduled_at"], "2026-12-05T09:00:00Z");
 }

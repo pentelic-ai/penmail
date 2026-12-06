@@ -502,7 +502,7 @@ fn send_later_sets_the_deferred_send_time() {
     out.send_at = Some(1_796_461_200);
     assert_eq!(
         send_body(&out)["message"]["singleValueExtendedProperties"],
-        json!([{ "id": "SystemTime 0x3FEF", "value": "2026-12-07T09:00:00Z" }]),
+        json!([{ "id": "SystemTime 0x3FEF", "value": "2026-12-05T09:00:00Z" }]),
         "PidTagDeferredSendTime: Exchange holds it in the Outbox until then"
     );
 }
