@@ -44,6 +44,13 @@ fn scenes() -> &'static [Scene] {
             s.add.imap_host = rune::TextEdit::new("imap.fernhill.example");
             s.add.smtp_host = rune::TextEdit::new("smtp.fernhill.example");
         }),
+        ("add-microsoft", |s| {
+            sample::inbox(s);
+            s.open_add_account();
+            s.add.choice = state::ProviderChoice::Microsoft;
+            s.add.form = true;
+            s.add.email = rune::TextEdit::new("alex@contoso.example");
+        }),
         ("compose", |s| {
             sample::inbox(s);
             s.open_new_message();

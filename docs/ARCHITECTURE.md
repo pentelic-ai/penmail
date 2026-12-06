@@ -35,7 +35,18 @@ app/penmail     Rune UI shell: screens, sheets, the background worker
     - `Delta` is written by `store_delta`. Server flags never overwrite a flag with a pending op.
   - **Backfill:** after the first pass, older mail is fetched 100 at a time below the lowest stored UID, until the oldest is reached (`backfill_done`). Coverage (`stored` of the server's EXISTS) shows as a 2 pt bar under the list header and in the status bar.
   - Passwords are read from the Keychain by `Account::credential_service`.
-  - Graph and Resend are stubs until M2. Gmail is "coming soon".
+  - **`GraphProvider`** (Microsoft 365 and Outlook.com):
+    - **Sign-in** (`graph::oauth`): a public client with PKCE on the "Pentelic" app registration (`9e2676ab-23b1-4a89-a324-cacd2295ec93`, `/common`).
+      - The browser opens the authorize URL, and a one-shot loopback listener on `http://localhost:<port>` takes the redirect (RFC 8252). `msauth.ai.pentelic.penmail://auth` is also registered.
+      - Scopes: `offline_access User.Read Mail.ReadWrite Mail.Send MailboxSettings.ReadWrite`.
+      - No client secret is involved. The refresh token lives in the Keychain (device scope) and is rotated on every refresh; access tokens stay in memory.
+    - **Folders:** `/me/mailFolders` plus one level of children. Roles come from the well-known names.
+    - **Sync:** `messages/delta` per folder. The first pass covers the last 30 days; the `deltaLink` is kept in `mailboxes.sync_token`, `@removed` entries delete, and a `410` starts over. Backfill pages by `receivedDateTime lt <oldest>`. Threads use Graph's `conversationId`.
+    - **Send:** `POST /me/sendMail` (Graph files the Sent Items copy itself).
+    - **Actions:** `PATCH isRead`/`flag`, `POST /move`, `DELETE`. A 404 means `Gone`.
+    - **Requests:** a 401 refreshes once; 429 and 503 honour `Retry-After`.
+    - **No push:** Graph change notifications need a public HTTPS webhook, which would mean a server, so Graph accounts are polled every 60 s while Penmail is open.
+  - Resend is a stub until it lands. Gmail is "coming soon".
 - **pm-cloud:** the client for `api.pentelic.ai/v1`.
   - `SignIn` makes the PKCE verifier/challenge and `state`, builds the `pentelic.ai/sign-in` URL and checks the `penmail://auth/callback` URL.
   - `Client` exchanges the code, keeps the rotating refresh token in the Keychain, refreshes before expiry and once on a 401, and signs out when a refresh is refused.
@@ -101,6 +112,6 @@ The vault key is a synchronizable (iCloud Keychain) item in the access group `P3
 
 ## What's next
 
-- **M2:** Microsoft Graph and Resend providers, snooze. (Compose, actions, incremental sync and search are in.)
+- **M2:** the Resend provider and snooze. (Compose, actions, incremental sync, search and Microsoft Graph are in.) A live Graph run waits for a test Outlook / Microsoft 365 account.
 - **M3:** vault sync and recovery-key flow, devices, plan-limit UI, rules.
 - **M4:** Sparkle 2 updates and a signed, notarized DMG built locally (`scripts/bundle.sh`) and uploaded with `gh release create`.

@@ -431,6 +431,11 @@ impl Store {
         Ok(c)
     }
 
+    /// The date of the oldest stored message of a mailbox.
+    pub fn oldest_date(&self, mailbox: &MailboxId) -> Result<Option<i64>> {
+        Ok(self.conn.query_row("SELECT MIN(date) FROM messages WHERE mailbox_id = ?1", [mailbox.as_str()], |r| r.get(0))?)
+    }
+
     /// The lowest stored UID of a mailbox (where backfill continues from).
     pub fn lowest_uid(&self, mailbox: &MailboxId) -> Result<Option<u32>> {
         Ok(self.conn.query_row("SELECT MIN(uid) FROM messages WHERE mailbox_id = ?1 AND uid > 0", [mailbox.as_str()], |r| r.get(0))?)
@@ -562,7 +567,7 @@ impl Store {
 
     /// Deletes stored messages of `mailbox` whose UIDs aren't in `keep` (expunged on the server).
     pub fn retain_uids(&self, mailbox: &MailboxId, keep: &[u32]) -> Result<usize> {
-        let mut st = self.conn.prepare("SELECT id, uid FROM messages WHERE mailbox_id = ?1")?;
+        let mut st = self.conn.prepare("SELECT id, uid FROM messages WHERE mailbox_id = ?1 AND uid > 0")?;
         let stored: Vec<(String, u32)> = st.query_map([mailbox.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
         let mut n = 0;
         for (id, uid) in stored {
@@ -1212,6 +1217,10 @@ fn mailbox_row(r: &Row<'_>) -> rusqlite::Result<Mailbox> {
 /// Message-ID is in its References/In-Reply-To, or of a stored reply that references it, else
 /// a new thread named after its own (or root) Message-ID.
 fn resolve_thread(conn: &Connection, m: &MessageMeta) -> rusqlite::Result<ThreadId> {
+    // A provider's own conversation id (Graph `conversationId`) is the thread.
+    if m.thread.as_str().starts_with("conv:") {
+        return Ok(m.thread.clone());
+    }
     let mut refs: Vec<&str> = m.references.iter().map(String::as_str).collect();
     if let Some(irt) = m.in_reply_to.as_deref()
         && !refs.contains(&irt)

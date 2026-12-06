@@ -22,6 +22,8 @@ pm-crypto.workspace = true
 pm-render.workspace = true
 rune.workspace = true
 tokio.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
 time.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -1,36 +1,485 @@
-//! Microsoft 365 and Outlook.com through Microsoft Graph. Milestone M2: delta queries for
-//! sync, change-notification subscriptions renewed on the device, `sendMail`, and
-//! `messageRules` for provider rules. OAuth (public client, PKCE) runs on the device.
+//! Microsoft 365 and Outlook.com through Microsoft Graph (`/v1.0/me`), signed in on the device
+//! with a public-client PKCE flow ([`oauth`]).
+//!
+//! - **Folders:** `/me/mailFolders` (plus children of the top level). A mailbox's `remote_name` is
+//!   the folder's Graph id; roles come from the well-known folders (`inbox`, `sentitems`, …).
+//! - **Messages:** ids are `<account>/graph/<graph message id>`; `remote_id` holds the Graph id and
+//!   `uid` is 0. The thread is Graph's `conversationId`.
+//! - **Sync:** `messages/delta` per folder, limited to the last [`WINDOW_DAYS`] on the first pass;
+//!   the `@odata.deltaLink` is kept as the mailbox's sync token. `@removed` entries delete.
+//!   A `410 Gone` (expired token) starts over.
+//! - **Backfill:** `messages?$filter=receivedDateTime lt <oldest>&$orderby=receivedDateTime desc`.
+//! - **Actions:** `PATCH isRead`/`flag`, `POST …/move` to well-known folders, `DELETE` from
+//!   Deleted Items. **Send:** `POST /me/sendMail` (Graph saves it to Sent Items itself).
+//! - **Change notifications** need a public HTTPS endpoint to receive webhooks, which would mean a
+//!   server; Penmail has none for mail, so Graph accounts are polled every 60 s while open.
+
+pub mod oauth;
 
 use async_trait::async_trait;
-use pm_core::{Mailbox, MessageMeta};
+use pm_core::{AccountId, Address, Flags, Mailbox, MailboxId, MailboxRole, MessageId, MessageMeta, ThreadId};
+use serde::Deserialize;
+use serde_json::{Value, json};
 
-use crate::{Error, FetchBatch, Outgoing, Provider, Result};
+use crate::{Applied, Delta, DeltaRequest, Error, FetchBatch, Outgoing, Provider, Result, SyncMode};
 
-/// Placeholder until M2: every call fails with [`Error::Unsupported`].
-#[derive(Debug, Default)]
-pub struct GraphProvider;
+pub const GRAPH: &str = "https://graph.microsoft.com/v1.0";
+/// The first sync of a folder covers this many days; older mail comes by backfill.
+pub const WINDOW_DAYS: i64 = 30;
+/// How often a Graph account is polled while Penmail is open.
+pub const POLL_SECS: u64 = 60;
+const SELECT: &str = "id,conversationId,internetMessageId,subject,bodyPreview,from,toRecipients,ccRecipients,receivedDateTime,isRead,flag,hasAttachments,isDraft,internetMessageHeaders";
+// `internetMessageHeaders` isn't allowed in delta; In-Reply-To/References come with the MIME
+// source when the body is fetched.
+const SELECT_DELTA: &str = "id,conversationId,internetMessageId,subject,bodyPreview,from,toRecipients,ccRecipients,receivedDateTime,isRead,flag,hasAttachments,isDraft";
 
-const NAME: &str = "Microsoft 365";
+/// A Graph account.
+pub struct GraphProvider {
+    account: AccountId,
+    base: String,
+    http: reqwest::Client,
+    tokens: oauth::TokenSource,
+}
+
+impl std::fmt::Debug for GraphProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GraphProvider").field("account", &self.account).finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct Page<T> {
+    value: Vec<T>,
+    #[serde(rename = "@odata.nextLink")]
+    next: Option<String>,
+    #[serde(rename = "@odata.deltaLink")]
+    delta: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Folder {
+    id: String,
+    display_name: String,
+    #[serde(default)]
+    total_item_count: u32,
+    #[serde(default)]
+    unread_item_count: u32,
+    #[serde(default)]
+    child_folder_count: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct EmailAddress {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    address: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Recipient {
+    email_address: EmailAddress,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FlagStatus {
+    flag_status: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GMessage {
+    id: String,
+    #[serde(rename = "@removed")]
+    removed: Option<Value>,
+    conversation_id: Option<String>,
+    internet_message_id: Option<String>,
+    subject: Option<String>,
+    body_preview: Option<String>,
+    from: Option<Recipient>,
+    #[serde(default)]
+    to_recipients: Vec<Recipient>,
+    #[serde(default)]
+    cc_recipients: Vec<Recipient>,
+    received_date_time: Option<String>,
+    is_read: Option<bool>,
+    flag: Option<FlagStatus>,
+    has_attachments: Option<bool>,
+    is_draft: Option<bool>,
+}
+
+fn addr(r: &Recipient) -> Option<Address> {
+    let a = r.email_address.address.clone()?;
+    Some(Address::new(r.email_address.name.as_deref(), a))
+}
+
+fn ts(s: &str) -> i64 {
+    time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).map(|t| t.unix_timestamp()).unwrap_or(0)
+}
+
+fn iso(unix: i64) -> String {
+    time::OffsetDateTime::from_unix_timestamp(unix)
+        .ok()
+        .and_then(|t| t.format(&time::format_description::well_known::Rfc3339).ok())
+        .unwrap_or_else(|| "1970-01-01T00:00:00Z".into())
+}
+
+/// The stored id for a Graph message.
+pub fn message_id(account: &AccountId, graph_id: &str) -> MessageId {
+    MessageId::new(format!("{}/graph/{graph_id}", account.as_str()))
+}
+
+/// Maps a Graph message to Penmail's metadata.
+fn meta(account: &AccountId, mailbox: &MailboxId, m: &GMessage) -> MessageMeta {
+    MessageMeta {
+        id: message_id(account, &m.id),
+        account: account.clone(),
+        mailbox: mailbox.clone(),
+        uid: 0,
+        remote_id: Some(m.id.clone()),
+        message_id: m.internet_message_id.as_deref().map(crate::parse::bare_id),
+        in_reply_to: None,
+        references: Vec::new(),
+        thread: ThreadId::new(match &m.conversation_id {
+            Some(c) => format!("conv:{c}"),
+            None => format!("conv:{}", m.id),
+        }),
+        from: m.from.as_ref().and_then(addr),
+        to: m.to_recipients.iter().filter_map(addr).collect(),
+        cc: m.cc_recipients.iter().filter_map(addr).collect(),
+        subject: m.subject.clone().unwrap_or_default().trim().to_owned(),
+        snippet: pm_core::snippet_of(m.body_preview.as_deref().unwrap_or(""), crate::parse::SNIPPET),
+        date: m.received_date_time.as_deref().map(ts).unwrap_or(0),
+        flags: Flags {
+            seen: m.is_read.unwrap_or(false),
+            flagged: m.flag.as_ref().is_some_and(|f| f.flag_status == "flagged"),
+            draft: m.is_draft.unwrap_or(false),
+            ..Flags::default()
+        },
+        size: 0,
+        has_attachments: m.has_attachments.unwrap_or(false),
+    }
+}
+
+/// Well-known folder names and their roles.
+const WELL_KNOWN: [(&str, MailboxRole); 6] = [
+    ("inbox", MailboxRole::Inbox),
+    ("sentitems", MailboxRole::Sent),
+    ("drafts", MailboxRole::Drafts),
+    ("archive", MailboxRole::Archive),
+    ("deleteditems", MailboxRole::Trash),
+    ("junkemail", MailboxRole::Junk),
+];
+
+fn well_known_name(role: MailboxRole) -> Option<&'static str> {
+    WELL_KNOWN.iter().find(|(_, r)| *r == role).map(|(n, _)| *n)
+}
+
+impl GraphProvider {
+    pub fn new(account: AccountId, tokens: oauth::TokenSource, http: reqwest::Client) -> Self {
+        Self { account, base: GRAPH.into(), http, tokens }
+    }
+
+    /// Points at another Graph origin (tests: a mock server).
+    pub fn with_base(mut self, base: impl Into<String>) -> Self {
+        self.base = base.into();
+        self
+    }
+
+    fn url(&self, path: &str) -> String {
+        if path.starts_with("http") { path.to_owned() } else { format!("{}{path}", self.base) }
+    }
+
+    /// One request with the account's token; refreshes once on a 401 and waits out a 429.
+    async fn call(&self, method: reqwest::Method, path: &str, body: Option<&Value>) -> Result<reqwest::Response> {
+        let mut forced = false;
+        let mut throttled = 0;
+        loop {
+            let tok = self.tokens.access(forced).await?;
+            let mut rb =
+                self.http.request(method.clone(), self.url(path)).bearer_auth(tok.as_str()).header("Prefer", "IdType=\"ImmutableId\"");
+            if let Some(b) = body {
+                rb = rb.json(b);
+            }
+            let res = rb.send().await.map_err(|e| Error::Other(format!("network: {e}")))?;
+            match res.status().as_u16() {
+                401 if !forced => forced = true,
+                429 | 503 if throttled < 3 => {
+                    throttled += 1;
+                    let wait = res.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(2u64);
+                    tokio::time::sleep(std::time::Duration::from_secs(wait.min(30))).await;
+                }
+                _ => return Ok(res),
+            }
+        }
+    }
+
+    async fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let res = self.call(reqwest::Method::GET, path, None).await?;
+        check(res).await?.json().await.map_err(|e| Error::Other(format!("Graph: {e}")))
+    }
+
+    async fn folders(&self) -> Result<Vec<Folder>> {
+        let mut out = Vec::new();
+        let mut next = Some("/me/mailFolders?$top=100&includeHiddenFolders=false".to_owned());
+        while let Some(u) = next {
+            let p: Page<Folder> = self.get_json(&u).await?;
+            out.extend(p.value);
+            next = p.next;
+        }
+        // One level of children (Archive/2026 and friends).
+        let parents: Vec<(String, String)> =
+            out.iter().filter(|f| f.child_folder_count > 0).map(|f| (f.id.clone(), f.display_name.clone())).collect();
+        for (id, parent) in parents {
+            let p: Page<Folder> = self.get_json(&format!("/me/mailFolders/{id}/childFolders?$top=100")).await?;
+            out.extend(p.value.into_iter().map(|f| Folder { display_name: format!("{parent}/{}", f.display_name), ..f }));
+        }
+        Ok(out)
+    }
+
+    /// Graph ids of the well-known folders.
+    async fn well_known(&self) -> Vec<(String, MailboxRole)> {
+        let mut out = Vec::new();
+        for (name, role) in WELL_KNOWN {
+            if let Ok(v) = self.get_json::<Value>(&format!("/me/mailFolders/{name}?$select=id")).await
+                && let Some(id) = v["id"].as_str()
+            {
+                out.push((id.to_owned(), role));
+            }
+        }
+        out
+    }
+
+    /// Follows pages of a messages query into a delta.
+    async fn pages(&self, mailbox: &Mailbox, first: String, max: Option<usize>) -> Result<(Delta, Option<String>)> {
+        let mut d = Delta::default();
+        let mut next = Some(first);
+        let mut delta_link = None;
+        let mut more = None;
+        while let Some(u) = next.take() {
+            let res = self.call(reqwest::Method::GET, &u, None).await?;
+            if res.status().as_u16() == 410 {
+                return Err(Error::Other("Graph: sync token expired".into()));
+            }
+            let p: Page<GMessage> = check(res).await?.json().await.map_err(|e| Error::Other(format!("Graph: {e}")))?;
+            for m in &p.value {
+                if m.removed.is_some() {
+                    d.removed_ids.push(message_id(&self.account, &m.id));
+                } else {
+                    d.messages.push(meta(&self.account, &mailbox.id, m));
+                }
+            }
+            delta_link = p.delta.or(delta_link);
+            if max.is_some_and(|n| d.messages.len() >= n) {
+                more = p.next;
+                break;
+            }
+            next = p.next;
+        }
+        Ok((Delta { token: delta_link, ..d }, more))
+    }
+
+    async fn delta_one(&self, r: &DeltaRequest) -> Result<Delta> {
+        let f: Folder = self
+            .get_json(&format!("/me/mailFolders/{}?$select=id,displayName,totalItemCount,unreadItemCount", r.mailbox.remote_name))
+            .await?;
+        let start = match &r.token {
+            Some(t) => t.clone(),
+            None => {
+                let since = iso(now() - WINDOW_DAYS * 86_400);
+                format!(
+                    "/me/mailFolders/{}/messages/delta?$select={SELECT_DELTA}&$filter=receivedDateTime+ge+{since}&$top=100",
+                    r.mailbox.remote_name
+                )
+            }
+        };
+        let full = r.token.is_none();
+        let res = self.pages(&r.mailbox, start, None).await;
+        let (mut d, _) = match res {
+            Err(Error::Other(m)) if m.contains("expired") => {
+                // Start over from the window.
+                let r2 = DeltaRequest { token: None, ..r.clone() };
+                return Box::pin(self.delta_one(&r2)).await;
+            }
+            other => other?,
+        };
+        d.server_total = Some(f.total_item_count);
+        d.mode = if full { SyncMode::Full } else { SyncMode::Token };
+        if full {
+            // The window is complete when the folder holds no more than it.
+            d.backfill_done = Some(d.messages.len() as u32 >= f.total_item_count);
+            // Messages outside the window that were stored before are left alone.
+        }
+        Ok(d)
+    }
+}
+
+async fn check(res: reqwest::Response) -> Result<reqwest::Response> {
+    let status = res.status();
+    if status.is_success() {
+        return Ok(res);
+    }
+    let body: Value = res.json().await.unwrap_or(Value::Null);
+    let code = body["error"]["code"].as_str().unwrap_or("").to_owned();
+    let msg = body["error"]["message"].as_str().unwrap_or("").to_owned();
+    Err(match status.as_u16() {
+        401 | 403 => Error::Login(format!("Microsoft refused access ({code})")),
+        404 => Error::Other(format!("Graph: not found ({code})")),
+        s if s >= 500 => Error::Other(format!("Graph: HTTP {s} {code}")),
+        s => Error::Other(format!("Graph: HTTP {s} {code}: {msg}")),
+    })
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+fn recipients(list: &[Address]) -> Value {
+    Value::Array(list.iter().map(|a| json!({"emailAddress": {"name": a.name.clone().unwrap_or_default(), "address": a.email}})).collect())
+}
+
+/// The `sendMail` body for a message.
+pub fn send_body(msg: &Outgoing) -> Value {
+    let mut headers = Vec::new();
+    // Graph only allows custom `x-` headers here; threading for replies uses In-Reply-To via
+    // the createReply API in a later version. Keep the subject and conversation instead.
+    if let Some(irt) = &msg.in_reply_to {
+        headers.push(json!({"name": "x-penmail-in-reply-to", "value": format!("<{irt}>")}));
+    }
+    let mut m = json!({
+        "subject": msg.subject,
+        "body": {"contentType": "Text", "content": msg.text},
+        "from": {"emailAddress": {"name": msg.from.name.clone().unwrap_or_default(), "address": msg.from.email}},
+        "toRecipients": recipients(&msg.to),
+        "ccRecipients": recipients(&msg.cc),
+        "bccRecipients": recipients(&msg.bcc),
+    });
+    if !headers.is_empty() {
+        m["internetMessageHeaders"] = Value::Array(headers);
+    }
+    json!({"message": m, "saveToSentItems": true})
+}
 
 #[async_trait]
 impl Provider for GraphProvider {
     async fn verify(&self) -> Result<()> {
-        Err(Error::Unsupported(NAME))
+        let _: Value = self.get_json("/me?$select=id,mail,userPrincipalName").await?;
+        Ok(())
     }
+
     async fn list_mailboxes(&self) -> Result<Vec<Mailbox>> {
-        Err(Error::Unsupported(NAME))
+        let folders = self.folders().await?;
+        let known = self.well_known().await;
+        Ok(folders
+            .into_iter()
+            .map(|f| {
+                let role = known.iter().find(|(id, _)| *id == f.id).map(|(_, r)| *r).unwrap_or(MailboxRole::Other);
+                Mailbox {
+                    id: MailboxId::for_remote(&self.account, &f.id),
+                    account: self.account.clone(),
+                    remote_name: f.id,
+                    name: if role == MailboxRole::Inbox { "Inbox".into() } else { f.display_name },
+                    role,
+                    uid_validity: None,
+                    unread: f.unread_item_count,
+                    total: f.total_item_count,
+                }
+            })
+            .collect())
     }
-    async fn fetch_recent(&self, _: &Mailbox, _: u32) -> Result<FetchBatch> {
-        Err(Error::Unsupported(NAME))
+
+    async fn fetch_recent(&self, mailbox: &Mailbox, limit: u32) -> Result<FetchBatch> {
+        let u = format!(
+            "/me/mailFolders/{}/messages?$select={SELECT}&$orderby=receivedDateTime+desc&$top={}",
+            mailbox.remote_name,
+            limit.min(100)
+        );
+        let (d, _) = self.pages(mailbox, u, Some(limit as usize)).await?;
+        Ok(FetchBatch { messages: d.messages, ..FetchBatch::default() })
     }
-    async fn fetch_raw(&self, _: &MessageMeta) -> Result<Vec<u8>> {
-        Err(Error::Unsupported(NAME))
+
+    async fn sync_deltas(&self, reqs: &[DeltaRequest], _window: u32) -> Result<Vec<Delta>> {
+        let mut out = Vec::with_capacity(reqs.len());
+        for r in reqs {
+            out.push(self.delta_one(r).await?);
+        }
+        Ok(out)
     }
-    async fn send(&self, _: &Outgoing) -> Result<String> {
-        Err(Error::Unsupported(NAME))
+
+    async fn backfill(&self, req: &DeltaRequest, batch: u32) -> Result<Delta> {
+        // Below the oldest stored message, newest first.
+        let oldest = req.oldest_date.unwrap_or_else(now);
+        let u = format!(
+            "/me/mailFolders/{}/messages?$select={SELECT}&$filter=receivedDateTime+lt+{}&$orderby=receivedDateTime+desc&$top={}",
+            req.mailbox.remote_name,
+            iso(oldest),
+            batch.min(100)
+        );
+        let (mut d, more) = self.pages(&req.mailbox, u, Some(batch as usize)).await?;
+        d.token = None;
+        d.backfill_done = Some(more.is_none() && (d.messages.len() as u32) < batch.min(100));
+        Ok(d)
     }
-    async fn apply(&self, ops: &[pm_store::Op]) -> Vec<Result<crate::Applied>> {
-        ops.iter().map(|_| Err(Error::Unsupported(NAME))).collect()
+
+    async fn fetch_raw(&self, msg: &MessageMeta) -> Result<Vec<u8>> {
+        let id = msg.remote_id.as_deref().ok_or_else(|| Error::Other("Graph: message has no id".into()))?;
+        let res = self.call(reqwest::Method::GET, &format!("/me/messages/{id}/$value"), None).await?;
+        Ok(check(res).await?.bytes().await.map_err(|e| Error::Other(format!("Graph: {e}")))?.to_vec())
+    }
+
+    async fn send(&self, msg: &Outgoing) -> Result<String> {
+        let res = self.call(reqwest::Method::POST, "/me/sendMail", Some(&send_body(msg))).await?;
+        check(res).await.map_err(|e| Error::Smtp(e.to_string()))?;
+        // Graph assigns the Message-ID; the Sent Items copy arrives with the next delta.
+        Ok(String::new())
+    }
+
+    async fn apply(&self, ops: &[pm_store::Op]) -> Vec<Result<Applied>> {
+        let mut out = Vec::with_capacity(ops.len());
+        for op in ops {
+            out.push(self.apply_one(op).await);
+        }
+        out
     }
 }
+
+impl GraphProvider {
+    async fn apply_one(&self, op: &pm_store::Op) -> Result<Applied> {
+        use pm_core::MailAction as A;
+        let Some(id) = op.remote_id.as_deref() else { return Ok(Applied::Gone) };
+        let path = format!("/me/messages/{id}");
+        let (method, path, body) = match &op.action {
+            A::Seen { on } => (reqwest::Method::PATCH, path, Some(json!({"isRead": on}))),
+            A::Flagged { on } => {
+                (reqwest::Method::PATCH, path, Some(json!({"flag": {"flagStatus": if *on { "flagged" } else { "notFlagged" }}})))
+            }
+            A::MoveToRole { role } => {
+                let dest = well_known_name(*role).ok_or_else(|| Error::Other(format!("no {} folder", role.as_str())))?;
+                (reqwest::Method::POST, format!("{path}/move"), Some(json!({"destinationId": dest})))
+            }
+            A::MoveTo { mailbox } | A::Restore { to: mailbox } => {
+                let dest =
+                    mailbox.as_str().strip_prefix(self.account.as_str()).and_then(|s| s.strip_prefix('/')).unwrap_or(mailbox.as_str());
+                (reqwest::Method::POST, format!("{path}/move"), Some(json!({"destinationId": dest})))
+            }
+            A::Expunge => (reqwest::Method::DELETE, path, None),
+        };
+        let res = self.call(method, &path, body.as_ref()).await?;
+        if res.status().as_u16() == 404 {
+            return Ok(Applied::Gone);
+        }
+        let res = check(res).await?;
+        if op.action.moves() && !matches!(op.action, A::Expunge) {
+            // The moved copy has a new id; the next delta brings it in its new folder.
+            let v: Value = res.json().await.unwrap_or(Value::Null);
+            return Ok(Applied::Done(v["parentFolderId"].as_str().map(str::to_owned)));
+        }
+        Ok(Applied::Done(None))
+    }
+}
+
+#[cfg(test)]
+mod tests;

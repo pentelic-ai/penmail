@@ -335,7 +335,8 @@ impl Provider for ImapProvider {
         Ok(out)
     }
 
-    async fn backfill(&self, mailbox: &Mailbox, below: Option<u32>, batch: u32) -> Result<crate::Delta> {
+    async fn backfill(&self, req: &crate::DeltaRequest, batch: u32) -> Result<crate::Delta> {
+        let (mailbox, below) = (&req.mailbox, req.lowest_uid);
         let mut s = self.session().await?;
         let d = timed("backfill", async {
             let info = s.examine(&mailbox.remote_name).await.map_err(imap_err)?;

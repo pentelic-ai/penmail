@@ -105,7 +105,7 @@ async fn op_runner(ctx: Arc<Ctx>) {
             if mine.is_empty() {
                 continue;
             }
-            let results = match pm_sync::provider_for(account, ctx.secrets.as_ref()) {
+            let results = match pm_sync::provider_for(account, &ctx.secrets) {
                 Ok(p) => p.apply(&mine).await,
                 Err(e) => mine.iter().map(|_| Err(pm_sync::Error::Other(e.to_string()))).collect(),
             };
@@ -378,6 +378,90 @@ pub fn add_imap_account(new: NewImap) {
     });
 }
 
+/// Signs in to Microsoft in the browser (loopback redirect, PKCE), checks the mailbox, then saves
+/// the account with its refresh token in the Keychain and starts syncing it.
+pub fn add_microsoft_account(login_hint: Option<String>) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let fail = |c: &Arc<Ctx>, msg: String| c.handle.update(move |s, _| s.add.fail(msg));
+        let res: Result<Account, String> = async {
+            use pm_sync::graph::oauth;
+            let lb = oauth::Loopback::bind().await.map_err(|e| e.to_string())?;
+            let attempt = oauth::Attempt::new(&lb.redirect_uri, login_hint.as_deref()).map_err(|e| e.to_string())?;
+            let url = attempt.url.clone();
+            c.handle.update(move |s, tx| {
+                s.add.oauth_url = Some(url.clone());
+                crate::ui::parts::open(tx, &url);
+            });
+            let query = lb.wait(Duration::from_secs(600)).await.map_err(|e| e.to_string())?;
+            let code = attempt.accept(&query).map_err(|e| e.to_string())?;
+            let http = reqwest::Client::new();
+            let tokens = oauth::exchange(&http, &oauth::token_url(), &attempt, &code).await.map_err(|e| e.to_string())?;
+            let refresh = tokens.refresh.ok_or("Microsoft didn't return a refresh token")?;
+            // Who signed in.
+            let me: serde_json::Value = http
+                .get(format!("{}/me?$select=displayName,mail,userPrincipalName", pm_sync::graph::GRAPH))
+                .bearer_auth(tokens.access.as_str())
+                .send()
+                .await
+                .map_err(|e| e.to_string())?
+                .json()
+                .await
+                .map_err(|e| e.to_string())?;
+            let email =
+                me["mail"].as_str().or(me["userPrincipalName"].as_str()).ok_or("Microsoft didn't say which mailbox this is")?.to_owned();
+            let name = me["displayName"].as_str().map(str::to_owned);
+            let count = c.handle_count().await + 1;
+            if !offline_dev()
+                && let Ok(check) = c.cloud.check_mailbox_limit(count).await
+                && !check.allowed
+            {
+                return Err(format!("Your plan has room for {} mailboxes. Penmail Plus has no limit.", check.limit.unwrap_or(3)));
+            }
+            let c2 = c.clone();
+            tokio::task::spawn_blocking(move || -> Result<Account, String> {
+                let store = open_store(&c2).ok_or("couldn't open the local store")?;
+                let account = Account {
+                    id: AccountId::new(pm_crypto::random_token(9).map_err(|e| e.to_string())?),
+                    provider: ProviderKind::Graph,
+                    email: email.clone(),
+                    display_name: None,
+                    color: store.next_account_color().map_err(|e| e.to_string())?,
+                    imap: None,
+                };
+                c2.secrets.set(&account.credential_service(), &email, refresh.as_bytes(), Scope::Device).map_err(|e| e.to_string())?;
+                store.upsert_account(&account).map_err(|e| e.to_string())?;
+                store
+                    .upsert_identity(&pm_core::Identity {
+                        id: 0,
+                        account: account.id.clone(),
+                        email,
+                        name,
+                        signature: None,
+                        is_default: true,
+                    })
+                    .map_err(|e| e.to_string())?;
+                Ok(account)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }
+        .await;
+        match res {
+            Ok(account) => {
+                c.handle.update(|s, _| {
+                    s.add = state::AddAccount::default();
+                    s.sheet = None;
+                    s.reload_from_store();
+                });
+                spawn_account(&c, account);
+            }
+            Err(msg) => fail(&c, msg),
+        }
+    });
+}
+
 impl Ctx {
     async fn handle_count(self: &Arc<Self>) -> u32 {
         let c = self.clone();
@@ -412,7 +496,9 @@ pub fn spawn_account(ctx: &Arc<Ctx>, account: Account) {
                 }
             }
             if account.provider != ProviderKind::Imap {
-                return;
+                // Graph and Resend have no push without a server: poll while open.
+                tokio::time::sleep(Duration::from_secs(pm_sync::graph::POLL_SECS)).await;
+                continue;
             }
             let Some(provider) = imap_provider(&c, &account) else { return };
             match provider.idle(std::future::pending()).await {
@@ -441,7 +527,7 @@ fn synced_role(r: MailboxRole) -> bool {
 async fn sync_once(c: &Arc<Ctx>, account: &Account) -> Result<(), pm_sync::Error> {
     let id = account.id.clone();
     c.handle.update(move |s, _| s.syncing(&id, true));
-    let provider = pm_sync::provider_for(account, c.secrets.as_ref())?;
+    let provider = pm_sync::provider_for(account, &c.secrets)?;
     // Network first (async), then write in a blocking section with this thread's connection.
     let boxes = provider.list_mailboxes().await?;
     let wanted: Vec<_> = boxes.iter().filter(|m| synced_role(m.role)).cloned().collect();
@@ -482,7 +568,7 @@ const BACKFILL_BATCH: u32 = 100;
 /// Fetches older mail in the background, a batch at a time with a pause between, until every
 /// synced folder reaches its oldest message. Stops at the first error (the next launch resumes).
 async fn backfill(c: &Arc<Ctx>, account: &Account) {
-    let Ok(provider) = pm_sync::provider_for(account, c.secrets.as_ref()) else { return };
+    let Ok(provider) = pm_sync::provider_for(account, &c.secrets) else { return };
     loop {
         let (c2, a2) = (c.clone(), account.clone());
         let next = tokio::task::spawn_blocking(move || {
@@ -492,13 +578,14 @@ async fn backfill(c: &Arc<Ctx>, account: &Account) {
                 .into_iter()
                 .filter(|m| synced_role(m.role))
                 .find(|m| store.coverage(&m.id).is_ok_and(|cov| !cov.complete))
-                .map(|m| (store.lowest_uid(&m.id).ok().flatten(), m))
+                .and_then(|m| pm_sync::delta_request(&store, &m).ok())
         })
         .await
         .ok()
         .flatten();
-        let Some((below, mailbox)) = next else { break };
-        let Ok(d) = provider.backfill(&mailbox, below, BACKFILL_BATCH).await else { break };
+        let Some(req) = next else { break };
+        let mailbox = req.mailbox.clone();
+        let Ok(d) = provider.backfill(&req, BACKFILL_BATCH).await else { break };
         let c2 = c.clone();
         let ok = tokio::task::spawn_blocking(move || open_store(&c2).and_then(|mut s| pm_sync::store_delta(&mut s, &mailbox, d).ok()))
             .await
@@ -518,7 +605,7 @@ pub fn load_body(account: Account, msg: pm_core::MessageMeta) {
     let Some(ctx) = ctx() else { return };
     let c = ctx.clone();
     ctx.rt.spawn(async move {
-        let Ok(provider) = pm_sync::provider_for(&account, c.secrets.as_ref()) else { return };
+        let Ok(provider) = pm_sync::provider_for(&account, &c.secrets) else { return };
         let Ok(raw) = provider.fetch_raw(&msg).await else { return };
         let c2 = c.clone();
         let id = msg.id.clone();
@@ -626,7 +713,7 @@ async fn send_now(ctx: &Arc<Ctx>, d: pm_core::Draft) {
     let result = async {
         let account = account.ok_or_else(|| pm_sync::Error::Other("that mailbox was removed".into()))?;
         let out = pm_sync::Outgoing::from_draft(&d)?;
-        let provider = pm_sync::provider_for(&account, ctx.secrets.as_ref())?;
+        let provider = pm_sync::provider_for(&account, &ctx.secrets)?;
         provider.send(&out).await?;
         Ok::<_, pm_sync::Error>(account)
     }

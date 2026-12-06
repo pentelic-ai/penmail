@@ -411,8 +411,8 @@ async fn delta_scenario(p: ImapProvider, settings: ImapSettings, expect: pm_sync
     // Backfill: older messages, 2 at a time, until done.
     let inbox = store.mailbox_by_role(&account.id, MailboxRole::Inbox).unwrap().unwrap();
     loop {
-        let below = store.lowest_uid(&inbox.id).unwrap();
-        let d = p.backfill(&inbox, below, 2).await.unwrap();
+        let req = pm_sync::delta_request(&store, &inbox).unwrap();
+        let d = p.backfill(&req, 2).await.unwrap();
         let done = d.backfill_done == Some(true);
         pm_sync::store_delta(&mut store, &inbox, d).unwrap();
         if done {

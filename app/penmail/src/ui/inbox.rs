@@ -679,7 +679,11 @@ fn reader(s: &AppState, i: &Ink) -> El {
     };
     let m = &it.meta;
     let now = now(s);
-    let provider = s.account(&m.account).and_then(|a| a.imap.as_ref()).map(|im| im.imap.host.clone()).unwrap_or_default();
+    let provider = match s.account(&m.account) {
+        Some(a) if a.provider == pm_core::ProviderKind::Graph => "Microsoft 365".to_owned(),
+        Some(a) => a.imap.as_ref().map(|im| format!("IMAP · {}", im.imap.host)).unwrap_or_default(),
+        None => String::new(),
+    };
     let from = m.from.clone().unwrap_or_else(|| pm_core::Address::new(None, ""));
     let to = m.to.first().map(|a| a.email.clone()).unwrap_or_else(|| it.account_email.clone());
     let route = row()
@@ -694,7 +698,7 @@ fn reader(s: &AppState, i: &Ink) -> El {
         .child(account_dot(it.account_color, 8.0))
         .child(text("Landed in").font(sans(size::SM, 400.0)).color(i.text))
         .child(text(it.account_email.clone()).font(mono(size::SM)).color(i.emphasis))
-        .child(text(format!("· IMAP · {provider}")).font(sans(size::SM, 400.0)).color(i.text).truncate())
+        .child(text(format!("· {provider}")).font(sans(size::SM, 400.0)).color(i.text).truncate())
         .child(el().grow(1.0))
         .child(text(format!("replies as {}", it.account_email)).font(mono(size::XS)).color(i.muted).truncate());
     let mut earlier = col().w_full().mt(20.0).border_sides([1.0, 0.0, 0.0, 0.0], i.border);

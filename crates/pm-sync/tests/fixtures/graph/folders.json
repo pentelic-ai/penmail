@@ -1,0 +1,9 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#users('mira%40lakeside.example')/mailFolders",
+  "value": [
+    {"id": "AQMkAInbox", "displayName": "Inbox", "parentFolderId": "AQMkARoot", "childFolderCount": 0, "unreadItemCount": 2, "totalItemCount": 3, "isHidden": false},
+    {"id": "AQMkASent", "displayName": "Sent Items", "parentFolderId": "AQMkARoot", "childFolderCount": 0, "unreadItemCount": 0, "totalItemCount": 1, "isHidden": false},
+    {"id": "AQMkAArchive", "displayName": "Archive", "parentFolderId": "AQMkARoot", "childFolderCount": 1, "unreadItemCount": 0, "totalItemCount": 0, "isHidden": false},
+    {"id": "AQMkADeleted", "displayName": "Deleted Items", "parentFolderId": "AQMkARoot", "childFolderCount": 0, "unreadItemCount": 0, "totalItemCount": 0, "isHidden": false}
+  ]
+}
