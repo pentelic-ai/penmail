@@ -240,11 +240,17 @@ async fn launch(ctx: Arc<Ctx>) {
         let me = ctx.cloud.me().await;
         let signed_in = match me {
             Ok(me) => {
+                remember_me(&ctx, &me).await;
                 ctx.handle.update(move |s, _| s.set_me(me));
                 true
             }
-            // Offline with a stored session: carry on with local data.
-            Err(pm_cloud::Error::Network(_)) => true,
+            // Offline with a stored session: carry on with local data and the cached plan.
+            Err(pm_cloud::Error::Network(_)) | Err(pm_cloud::Error::Api { status: 500..=599, .. }) => {
+                let cached = cached_me(&ctx).await;
+                let now = crate::compose::now();
+                ctx.handle.update(move |s, _| s.working_offline(cached, now));
+                true
+            }
             Err(_) => false,
         };
         if signed_in {
@@ -255,10 +261,66 @@ async fn launch(ctx: Arc<Ctx>) {
             for a in accounts {
                 spawn_account(&ctx, a);
             }
+            let c = ctx.clone();
+            ctx.rt.spawn(async move { daily(c).await });
             return;
         }
     }
     ctx.handle.update(|s, _| s.phase = Phase::Welcome);
+}
+
+/// Saves `/me` with the time, so plan limits keep working offline for up to 30 days.
+async fn remember_me(ctx: &Arc<Ctx>, me: &pm_cloud::Me) {
+    let c = ctx.clone();
+    let cached = crate::account::CachedMe { me: me.clone(), at: crate::compose::now() };
+    let _ = tokio::task::spawn_blocking(move || open_store(&c).map(|s| s.set_kv_json(crate::account::keys::ME, &cached))).await;
+}
+
+async fn cached_me(ctx: &Arc<Ctx>) -> Option<crate::account::CachedMe> {
+    let c = ctx.clone();
+    tokio::task::spawn_blocking(move || open_store(&c)?.kv_json(crate::account::keys::ME).ok().flatten()).await.ok().flatten()
+}
+
+/// Once a day while open: the activity ping (one "active today" flag; nothing else) and a fresh
+/// `/me`, which also clears the offline banner when the cloud is back.
+async fn daily(ctx: Arc<Ctx>) {
+    loop {
+        let now = crate::compose::now();
+        let today = crate::account::day(now);
+        let c = ctx.clone();
+        let last = tokio::task::spawn_blocking(move || open_store(&c)?.kv(crate::account::keys::LAST_PING_DAY).ok().flatten())
+            .await
+            .ok()
+            .flatten();
+        if last.as_deref() != Some(today.as_str()) && ctx.cloud.ping().await.is_ok() {
+            let c = ctx.clone();
+            let _ =
+                tokio::task::spawn_blocking(move || open_store(&c).map(|s| s.set_kv(crate::account::keys::LAST_PING_DAY, &today))).await;
+        }
+        match ctx.cloud.me().await {
+            Ok(me) => {
+                remember_me(&ctx, &me).await;
+                ctx.handle.update(move |s, _| s.set_me(me));
+            }
+            Err(pm_cloud::Error::SignedOut) => {
+                ctx.handle.update(|s, _| signed_out_elsewhere(s));
+                return;
+            }
+            Err(_) => {
+                let cached = cached_me(&ctx).await;
+                ctx.handle.update(move |s, _| s.working_offline(cached, now));
+            }
+        }
+        // Hourly checks; the ping itself only goes once per UTC day.
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+    }
+}
+
+/// The cloud refused this device (signed out from another device or the website).
+fn signed_out_elsewhere(s: &mut AppState) {
+    s.me = None;
+    s.phase = Phase::Welcome;
+    s.sign_in_error = Some("This Mac was signed out of your Pentelic account. Sign in again to keep your setup in sync.".into());
 }
 
 /// Opens the sign-in page and remembers the attempt; the callback arrives through
@@ -284,6 +346,11 @@ pub fn finish_sign_in(attempt: SignIn, url: String) {
         match res {
             Ok(()) => {
                 let me = c.cloud.me().await.ok();
+                if let Some(me) = &me {
+                    remember_me(&c, me).await;
+                }
+                let c2 = c.clone();
+                c.rt.spawn(async move { daily(c2).await });
                 c.handle.update(move |s, _| {
                     if let Some(me) = me {
                         s.set_me(me);
@@ -297,6 +364,13 @@ pub fn finish_sign_in(attempt: SignIn, url: String) {
                     }
                 });
             }
+            Err(pm_cloud::Error::DeviceLimit { limit }) => {
+                c.handle.update(move |s, _| {
+                    s.sign_in = None;
+                    s.phase = Phase::Welcome;
+                    s.limit = Some(crate::account::Limit::Devices { limit });
+                });
+            }
             Err(e) => {
                 let msg = e.to_string();
                 c.handle.update(move |s, _| s.sign_in_error = Some(msg));
@@ -305,13 +379,34 @@ pub fn finish_sign_in(attempt: SignIn, url: String) {
     });
 }
 
+/// Opens Polar checkout for Penmail Plus in the browser (signed in), else the pricing page.
+pub fn open_checkout(signed_in: bool) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let url = if signed_in { c.cloud.checkout_url().await.ok() } else { None };
+        let url = url.unwrap_or_else(|| "https://pentelic.ai/pricing".into());
+        c.handle.update(move |_, tx| crate::ui::parts::open(tx, &url));
+    });
+}
+
 pub fn sign_out() {
     let Some(ctx) = ctx() else { return };
     let c = ctx.clone();
     ctx.rt.spawn(async move {
         let _ = c.cloud.sign_out().await;
+        // The cached plan belongs to the account that just left.
+        let c2 = c.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            open_store(&c2).map(|s| {
+                let _ = s.delete_kv(crate::account::keys::ME);
+                let _ = s.delete_kv(crate::account::keys::LAST_PING_DAY);
+            })
+        })
+        .await;
         c.handle.update(|s, _| {
             s.me = None;
+            s.offline = None;
             s.phase = Phase::Welcome;
         });
     });
@@ -360,12 +455,7 @@ pub fn add_imap_account(new: NewImap) {
             return;
         }
         // Plan limits are the server's call.
-        let count = c.handle_count().await + 1;
-        if !offline_dev()
-            && let Ok(check) = c.cloud.check_mailbox_limit(count).await
-            && !check.allowed
-        {
-            let msg = format!("Your plan has room for {} mailboxes. Penmail Plus has no limit.", check.limit.unwrap_or(3));
+        if let Err(msg) = c.mailbox_allowed(&new.email).await {
             c.handle.update(move |s, _| s.add.fail(msg));
             return;
         }
@@ -433,13 +523,7 @@ pub fn add_resend_account(new: NewResend) {
             addresses.extend(new.aliases.iter().cloned());
             let probe = pm_sync::resend::ResendProvider::new(id.clone(), new.key.clone(), addresses, reqwest::Client::new());
             pm_sync::Provider::verify(&probe).await.map_err(|e| e.to_string())?;
-            let count = c.handle_count().await + 1;
-            if !offline_dev()
-                && let Ok(check) = c.cloud.check_mailbox_limit(count).await
-                && !check.allowed
-            {
-                return Err(format!("Your plan has room for {} mailboxes. Penmail Plus has no limit.", check.limit.unwrap_or(3)));
-            }
+            c.mailbox_allowed(&new.email).await?;
             let c2 = c.clone();
             tokio::task::spawn_blocking(move || -> Result<Account, String> {
                 let store = open_store(&c2).ok_or("couldn't open the local store")?;
@@ -522,13 +606,7 @@ pub fn add_microsoft_account(login_hint: Option<String>) {
             let email =
                 me["mail"].as_str().or(me["userPrincipalName"].as_str()).ok_or("Microsoft didn't say which mailbox this is")?.to_owned();
             let name = me["displayName"].as_str().map(str::to_owned);
-            let count = c.handle_count().await + 1;
-            if !offline_dev()
-                && let Ok(check) = c.cloud.check_mailbox_limit(count).await
-                && !check.allowed
-            {
-                return Err(format!("Your plan has room for {} mailboxes. Penmail Plus has no limit.", check.limit.unwrap_or(3)));
-            }
+            c.mailbox_allowed(&email).await?;
             let c2 = c.clone();
             tokio::task::spawn_blocking(move || -> Result<Account, String> {
                 let store = open_store(&c2).ok_or("couldn't open the local store")?;
@@ -574,6 +652,37 @@ pub fn add_microsoft_account(login_hint: Option<String>) {
 }
 
 impl Ctx {
+    /// Asks the cloud whether one more mailbox fits the plan (the server decides). Offline, the
+    /// cached limit decides for up to 30 days. Over the limit, the plan-limit sheet opens and the
+    /// form says why.
+    async fn mailbox_allowed(self: &Arc<Self>, adding: &str) -> Result<(), String> {
+        if offline_dev() {
+            return Ok(());
+        }
+        let used = self.handle_count().await;
+        let limit = match self.cloud.check_mailbox_limit(used + 1).await {
+            Ok(check) if check.allowed => return Ok(()),
+            Ok(check) => check.limit.unwrap_or(used),
+            Err(pm_cloud::Error::Network(_)) => {
+                let now = crate::compose::now();
+                match cached_me(self).await {
+                    Some(c) if c.usable(now) => match c.me.plan_limits.mailboxes {
+                        Some(l) if used + 1 > l => l,
+                        _ => return Ok(()),
+                    },
+                    _ => return Err("Penmail couldn't reach Pentelic to check your plan. Try again when you're online.".into()),
+                }
+            }
+            // The server answered something unexpected: don't block the person on our bug.
+            Err(_) => return Ok(()),
+        };
+        let adding = adding.to_owned();
+        self.handle.update(move |s, _| {
+            s.limit = Some(crate::account::Limit::Mailboxes { used, limit, adding: Some(adding) });
+        });
+        Err(format!("Free includes {limit} mailboxes. Remove one, or move to Plus."))
+    }
+
     async fn handle_count(self: &Arc<Self>) -> u32 {
         let c = self.clone();
         tokio::task::spawn_blocking(move || open_store(&c).and_then(|s| s.accounts().ok()).map(|a| a.len() as u32).unwrap_or(0))

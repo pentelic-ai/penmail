@@ -7,6 +7,7 @@
 //! `penmail --scene welcome|waiting|inbox|add|add-imap --snap shot.png --size 1440x900 --settle`.
 //! Headless runs use sample data and never touch the network or the Keychain.
 
+mod account;
 mod compose;
 mod icons;
 mod palette;
@@ -146,6 +147,22 @@ fn scenes() -> &'static [Scene] {
             sample::inbox(s);
             s.shortcuts = true;
         }),
+        ("limit-mailboxes", |s| {
+            sample::inbox(s);
+            s.limit = Some(account::Limit::Mailboxes { used: 3, limit: 3, adding: Some("support@fernhill.example".into()) });
+        }),
+        ("limit-devices", |s| {
+            s.phase = Phase::Welcome;
+            s.limit = Some(account::Limit::Devices { limit: 2 });
+        }),
+        ("offline", |s| {
+            sample::inbox(s);
+            s.offline = Some((9, 21));
+        }),
+        ("sign-out", |s| {
+            sample::inbox(s);
+            s.confirm_sign_out = true;
+        }),
         ("empty", |s| {
             s.sample = true;
             s.phase = Phase::Inbox;
@@ -166,6 +183,9 @@ fn on_open_url(s: &mut AppState, url: &str, _: &mut Tx) {
 
 fn on_key(s: &mut AppState, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if s.phase == Phase::Welcome && ev.key == rune::Key::Enter && !ev.mods.cmd {
+        return false;
+    }
+    if s.limit.is_some() || s.confirm_sign_out {
         return false;
     }
     if s.phase != Phase::Inbox || s.sheet.is_some() || s.compose.is_some() || s.palette.is_some() {
@@ -302,7 +322,7 @@ fn poll_reader(s: &mut AppState) -> bool {
     {
         // Show the selected message's HTML in the webview once per selection; hide the webview
         // under sheets and when there's no HTML to show.
-        let want = if s.phase == Phase::Inbox && s.sheet.is_none() && s.compose.is_none() {
+        let want = if s.phase == Phase::Inbox && s.sheet.is_none() && s.compose.is_none() && s.limit.is_none() && !s.confirm_sign_out {
             s.body.html.as_ref().and(s.body.id.clone())
         } else {
             None

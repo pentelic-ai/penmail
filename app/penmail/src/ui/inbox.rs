@@ -22,8 +22,43 @@ pub fn inbox(s: &AppState, _cx: &mut Cx<AppState>, i: &Ink) -> El {
         .h_full()
         .fill(i.bg)
         .child(toolbar(s, i))
+        .child(offline_banner(s, i).unwrap_or_else(el))
         .child(row().w_full().grow(1.0).min_h(0.0).child(sidebar(s, i)).child(list(s, i)).child(reader(s, i)))
         .child(status(s, i))
+}
+
+/// "Account · 10 Offline grace notice" (`2VtDJMxUw-`): Penmail can't reach Pentelic and works
+/// from the cached plan for up to 30 days. Mail, provider rules and everything local carry on.
+fn offline_banner(s: &AppState, i: &Ink) -> Option<El> {
+    let (days, left) = s.offline?;
+    if s.offline_dismissed {
+        return None;
+    }
+    let body = if left > 0 {
+        format!(
+            "Sync resumes when you're back online ({left} day{} left). Mail, rules at your providers and everything on this Mac keep working.",
+            if left == 1 { "" } else { "s" }
+        )
+    } else {
+        format!("It's been {days} days. Connect once to keep your plan's limits; mail and everything on this Mac keep working.")
+    };
+    Some(
+        row()
+            .key("offline-banner")
+            .role("status")
+            .label("Can't reach Pentelic, working offline")
+            .w_full()
+            .h(40.0)
+            .px(16.0)
+            .gap(10.0)
+            .center_y()
+            .fill(i.surface)
+            .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+            .child(icon(&icons::WIFI_OFF, 14.0).color(i.muted))
+            .child(text("Can't reach Pentelic, working offline").font(sans(size::SM, 500.0)).color(i.ink))
+            .child(text(body).font(sans(size::SM, 400.0)).color(i.muted).truncate().grow(1.0).min_w(0.0))
+            .child(icon_button(i, "offline-dismiss", "Dismiss", &icons::CLOSE).on_press(|s: &mut AppState| s.offline_dismissed = true)),
+    )
 }
 
 // ───────────────────────────── toolbar ─────────────────────────────
@@ -310,7 +345,7 @@ fn sidebar(s: &AppState, i: &Ink) -> El {
                     .size(20.0, 20.0)
                     .center()
                     .child(icon(&icons::LOG_OUT, 14.0).color(i.icon))
-                    .on_press(|_: &mut AppState| crate::worker::sign_out()),
+                    .on_press(|s: &mut AppState| s.confirm_sign_out = true),
             ),
     )
 }
@@ -853,7 +888,9 @@ fn coverage_bar(s: &AppState, i: &Ink) -> El {
 fn status(s: &AppState, i: &Ink) -> El {
     let syncing = !s.syncing_accounts.is_empty();
     let err = s.sync_errors.first();
-    let (dot, left) = if let Some((msg, bad)) = &s.notice {
+    let (dot, left) = if let (Some((days, left)), None) = (s.offline, &s.notice) {
+        (i.warning, format!("setup sync paused · offline {days} of 30 days{}", if left == 0 { " · connect to refresh limits" } else { "" }))
+    } else if let Some((msg, bad)) = &s.notice {
         (if *bad { i.warning } else { i.accent }, msg.clone())
     } else if let Some((id, msg)) = err {
         let who = s.account(id).map(|a| a.label().to_owned()).unwrap_or_default();

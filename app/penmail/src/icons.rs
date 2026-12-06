@@ -84,6 +84,11 @@ lucide!(
     "pm-keyboard",
     r#"<path d="M10 8h.01"/><path d="M12 12h.01"/><path d="M14 8h.01"/><path d="M16 12h.01"/><path d="M18 8h.01"/><path d="M6 8h.01"/><path d="M7 16h10"/><path d="M8 12h.01"/><rect width="20" height="16" x="2" y="4"/>"#
 );
+lucide!(
+    WIFI_OFF,
+    "pm-wifi-off",
+    r#"<path d="M12 20h.01"/><path d="M8.5 16.43a5 5 0 0 1 7 0"/><path d="M2 8.82a15 15 0 0 1 4.17-2.65"/><path d="M10.66 5c4.01-.36 8.14.9 11.34 3.76"/><path d="M16.85 11.25a10 10 0 0 1 2.22 1.68"/><path d="M5 13a10 10 0 0 1 5.24-2.76"/><path d="m2 2 20 20"/>"#
+);
 lucide!(CHECK, "pm-check", r#"<path d="M20 6 9 17l-5-5"/>"#);
 lucide!(CHEVRON_RIGHT, "pm-chevron-right", r#"<path d="m9 18 6-6-6-6"/>"#);
 lucide!(CHEVRON_DOWN, "pm-chevron-down", r#"<path d="m6 9 6 6 6-6"/>"#);

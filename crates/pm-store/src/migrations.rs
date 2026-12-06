@@ -211,4 +211,19 @@ CREATE TABLE snoozes (
 );
 CREATE INDEX snoozes_by_until ON snoozes (until);
 "#,
+    // 7: account features (M3). A small key/value table for this device's vault state, cached
+    // plan limits and preferences; Penmail's rules (the vault carries them between Macs).
+    r#"
+CREATE TABLE kv (
+    key    TEXT PRIMARY KEY,
+    value  TEXT NOT NULL
+);
+CREATE TABLE rules (
+    id          TEXT PRIMARY KEY,
+    -- pm_rules::Rule as JSON.
+    body        TEXT NOT NULL,
+    position    INTEGER NOT NULL DEFAULT 0,
+    updated_at  INTEGER NOT NULL
+);
+"#,
 ];

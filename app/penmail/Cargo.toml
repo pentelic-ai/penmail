@@ -20,6 +20,7 @@ pm-sync.workspace = true
 pm-cloud.workspace = true
 pm-crypto.workspace = true
 pm-render.workspace = true
+serde.workspace = true
 rune.workspace = true
 tokio.workspace = true
 reqwest.workspace = true

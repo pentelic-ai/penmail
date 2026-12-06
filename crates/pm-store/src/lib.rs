@@ -1063,6 +1063,81 @@ impl Store {
         Ok(st.query_map([], |r| Ok((r.get(0)?, AccountId::new(r.get::<_, String>(1)?), r.get(2)?)))?.collect::<Result<_, _>>()?)
     }
 
+    /// Sets a snooze by its vault key (from another Mac). `key` is the Message-ID or local id.
+    pub fn put_snooze(&self, key: &str, account: &AccountId, until: i64, now: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO snoozes (key, account_id, message_id, until, created_at) VALUES (?1, ?2, NULL, ?3, ?4)
+             ON CONFLICT(key) DO UPDATE SET until = ?3, account_id = ?2",
+            params![key, account.as_str(), until, now],
+        )?;
+        Ok(())
+    }
+
+    /// Ends a snooze by its vault key (woken or undone on another Mac).
+    pub fn delete_snooze_key(&self, key: &str, account: &AccountId) -> Result<bool> {
+        Ok(self.conn.execute("DELETE FROM snoozes WHERE key = ?1 AND account_id = ?2", params![key, account.as_str()])? > 0)
+    }
+
+    // ───────────────────────────── key/value ─────────────────────────────
+
+    /// A small value kept on this Mac (vault state, cached limits, preferences).
+    pub fn kv(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT value FROM kv WHERE key = ?1", [key], |r| r.get(0)).optional()?)
+    }
+
+    pub fn set_kv(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute("INSERT INTO kv (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2", params![key, value])?;
+        Ok(())
+    }
+
+    pub fn delete_kv(&self, key: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM kv WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
+    /// Every key starting with `prefix`, with its value.
+    pub fn kv_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        let mut st = self.conn.prepare("SELECT key, value FROM kv WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key")?;
+        Ok(st.query_map([prefix], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?)
+    }
+
+    /// A JSON value from the key/value table.
+    pub fn kv_json<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
+        Ok(self.kv(key)?.map(|v| serde_json::from_str(&v)).transpose()?)
+    }
+
+    pub fn set_kv_json<T: serde::Serialize>(&self, key: &str, value: &T) -> Result<()> {
+        self.set_kv(key, &serde_json::to_string(value)?)
+    }
+
+    // ───────────────────────────── rules ─────────────────────────────
+
+    /// Every rule as (id, JSON body), in the order the person arranged them.
+    pub fn rules(&self) -> Result<Vec<(String, String)>> {
+        let mut st = self.conn.prepare("SELECT id, body FROM rules ORDER BY position, updated_at, id")?;
+        Ok(st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?)
+    }
+
+    pub fn put_rule(&self, id: &str, body: &str, position: i64, now: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO rules (id, body, position, updated_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET body = ?2, position = ?3, updated_at = ?4",
+            params![id, body, position, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_rule(&self, id: &str) -> Result<bool> {
+        Ok(self.conn.execute("DELETE FROM rules WHERE id = ?1", [id])? > 0)
+    }
+
+    // ───────────────────────────── identities (vault) ─────────────────────────────
+
+    /// Removes one sending identity (deleted on another Mac).
+    pub fn delete_identity(&self, account: &AccountId, email: &str) -> Result<bool> {
+        Ok(self.conn.execute("DELETE FROM identities WHERE account_id = ?1 AND email = ?2", params![account.as_str(), email])? > 0)
+    }
+
     // ───────────────────────────── drafts and the outbox ─────────────────────────────
 
     /// Saves a draft (insert or replace). Drafts never leave this Mac until sent.

@@ -80,6 +80,12 @@ app/penmail     Rune UI shell: screens, sheets, the background worker
   1. "Continue with Pentelic account" makes a `SignIn` and opens the URL.
   2. Rune's `App::on_open_url` (its `kAEGetURL` Apple Event handler) delivers `penmail://auth/callback?code&state`.
   3. The worker exchanges the code, stores the refresh token and loads `/me`.
+- **Account state:** `/me` is cached in the store with its time (`account.me`), so plan limits keep working offline for up to 30 days. Offline, an "Can't reach Pentelic, working offline" banner shows under the toolbar with the days left (canvas "Account · 10"), and the status bar says setup sync is paused.
+  - **Limits:** the server decides (`/v1/limits/*`). Over a limit the plan-limit sheet opens (canvas "Account · 07"): what the limit is, a meter, what Plus adds, and "Upgrade in browser" (`/v1/billing/checkout`). Offline, the cached limit decides.
+  - **Device limit:** a `403 device_limit` at sign-in returns to the welcome screen with the devices version of that sheet ("Sign out a device" opens pentelic.ai/account).
+  - **Sign out** asks first, then revokes this device (`/v1/auth/logout`), forgets the refresh token and the cached plan. A refresh the cloud refuses (signed out elsewhere) returns to the welcome screen with a note.
+  - **Activity ping:** once per UTC day while open (`POST /v1/activity/ping`, `app_version` only); `/me` refreshes hourly.
+- **Live sign-in test:** `scripts/live-sign-in.py "<sign-in URL>" [--password]` plays the website's server half of the hand-off against staging WorkOS and api-staging (email code read from the Resend receiving API, or the test password), then opens `penmail-dev://auth/callback`. The app does its half for real.
 - **Accounts:** the add-mailbox sheet verifies the server and password first, asks the cloud whether the plan allows another mailbox, then saves the account and its password (to the Keychain) and starts a sync loop: sync, IDLE, sync on change.
 - **Compose:** `compose.rs` holds the window's state; `ui/compose.rs` draws it over the inbox (canvas `compose-01`).
   - `C` / ⌘N new message, `r` reply, `a` reply all, `f` forward. The From picker defaults to the identity the thread was received on (`Store::reply_identity`) and marks it "Received here"; 1–9 switch while it's open.

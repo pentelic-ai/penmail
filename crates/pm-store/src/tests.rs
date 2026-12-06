@@ -568,3 +568,45 @@ fn snooze_hides_and_wakes_unread() {
     assert!(s.unsnooze(&m.id).unwrap());
     assert_eq!(s.list(&ListFilter::Snoozed, 50).unwrap().len(), 0);
 }
+
+#[test]
+fn kv_rules_and_vault_side_snoozes() {
+    let s = seeded();
+    assert_eq!(s.schema_version().unwrap(), MIGRATIONS.len());
+    assert_eq!(s.kv("vault.local").unwrap(), None);
+    s.set_kv("vault.local", "{}").unwrap();
+    s.set_kv("vault.local", "{\"v\":1}").unwrap();
+    s.set_kv("pref.crash_reports", "false").unwrap();
+    assert_eq!(s.kv("vault.local").unwrap().as_deref(), Some("{\"v\":1}"));
+    assert_eq!(s.kv_prefix("pref.").unwrap(), vec![("pref.crash_reports".to_owned(), "false".to_owned())]);
+    s.set_kv_json("limits", &serde_json::json!({"mailboxes": 3})).unwrap();
+    assert_eq!(s.kv_json::<serde_json::Value>("limits").unwrap().unwrap()["mailboxes"], 3);
+    s.delete_kv("limits").unwrap();
+    assert!(s.kv("limits").unwrap().is_none());
+
+    s.put_rule("r2", "{\"name\":\"b\"}", 1, 10).unwrap();
+    s.put_rule("r1", "{\"name\":\"a\"}", 0, 10).unwrap();
+    s.put_rule("r2", "{\"name\":\"b2\"}", 1, 11).unwrap();
+    assert_eq!(s.rules().unwrap(), vec![("r1".into(), "{\"name\":\"a\"}".into()), ("r2".into(), "{\"name\":\"b2\"}".into())]);
+    assert!(s.delete_rule("r1").unwrap());
+    assert!(!s.delete_rule("r1").unwrap());
+
+    // A snooze set by key from another Mac hides the message like a local one.
+    let a1 = AccountId::new("a1");
+    s.put_snooze("m3@harbor.example", &a1, 900, 1).unwrap();
+    assert_eq!(s.snoozes().unwrap(), vec![("m3@harbor.example".to_owned(), a1.clone(), 900)]);
+    assert!(s.list(&ListFilter::AllInboxes, 50).unwrap().iter().all(|i| i.meta.message_id.as_deref() != Some("m3@harbor.example")));
+    assert!(s.delete_snooze_key("m3@harbor.example", &a1).unwrap());
+    assert!(s.snoozes().unwrap().is_empty());
+
+    s.upsert_identity(&Identity {
+        id: 0,
+        account: a1.clone(),
+        email: "x@fernhill.example".into(),
+        name: None,
+        signature: None,
+        is_default: false,
+    })
+    .unwrap();
+    assert!(s.delete_identity(&a1, "x@fernhill.example").unwrap());
+}
