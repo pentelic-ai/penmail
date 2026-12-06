@@ -33,9 +33,12 @@ Penmail is a Rust workspace with a [Rune](https://github.com/anomalyco/rune) UI.
 ```sh
 cargo run -p penmail                      # production flavour (api.pentelic.ai, penmail://)
 cargo run -p penmail --features dev       # staging flavour (api-staging.pentelic.ai, penmail-dev://)
-cargo test --workspace                    # unit and UI tests; network tests are #[ignore]d
+scripts/check.sh                          # the CI gate: Rune pins, fmt, clippy -D warnings, tests
+scripts/install-hooks.sh                  # run that gate before every git push
 scripts/shots.sh                          # render every screen headless into docs/shots/
 ```
+
+There is no hosted CI: checks, builds, signing and releases all run locally. `scripts/check.sh` writes a JSON summary to `.local-ci/`; `scripts/check.sh --release` also builds the signed app. Dependency updates are `cargo update` followed by `scripts/check.sh`. Details are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 `CLOUD_URL` points the app at another cloud API (a local server, say). The browser sign-in only returns to the app when the app is a bundle with its URL scheme registered, so for the full sign-in round trip build one:
 

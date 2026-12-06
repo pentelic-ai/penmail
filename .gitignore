@@ -6,3 +6,4 @@
 *.dmg
 .DS_Store
 /docs/shots/_*
+/.local-ci/

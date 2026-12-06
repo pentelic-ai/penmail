@@ -51,6 +51,10 @@ app/penmail     Rune UI shell: screens, sheets, the background worker
 - **Reader:** HTML mail renders in the native WKWebView laid over the `reader-slot` element. Plain-text mail is drawn by Rune, so it shows up in headless snapshots too. Nothing Rune draws can sit over the webview, so it is hidden while a sheet is open.
 - **Headless:** `penmail --scene <name> --snap out.png` renders a screen with sample data. Headless runs never start the worker, so they don't touch the network or the Keychain. `scripts/shots.sh` renders every scene into `docs/shots/`.
 
+## Checks and releases
+
+No hosted CI. `scripts/check.sh` is the gate on this Mac (Rune pins, fmt, clippy `-D warnings`, tests), with a JSON summary in `.local-ci/`; `scripts/install-hooks.sh` runs it before every push. `scripts/check.sh --release` adds `scripts/bundle.sh`: universal build, Developer ID signature, hardened runtime, notarization and stapling.
+
 ## Flavours
 
 | | Production | Dev (staging) |
@@ -65,4 +69,4 @@ app/penmail     Rune UI shell: screens, sheets, the background worker
 
 - **M2:** Microsoft Graph and Resend providers, CONDSTORE/QRESYNC, compose and send UI (NSTextView body island), search UI, snooze.
 - **M3:** vault sync and recovery-key flow, devices, plan-limit UI, rules.
-- **M4:** Sparkle 2 updates and a signed DMG in CI.
+- **M4:** Sparkle 2 updates and a signed, notarized DMG built locally (`scripts/bundle.sh`) and uploaded with `gh release create`.
