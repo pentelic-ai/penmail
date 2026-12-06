@@ -15,6 +15,8 @@ use crate::state::AppState;
 use crate::theme::{Ink, sans, size};
 use crate::ui::parts::icon_button;
 
+#[allow(unused_imports)]
+pub use reader::forwarded_card;
 pub use reader::long_time;
 #[allow(unused_imports)]
 pub use row::{now, short_time};

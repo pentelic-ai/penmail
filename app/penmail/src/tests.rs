@@ -871,3 +871,148 @@ fn newsreader_font_registers_and_light_parts_use_light_overrides() {
     assert!(rt.find("read-reg").is_some());
     assert!(rt.find("read-ita").is_some());
 }
+
+#[test]
+fn reading_01_thread_expand_quote_fold_and_rsvp_work() {
+    let mut rt = rt(crate::sample::reading_01);
+    assert!(rt.find("auth-badge").is_some());
+    assert!(rt.find("collapse-gap").is_some());
+    assert!(rt.find("quote-fold-toggle").is_some());
+    assert!(rt.find("invite-card").is_some());
+    assert!(rt.find("link-card").is_some());
+
+    // Click collapse gap to reveal the 2 collapsed messages.
+    click(&mut rt, "collapse-gap");
+    assert!(rt.state.reader.collapse_gap_expanded);
+    assert!(rt.find("collapse-gap").is_none());
+
+    // Click an earlier message to expand and collapse it.
+    let first_id = rt.state.body.earlier[0].id.clone();
+    let key_id = format!("earlier-{first_id}");
+    click(&mut rt, &key_id);
+    assert!(rt.state.reader.expanded_earlier.contains(&first_id));
+    click(&mut rt, &key_id);
+    assert!(!rt.state.reader.expanded_earlier.contains(&first_id));
+
+    // `o` expands every earlier message in the thread, then collapses all on a second press.
+    key(&mut rt, "o");
+    assert!(rt.state.body.earlier.iter().all(|m| rt.state.reader.expanded_earlier.contains(&m.id)));
+    key(&mut rt, "o");
+    assert!(rt.state.reader.expanded_earlier.is_empty());
+    assert!(!rt.state.reader.collapse_gap_expanded);
+
+    // Quote folding reveals hidden lines and hides them again.
+    let open_id = rt.state.items[2].meta.id.clone();
+    click(&mut rt, "quote-fold-toggle");
+    assert!(rt.state.reader.expanded_quotes.contains(&open_id));
+    assert!(rt.find("quote-fold-content").is_some());
+    click(&mut rt, "quote-fold-toggle");
+    assert!(!rt.state.reader.expanded_quotes.contains(&open_id));
+
+    // Calendar RSVP updates effective status and notice.
+    let inv = rt.state.reader.invite.clone().expect("parsed ICS invite");
+    assert_eq!(rt.state.reader.effective_rsvp(&inv), pm_core::RsvpStatus::NeedsAction);
+    click(&mut rt, "rsvp-accept");
+    assert_eq!(rt.state.reader.effective_rsvp(&inv), pm_core::RsvpStatus::Accepted);
+    assert!(rt.state.notice.as_ref().is_some_and(|(m, _)| m.contains("Accepted")));
+    click(&mut rt, "rsvp-tentative");
+    assert_eq!(rt.state.reader.effective_rsvp(&inv), pm_core::RsvpStatus::Tentative);
+    click(&mut rt, "rsvp-decline");
+    assert_eq!(rt.state.reader.effective_rsvp(&inv), pm_core::RsvpStatus::Declined);
+}
+
+#[test]
+fn reading_04_code_block_and_forwarded_card_toggle() {
+    let mut rt = rt(crate::sample::reading_04);
+    assert!(rt.find("reader-code-block").is_some());
+    assert!(rt.find("forwarded-card").is_some());
+    assert!(!rt.state.reader.forwarded_expanded);
+    click(&mut rt, "forwarded-card");
+    assert!(rt.state.reader.forwarded_expanded);
+    click(&mut rt, "forwarded-card");
+    assert!(!rt.state.reader.forwarded_expanded);
+}
+
+#[test]
+fn reading_05_reading_mode_shortcuts_and_font_stepper() {
+    let mut rt = rt(crate::sample::inbox);
+    assert!(rt.state.reader.reading_mode.is_none());
+    // ⌘⇧R enters Reading Mode.
+    rt.key(KeyEvent { key: Key::Command('r'), mods: Mods { cmd: true, shift: true, ..Mods::default() } });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.reader.reading_mode.is_some());
+    assert!(rt.find("reading-mode").is_some());
+    assert_eq!(rt.state.reader.reading_mode.as_ref().unwrap().font_size, 19.0);
+
+    // A+ and A- buttons adjust font size.
+    click(&mut rt, "reading-font-inc");
+    assert_eq!(rt.state.reader.reading_mode.as_ref().unwrap().font_size, 20.0);
+    click(&mut rt, "reading-font-dec");
+    click(&mut rt, "reading-font-dec");
+    assert_eq!(rt.state.reader.reading_mode.as_ref().unwrap().font_size, 18.0);
+
+    // j / k scroll progress.
+    key(&mut rt, "j");
+    assert!(rt.state.reader.reading_mode.as_ref().unwrap().scroll_pct > 0.0);
+    key(&mut rt, "k");
+    assert_eq!(rt.state.reader.reading_mode.as_ref().unwrap().scroll_pct, 0.0);
+
+    // Escape exits Reading Mode.
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.reader.reading_mode.is_none());
+}
+
+#[test]
+fn reading_06_privacy_bar_loads_once_or_allowlists_domain() {
+    let mut rt1 = rt(crate::sample::reading_06);
+    assert!(rt1.find("tracker-pill").is_some());
+    assert!(rt1.find("privacy-bar").is_some());
+    assert!(rt1.find("blocked-banner-placeholder").is_some());
+
+    // Pressing `l` loads remote images for this message.
+    key(&mut rt1, "l");
+    assert!(rt1.state.remote_images_allowed());
+    assert!(rt1.find("privacy-bar").is_none());
+    assert!(rt1.find("blocked-banner-placeholder").is_none());
+
+    // Fresh scene: clicking "Always for stripe.example" persists domain to allowlist.
+    let mut rt2 = rt(crate::sample::reading_06);
+    click(&mut rt2, "always-load-images");
+    assert!(rt2.state.reader.remote_image_allowlist.contains("stripe.example"));
+    assert!(rt2.state.remote_images_allowed());
+    assert!(rt2.find("privacy-bar").is_none());
+}
+
+#[test]
+fn reading_09_quick_look_keyboard_and_filmstrip_navigation() {
+    let mut rt = rt(crate::sample::reading_09);
+    assert!(rt.find("quick-look-sheet").is_some());
+    assert!(rt.find("ql-pdf-page").is_some());
+    assert_eq!(rt.state.reader.quick_look.as_ref().unwrap().index, 0);
+
+    // Right / Left cycle across the 5 attachments.
+    press(&mut rt, Key::Right);
+    assert_eq!(rt.state.reader.quick_look.as_ref().unwrap().index, 1);
+    assert!(rt.find("ql-file-preview").is_some());
+    press(&mut rt, Key::Left);
+    assert_eq!(rt.state.reader.quick_look.as_ref().unwrap().index, 0);
+
+    // Down / Up switch PDF pages, +/- zoom.
+    press(&mut rt, Key::Down);
+    assert_eq!(rt.state.reader.quick_look.as_ref().unwrap().page, 1);
+    press(&mut rt, Key::Up);
+    assert_eq!(rt.state.reader.quick_look.as_ref().unwrap().page, 0);
+    key(&mut rt, "+");
+    assert_eq!(rt.state.reader.quick_look.as_ref().unwrap().zoom, 125);
+    key(&mut rt, "-");
+    assert_eq!(rt.state.reader.quick_look.as_ref().unwrap().zoom, 100);
+
+    // Space closes Quick Look; Space again reopens it from the attachment grid.
+    key(&mut rt, " ");
+    assert!(rt.state.reader.quick_look.is_none());
+    assert!(rt.find("att-tile-0").is_some());
+    key(&mut rt, " ");
+    assert!(rt.state.reader.quick_look.is_some());
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.reader.quick_look.is_none());
+}

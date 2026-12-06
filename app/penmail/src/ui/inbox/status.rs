@@ -97,9 +97,34 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
     } else {
         None
     };
-    let center = match s.selected_item() {
-        Some(it) => format!("{} · replying as {}", s.folder_title(), it.account_email),
-        None => s.folder_title(),
+    let center = if let Some(ql) = &s.reader.quick_look {
+        let files = s.reader.file_attachments();
+        let name = files.get(ql.index).map(|a| a.filename.as_str()).unwrap_or("Attachment");
+        format!("Quick Look · {name} ({} of {})", ql.index + 1, files.len().max(1))
+    } else if let Some(it) = s.selected_item() {
+        if s.reader.blocked_trackers > 0 {
+            let n = s.reader.blocked_trackers;
+            format!("{} · {} · {n} tracker{} blocked", s.folder_title(), it.account_email, if n == 1 { "" } else { "s" })
+        } else if s.reader.forwarded_excerpt.is_some() {
+            format!("{} · forwarding as {}", s.folder_title(), it.account_email)
+        } else if it.thread_count > 1 && !s.reader.participants.is_empty() {
+            format!("{} · {} · {} messages", s.folder_title(), it.account_email, it.thread_count)
+        } else {
+            format!("{} · replying as {}", s.folder_title(), it.account_email)
+        }
+    } else {
+        s.folder_title()
+    };
+    let right_hints = if s.reader.quick_look.is_some() {
+        "Space close · ← → next file · ⌘K commands"
+    } else if s.body.blocked_images > 0 && !s.remote_images_allowed() {
+        "L load images · E archive · ⌘K commands"
+    } else if s.reader.forwarded_excerpt.is_some() {
+        "⌘↵ send · ⌘K commands"
+    } else if s.selected_item().is_some_and(|it| it.thread_count > 1 && !s.reader.participants.is_empty()) {
+        "R reply · F forward · ⌘K commands"
+    } else {
+        "⌘K commands · ? shortcuts"
     };
     row()
         .key("status")
@@ -120,13 +145,7 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
                 .child(text(left).font(mono(size::XS)).color(i.muted).truncate()),
         )
         .child(text(center).font(mono(size::XS)).color(i.muted).truncate())
-        .child(
-            row()
-                .grow(1.0)
-                .min_w(0.0)
-                .justify_end()
-                .child(text("e archive · h snooze · z undo · ? shortcuts").font(mono(size::XS)).color(i.muted)),
-        )
+        .child(row().grow(1.0).min_w(0.0).justify_end().child(text(right_hints).font(mono(size::XS)).color(i.muted)))
 }
 
 #[cfg(test)]

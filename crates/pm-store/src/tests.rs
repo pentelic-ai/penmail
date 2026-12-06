@@ -635,3 +635,77 @@ fn send_later_waits_or_is_handed_over() {
     assert!(s.unqueue_draft("later3").unwrap());
     assert_eq!(s.draft("later3").unwrap().unwrap().state, DraftState::Draft);
 }
+
+#[test]
+fn attachments_are_encrypted_on_disk_and_cleaned_up() {
+    let tmp = tempfile::tempdir().unwrap();
+    let key = StoreKey::generate().unwrap();
+    let mut s = Store::open(tmp.path(), key).unwrap();
+    let a = Account {
+        id: AccountId::new("a1"),
+        provider: ProviderKind::Imap,
+        email: "alex@northwind.example".into(),
+        display_name: None,
+        color: 0,
+        imap: None,
+        aliases: vec![],
+    };
+    s.upsert_account(&a).unwrap();
+    let mb = Mailbox {
+        id: MailboxId::for_remote(&a.id, "INBOX"),
+        account: a.id.clone(),
+        remote_name: "INBOX".into(),
+        name: "Inbox".into(),
+        role: MailboxRole::Inbox,
+        uid_validity: Some(1),
+        unread: 0,
+        total: 0,
+    };
+    s.upsert_mailbox(&mb).unwrap();
+    let mut m = msg("a1", 1, "Contracts", "m1@northwind.example", &[], 100);
+    m.mailbox = mb.id.clone();
+    s.upsert_messages(std::slice::from_mut(&mut m)).unwrap();
+
+    let att = Attachment {
+        id: "2".into(),
+        message: m.id.clone(),
+        filename: "Brightwater-MSA-2027-v3.pdf".into(),
+        content_type: "application/pdf".into(),
+        size: 100,
+        content_id: None,
+        inline: false,
+        part_id: Some("2".into()),
+    };
+    s.put_attachments(&m.id, &[att]).unwrap();
+    let secret_pdf = b"%PDF-1.7 confidential contract body";
+    s.put_attachment_bytes(&m.id, "2", secret_pdf).unwrap();
+
+    assert!(s.message(&m.id).unwrap().has_attachments);
+    let listed = s.attachments(&m.id).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].filename, "Brightwater-MSA-2027-v3.pdf");
+    assert_eq!(listed[0].size, secret_pdf.len() as u64);
+    assert_eq!(s.attachment_bytes(&m.id, "2").unwrap().as_deref(), Some(secret_pdf.as_slice()));
+
+    let att_dir = tmp.path().join("bodies/att");
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(&att_dir).unwrap() {
+        for sub in std::fs::read_dir(entry.unwrap().path()).unwrap() {
+            files.push(sub.unwrap().path());
+        }
+    }
+    assert_eq!(files.len(), 1);
+    let on_disk = std::fs::read(&files[0]).unwrap();
+    assert!(!on_disk.windows(secret_pdf.len()).any(|w| w == secret_pdf));
+
+    s.set_auth_results(&m.id, Some("mx.northwind.example; spf=pass; dkim=pass; dmarc=pass")).unwrap();
+    assert!(s.auth_results(&m.id).unwrap().unwrap().contains("dmarc=pass"));
+    assert!(!s.remote_images_allowed("notifications@stripe.com").unwrap());
+    s.allow_remote_images_for("stripe.com").unwrap();
+    assert!(s.remote_images_allowed("notifications@stripe.com").unwrap());
+    s.remove_remote_images_for("stripe.com").unwrap();
+    assert!(!s.remote_images_allowed("notifications@stripe.com").unwrap());
+
+    s.delete_message(&m.id).unwrap();
+    assert!(!files[0].exists());
+}

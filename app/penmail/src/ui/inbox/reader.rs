@@ -1,28 +1,90 @@
-//! The reading pane: subject, route bar, collapsed earlier messages, message header and body.
+//! The reading pane: tags, participants / tracker-blocked pill, subject, route bar with
+//! SPF/DKIM/DMARC badge, Package I summary-card slot, remote-image privacy bar, expandable
+//! earlier messages & collapse gap, plain-text / code-block / quote-folding / HTML email
+//! canvas, inline image previews, attachment strip/grid with Quick Look + Finder drag-out,
+//! ICS calendar invite card, link card, and Package C docked-reply slot.
 
-use pm_core::MessageMeta;
-use rune::{El, ScrollSpec, col, el, icon, row, text};
+use pm_core::{Attachment, AuthTone, CalendarInvite, MessageId, MessageMeta, RsvpStatus};
+use rune::{El, ScrollSpec, Tx, col, el, icon, row, text};
 
 use crate::icons;
+use crate::motion::{self, Enter};
+use crate::reader_state::{
+    CodeLine, ForwardedExcerpt, HtmlCanvasPreview, InlineImagePreview, InlineSchematic, InlineSpan, LinkCard, PlainBlock, SummarySlot,
+    parse_plain_blocks, sender_domain, split_quoted_text,
+};
 use crate::state::AppState;
-use crate::theme::{Ink, mono, sans, size};
-use crate::ui::parts::{account_dot, avatar};
+use crate::theme::{Ink, account_hue, mono, paper_ink, sans, size};
+use crate::ui::parts::{self, ProviderBadgeSize, Size, Tone, account_dot, avatar, button, kbd, label, provider_kind_badge};
+use crate::ui::quick_look::file_icon;
 
 use super::row::{now, short_time};
 
-fn earlier_row(i: &Ink, m: &MessageMeta, now: i64) -> El {
+/// A single collapsed earlier message row (`ReadCollapsedMsg`), or its expanded body when clicked.
+fn earlier_row(s: &AppState, i: &Ink, m: &MessageMeta, now: i64) -> El {
     let from = m.from.as_ref().map(|f| f.display().to_owned()).unwrap_or_default();
+    let email = m.from.as_ref().map(|f| f.email.clone()).unwrap_or_default();
     let initials = m.from.as_ref().map(|f| f.initials()).unwrap_or_default();
-    row()
+    let expanded = s.reader.expanded_earlier.contains(&m.id);
+    let id = m.id.clone();
+
+    if !expanded {
+        return row()
+            .key(format!("earlier-{}", m.id))
+            .role("button")
+            .label(format!("Expand message from {from}"))
+            .focusable(true)
+            .w_full()
+            .h(36.0)
+            .gap(12.0)
+            .center_y()
+            .hover_fill(i.hover)
+            .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+            .on_press(move |s: &mut AppState| s.toggle_earlier_message(&id))
+            .child(avatar(i, &initials, 24.0))
+            .child(text(from).font(sans(size::SM, 400.0)).color(i.emphasis).w(104.0).truncate())
+            .child(text(m.snippet.clone()).font(sans(size::SM, 400.0)).color(i.muted).grow(1.0).truncate())
+            .child(text(short_time(m.date, now)).font(mono(size::XS)).color(i.muted));
+    }
+
+    let body_text = s.reader.expanded_bodies.get(&m.id).cloned().unwrap_or_else(|| m.snippet.clone());
+    let to = m.to.first().map(|a| a.email.clone()).unwrap_or_default();
+    col()
+        .key(format!("earlier-open-{}", m.id))
         .w_full()
         .py(12.0)
-        .gap(12.0)
-        .center_y()
+        .gap(10.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
-        .child(avatar(i, &initials, 24.0))
-        .child(text(from).font(sans(size::SM, 400.0)).color(i.emphasis).w(120.0).truncate())
-        .child(text(m.snippet.clone()).font(sans(size::SM, 400.0)).color(i.muted).grow(1.0).truncate())
-        .child(text(short_time(m.date, now)).font(mono(size::XS)).color(i.muted))
+        .enter(motion::rise(4.0), motion::ROW)
+        .child(
+            row()
+                .key(format!("earlier-{}", m.id))
+                .role("button")
+                .label(format!("Collapse message from {from}"))
+                .focusable(true)
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .hover_fill(i.hover)
+                .on_press(move |s: &mut AppState| s.toggle_earlier_message(&id))
+                .child(avatar(i, &initials, 32.0))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            row()
+                                .gap(8.0)
+                                .center_y()
+                                .child(text(from).font(sans(size::SM, 600.0)).color(i.ink))
+                                .child(text(email).font(sans(size::XS, 400.0)).color(i.muted).truncate()),
+                        )
+                        .child(text(format!("to {to}")).font(sans(size::XS, 400.0)).color(i.muted).truncate()),
+                )
+                .child(text(short_time(m.date, now)).font(mono(size::XS)).color(i.muted)),
+        )
+        .child(text(body_text).font(sans(size::MD, 400.0).lh(22.0)).color(i.emphasis).pl(44.0).wrap().selectable(true))
 }
 
 pub(super) fn reader(s: &AppState, i: &Ink) -> El {
@@ -39,39 +101,248 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
     };
     let m = &it.meta;
     let now = now(s);
-    let provider = match s.account(&m.account) {
+    let provider_kind = s.account(&m.account).map(|a| a.provider).unwrap_or(pm_core::ProviderKind::Imap);
+    let provider = s.reader.route_provider_override.clone().unwrap_or_else(|| match s.account(&m.account) {
         Some(a) if a.provider == pm_core::ProviderKind::Graph => "Microsoft 365".to_owned(),
         Some(a) if a.provider == pm_core::ProviderKind::Resend => "Resend Inboxes".to_owned(),
         Some(a) => a.imap.as_ref().map(|im| format!("IMAP · {}", im.imap.host)).unwrap_or_default(),
         None => String::new(),
-    };
+    });
     let from = m.from.clone().unwrap_or_else(|| pm_core::Address::new(None, ""));
-    let to = m.to.first().map(|a| a.email.clone()).unwrap_or_else(|| it.account_email.clone());
-    let route = row()
+    let to_line = {
+        let to =
+            if m.to.is_empty() { it.account_email.clone() } else { m.to.iter().map(|a| a.email.as_str()).collect::<Vec<_>>().join(", ") };
+        if m.cc.is_empty() {
+            format!("to {to}")
+        } else {
+            let cc = m.cc.iter().map(|a| a.email.as_str()).collect::<Vec<_>>().join(", ");
+            format!("to {to} · cc {cc}")
+        }
+    };
+
+    // Optional top meta row: thread tags + right participants stack or tracker-blocked badge.
+    let meta_row = (!s.reader.tags.is_empty() || !s.reader.participants.is_empty() || s.reader.blocked_trackers > 0).then(|| {
+        let mut left = row().gap(6.0).center_y();
+        for t in &s.reader.tags {
+            let mut tag = row().h(20.0).px(7.0).gap(5.0).center_y().fill(i.subtle).border(1.0, i.border);
+            if t.dot {
+                tag = tag.child(el().size(6.0, 6.0).radius(3.0).fill(i.accent));
+            }
+            tag = tag.child(text(t.label.clone()).font(sans(size::XS, 400.0)).color(i.text));
+            left = left.child(tag);
+        }
+        let mut r = row().w_full().mb(8.0).justify_between().center_y().gap(12.0).child(left);
+        if s.reader.blocked_trackers > 0 {
+            let n = s.reader.blocked_trackers;
+            r = r.child(
+                row()
+                    .key("tracker-pill")
+                    .h(22.0)
+                    .px(8.0)
+                    .gap(6.0)
+                    .center_y()
+                    .fill(i.success.alpha(0.10))
+                    .border(1.0, i.success.alpha(0.28))
+                    .child(icon(&icons::SHIELD_CHECK, 13.0).color(i.success))
+                    .child(text(format!("{n} tracker{} blocked", if n == 1 { "" } else { "s" })).font(mono(size::XS)).color(i.success)),
+            );
+        } else if !s.reader.participants.is_empty() {
+            let mut stack = row().gap(2.0).center_y();
+            for p in &s.reader.participants {
+                stack = stack.child(
+                    row()
+                        .size(20.0, 20.0)
+                        .radius(10.0)
+                        .center()
+                        .fill(i.hover)
+                        .border(1.0, i.border)
+                        .child(text(p.initials.clone()).font(mono(10.0)).color(i.emphasis)),
+                );
+            }
+            r = r.child(
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(stack)
+                    .child(text(format!("{} participants", s.reader.participants.len())).font(mono(size::XS)).color(i.muted)),
+            );
+        }
+        r
+    });
+
+    // Route bar (`ReadRouteBar`): provider badge, "Landed in <addr> · <provider>", SPF/DKIM/DMARC badge.
+    let auth_badge: El = match s.reader.auth.as_ref().and_then(pm_core::AuthResults::badge) {
+        Some((label_text, AuthTone::Pass)) => row()
+            .key("auth-badge")
+            .gap(6.0)
+            .center_y()
+            .child(icon(&icons::CHECK, 14.0).color(i.success))
+            .child(text(label_text).font(mono(size::XS)).color(i.success)),
+        Some((label_text, AuthTone::Warn)) => row()
+            .key("auth-badge")
+            .gap(6.0)
+            .center_y()
+            .child(icon(&icons::ALERT_TRIANGLE, 14.0).color(i.warning))
+            .child(text(label_text).font(mono(size::XS)).color(i.warning)),
+        Some((label_text, AuthTone::Neutral)) => {
+            row().key("auth-badge").gap(6.0).center_y().child(text(label_text).font(mono(size::XS)).color(i.muted))
+        }
+        None => text(format!("replies as {}", it.account_email)).font(mono(size::XS)).color(i.muted).truncate(),
+    };
+
+    let mut route = row()
+        .key("reader-route-bar")
         .w_full()
-        .mt(16.0)
-        .py(10.0)
+        .mt(10.0)
+        .min_h(34.0)
+        .py(6.0)
         .px(12.0)
-        .gap(10.0)
+        .gap(8.0)
         .center_y()
         .fill(i.subtle)
         .border(1.0, i.border)
-        .child(account_dot(it.account_color, 8.0))
-        .child(text("Landed in").font(sans(size::SM, 400.0)).color(i.text))
-        .child(text(it.account_email.clone()).font(mono(size::SM)).color(i.emphasis))
-        .child(text(format!("· {provider}")).font(sans(size::SM, 400.0)).color(i.text).truncate())
+        .child(provider_kind_badge(i, provider_kind, ProviderBadgeSize::Sm))
+        .child(
+            row()
+                .gap(5.0)
+                .center_y()
+                .min_w(0.0)
+                .child(text("Landed in").font(sans(size::XS, 400.0)).color(i.text))
+                .child(text(it.account_email.clone()).font(mono(size::XS)).color(i.emphasis))
+                .child(text(format!("· {provider}")).font(sans(size::XS, 400.0)).color(i.muted).truncate()),
+        )
         .child(el().grow(1.0))
-        .child(text(format!("replies as {}", it.account_email)).font(mono(size::XS)).color(i.muted).truncate());
-    let mut earlier = col().w_full().mt(20.0).border_sides([1.0, 0.0, 0.0, 0.0], i.border);
-    for e in &s.body.earlier {
-        earlier = earlier.child(earlier_row(i, e, now));
+        .child(auth_badge);
+    if let Some(hue) = s.reader.route_accent_hue {
+        route = route.child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(2.0).fill(account_hue(hue)));
     }
+
+    // Slot for Package I (`reading-07` on-device AI summary card).
+    let summary_slot = summary_card_slot(s.reader.summary_slot.as_ref(), i);
+
+    // Privacy bar (`reading-06`): shown whenever content remote images are blocked.
+    let privacy_bar = (s.body.blocked_images > 0 && !s.remote_images_allowed()).then(|| {
+        let domain = sender_domain(&from.email);
+        let mut bar = row()
+            .key("privacy-bar")
+            .w_full()
+            .mt(8.0)
+            .py(8.0)
+            .pl(12.0)
+            .pr(10.0)
+            .gap(10.0)
+            .center_y()
+            .fill(i.subtle)
+            .border(1.0, i.border)
+            .child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(2.0).fill(i.warning))
+            .child(icon(&icons::IMAGE_OFF, 14.0).color(i.warning))
+            .child(text("Remote images blocked").font(sans(size::SM, 400.0)).color(i.emphasis).grow(1.0))
+            .child(
+                row()
+                    .key("load-images")
+                    .role("button")
+                    .label("Load images")
+                    .focusable(true)
+                    .h(24.0)
+                    .px(9.0)
+                    .center()
+                    .fill(i.hover)
+                    .hover_fill(i.border)
+                    .border(1.0, i.border_strong)
+                    .on_press(AppState::load_remote_images_once)
+                    .child(text("Load images").font(sans(size::XS, 500.0)).color(i.ink)),
+            );
+        if let Some(dom) = domain {
+            bar = bar.child(
+                row()
+                    .key("always-load-images")
+                    .role("button")
+                    .label(format!("Always load remote images for {dom}"))
+                    .focusable(true)
+                    .h(24.0)
+                    .px(6.0)
+                    .center()
+                    .hover_fill(i.hover)
+                    .on_press(AppState::always_allow_remote_images)
+                    .child(text(format!("Always for {dom}")).font(sans(size::XS, 500.0)).color(i.accent)),
+            );
+        }
+        bar
+    });
+
+    // Earlier collapsed messages + optional middle collapse gap (`reading-01`).
+    let has_earlier = !s.body.earlier.is_empty() || s.reader.collapse_gap.is_some();
+    let has_privacy = privacy_bar.is_some();
+    let earlier_block = has_earlier.then(|| {
+        let mut earlier = col().w_full().mt(10.0);
+        for (idx, e) in s.body.earlier.iter().enumerate() {
+            if idx == 1
+                && let Some(gap) = &s.reader.collapse_gap
+            {
+                if s.reader.collapse_gap_expanded {
+                    for gm in &gap.messages {
+                        earlier = earlier.child(earlier_row(s, i, gm, now));
+                    }
+                } else {
+                    earlier = earlier.child(
+                        row()
+                            .key("collapse-gap")
+                            .role("button")
+                            .label(format!("Expand {} collapsed messages", gap.count))
+                            .focusable(true)
+                            .w_full()
+                            .h(28.0)
+                            .gap(12.0)
+                            .center_y()
+                            .hover_fill(i.hover)
+                            .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+                            .on_press(AppState::toggle_collapse_gap)
+                            .child(
+                                row().w(24.0).center().child(
+                                    row()
+                                        .size(20.0, 20.0)
+                                        .center()
+                                        .fill(i.subtle)
+                                        .border(1.0, i.border)
+                                        .child(text(gap.count.to_string()).font(mono(size::XS)).color(i.emphasis)),
+                                ),
+                            )
+                            .child(
+                                text(format!("{} earlier messages collapsed · {}", gap.count, gap.names))
+                                    .font(mono(size::XS))
+                                    .color(i.muted),
+                            )
+                            .child(el().grow(1.0).h(1.0).fill(i.border))
+                            .child(text(gap.dates.clone()).font(mono(size::XS)).color(i.muted)),
+                    );
+                }
+            }
+            earlier = earlier.child(earlier_row(s, i, e, now));
+        }
+        earlier
+    });
+
+    // Open message header (`ReadMsgHeader`).
+    let sender_avatar = if let Some(preview) = &s.reader.html_preview {
+        let p = paper_ink();
+        row()
+            .size(36.0, 36.0)
+            .center()
+            .fill(p.surface)
+            .border(1.0, p.border_strong)
+            .child(text(preview.brand.clone()).font(sans(size::XS, 600.0)).color(p.accent))
+    } else {
+        avatar(i, &from.initials(), 34.0)
+    };
+
     let head = row()
         .w_full()
-        .mt(if s.body.earlier.is_empty() { 20.0 } else { 0.0 })
-        .py(20.0)
+        .mt(if has_earlier || has_privacy { 0.0 } else { 8.0 })
+        .pt(12.0)
+        .pb(10.0)
         .gap(12.0)
-        .child(avatar(i, &from.initials(), 40.0))
+        .items_start()
+        .child(sender_avatar)
         .child(
             col()
                 .grow(1.0)
@@ -79,82 +350,1065 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
                 .gap(2.0)
                 .child(
                     row()
+                        .w_full()
                         .gap(8.0)
                         .center_y()
-                        .child(text(from.display().to_owned()).font(sans(size::BASE, 600.0)).color(i.ink))
-                        .child(text(from.email.clone()).font(sans(size::SM, 400.0)).color(i.muted).truncate()),
+                        .child(text(from.display().to_owned()).font(sans(size::MD, 600.0)).color(i.ink))
+                        .child(text(from.email.clone()).font(sans(size::SM, 400.0)).color(i.muted).grow(1.0).truncate())
+                        .child(text(full_time(m.date, now)).font(mono(size::XS)).color(i.muted)),
                 )
-                .child(text(format!("to {to}")).font(sans(size::SM, 400.0)).color(i.muted).truncate()),
-        )
-        .child(text(full_time(m.date, now)).font(mono(size::XS)).color(i.muted));
-    let content: El = match (&s.body.html, &s.body.text) {
-        // HTML mail: the sandboxed WKWebView is laid over this slot (see `main.rs`).
-        (Some(_), _) if !rune::is_headless() => {
-            el().key("reader-slot").role("document").label("Message body").w_full().grow(1.0).min_h(240.0).fill(i.surface)
-        }
-        (_, Some(t)) => plain_body(i, t),
-        _ => text("Loading message…").font(mono(size::XS)).color(i.muted).mt(8.0),
+                .child(text(to_line).font(sans(size::SM, 400.0)).color(i.muted).truncate()),
+        );
+
+    // Message body: live WKWebView HTML slot, headless HTML email canvas preview, or native plain body.
+    let content: El = if let Some(preview) = &s.reader.html_preview {
+        html_canvas_preview(i, preview, !s.remote_images_allowed())
+    } else if s.body.html.is_some() && !rune::is_headless() {
+        // HTML mail: the sandboxed WKWebView (themed to match) is laid over this slot (see `main.rs`).
+        el().key("reader-slot")
+            .role("document")
+            .label("Message body")
+            .w_full()
+            .grow(1.0)
+            .min_h(260.0)
+            .fill(i.surface)
+            .border(1.0, i.border_strong)
+            .shadow(12.0, 32.0, i.shadow)
+    } else if let Some(t) = &s.body.text {
+        plain_body(s, i, &m.id, t)
+    } else {
+        text("Loading message…").font(mono(size::XS)).color(i.muted).mt(8.0)
     };
-    let blocked = (s.body.blocked_images > 0).then(|| {
-        row().w_full().mb(12.0).gap(8.0).center_y().child(icon(&icons::SHIELD, 14.0).color(i.muted)).child(
-            text(format!(
-                "Blocked {} remote image{} that could track you",
-                s.body.blocked_images,
-                if s.body.blocked_images == 1 { "" } else { "s" }
-            ))
-            .font(mono(size::XS))
-            .color(i.muted),
+
+    // Optional deployment meta footer (`reading-04`).
+    let deploy_footer = s.reader.deploy_meta.as_ref().map(|(left, link_label, url)| {
+        let url = url.clone();
+        row().w_full().mt(8.0).justify_between().center_y().child(text(left.clone()).font(mono(size::XS)).color(i.muted)).child(
+            row()
+                .key("deploy-open-link")
+                .role("button")
+                .label(link_label.clone())
+                .focusable(true)
+                .gap(4.0)
+                .center_y()
+                .hover_fill(i.hover)
+                .on_press_tx(move |_: &mut AppState, tx: &mut Tx| parts::open(tx, &url))
+                .child(text(link_label.clone()).font(mono(size::XS)).color(i.accent))
+                .child(icon(&icons::ARROW_UP_RIGHT, 12.0).color(i.accent)),
         )
     });
+
+    // Inline image preview 3-column grid (`reading-01`).
+    let inline_grid = (!s.reader.inline_previews.is_empty()).then(|| inline_image_grid(i, &m.id, &s.reader.inline_previews));
+
+    // File attachments strip or 2-column card grid (`inbox-unified` / `reading-09`).
+    let attachments_section = attachments_view(s, i, &m.id);
+
+    // Calendar invite card (`reading-01`).
+    let invite_section = s.reader.invite.as_ref().map(|inv| invite_card(s, i, inv));
+
+    // Link preview card (`reading-01`).
+    let link_section = s.reader.link_card.as_ref().map(|card| link_card(i, card));
+
     // `thread-in`: each message's article is its own keyed element, so opening another (J/K, a
     // click) rises the new one 6 pt into place over `--dur-pane` while the old one fades out
     // under it (`thread-prev`). The HTML webview follows the slot's drawn rect.
-    let article = col()
-        .key(format!("reader-article-{}", m.id.as_str()))
-        .w_full()
-        .max_w(680.0)
-        .grow(1.0)
-        .min_h(0.0)
+    let mut article = col().key(format!("reader-article-{}", m.id.as_str())).w_full().max_w(736.0).min_h(0.0);
+    if let Some(mr) = meta_row {
+        article = article.child(mr);
+    }
+    article = article
         .child(
             text(if m.subject.is_empty() { "(no subject)".to_owned() } else { m.subject.clone() })
                 .key("reader-subject")
-                .font(mono(size::XXL).tracking(-0.48).lh(31.0))
+                .font(mono(size::XL).tracking(-0.40).lh(26.0))
                 .color(i.ink)
                 .wrap(),
         )
         .child(route)
-        .child(if s.body.earlier.is_empty() { el() } else { earlier })
-        .child(head)
-        .children(blocked)
-        .child(content);
-    col().key("reader").grow(1.0).min_w(0.0).h_full().min_h(0.0).fill(i.surface).child(
-        col()
-            .key("reader-scroll")
+        .children(summary_slot)
+        .children(privacy_bar)
+        .children(earlier_block)
+        .child(
+            col()
+                .key("reader-open-msg")
+                .w_full()
+                .child(head)
+                .child(content)
+                .children(deploy_footer)
+                .children(inline_grid)
+                .children(attachments_section)
+                .children(invite_section)
+                .children(link_section),
+        );
+
+    let dense = !s.reader.inline_previews.is_empty() || s.reader.invite.is_some();
+    let scroll_pane = col()
+        .key("reader-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .items_center()
+        .pt(if dense { 14.0 } else { 18.0 })
+        .px(32.0)
+        .pb(12.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child_exit(rune::Transition::opacity())
+        .child_exit_motion(motion::out(motion::FAST))
+        .child(article.transition(motion::rise(6.0)).transition_motion(motion::out(motion::PANE), motion::out(motion::FAST)));
+
+    // Docked-reply slot at bottom of reading pane (for Package C inline composer, or compact trigger bar).
+    let docked = docked_reply_slot(s, i, it.account_color, &it.account_email);
+
+    col().key("reader").grow(1.0).min_w(0.0).h_full().min_h(0.0).fill(i.surface).child(scroll_pane).children(docked)
+}
+
+/// Slot for Package I (`reading-07` on-device AI summary card). Renders nothing when `None`
+/// (honouring the product rule that the AI card is hidden where unavailable or turned off).
+fn summary_card_slot(slot: Option<&SummarySlot>, i: &Ink) -> Option<El> {
+    let slot = slot?;
+    let mut card = col()
+        .key("reader-summary-slot")
+        .w_full()
+        .mt(10.0)
+        .padding(12.0)
+        .gap(6.0)
+        .fill(i.subtle)
+        .border(1.0, i.border)
+        .enter(motion::rise(4.0), motion::PANE)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(icon(&icons::SPARKLES, 14.0).color(i.accent))
+                .child(label("On-device summary", i.emphasis))
+                .child(el().grow(1.0))
+                .child(text(format!("{} messages · Apple Intelligence", slot.message_count)).font(mono(size::XS)).color(i.muted)),
+        );
+    if !slot.collapsed {
+        for b in &slot.bullets {
+            card = card.child(text(format!("· {b}")).font(sans(size::SM, 400.0).lh(20.0)).color(i.text).wrap());
+        }
+    }
+    Some(card)
+}
+
+/// Reusable collapsible forwarded-message card (`reading-04`, shared with Package C inline forward).
+pub fn forwarded_card(i: &Ink, f: &ForwardedExcerpt, accent_hue: u8, expanded: bool) -> El {
+    let mut box_el = col()
+        .key("forwarded-card")
+        .role("button")
+        .label("Toggle forwarded message")
+        .focusable(true)
+        .w_full()
+        .py(8.0)
+        .pl(12.0)
+        .pr(10.0)
+        .gap(3.0)
+        .fill(i.subtle)
+        .hover_fill(i.hover)
+        .border(1.0, i.border)
+        .on_press(AppState::toggle_forwarded_card)
+        .child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(2.0).fill(account_hue(accent_hue)))
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .gap(8.0)
+                .child(text(format!("Forwarded · {} · {}", f.sender, f.when)).font(mono(size::XS)).color(i.muted))
+                .child(
+                    row()
+                        .gap(4.0)
+                        .center_y()
+                        .child(text("arrived at").font(mono(size::XS)).color(i.muted))
+                        .child(text(f.arrived_at.clone()).font(mono(size::XS)).color(i.text)),
+                ),
+        );
+    if expanded {
+        box_el = box_el.child(text(f.full_body.clone()).font(sans(size::XS, 400.0).lh(18.0)).color(i.emphasis).mt(4.0).wrap());
+    } else {
+        box_el = box_el.child(text(f.preview.clone()).font(sans(size::XS, 400.0)).color(i.text).truncate());
+    }
+    box_el
+}
+
+/// Docked-reply slot at the bottom of the reader (Package C replaces/expands this for live inline
+/// reply/forward; in resting state it shows the compact reply/forward trigger bar from Doop).
+fn docked_reply_slot(s: &AppState, i: &Ink, hue: u8, account_email: &str) -> Option<El> {
+    if let Some(fwd) = &s.reader.forwarded_excerpt {
+        let strip = col()
+            .key("reader-docked-slot")
             .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .pt(28.0)
-            .px(40.0)
-            .pb(24.0)
-            .child_exit(rune::Transition::opacity())
-            .child_exit_motion(crate::motion::out(crate::motion::FAST))
+            .items_center()
+            .py(10.0)
+            .px(32.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
+            .fill(i.bg)
             .child(
-                article
-                    .transition(crate::motion::rise(6.0))
-                    .transition_motion(crate::motion::out(crate::motion::PANE), crate::motion::out(crate::motion::FAST)),
-            ),
+                col()
+                    .w_full()
+                    .max_w(736.0)
+                    .gap(8.0)
+                    .child(forwarded_card(i, fwd, s.reader.route_accent_hue.unwrap_or(hue), s.reader.forwarded_expanded))
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_between()
+                            .center_y()
+                            .child(
+                                row()
+                                    .gap(8.0)
+                                    .center_y()
+                                    .child(account_dot(hue, 6.0))
+                                    .child(text(format!("Forward as {account_email}")).font(mono(size::XS)).color(i.muted)),
+                            )
+                            .child(
+                                button(i, "docked-forward-btn", "Forward", Some("F"), Tone::Ghost, Size::Sm)
+                                    .on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::Forward)),
+                            ),
+                    ),
+            );
+        return Some(strip);
+    }
+
+    let is_receipt_prompt = s.reader.reply_bar_prompt.as_deref().is_some_and(|p| p.starts_with("Forward"));
+    let prompt_prefix = s.reader.reply_bar_prompt.as_deref().unwrap_or("Reply as");
+    let default_kind = if is_receipt_prompt { pm_core::DraftKind::Forward } else { pm_core::DraftKind::Reply };
+
+    let mut trigger = row()
+        .key("docked-reply-trigger")
+        .role("button")
+        .label(format!("{prompt_prefix} {account_email}"))
+        .focusable(true)
+        .w_full()
+        .max_w(736.0)
+        .h(36.0)
+        .px(12.0)
+        .gap(10.0)
+        .center_y()
+        .fill(i.subtle)
+        .hover_fill(i.hover)
+        .border(1.0, i.border)
+        .on_press(move |s: &mut AppState| s.open_answer(default_kind))
+        .child(account_dot(hue, 6.0))
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(5.0)
+                .center_y()
+                .child(text(prompt_prefix.to_owned()).font(sans(size::SM, 400.0)).color(i.muted))
+                .child(text(format!("{account_email}…")).font(mono(size::XS)).color(i.emphasis).truncate()),
+        );
+
+    if is_receipt_prompt {
+        trigger = trigger
+            .child(
+                row()
+                    .key("docked-hint-forward")
+                    .role("button")
+                    .label("Forward")
+                    .focusable(true)
+                    .gap(6.0)
+                    .center_y()
+                    .on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::Forward))
+                    .child(kbd(i, "F"))
+                    .child(text("Forward").font(sans(size::XS, 400.0)).color(i.muted)),
+            )
+            .child(
+                row()
+                    .key("docked-hint-archive")
+                    .role("button")
+                    .label("Archive")
+                    .focusable(true)
+                    .ml(6.0)
+                    .gap(6.0)
+                    .center_y()
+                    .on_press(AppState::archive)
+                    .child(kbd(i, "E"))
+                    .child(text("Archive").font(sans(size::XS, 400.0)).color(i.muted)),
+            );
+    } else {
+        trigger = trigger
+            .child(
+                row()
+                    .key("docked-hint-reply")
+                    .role("button")
+                    .label("Reply")
+                    .focusable(true)
+                    .gap(6.0)
+                    .center_y()
+                    .on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::Reply))
+                    .child(kbd(i, "R"))
+                    .child(text("Reply").font(sans(size::XS, 400.0)).color(i.muted)),
+            )
+            .child(
+                row()
+                    .key("docked-hint-reply-all")
+                    .role("button")
+                    .label("Reply all")
+                    .focusable(true)
+                    .ml(6.0)
+                    .gap(6.0)
+                    .center_y()
+                    .on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::ReplyAll))
+                    .child(kbd(i, "A"))
+                    .child(text("Reply all").font(sans(size::XS, 400.0)).color(i.muted)),
+            )
+            .child(
+                row()
+                    .key("docked-hint-forward")
+                    .role("button")
+                    .label("Forward")
+                    .focusable(true)
+                    .ml(6.0)
+                    .gap(6.0)
+                    .center_y()
+                    .on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::Forward))
+                    .child(kbd(i, "F"))
+                    .child(text("Forward").font(sans(size::XS, 400.0)).color(i.muted)),
+            );
+    }
+
+    Some(
+        col()
+            .key("reader-docked-slot")
+            .w_full()
+            .items_center()
+            .py(8.0)
+            .px(32.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
+            .fill(i.bg)
+            .child(trigger),
     )
 }
 
-fn plain_body(i: &Ink, t: &str) -> El {
-    let mut c = col().key("reader-text").w_full().gap(16.0);
-    for para in t.split("\n\n").map(str::trim).filter(|p| !p.is_empty()) {
-        let quoted = para.lines().all(|l| l.trim_start().starts_with('>'));
-        let body = para.lines().map(|l| l.trim_start_matches('>').trim_start()).collect::<Vec<_>>().join("\n");
-        let t = text(body).font(sans(size::BASE, 400.0).lh(26.0)).color(if quoted { i.muted } else { i.emphasis }).wrap().selectable(true);
-        c = c.child(if quoted { row().pl(12.0).border_sides([0.0, 0.0, 0.0, 2.0], i.border_strong).child(t) } else { t });
+/// Renders plain-text bodies with paragraphs, inline code spans, terminal/log code blocks
+/// (`reading-04`), and collapsible quoted text (`"14 lines hidden"`, `reading-01`).
+fn plain_body(s: &AppState, i: &Ink, msg_id: &MessageId, raw_text: &str) -> El {
+    let (visible, quoted) = split_quoted_text(raw_text);
+    let blocks = parse_plain_blocks(&visible);
+    let compact = !s.reader.inline_previews.is_empty() || s.reader.invite.is_some();
+    let mut c = col().key("reader-text").w_full().gap(if compact { 8.0 } else { 12.0 });
+    for block in blocks {
+        match block {
+            PlainBlock::Paragraph(spans) => {
+                c = c.child(render_paragraph(i, &spans, compact));
+            }
+            PlainBlock::Quote { text: q, .. } => {
+                c = c.child(
+                    row()
+                        .w_full()
+                        .pl(12.0)
+                        .border_sides([0.0, 0.0, 0.0, 2.0], i.border_strong)
+                        .child(text(q).font(sans(size::MD, 400.0).lh(22.0)).color(i.muted).wrap().selectable(true)),
+                );
+            }
+            PlainBlock::CodeBlock { header, status, lines } => {
+                c = c.child(render_code_block(i, header.as_deref(), status.as_deref(), &lines));
+            }
+            PlainBlock::Forwarded(f) => {
+                c = c.child(forwarded_card(i, &f, s.reader.route_accent_hue.unwrap_or(0), s.reader.forwarded_expanded));
+            }
+        }
     }
-    col().w_full().key("reader-text-scroll").grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(c)
+
+    if let Some((quoted_raw, count)) = quoted {
+        let expanded = s.reader.expanded_quotes.contains(msg_id);
+        let id = msg_id.clone();
+        let label_text =
+            if expanded { "Hide quoted text".to_owned() } else { format!("{count} line{} hidden", if count == 1 { "" } else { "s" }) };
+        c = c.child(
+            row().w_full().child(
+                row()
+                    .key("quote-fold-toggle")
+                    .role("button")
+                    .label(if expanded { "Hide quoted text" } else { "Show quoted text" })
+                    .focusable(true)
+                    .h(22.0)
+                    .px(8.0)
+                    .gap(6.0)
+                    .center_y()
+                    .fill(i.subtle)
+                    .hover_fill(i.hover)
+                    .border(1.0, i.border)
+                    .on_press(move |s: &mut AppState| s.toggle_quote_fold(&id))
+                    .child(icon(&icons::ELLIPSIS, 13.0).color(i.muted))
+                    .child(text(label_text).font(mono(size::XS)).color(i.muted)),
+            ),
+        );
+        if expanded {
+            let quoted_body =
+                quoted_raw.lines().map(|l| l.trim_start().trim_start_matches('>').trim_start()).collect::<Vec<_>>().join("\n");
+            c = c.child(
+                col()
+                    .key("quote-fold-content")
+                    .w_full()
+                    .pl(12.0)
+                    .py(4.0)
+                    .border_sides([0.0, 0.0, 0.0, 2.0], i.border_strong)
+                    .enter(motion::rise(4.0), motion::ROW)
+                    .child(text(quoted_body).font(sans(size::SM, 400.0).lh(20.0)).color(i.muted).wrap().selectable(true)),
+            );
+        }
+    }
+    c
+}
+
+fn render_paragraph(i: &Ink, spans: &[InlineSpan], compact: bool) -> El {
+    let (fs, lh) = if compact { (size::MD, 21.0) } else { (size::MD, 22.0) };
+    let has_code = spans.iter().any(|sp| matches!(sp, InlineSpan::Code(_)));
+    if !has_code {
+        let joined: String = spans
+            .iter()
+            .map(|sp| match sp {
+                InlineSpan::Text(t) | InlineSpan::Code(t) => t.as_str(),
+            })
+            .collect();
+        return text(joined).font(sans(fs, 400.0).lh(lh)).color(i.emphasis).wrap().selectable(true);
+    }
+    // Inline code chips flowing naturally with prose words (`reading-04`), gluing trailing punctuation.
+    let mut r = row().w_full().flex_wrap().center_y().gap(4.0);
+    let mut idx = 0usize;
+    while idx < spans.len() {
+        match &spans[idx] {
+            InlineSpan::Text(t) => {
+                for word in t.split_whitespace() {
+                    r = r.child(text(word.to_owned()).font(sans(fs, 400.0).lh(lh)).color(i.emphasis));
+                }
+            }
+            InlineSpan::Code(code) => {
+                let chip = row()
+                    .px(4.0)
+                    .py(1.0)
+                    .fill(i.subtle)
+                    .border(1.0, i.border)
+                    .child(text(code.clone()).font(mono(size::XS)).color(i.emphasis));
+                // Glue immediate leading punctuation (e.g. `.` or `,`) from the following Text span.
+                if let Some(InlineSpan::Text(next)) = spans.get(idx + 1)
+                    && let Some(first_ch) = next.chars().next()
+                    && matches!(first_ch, '.' | ',' | ';' | ':' | ')' | ']' | '!' | '?')
+                {
+                    let punct_len =
+                        next.chars().take_while(|c| matches!(c, '.' | ',' | ';' | ':' | ')' | ']' | '!' | '?')).map(char::len_utf8).sum();
+                    let (punct, rest) = next.split_at(punct_len);
+                    r = r.child(row().center_y().child(chip).child(text(punct.to_owned()).font(sans(fs, 400.0).lh(lh)).color(i.emphasis)));
+                    for word in rest.split_whitespace() {
+                        r = r.child(text(word.to_owned()).font(sans(fs, 400.0).lh(lh)).color(i.emphasis));
+                    }
+                    idx += 2;
+                    continue;
+                }
+                r = r.child(chip);
+            }
+        }
+        idx += 1;
+    }
+    r
+}
+
+fn render_code_block(i: &Ink, header: Option<&str>, status: Option<&str>, lines: &[CodeLine]) -> El {
+    let mut box_el = col().key("reader-code-block").w_full().border(1.0, i.border).fill(i.bg);
+    if header.is_some() || status.is_some() {
+        let mut h =
+            row().w_full().py(6.0).px(12.0).justify_between().center_y().fill(i.subtle).border_sides([0.0, 0.0, 1.0, 0.0], i.border);
+        if let Some(hdr) = header {
+            h = h.child(text(hdr.to_owned()).font(mono(size::XS)).color(i.muted));
+        }
+        if let Some(st) = status {
+            let st_color =
+                if st.to_ascii_lowercase().contains("exit code") || st.to_ascii_lowercase().contains("fail") { i.danger } else { i.muted };
+            h = h.child(text(st.to_owned()).font(mono(size::XS)).color(st_color));
+        }
+        box_el = box_el.child(h);
+    }
+    let mut body = col().w_full().py(10.0).px(12.0).gap(3.0);
+    for line in lines {
+        let msg_color = if line.danger {
+            i.danger
+        } else if line.muted {
+            i.muted
+        } else {
+            i.text
+        };
+        let mut r = row().w_full().gap(8.0).items_start();
+        if let Some(ts) = &line.timestamp {
+            r = r.child(text(ts.clone()).font(mono(size::XS).lh(19.0)).color(i.icon).w(56.0));
+        }
+        let content_el: El = if let Some(em) = &line.highlight_prefix {
+            text(format!("{em} {}", line.text)).font(mono(size::XS).lh(19.0)).color(i.emphasis).wrap().grow(1.0)
+        } else {
+            text(line.text.clone()).font(mono(size::XS).lh(19.0)).color(msg_color).wrap().grow(1.0)
+        };
+        body = body.child(r.child(content_el));
+    }
+    box_el.child(body)
+}
+
+/// Dark-framed white-paper HTML email canvas for headless/sample preview (`reading-06-html-email`).
+fn html_canvas_preview(i: &Ink, preview: &HtmlCanvasPreview, show_blocked_banner: bool) -> El {
+    let p = paper_ink();
+    let mut inner = col().key("html-email-canvas").w_full().fill(p.surface).pt(22.0).px(26.0).pb(18.0).child(
+        row()
+            .w_full()
+            .pb(14.0)
+            .justify_between()
+            .center_y()
+            .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
+            .child(text(preview.brand.clone()).font(sans(size::XL, 600.0).tracking(-0.4)).color(p.accent))
+            .child(text(preview.ref_id.clone()).font(mono(size::XS)).color(p.muted)),
+    );
+
+    if show_blocked_banner && let Some(name) = &preview.blocked_banner_name {
+        let dims = preview.blocked_banner_dims.as_deref().unwrap_or("external");
+        inner = inner.child(
+            row()
+                .key("blocked-banner-placeholder")
+                .w_full()
+                .mt(14.0)
+                .py(9.0)
+                .px(12.0)
+                .justify_between()
+                .center_y()
+                .gap(10.0)
+                .fill(p.subtle)
+                .border(1.0, p.border)
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(icon(&icons::IMAGE, 14.0).color(p.icon))
+                        .child(text(format!("Blocked remote image · {name}")).font(sans(size::XS, 400.0)).color(p.muted)),
+                )
+                .child(text(dims.to_owned()).font(mono(size::XS)).color(p.muted)),
+        );
+    }
+
+    // Payout hero block.
+    inner = inner.child(
+        col()
+            .w_full()
+            .mt(16.0)
+            .child(label(&preview.eyebrow, p.muted))
+            .child(
+                row()
+                    .w_full()
+                    .mt(6.0)
+                    .justify_between()
+                    .center_y()
+                    .gap(12.0)
+                    .child(text(preview.amount.clone()).font(sans(size::XXXL, 600.0).tracking(-0.64)).color(p.ink))
+                    .child(
+                        row()
+                            .h(22.0)
+                            .px(8.0)
+                            .gap(6.0)
+                            .center_y()
+                            .fill(p.success.alpha(0.08))
+                            .border(1.0, p.success.alpha(0.28))
+                            .child(el().size(6.0, 6.0).radius(3.0).fill(p.success))
+                            .child(text(preview.status_pill.clone()).font(mono(size::XS)).color(p.success)),
+                    ),
+            )
+            .child(text(preview.intro.clone()).font(sans(size::SM, 400.0).lh(20.0)).color(p.text).mt(6.0).wrap()),
+    );
+
+    // Breakdown ledger.
+    let mut ledger = col().w_full().mt(16.0).border_sides([1.0, 0.0, 0.0, 0.0], p.border);
+    for (idx, (k, v, bold)) in preview.ledger.iter().enumerate() {
+        let last = idx + 1 == preview.ledger.len();
+        let before_total = idx + 2 == preview.ledger.len();
+        let mut r = row()
+            .w_full()
+            .py(if *bold { 9.0 } else { 8.0 })
+            .justify_between()
+            .center_y()
+            .child(text(k.clone()).font(sans(size::SM, if *bold { 600.0 } else { 400.0 })).color(if *bold { p.ink } else { p.text }))
+            .child(
+                text(v.clone())
+                    .font(if *bold { rune::TextStyle::new(size::SM, 500.0).mono().features("'calt' 0") } else { mono(size::SM) })
+                    .color(if *bold {
+                        p.ink
+                    } else if idx == 0 {
+                        p.emphasis
+                    } else {
+                        p.muted
+                    }),
+            );
+        if !last {
+            r = r.border_sides([0.0, 0.0, 1.0, 0.0], if before_total { p.border_strong } else { p.border });
+        }
+        ledger = ledger.child(r);
+    }
+    inner = inner.child(ledger);
+
+    // Branded CTA + Trace ID.
+    let cta_url = preview.cta_url.clone();
+    inner = inner.child(
+        row()
+            .w_full()
+            .mt(14.0)
+            .pt(14.0)
+            .justify_between()
+            .center_y()
+            .gap(12.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
+            .child(
+                row()
+                    .key("html-cta-btn")
+                    .role("button")
+                    .label(preview.cta_label.clone())
+                    .focusable(true)
+                    .h(34.0)
+                    .px(16.0)
+                    .gap(6.0)
+                    .center_y()
+                    .fill(p.accent)
+                    .hover_fill(p.accent.alpha(0.9))
+                    .on_press_tx(move |_: &mut AppState, tx: &mut Tx| parts::open(tx, &cta_url))
+                    .child(text(preview.cta_label.clone()).font(sans(size::SM, 500.0)).color(p.on_accent))
+                    .child(icon(&icons::ARROW_UP_RIGHT, 14.0).color(p.on_accent)),
+            )
+            .child(text(preview.trace_id.clone()).font(mono(size::XS)).color(p.muted)),
+    );
+
+    // Footer band (full bleed inside card).
+    let footer = row()
+        .w_full()
+        .py(11.0)
+        .px(26.0)
+        .justify_between()
+        .center_y()
+        .fill(p.subtle)
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
+        .child(text(preview.footer_left.clone()).font(sans(size::XS, 400.0)).color(p.muted))
+        .child(text(preview.footer_right.clone()).font(mono(size::XS)).color(p.text));
+
+    col()
+        .key("html-canvas-frame")
+        .w_full()
+        .mt(4.0)
+        .padding(1.0)
+        .fill(p.surface)
+        .border(1.0, i.border_strong)
+        .shadow(12.0, 32.0, i.shadow)
+        .enter(motion::rise(5.0), motion::PANE)
+        .child(inner)
+        .child(footer)
+}
+
+/// 3-column inline image preview cards (`reading-01`).
+fn inline_image_grid(i: &Ink, msg_id: &MessageId, previews: &[InlineImagePreview]) -> El {
+    let mut grid = row().w_full().mt(8.0).gap(8.0);
+    for (idx, p) in previews.iter().enumerate() {
+        let att_id = p.att_id.clone();
+        let drag_msg = msg_id.clone();
+        let drag_att = p.att_id.clone();
+        let thumb = match p.schematic {
+            InlineSchematic::RoleMatrix => col()
+                .w_full()
+                .h(68.0)
+                .py(6.0)
+                .px(8.0)
+                .justify_between()
+                .fill(i.subtle)
+                .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+                .child(
+                    row()
+                        .w_full()
+                        .pb(4.0)
+                        .justify_between()
+                        .center_y()
+                        .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+                        .child(text("ROLES").font(mono(10.0)).color(i.emphasis))
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .child(row().w(14.0).center().child(text("R").font(mono(10.0)).color(i.muted)))
+                                .child(row().w(14.0).center().child(text("W").font(mono(10.0)).color(i.muted))),
+                        ),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .gap(4.0)
+                        .child(
+                            row().w_full().justify_between().center_y().child(text("Intake").font(sans(10.0, 400.0)).color(i.text)).child(
+                                row()
+                                    .gap(6.0)
+                                    .child(row().w(14.0).center().child(icon(&icons::CHECK, 10.0).color(i.success)))
+                                    .child(row().w(14.0).center().child(icon(&icons::CHECK, 10.0).color(i.success))),
+                            ),
+                        )
+                        .child(
+                            row().w_full().justify_between().center_y().child(text("Matters").font(sans(10.0, 400.0)).color(i.text)).child(
+                                row()
+                                    .gap(6.0)
+                                    .child(row().w(14.0).center().child(icon(&icons::CHECK, 10.0).color(i.success)))
+                                    .child(row().w(14.0).center().child(text("-").font(mono(10.0)).color(i.icon))),
+                            ),
+                        ),
+                ),
+            InlineSchematic::IntakeWorkspace => col()
+                .w_full()
+                .h(68.0)
+                .py(6.0)
+                .px(8.0)
+                .gap(5.0)
+                .fill(i.subtle)
+                .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+                .child(
+                    row()
+                        .w_full()
+                        .pb(4.0)
+                        .gap(5.0)
+                        .center_y()
+                        .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+                        .child(el().size(5.0, 5.0).radius(2.5).fill(i.border_strong))
+                        .child(text("Fernhill / Intake").font(mono(10.0)).color(i.muted).truncate()),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .grow(1.0)
+                        .gap(6.0)
+                        .child(
+                            col()
+                                .w(52.0)
+                                .pr(5.0)
+                                .gap(4.0)
+                                .justify_center()
+                                .border_sides([0.0, 1.0, 0.0, 0.0], i.border)
+                                .child(
+                                    row()
+                                        .pl(4.0)
+                                        .border_sides([0.0, 0.0, 0.0, 2.0], i.accent)
+                                        .child(text("Queue").font(sans(10.0, 400.0)).color(i.emphasis)),
+                                )
+                                .child(text("Docs").font(sans(10.0, 400.0)).color(i.icon).pl(6.0)),
+                        )
+                        .child(
+                            row()
+                                .grow(1.0)
+                                .h_full()
+                                .center()
+                                .gap(4.0)
+                                .fill(i.bg)
+                                .border(1.0, i.border_strong)
+                                .child(icon(&icons::UPLOAD, 11.0).color(i.muted))
+                                .child(text("PDF drop").font(mono(10.0)).color(i.muted)),
+                        ),
+                ),
+            InlineSchematic::SeatUsage => {
+                let mut bars = row().w_full().h(11.0).gap(2.0);
+                for b in 0..16 {
+                    let cell = if b < 12 {
+                        el().grow(1.0).h_full().fill(i.text)
+                    } else if b < 14 {
+                        el().grow(1.0).h_full().fill(i.border_strong)
+                    } else {
+                        el().grow(1.0).h_full().border(1.0, i.border_strong)
+                    };
+                    bars = bars.child(cell);
+                }
+                col()
+                    .w_full()
+                    .h(68.0)
+                    .py(6.0)
+                    .px(8.0)
+                    .justify_between()
+                    .fill(i.subtle)
+                    .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_between()
+                            .center_y()
+                            .child(text("SEATS").font(mono(10.0)).color(i.muted))
+                            .child(text("14 / 16").font(mono(10.0)).color(i.ink)),
+                    )
+                    .child(bars)
+                    .child(text("+ m.brooks, t.osei").font(mono(10.0)).color(i.muted).truncate())
+            }
+            InlineSchematic::Generic => row()
+                .w_full()
+                .h(68.0)
+                .center()
+                .fill(i.subtle)
+                .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+                .child(icon(&icons::IMAGE, 20.0).color(i.icon)),
+        };
+
+        grid = grid.child(
+            col()
+                .key(format!("inline-img-{idx}"))
+                .role("button")
+                .label(format!("Preview {}", p.filename))
+                .focusable(true)
+                .grow(1.0)
+                .min_w(0.0)
+                .fill(i.bg)
+                .border(1.0, i.border)
+                .hover_fill(i.hover)
+                .on_press(move |s: &mut AppState| s.open_quick_look_by_id(&att_id))
+                .drag_out(move |s: &AppState| s.drag_out_attachment(&drag_msg, &drag_att))
+                .child(thumb)
+                .child(
+                    row()
+                        .w_full()
+                        .h(24.0)
+                        .px(8.0)
+                        .gap(6.0)
+                        .justify_between()
+                        .center_y()
+                        .child(text(p.filename.clone()).font(sans(11.0, 400.0)).color(i.emphasis).grow(1.0).truncate())
+                        .child(text(p.size_label.clone()).font(mono(11.0)).color(i.muted)),
+                ),
+        );
+    }
+    grid
+}
+
+/// File attachments: single inline tile (`inbox-unified`) or 2-column card grid (`reading-09`).
+fn attachments_view(s: &AppState, i: &Ink, msg_id: &MessageId) -> Option<El> {
+    let files = s.reader.file_attachments();
+    if files.is_empty() {
+        return None;
+    }
+    let active_ql = s.reader.quick_look.as_ref().map(|q| q.index);
+
+    if files.len() == 1 {
+        let att = files[0];
+        let active = active_ql == Some(0);
+        let drag_msg = msg_id.clone();
+        let drag_att = att.id.clone();
+        return Some(
+            row().w_full().mt(16.0).gap(8.0).child(
+                row()
+                    .key("att-tile-0")
+                    .role("button")
+                    .label(format!("Preview {}", att.filename))
+                    .focusable(true)
+                    .h(34.0)
+                    .px(10.0)
+                    .gap(8.0)
+                    .center_y()
+                    .fill(if active { i.accent_soft } else { i.subtle })
+                    .hover_fill(if active { i.accent_soft } else { i.hover })
+                    .border(1.0, if active { i.accent } else { i.border })
+                    .on_press(|s: &mut AppState| s.open_quick_look(0))
+                    .drag_out(move |s: &AppState| s.drag_out_attachment(&drag_msg, &drag_att))
+                    .child(icon(&icons::PAPERCLIP, 14.0).color(if active { i.accent } else { i.icon }))
+                    .child(text(att.filename.clone()).font(sans(size::XS, 400.0)).color(if active { i.ink } else { i.emphasis }))
+                    .child(text(pm_core::format_size(att.size)).font(mono(size::XS)).color(i.muted)),
+            ),
+        );
+    }
+
+    let total = pm_core::format_size(s.reader.total_attachment_size());
+    let mut section =
+        col().key("reader-attachments").w_full().mt(18.0).pt(14.0).gap(10.0).border_sides([1.0, 0.0, 0.0, 0.0], i.border).child(
+            row().w_full().justify_between().center_y().child(label(format!("{} Attachments · {total}", files.len()), i.muted)).child(
+                row()
+                    .key("att-download-all")
+                    .role("button")
+                    .label("Download all attachments")
+                    .focusable(true)
+                    .px(4.0)
+                    .h(20.0)
+                    .center()
+                    .hover_fill(i.hover)
+                    .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.save_all_attachments(tx))
+                    .child(text("Download all").font(mono(size::XS)).color(i.accent)),
+            ),
+        );
+
+    let mut grid = col().w_full().gap(8.0);
+    for (row_idx, pair) in files.chunks(2).enumerate() {
+        let mut r = row().w_full().gap(8.0);
+        for (col_idx, att) in pair.iter().enumerate() {
+            let idx = row_idx * 2 + col_idx;
+            let active = active_ql == Some(idx);
+            let meta = s.reader.attachment_meta_overrides.get(&att.id).cloned().unwrap_or_else(|| att.card_meta());
+            r = r.child(attachment_card(i, msg_id, att, idx, &meta, active));
+        }
+        if pair.len() == 1 {
+            r = r.child(el().grow(1.0).min_w(0.0));
+        }
+        grid = grid.child(r);
+    }
+    section = section.child(grid);
+    Some(section)
+}
+
+fn attachment_card(i: &Ink, msg_id: &MessageId, att: &Attachment, idx: usize, meta: &str, active: bool) -> El {
+    let drag_msg = msg_id.clone();
+    let drag_att = att.id.clone();
+    row()
+        .key(format!("att-tile-{idx}"))
+        .role("button")
+        .label(format!("Preview {}", att.filename))
+        .focusable(true)
+        .grow(1.0)
+        .min_w(0.0)
+        .h(54.0)
+        .px(12.0)
+        .gap(10.0)
+        .center_y()
+        .fill(if active { i.accent_soft } else { i.subtle })
+        .hover_fill(if active { i.accent_soft } else { i.hover })
+        .border(1.0, if active { i.accent } else { i.border })
+        .on_press(move |s: &mut AppState| s.open_quick_look(idx))
+        .drag_out(move |s: &AppState| s.drag_out_attachment(&drag_msg, &drag_att))
+        .child(icon(file_icon(att), 16.0).color(if active { i.accent } else { i.icon }))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text(att.filename.clone()).font(sans(size::SM, 400.0)).color(if active { i.ink } else { i.emphasis }).truncate())
+                .child(text(meta.to_owned()).font(mono(size::XS)).color(i.muted).truncate()),
+        )
+}
+
+/// ICS calendar invite card with RSVP buttons and "Add to iCloud calendar" (`reading-01`).
+fn invite_card(s: &AppState, i: &Ink, inv: &CalendarInvite) -> El {
+    let status = s.reader.effective_rsvp(inv);
+    let (day_name, day_num) = inv.day_badge();
+    let dot_color = match status {
+        RsvpStatus::NeedsAction => i.warning,
+        RsvpStatus::Accepted => i.success,
+        RsvpStatus::Tentative => i.accent,
+        RsvpStatus::Declined => i.danger,
+    };
+
+    let accept_tone = if matches!(status, RsvpStatus::NeedsAction | RsvpStatus::Accepted) { Tone::Ink } else { Tone::Ghost };
+    let tentative_tone = if status == RsvpStatus::Tentative { Tone::Ink } else { Tone::Ghost };
+    let decline_tone = if status == RsvpStatus::Declined { Tone::Ink } else { Tone::Ghost };
+
+    col()
+        .key("invite-card")
+        .w_full()
+        .mt(8.0)
+        .border(1.0, i.border)
+        .fill(i.subtle)
+        .enter(motion::rise(5.0), motion::PANE)
+        .child(
+            row()
+                .w_full()
+                .py(8.0)
+                .px(12.0)
+                .gap(12.0)
+                .center_y()
+                .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+                .child(
+                    col()
+                        .size(38.0, 38.0)
+                        .center()
+                        .fill(i.bg)
+                        .border(1.0, i.border)
+                        .child(text(day_name.to_uppercase()).font(mono(10.0).lh(12.0)).color(i.accent))
+                        .child(text(day_num).font(mono(16.0).lh(18.0)).color(i.ink)),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .justify_between()
+                                .center_y()
+                                .gap(8.0)
+                                .child(text(inv.summary.clone()).font(sans(size::SM, 500.0)).color(i.ink).grow(1.0).truncate())
+                                .child(
+                                    row()
+                                        .key("invite-rsvp-status")
+                                        .h(20.0)
+                                        .px(7.0)
+                                        .gap(6.0)
+                                        .center_y()
+                                        .fill(i.bg)
+                                        .border(1.0, i.border)
+                                        .child(el().size(6.0, 6.0).radius(3.0).fill(dot_color))
+                                        .child(text(status.label()).font(mono(11.0)).color(i.emphasis)),
+                                ),
+                        )
+                        .child(text(inv.summary_line()).font(mono(size::XS)).color(i.muted).truncate()),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .py(7.0)
+                .px(12.0)
+                .gap(6.0)
+                .center_y()
+                .child(
+                    button(i, "rsvp-accept", "Accept", None, accept_tone, Size::Sm)
+                        .on_press(|s: &mut AppState| s.send_rsvp(RsvpStatus::Accepted)),
+                )
+                .child(
+                    button(i, "rsvp-tentative", "Tentative", None, tentative_tone, Size::Sm)
+                        .on_press(|s: &mut AppState| s.send_rsvp(RsvpStatus::Tentative)),
+                )
+                .child(
+                    button(i, "rsvp-decline", "Decline", None, decline_tone, Size::Sm)
+                        .on_press(|s: &mut AppState| s.send_rsvp(RsvpStatus::Declined)),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    row()
+                        .key("invite-add-cal")
+                        .role("button")
+                        .label("Add to iCloud calendar")
+                        .focusable(true)
+                        .h(26.0)
+                        .px(10.0)
+                        .gap(8.0)
+                        .center_y()
+                        .fill(i.bg)
+                        .hover_fill(i.hover)
+                        .border(1.0, i.border)
+                        .on_press(AppState::add_invite_to_calendar)
+                        .child(account_dot(7, 6.0))
+                        .child(text("Add to iCloud calendar").font(sans(size::XS, 400.0)).color(i.emphasis))
+                        .child(icon(&icons::CHEVRON_DOWN, 12.0).color(i.icon)),
+                ),
+        )
+}
+
+/// Link preview card (`reading-01`).
+fn link_card(i: &Ink, card: &LinkCard) -> El {
+    let url = card.url.clone();
+    row()
+        .key("link-card")
+        .role("button")
+        .label(format!("Open {}", card.title))
+        .focusable(true)
+        .w_full()
+        .mt(8.0)
+        .py(8.0)
+        .px(12.0)
+        .gap(12.0)
+        .center_y()
+        .fill(i.bg)
+        .hover_fill(i.subtle)
+        .border(1.0, i.border)
+        .on_press_tx(move |_: &mut AppState, tx: &mut Tx| parts::open(tx, &url))
+        .child(row().size(32.0, 32.0).center().fill(i.subtle).border(1.0, i.border).child(icon(&icons::BOOK, 16.0).color(i.emphasis)))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(text(card.title.clone()).font(sans(size::SM, 500.0)).color(i.emphasis).truncate())
+                .child(text(card.url_display.clone()).font(mono(size::XS)).color(i.muted).truncate()),
+        )
+        .child(icon(&icons::EXTERNAL, 14.0).color(i.icon))
 }
 
 /// "Fri, 4 Dec 2026 at 9:41", for reply attributions and forwarded headers.

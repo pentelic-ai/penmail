@@ -339,6 +339,8 @@ pub struct AppState {
     pub sidebar_hidden: bool,
     /// Sample runs: the last sent draft, which undo send hands back.
     pub sample_sent: Option<Compose>,
+    /// Reading-pane state: attachments, Quick Look, Reading Mode, auth badge, invites, thread fold.
+    pub reader: crate::reader_state::ReaderState,
 }
 
 impl AppState {
@@ -396,6 +398,7 @@ impl AppState {
             last_system_dark: AtomicBool::new(true),
             approval: None,
             vault_synced_at: None,
+            reader: crate::reader_state::ReaderState::default(),
         }
     }
 
@@ -641,6 +644,7 @@ impl AppState {
         self.selected = Some(idx);
         if self.sample {
             self.body = crate::sample::body(&self.items[idx]);
+            crate::sample::apply_reader(self, idx);
             return;
         }
         let Some(ctx) = crate::worker::ctx() else { return };
@@ -651,26 +655,14 @@ impl AppState {
     fn load_selected_body(&mut self, store: &pm_store::Store) {
         let Some(item) = self.selected_item().cloned() else {
             self.body = Body::default();
+            self.reader.reset_for_message();
             return;
         };
         if self.body.id.as_ref() == Some(&item.meta.id) {
             return;
         }
-        let earlier: Vec<_> = store
-            .thread(&item.meta.thread)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|m| m.id != item.meta.id && m.date <= item.meta.date)
-            .collect();
-        match store.body(&item.meta.id) {
-            Ok(Some(raw)) => self.body = Body { earlier, ..render_body(&item.meta.id, &raw) },
-            _ => {
-                self.body = Body { id: Some(item.meta.id.clone()), earlier, ..Body::default() };
-                if let Some(account) = self.account(&item.meta.account).cloned() {
-                    crate::worker::load_body(account, item.meta.clone());
-                }
-            }
-        }
+        let raw = store.body(&item.meta.id).ok().flatten();
+        self.sync_reader_for_store(store, &item, raw.as_deref());
     }
 }
 
@@ -1239,6 +1231,7 @@ impl AppState {
 ///
 /// `Body.html` keeps the sanitized body fragment so the reader can wrap it dynamically for Dark
 /// or Light mode and re-render live when the appearance changes.
+#[allow(dead_code)]
 pub fn render_body(id: &MessageId, raw: &[u8]) -> Body {
     let parsed = pm_sync::parse::body(raw);
     let (html, blocked) = match &parsed.html {

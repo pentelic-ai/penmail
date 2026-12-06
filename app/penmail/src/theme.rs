@@ -184,6 +184,12 @@ pub fn ink() -> Ink {
     Ink::dark()
 }
 
+/// The light scale (`data-doop-theme="light"`, brand-03), used for white-paper HTML email
+/// canvases (`reading-06`) and PDF page previews (`reading-09`) inside dark chrome.
+pub fn paper_ink() -> Ink {
+    Ink { shadow: Color::BLACK.alpha(0.18), ..Ink::light() }
+}
+
 /// The eight account hues (`--acct-1..8`): only ever an 8 pt dot or a 2 pt rule.
 pub fn account_hue(i: u8) -> Color {
     const HUES: [&str; 8] = ["#E5736A", "#D9A441", "#8DB654", "#4FB3A9", "#5AA7E0", "#9C86E8", "#D97BA8", "#8C96A3"];

@@ -1024,8 +1024,20 @@ pub fn load_body(account: Account, msg: pm_core::MessageMeta) {
         let id = msg.id.clone();
         let _ = tokio::task::spawn_blocking(move || {
             let body = pm_sync::parse::body(&raw);
+            let parsed = pm_sync::parse::parse(&raw);
+            let mime_atts = pm_sync::parse::attachments(&id, &raw);
             if let Some(store) = open_store(&c2) {
                 let _ = store.put_body(&id, &raw, &body.text);
+                if let Some(ar) = parsed.auth_results {
+                    let _ = store.set_auth_results(&id, Some(&ar));
+                }
+                if !mime_atts.is_empty() {
+                    let metas: Vec<_> = mime_atts.iter().map(|(a, _)| a.clone()).collect();
+                    let _ = store.put_attachments(&id, &metas);
+                    for (att, bytes) in &mime_atts {
+                        let _ = store.put_attachment_bytes(&id, &att.id, bytes);
+                    }
+                }
             }
         })
         .await;
@@ -1218,5 +1230,42 @@ fn spawn_sync_once(ctx: &Arc<Ctx>, account: Account) {
     let c = ctx.clone();
     ctx.rt.spawn(async move {
         let _ = sync_once(&c, &account).await;
+    });
+}
+
+/// Fetches one uncached attachment from its provider, seals it into the encrypted cache, and
+/// notifies the UI so Quick Look / Save / Share / drag-out can use it immediately.
+pub fn fetch_attachment(account: Account, msg: pm_core::MessageMeta, att: pm_core::Attachment) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let Ok(provider) = pm_sync::provider_for(&account, &c.secrets) else { return };
+        let Ok(bytes) = provider.fetch_attachment(&msg, &att).await else { return };
+        let c2 = c.clone();
+        let msg_id = msg.id.clone();
+        let att_id = att.id.clone();
+        let bytes_for_store = bytes.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(store) = open_store(&c2) {
+                let _ = store.put_attachment_bytes(&msg_id, &att_id, &bytes_for_store);
+            }
+        })
+        .await;
+        let msg_id = msg.id.clone();
+        let att_id = att.id.clone();
+        c.handle.update(move |s, _| s.attachment_loaded(&msg_id, &att_id, bytes));
+    });
+}
+
+/// Persists a domain to the vault-synced remote-image allowlist and schedules an encrypted setup sync.
+pub fn allow_remote_images(domain: String) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn_blocking(move || {
+        if let Some(store) = open_store(&c)
+            && store.allow_remote_images_for(&domain).is_ok()
+        {
+            crate::sync::kick();
+        }
     });
 }

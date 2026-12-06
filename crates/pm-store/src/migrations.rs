@@ -226,4 +226,22 @@ CREATE TABLE rules (
     updated_at  INTEGER NOT NULL
 );
 "#,
+    // 8: incoming attachment metadata, encrypted attachment cache paths, and authentication results.
+    r#"
+CREATE TABLE attachments (
+    message_id    TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    att_id        TEXT NOT NULL,
+    filename      TEXT NOT NULL DEFAULT '',
+    content_type  TEXT NOT NULL DEFAULT 'application/octet-stream',
+    size          INTEGER NOT NULL DEFAULT 0,
+    content_id    TEXT,
+    is_inline     INTEGER NOT NULL DEFAULT 0,
+    part_id       TEXT,
+    cache_path    TEXT,
+    position      INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (message_id, att_id)
+);
+CREATE INDEX attachments_by_message ON attachments (message_id, position);
+ALTER TABLE messages ADD COLUMN auth_results TEXT;
+"#,
 ];

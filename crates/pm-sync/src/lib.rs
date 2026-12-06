@@ -134,6 +134,10 @@ pub struct Delta {
     /// New (or refetched) messages.
     pub messages: Vec<MessageMeta>,
     pub bodies: Vec<(pm_core::MessageId, Vec<u8>, String)>,
+    /// Attachment metadata discovered during sync (IMAP BODYSTRUCTURE, Resend payloads, etc.).
+    pub attachments: Vec<(pm_core::MessageId, Vec<pm_core::Attachment>)>,
+    /// Authentication-Results headers discovered during sync.
+    pub auth_results: Vec<(pm_core::MessageId, String)>,
     /// Flag changes on stored messages, by UID.
     pub flags: Vec<(u32, pm_core::Flags)>,
     /// UIDs the server expunged.
@@ -174,6 +178,8 @@ impl Delta {
             present: Some(b.present_uids),
             messages: b.messages,
             bodies: b.bodies,
+            attachments: b.attachments,
+            auth_results: b.auth_results,
             ..Self::default()
         }
     }
@@ -196,6 +202,17 @@ pub fn store_delta(store: &mut pm_store::Store, mailbox: &Mailbox, mut d: Delta)
     store.upsert_messages(&mut d.messages)?;
     for (id, raw, text) in &d.bodies {
         store.put_body(id, raw, text)?;
+        let parts = parse::attachments(id, raw);
+        if !parts.is_empty() {
+            let metas: Vec<pm_core::Attachment> = parts.iter().map(|(a, _)| a.clone()).collect();
+            let _ = store.put_attachments(id, &metas);
+        }
+    }
+    for (id, atts) in &d.attachments {
+        store.put_attachments(id, atts)?;
+    }
+    for (id, hdr) in &d.auth_results {
+        store.set_auth_results(id, Some(hdr))?;
     }
     store.update_flags(&mailbox.id, &d.flags)?;
     let mut removed = store.remove_uids(&mailbox.id, &d.vanished)?;
@@ -270,6 +287,28 @@ pub trait Provider: Send + Sync {
     /// The raw RFC 5322 source of one message.
     async fn fetch_raw(&self, msg: &MessageMeta) -> Result<Vec<u8>>;
 
+    /// Lists attachment metadata for `msg` from the provider when not already parsed from headers
+    /// or `BODYSTRUCTURE` (e.g. Microsoft Graph `/attachments`).
+    async fn fetch_attachments(&self, msg: &MessageMeta) -> Result<Vec<pm_core::Attachment>> {
+        let raw = self.fetch_raw(msg).await?;
+        Ok(parse::attachments(&msg.id, &raw).into_iter().map(|(a, _)| a).collect())
+    }
+
+    /// Downloads one attachment's raw decoded bytes. Default extracts from `fetch_raw`.
+    async fn fetch_attachment(&self, msg: &MessageMeta, att: &pm_core::Attachment) -> Result<Vec<u8>> {
+        let raw = self.fetch_raw(msg).await?;
+        let parts = parse::attachments(&msg.id, &raw);
+        parts
+            .into_iter()
+            .find(|(a, _)| {
+                a.id == att.id
+                    || (att.content_id.is_some() && a.content_id == att.content_id)
+                    || (!att.filename.is_empty() && a.filename == att.filename)
+            })
+            .map(|(_, b)| b)
+            .ok_or_else(|| Error::Other(format!("attachment {} not found", att.filename)))
+    }
+
     /// Sends a message, returning its Message-ID.
     async fn send(&self, msg: &Outgoing) -> Result<String>;
 
@@ -337,6 +376,8 @@ pub struct FetchBatch {
     pub present_uids: Vec<u32>,
     /// Whole sources fetched along the way: (message, raw RFC 5322, plain text for search).
     pub bodies: Vec<(pm_core::MessageId, Vec<u8>, String)>,
+    pub attachments: Vec<(pm_core::MessageId, Vec<pm_core::Attachment>)>,
+    pub auth_results: Vec<(pm_core::MessageId, String)>,
 }
 
 /// Lists folders and stores the newest `limit` headers of each inbox-like folder into `store`.

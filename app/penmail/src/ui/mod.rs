@@ -9,6 +9,8 @@ pub mod limit_sheet;
 pub mod move_sheet;
 pub mod palette;
 pub mod parts;
+pub mod quick_look;
+pub mod reading_mode;
 pub mod settings;
 pub mod shortcuts;
 pub mod snooze_sheet;
@@ -36,6 +38,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         Phase::Inbox if matches!(s.vault, crate::encryption::Vault::Setup(_)) => encryption::setup(s, &i),
         Phase::Inbox if matches!(s.vault, crate::encryption::Vault::Unlock(_)) => encryption::unlock(s, &i),
         Phase::Inbox if s.settings.is_some() => settings::view(s, &i),
+        Phase::Inbox if s.reader.reading_mode.is_some() => reading_mode::view(s, &i),
         Phase::Inbox => inbox::inbox(s, cx, &i),
     };
     // Hover fills and colours ease in over `--dur-fast` and out a little slower (motion-05).
@@ -68,6 +71,12 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         if s.shortcuts {
             root = root.children(shortcuts::sheet(s, &i));
         }
+        if s.reader.quick_look.is_some() {
+            root = root.child(quick_look::overlay(s, &i));
+        }
+        if s.reader.overflow_open {
+            root = root.child(reader_overflow_menu(s, &i));
+        }
     }
     if s.phase == Phase::Inbox && !s.vault.needs_screen() && s.approval.is_some() {
         root = root.children(encryption::approval_sheet(s, &i));
@@ -79,4 +88,65 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         root = root.children(limit_sheet::sign_out_sheet(s, &i));
     }
     root
+}
+
+/// Anchored `...` overflow menu from the reading-pane toolbar: Quick Look, Reading mode,
+/// Expand/collapse thread, and Load remote images.
+fn reader_overflow_menu(s: &AppState, i: &crate::theme::Ink) -> El {
+    use rune::{Align, Side, el, icon, row, text};
+    let mut menu = col()
+        .key("reader-overflow-menu")
+        .role("menu")
+        .label("More message actions")
+        .modal(true, |s: &mut AppState| s.reader.overflow_open = false)
+        .w(248.0)
+        .py(4.0)
+        .fill(i.surface)
+        .border(1.0, i.border_strong)
+        .shadow(12.0, 32.0, i.shadow)
+        .anchored("reader-overflow", Side::Bottom, Align::End, 4.0);
+
+    let item = |key: &str, lbl: &str, ic: &'static rune::Icon, hint: &str| {
+        row()
+            .key(key)
+            .role("menuitem")
+            .label(lbl)
+            .focusable(true)
+            .w_full()
+            .h(30.0)
+            .px(12.0)
+            .gap(10.0)
+            .center_y()
+            .hover_fill(i.hover)
+            .child(icon(ic, 14.0).color(i.muted))
+            .child(text(lbl).font(crate::theme::sans(crate::theme::size::SM, 400.0)).color(i.emphasis).grow(1.0))
+            .child(text(hint).font(crate::theme::mono(crate::theme::size::XS)).color(i.muted))
+    };
+
+    menu = menu.child(item("ov-reading-mode", "Reading mode", &crate::icons::BOOK_OPEN, "⌘⇧R").on_press(|s: &mut AppState| {
+        s.reader.overflow_open = false;
+        s.toggle_reading_mode();
+    }));
+    if !s.body.earlier.is_empty() || s.reader.collapse_gap.is_some() {
+        menu = menu.child(item("ov-expand-thread", "Expand / collapse thread", &crate::icons::CHEVRON_DOWN, "O").on_press(
+            |s: &mut AppState| {
+                s.reader.overflow_open = false;
+                s.toggle_expand_thread();
+            },
+        ));
+    }
+    if !s.reader.file_attachments().is_empty() {
+        menu =
+            menu.child(item("ov-quick-look", "Quick Look attachments", &crate::icons::PAPERCLIP, "Space").on_press(|s: &mut AppState| {
+                s.reader.overflow_open = false;
+                s.open_quick_look(0);
+            }));
+    }
+    if s.body.blocked_images > 0 && !s.remote_images_allowed() {
+        menu = menu.child(item("ov-load-images", "Load remote images", &crate::icons::IMAGE, "L").on_press(|s: &mut AppState| {
+            s.reader.overflow_open = false;
+            s.load_remote_images_once();
+        }));
+    }
+    el().key("reader-overflow-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(menu)
 }

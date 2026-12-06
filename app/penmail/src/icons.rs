@@ -195,6 +195,34 @@ lucide!(
     "pm-trash-2",
     r#"<path d="M10 11v6m4-6v6m5-11v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>"#
 );
+lucide!(
+    BOOK_OPEN,
+    "pm-book-open",
+    r#"<path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/>"#
+);
+lucide!(
+    IMAGE_OFF,
+    "pm-image-off",
+    r#"<line x1="2" y1="2" x2="22" y2="22"/><path d="M10.41 10.41a2 2 0 1 1-2.83-2.83"/><line x1="13.5" y1="13.5" x2="6" y2="21"/><line x1="18" y1="12" x2="21" y2="15"/><path d="M3.59 3.59A1.99 1.99 0 0 0 3 5v14a2 2 0 0 0 2 2h14c.55 0 1.052-.22 1.41-.59"/><path d="M21 15V5a2 2 0 0 0-2-2H9"/>"#
+);
+lucide!(
+    DOWNLOAD,
+    "pm-download",
+    r#"<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>"#
+);
+lucide!(
+    SHARE,
+    "pm-share",
+    r#"<path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/>"#
+);
+lucide!(ARCHIVE_ZIP, "pm-archive-zip", r#"<path d="M21 8v13H3V8"/><path d="M1 3h22v5H1z"/><path d="M10 12h4"/>"#);
+lucide!(BOOK, "pm-book", r#"<path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/>"#);
+lucide!(ARROW_UP_RIGHT, "pm-arrow-up-right", r#"<path d="M7 7h10v10"/><path d="M7 17 17 7"/>"#);
+lucide!(
+    UPLOAD,
+    "pm-upload",
+    r#"<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/>"#
+);
 
 /// The Penmail mark (brand kit `mark.svg`): pocket at full ink, flap at 70%, lip at 20%.
 pub static MARK: Icon = Icon {

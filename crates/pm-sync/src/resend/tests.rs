@@ -262,3 +262,65 @@ fn send_later_uses_scheduled_at() {
     out.send_at = Some(1_796_461_200); // Sat 5 Dec 2026 09:00 UTC
     assert_eq!(super::send_body(&out)["scheduled_at"], "2026-12-05T09:00:00Z");
 }
+
+#[tokio::test]
+async fn parses_and_downloads_resend_attachments() {
+    let (server, p) = setup().await;
+    let base = server.uri();
+    Mock::given(method("GET"))
+        .and(path("/emails/receiving/e1/attachments"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [
+                {
+                    "id": "a1",
+                    "filename": "invoice-1042.pdf",
+                    "content_type": "application/pdf",
+                    "content_disposition": "attachment",
+                    "content_id": null,
+                    "size": 48211
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/emails/receiving/e1/attachments/a1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "a1",
+            "download_url": format!("{base}/dl/a1?sig=1")
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/dl/a1"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"%PDF-1.7 resend"))
+        .mount(&server)
+        .await;
+
+    let msg = MessageMeta {
+        id: message_id(&AccountId::new("rs"), "e1"),
+        account: AccountId::new("rs"),
+        mailbox: MailboxId::new("rs/inbox"),
+        uid: 0,
+        remote_id: Some("e1".into()),
+        message_id: None,
+        in_reply_to: None,
+        references: vec![],
+        thread: ThreadId::new("e1"),
+        from: None,
+        to: vec![],
+        cc: vec![],
+        subject: "Invoice".into(),
+        snippet: String::new(),
+        date: 0,
+        flags: Flags::default(),
+        size: 0,
+        has_attachments: true,
+    };
+    let atts = p.fetch_attachments(&msg).await.unwrap();
+    assert_eq!(atts.len(), 1);
+    assert_eq!(atts[0].filename, "invoice-1042.pdf");
+    assert_eq!(atts[0].size, 48211);
+    let bytes = p.fetch_attachment(&msg, &atts[0]).await.unwrap();
+    assert_eq!(bytes, b"%PDF-1.7 resend");
+}

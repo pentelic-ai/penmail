@@ -83,6 +83,10 @@ pub enum Command {
     GoDrafts,
     GoArchive,
     ToggleTheme,
+    ToggleReadingMode,
+    ToggleExpandThread,
+    LoadRemoteImages,
+    QuickLook,
 }
 
 impl Command {
@@ -113,6 +117,10 @@ impl Command {
             Command::GoDrafts => "go-drafts",
             Command::GoArchive => "go-archive",
             Command::ToggleTheme => "toggle-theme",
+            Command::ToggleReadingMode => "toggle-reading-mode",
+            Command::ToggleExpandThread => "toggle-expand-thread",
+            Command::LoadRemoteImages => "load-remote-images",
+            Command::QuickLook => "quick-look",
         }
     }
 
@@ -143,6 +151,10 @@ impl Command {
             Command::GoDrafts => "Go to Drafts",
             Command::GoArchive => "Go to Archive",
             Command::ToggleTheme => "Toggle light / dark theme",
+            Command::ToggleReadingMode => "Reading mode",
+            Command::ToggleExpandThread => "Expand or collapse thread",
+            Command::LoadRemoteImages => "Load remote images",
+            Command::QuickLook => "Quick Look attachment",
         }
     }
 
@@ -173,6 +185,10 @@ impl Command {
             Command::GoDrafts => "Switch to Drafts",
             Command::GoArchive => "Switch to Archive",
             Command::ToggleTheme => "Switch between Dark and Light appearance live",
+            Command::ToggleReadingMode => "Toggle distraction-free Newsreader reading mode",
+            Command::ToggleExpandThread => "Expand or collapse earlier messages in this thread",
+            Command::LoadRemoteImages => "Load blocked remote images for this message",
+            Command::QuickLook => "Preview the selected message's attachments",
         }
     }
 
@@ -187,14 +203,18 @@ impl Command {
             | Command::GoSnoozed
             | Command::GoSent
             | Command::GoDrafts
-            | Command::GoArchive => Category::Navigation,
+            | Command::GoArchive
+            | Command::ToggleReadingMode
+            | Command::ToggleExpandThread
+            | Command::QuickLook => Category::Navigation,
             Command::Archive
             | Command::Delete
             | Command::ToggleStar
             | Command::ToggleRead
             | Command::Move
             | Command::Snooze
-            | Command::Undo => Category::Triage,
+            | Command::Undo
+            | Command::LoadRemoteImages => Category::Triage,
             Command::Compose | Command::Reply | Command::ReplyAll | Command::Forward => Category::Compose,
             Command::OpenSettings | Command::AddMailbox | Command::ToggleShortcuts | Command::ToggleTheme => Category::Penmail,
         }
@@ -266,6 +286,7 @@ impl Binding {
     pub fn caps(self) -> Vec<String> {
         let cap = |ch: char| ch.to_ascii_uppercase().to_string();
         match self {
+            Binding::Single(KeyMatch::Plain(' ')) => vec!["Space".into()],
             Binding::Single(KeyMatch::Plain(ch)) => vec![cap(ch)],
             Binding::Single(KeyMatch::Cmd { ch, shift: false }) => vec!["⌘".into(), cap(ch)],
             Binding::Single(KeyMatch::Cmd { ch, shift: true }) => vec!["⌘".into(), "⇧".into(), cap(ch)],
@@ -319,6 +340,10 @@ pub const DEFAULT_BINDINGS: &[Entry] = &[
     Entry::new(Command::GoDrafts, Binding::chord('g', 'd')),
     Entry::new(Command::GoArchive, Binding::chord('g', 'a')),
     Entry::new(Command::ToggleTheme, Binding::cmd_shift('l')),
+    Entry::new(Command::ToggleReadingMode, Binding::cmd_shift('r')),
+    Entry::new(Command::ToggleExpandThread, Binding::plain('o')),
+    Entry::new(Command::LoadRemoteImages, Binding::plain('l')),
+    Entry::new(Command::QuickLook, Binding::plain(' ')),
 ];
 
 /// Superhuman-style preset: identical core triage with `h` snooze, `s` star, `g e` archive.
@@ -351,6 +376,10 @@ pub const SUPERHUMAN_BINDINGS: &[Entry] = &[
     Entry::new(Command::GoDrafts, Binding::chord('g', 'd')),
     Entry::new(Command::GoArchive, Binding::chord('g', 'e')),
     Entry::new(Command::ToggleTheme, Binding::cmd_shift('l')),
+    Entry::new(Command::ToggleReadingMode, Binding::cmd_shift('r')),
+    Entry::new(Command::ToggleExpandThread, Binding::plain('o')),
+    Entry::new(Command::LoadRemoteImages, Binding::plain('l')),
+    Entry::new(Command::QuickLook, Binding::plain(' ')),
 ];
 
 /// Gmail-style preset: `b` snoozes, `g b` goes to Snoozed, `g a` goes to Archive.
@@ -383,6 +412,10 @@ pub const GMAIL_BINDINGS: &[Entry] = &[
     Entry::new(Command::GoDrafts, Binding::chord('g', 'd')),
     Entry::new(Command::GoArchive, Binding::chord('g', 'a')),
     Entry::new(Command::ToggleTheme, Binding::cmd_shift('l')),
+    Entry::new(Command::ToggleReadingMode, Binding::cmd_shift('r')),
+    Entry::new(Command::ToggleExpandThread, Binding::plain('o')),
+    Entry::new(Command::LoadRemoteImages, Binding::plain('l')),
+    Entry::new(Command::QuickLook, Binding::plain(' ')),
 ];
 
 pub fn preset_entries(preset: Preset) -> &'static [Entry] {
@@ -554,6 +587,22 @@ pub fn execute(cmd: Command, s: &mut AppState, tx: &mut Tx) -> bool {
         Command::GoDrafts => go(s, Folder::Role(MailboxRole::Drafts)),
         Command::GoArchive => go(s, Folder::Role(MailboxRole::Archive)),
         Command::ToggleTheme => s.toggle_theme(tx),
+        Command::ToggleReadingMode => s.toggle_reading_mode(),
+        Command::ToggleExpandThread => s.toggle_expand_thread(),
+        Command::LoadRemoteImages => {
+            if s.body.blocked_images > 0 && !s.remote_images_allowed() {
+                s.load_remote_images_once();
+            } else {
+                return false;
+            }
+        }
+        Command::QuickLook => {
+            if !s.reader.file_attachments().is_empty() {
+                s.open_quick_look(0);
+            } else {
+                return false;
+            }
+        }
     }
     true
 }
@@ -606,6 +655,16 @@ pub fn handle_with(keymap: &Keymap, s: &mut AppState, ev: &KeyEvent, tx: &mut Tx
         }
         return false;
     }
+    if s.reader.quick_look.is_some() {
+        return handle_quick_look_key(s, ev);
+    }
+    if s.reader.reading_mode.is_some() {
+        return handle_reading_mode_key(s, ev);
+    }
+    if s.reader.overflow_open && ev.key == Key::Escape {
+        s.reader.overflow_open = false;
+        return true;
+    }
     if s.go_chord {
         s.go_chord = false;
         if let Some(cmd) = keymap.lookup_chord('g', ev, Scope::Inbox) {
@@ -620,6 +679,130 @@ pub fn handle_with(keymap: &Keymap, s: &mut AppState, ev: &KeyEvent, tx: &mut Tx
         return true;
     }
     false
+}
+
+pub fn handle_quick_look_key_layer(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    handle_quick_look_key(s, ev)
+}
+
+fn handle_quick_look_key(s: &mut AppState, ev: &KeyEvent) -> bool {
+    let count = s.reader.file_attachments().len();
+    match &ev.key {
+        Key::Escape => {
+            s.close_quick_look();
+            true
+        }
+        Key::Text(t) if t == " " => {
+            s.close_quick_look();
+            true
+        }
+        Key::Right => {
+            if let Some(ql) = s.reader.quick_look.as_mut() {
+                ql.next_file(count);
+            }
+            true
+        }
+        Key::Left => {
+            if let Some(ql) = s.reader.quick_look.as_mut() {
+                ql.prev_file(count);
+            }
+            true
+        }
+        Key::Down => {
+            if let Some(ql) = s.reader.quick_look.as_mut()
+                && ql.page + 1 < ql.total_pages
+            {
+                ql.page += 1;
+            }
+            true
+        }
+        Key::Up => {
+            if let Some(ql) = s.reader.quick_look.as_mut() {
+                ql.page = ql.page.saturating_sub(1);
+            }
+            true
+        }
+        Key::Text(t) if t == "+" || t == "=" => {
+            if let Some(ql) = s.reader.quick_look.as_mut() {
+                ql.zoom_in();
+            }
+            true
+        }
+        Key::Text(t) if t == "-" => {
+            if let Some(ql) = s.reader.quick_look.as_mut() {
+                ql.zoom_out();
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn handle_reading_mode_key(s: &mut AppState, ev: &KeyEvent) -> bool {
+    if ev.is_command('r') && ev.mods.shift {
+        s.exit_reading_mode();
+        return true;
+    }
+    if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
+        return false;
+    }
+    match &ev.key {
+        Key::Escape => {
+            s.exit_reading_mode();
+            true
+        }
+        Key::Down => {
+            if let Some(rm) = s.reader.reading_mode.as_mut() {
+                rm.scroll_step(0.15);
+            }
+            true
+        }
+        Key::Up => {
+            if let Some(rm) = s.reader.reading_mode.as_mut() {
+                rm.scroll_step(-0.15);
+            }
+            true
+        }
+        Key::Text(t) if t == "j" => {
+            if let Some(rm) = s.reader.reading_mode.as_mut() {
+                rm.scroll_step(0.15);
+            }
+            true
+        }
+        Key::Text(t) if t == "k" => {
+            if let Some(rm) = s.reader.reading_mode.as_mut() {
+                rm.scroll_step(-0.15);
+            }
+            true
+        }
+        Key::Text(t) if t == "+" || t == "=" => {
+            if let Some(rm) = s.reader.reading_mode.as_mut() {
+                rm.increase_font();
+            }
+            true
+        }
+        Key::Text(t) if t == "-" => {
+            if let Some(rm) = s.reader.reading_mode.as_mut() {
+                rm.decrease_font();
+            }
+            true
+        }
+        Key::Text(t) if t == "e" => {
+            s.exit_reading_mode();
+            s.archive();
+            true
+        }
+        Key::Text(t) if t == "r" => {
+            s.exit_reading_mode();
+            s.open_answer(DraftKind::Reply);
+            true
+        }
+        Key::Text(t) if t == "s" => {
+            s.toggle_star();
+            true
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]
