@@ -629,10 +629,15 @@ pub fn add_imap_account(new: NewImap) {
         .unwrap_or_else(|e| Err(e.to_string()));
         match saved {
             Ok(account) => {
-                c.handle.update(|s, _| {
+                let id = account.id.clone();
+                c.handle.update(move |s, tx| {
                     s.add = state::AddAccount::default();
                     s.sheet = None;
                     s.reload_from_store();
+                    // `prov-*`: the new mailbox's row plays the connected moment.
+                    s.fx.connected = Some((id, s.fx.seq + 1));
+                    s.fx.next();
+                    tx.animated();
                 });
                 crate::sync::kick();
                 spawn_account(&c, account);
@@ -699,10 +704,15 @@ pub fn add_resend_account(new: NewResend) {
         .await;
         match res {
             Ok(account) => {
-                c.handle.update(|s, _| {
+                let id = account.id.clone();
+                c.handle.update(move |s, tx| {
                     s.add = state::AddAccount::default();
                     s.sheet = None;
                     s.reload_from_store();
+                    // `prov-*`: the new mailbox's row plays the connected moment.
+                    s.fx.connected = Some((id, s.fx.seq + 1));
+                    s.fx.next();
+                    tx.animated();
                 });
                 crate::sync::kick();
                 spawn_account(&c, account);
@@ -779,10 +789,15 @@ pub fn add_microsoft_account(login_hint: Option<String>) {
         .await;
         match res {
             Ok(account) => {
-                c.handle.update(|s, _| {
+                let id = account.id.clone();
+                c.handle.update(move |s, tx| {
                     s.add = state::AddAccount::default();
                     s.sheet = None;
                     s.reload_from_store();
+                    // `prov-*`: the new mailbox's row plays the connected moment.
+                    s.fx.connected = Some((id, s.fx.seq + 1));
+                    s.fx.next();
+                    tx.animated();
                 });
                 crate::sync::kick();
                 spawn_account(&c, account);

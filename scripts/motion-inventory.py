@@ -58,7 +58,7 @@ s("drag-lift dragfloat dropglow", "later", "drag to folder", "drag-and-drop of r
 
 # ── Reply and send (motion-03) ───────────────────────────────────────
 s("winin", "done", "c / r / a / f", "`motion::window_in`: compose rises 8 pt from .985 over 240 ms as the scrim fades 200 ms")
-s("cmp-grow cmp-extra", "todo", "quick reply", "the inline quick reply growing 50 → 126 pt is package C's docked reply; Cc/Bcc rows should `rise(4)`")
+s("cmp-grow cmp-extra", "todo", "quick reply, Cc", "package C: the docked quick reply grows 50 → 126 pt from its bottom edge (a growth row with `fold_glide(spring(PANE))`); Cc/Bcc rows enter with `.enter(rise(4.0), ROW)`")
 s("popin popup", "done", "From / send later", "`motion::menu_in` (−4 pt) on the From menu, `motion::menu_up` (+6 pt) on send-later")
 s("subin", "todo", "palette submenu", "palette submenus are package D's; `lift` from −8 pt x over 200 ms, 60 ms after the palette")
 s("slot-roll dot-crossfade acct-hi-1 acct-hi-2 acct-hi-3", "done", "picking From", "the From address rolls through a clipped slot (`Transition::roll`, up for a later identity, down for an earlier), the account dot's colour cross-fades, the option highlight eases; one trackpad detent per step")
@@ -96,8 +96,8 @@ s("check-icon copy-icon", "done", "copy", "`parts::copy_button` (sign-in link, r
 s("tick-1 tick-2", "done", "counts change", "`parts::rolling_number`: each digit rolls in its own clipped slot (up when the count grows, down when it shrinks); the list header and Unread chip counts use it. Package A/F can use it on the backfill counts")
 
 # ── Onboarding moments (motion-06) ───────────────────────────────────
-s("prov-ring-draw prov-logo-out prov-check-pop", "done", "account connected", "connected badge: ring draws on, provider glyph shrinks out, check pops 1.12× (`ease-pop`)")
-s("sync-bar-1 sync-bar-2 sync-bar-3", "done", "backfill", "coverage bar width springs to each new fraction on `--dur-page`")
+s("prov-ring-draw prov-logo-out prov-check-pop", "done", "mailbox connected", "the new mailbox's sidebar row: its dot shrinks out as a ring draws on from 12 o'clock and a tick pops 1.12× on `--ease-pop`, then the dot returns (`motion::connected_badge`). Package Onboarding's provider screens reuse the badge at their own size")
+s("sync-bar-1 sync-bar-2 sync-bar-3", "done", "backfill", "the coverage bar under the list header springs to each new fraction on `spring(PAGE)`; an indeterminate sweep shows before the server count is known")
 s("stepup stepdown archivego composelift cmdpop", "later", "shortcuts tour", "onboarding shortcuts tour isn't built yet")
 s("flow-dash pkt-travel inbox-pulse wireflow conv-settled-up conv-settled-dn conv-mid-up conv-mid-dn conv-high-up conv-high-dn", "later", "welcome hero", "the onboarding convergence hero isn't built yet (the app's welcome is account-01, which has no hero)")
 s("oauthslide dashflow", "later", "Google OAuth", "Gmail sign-in is waiting on Google's review")
@@ -127,6 +127,7 @@ send-lift send-toast-rise undo-toast-out ring-drain drain undo-composer-in undo-
 slot-roll dot-crossfade acct-hi-1 acct-hi-2 acct-hi-3 wave-sent wave-mail wave-err h-pulse
 tgl-track tgl-knob-move lbl-on lbl-off chk-box chk-draw check-icon copy-icon tick-1 tick-2
 kbd-depress kbd-tap kbd-hit j-tap k-tap arrive-row arrive-flash fadein fin fadeup
+prov-ring-draw prov-logo-out prov-check-pop sync-bar-1 sync-bar-2 sync-bar-3
 """.split())
 
 
