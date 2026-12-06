@@ -2,27 +2,15 @@
 //! picker" (`agvmTWCw1W`), then the IMAP form after "Onboarding · 04 Manual IMAP". Gmail shows
 //! as coming soon; Microsoft and Resend arrive in M2.
 
-use rune::{El, Icon, Key, KeyEvent, Tx, col, el, icon, row, text};
+use rune::{El, Key, KeyEvent, Tx, col, el, icon, row, text};
 
 use crate::icons;
 use crate::state::{AppState, ProviderChoice};
 use crate::theme::{Ink, mono, sans, size};
-use crate::ui::parts::{Size, Tone, button, disabled, field, kbd, label};
+use crate::ui::parts::{ProviderBadgeSize, Size, Tone, button, disabled, field, kbd, label, provider_badge};
 
 fn badge(i: &Ink, p: ProviderChoice) -> El {
-    let (ic, tint): (&'static Icon, Option<rune::Color>) = match p {
-        ProviderChoice::ICloud => (&icons::ICLOUD, Some(i.ink)),
-        ProviderChoice::Fastmail => (&icons::MAIL, Some(crate::theme::c("#4C7BF3"))),
-        ProviderChoice::OtherImap => (&icons::SERVER, Some(i.emphasis)),
-        ProviderChoice::Microsoft => (&icons::MICROSOFT, None),
-        ProviderChoice::Resend => (&icons::RESEND, Some(i.ink)),
-        ProviderChoice::Gmail => (&icons::GMAIL, None),
-    };
-    let mut g = icon(ic, 24.0);
-    if let Some(t) = tint {
-        g = g.color(t);
-    }
-    row().size(48.0, 48.0).center().fill(i.bg).border(1.0, i.border).child(g)
+    provider_badge(i, p, ProviderBadgeSize::Lg).fill(i.bg)
 }
 
 fn tile(s: &AppState, i: &Ink, n: usize, p: ProviderChoice) -> El {

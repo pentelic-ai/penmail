@@ -1,0 +1,145 @@
+//! The 24 pt inbox status bar and the 2 pt backfill coverage bar under the list header.
+
+use rune::{El, el, row, text};
+
+use crate::motion;
+use crate::state::AppState;
+use crate::theme::{Ink, mono, size};
+use crate::ui::parts;
+
+use super::LIST_W;
+
+/// "1,240 of 3,812 messages on this Mac · fetching older" while backfill runs; `None` once
+/// everything is stored.
+pub fn coverage_label(c: &pm_store::Coverage) -> Option<String> {
+    let server = c.server?;
+    if c.complete || c.stored >= server {
+        return None;
+    }
+    Some(format!("{} of {} on this Mac · fetching older", thousands(c.stored), thousands(server)))
+}
+
+fn thousands(n: u32) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (k, ch) in s.chars().enumerate() {
+        if k > 0 && (s.len() - k).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// The 2 pt coverage bar under the list header while backfill runs.
+pub(super) fn coverage_bar(s: &AppState, i: &Ink) -> El {
+    let c = &s.coverage;
+    let Some(server) = c.server.filter(|n| *n > 0 && !c.complete && c.stored < *n) else {
+        // Syncing with no count yet: the indeterminate sweep (canvas `StProgress`).
+        if !s.syncing_accounts.is_empty() && !s.items.is_empty() {
+            return parts::progress_sweep(i, "coverage", LIST_W);
+        }
+        return el();
+    };
+    let frac = (c.stored as f32 / server as f32).clamp(0.02, 1.0);
+    row()
+        .key("coverage")
+        .role("progressbar")
+        .label(coverage_label(c).unwrap_or_default())
+        .w_full()
+        .h(2.0)
+        .fill(i.border)
+        // `sync-bar-*`: the fill springs to each new fraction.
+        .child(el().key("coverage-fill").h_full().w(LIST_W * frac).fill(i.accent).frame_motion(motion::spring(motion::PAGE)))
+}
+
+fn status_dot(c: rune::Color, live: Option<&'static [rune::Beat]>) -> El {
+    // Keyed by the loop so a state change starts the right one.
+    let key = match live {
+        Some(b) if std::ptr::eq(b, motion::SYNC_GLOW) => "status-dot-sync",
+        Some(_) => "status-dot-queue",
+        None => "status-dot",
+    };
+    parts::dot(c, live).key(key)
+}
+
+pub(super) fn status(s: &AppState, i: &Ink) -> El {
+    let syncing = !s.syncing_accounts.is_empty();
+    let err = s.sync_errors.first();
+    let (dot, left) = if let (Some((days, left)), None) = (s.offline, &s.notice) {
+        (i.warning, format!("setup sync paused · offline {days} of 30 days{}", if left == 0 { " · connect to refresh limits" } else { "" }))
+    } else if let Some((msg, bad)) = &s.notice {
+        (if *bad { i.warning } else { i.accent }, msg.clone())
+    } else if let Some((id, msg)) = err {
+        let who = s.account(id).map(|a| a.label().to_owned()).unwrap_or_default();
+        (i.warning, format!("{who}: {msg}"))
+    } else if syncing {
+        (i.accent, "syncing…".to_owned())
+    } else {
+        let ago = s.last_sync.and_then(|t| t.elapsed().ok()).map(|d| d.as_secs());
+        let when = match ago {
+            None => "not synced yet".into(),
+            Some(0..=59) => "synced just now".into(),
+            Some(n) if n < 3600 => format!("synced {}m ago", n / 60),
+            Some(n) => format!("synced {}h ago", n / 3600),
+        };
+        let accts = format!("{} account{}", s.accounts.len(), if s.accounts.len() == 1 { "" } else { "s" });
+        match coverage_label(&s.coverage) {
+            Some(c) => (i.accent, c),
+            None => (i.success, format!("{when} · {accts}")),
+        }
+    };
+    // The only idle loops: the syncing dot breathes (`sync-glow`), the offline dot pulses (`qpulse`).
+    let live = if s.offline.is_some() && s.notice.is_none() {
+        Some(motion::PULSE_QUEUE)
+    } else if s.notice.is_none() && err.is_none() && (syncing || coverage_label(&s.coverage).is_some()) {
+        Some(motion::SYNC_GLOW)
+    } else {
+        None
+    };
+    let center = match s.selected_item() {
+        Some(it) => format!("{} · replying as {}", s.folder_title(), it.account_email),
+        None => s.folder_title(),
+    };
+    row()
+        .key("status")
+        .h(24.0)
+        .w_full()
+        .px(12.0)
+        .gap(16.0)
+        .center_y()
+        .fill(i.bg)
+        .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .child(status_dot(dot, live))
+                .child(text(left).font(mono(size::XS)).color(i.muted).truncate()),
+        )
+        .child(text(center).font(mono(size::XS)).color(i.muted).truncate())
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .justify_end()
+                .child(text("e archive · h snooze · z undo · ? shortcuts").font(mono(size::XS)).color(i.muted)),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coverage_labels() {
+        let c = pm_store::Coverage { stored: 1240, server: Some(3812), complete: false };
+        assert_eq!(coverage_label(&c).as_deref(), Some("1,240 of 3,812 on this Mac · fetching older"));
+        assert_eq!(coverage_label(&pm_store::Coverage { complete: true, ..c }), None);
+        assert_eq!(coverage_label(&pm_store::Coverage { server: None, ..c }), None);
+        assert_eq!(thousands(1_000_000), "1,000,000");
+        assert_eq!(thousands(999), "999");
+    }
+}

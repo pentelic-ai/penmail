@@ -2,6 +2,9 @@
 //! one grey scale, one link-blue accent, square corners, 1 pt hairlines, OpenMono for headings
 //! and labels, Inter for body text, Geist Pixel for the wordmark only.
 
+// The whole token set lives here, whether or not every screen uses every token yet.
+#![allow(dead_code)]
+
 use rune::color::hex;
 use rune::{Color, Family, TextStyle};
 
@@ -26,9 +29,12 @@ pub struct Ink {
     pub on_ink: Color,
     pub accent: Color,
     pub accent_soft: Color,
+    pub on_accent: Color,
     pub success: Color,
     pub warning: Color,
     pub danger: Color,
+    pub scrim: Color,
+    pub shadow: Color,
 }
 
 pub fn ink() -> Ink {
@@ -47,9 +53,12 @@ pub fn ink() -> Ink {
         on_ink: c("#0C0C0C"),
         accent: c("#6B8FFF"),
         accent_soft: c("#6B8FFF").alpha(0.14),
+        on_accent: c("#FFFFFF"),
         success: c("#4FB477"),
         warning: c("#E0A84A"),
         danger: c("#F2685C"),
+        scrim: Color::BLACK.alpha(0.56),
+        shadow: Color::BLACK.alpha(0.50),
     }
 }
 
@@ -67,10 +76,27 @@ pub mod size {
     pub const SM: f32 = 13.0;
     pub const MD: f32 = 14.0;
     pub const BASE: f32 = 15.0;
+    pub const LG: f32 = 17.0;
     pub const XL: f32 = 20.0;
     pub const XXL: f32 = 24.0;
     pub const XXXL: f32 = 32.0;
+    pub const XL4: f32 = 44.0;
     pub const XL5: f32 = 64.0;
+    pub const XL6: f32 = 88.0;
+}
+
+/// `--leading-*` line-height multipliers (brand-04).
+pub mod leading {
+    pub const TIGHT: f32 = 1.12;
+    pub const SNUG: f32 = 1.3;
+    pub const NORMAL: f32 = 1.5;
+    pub const READ: f32 = 1.65;
+}
+
+/// `--tracking-*` letter-spacing multipliers in em (brand-04).
+pub mod tracking {
+    pub const TIGHT: f32 = -0.02;
+    pub const LABEL: f32 = 0.06;
 }
 
 /// OpenMono at `size`, contextual alternates off as the canvas sets them.
@@ -100,3 +126,25 @@ pub static FONTS: &[&[u8]] = &[
     include_bytes!("../assets/fonts/GeistPixel-Square.ttf"),
 ];
 pub const FAMILIES: (&str, &str) = ("Inter", "OpenMono");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dark_tokens_and_type_scale_match_brand_spec() {
+        let i = ink();
+        assert_eq!(i.on_accent, c("#FFFFFF"));
+        assert!((i.scrim.a - 0.56).abs() < 1e-4);
+        assert!((i.shadow.a - 0.50).abs() < 1e-4);
+        assert_eq!(size::LG, 17.0);
+        assert_eq!(size::XL4, 44.0);
+        assert_eq!(size::XL6, 88.0);
+        assert_eq!(leading::TIGHT, 1.12);
+        assert_eq!(leading::SNUG, 1.3);
+        assert_eq!(leading::NORMAL, 1.5);
+        assert_eq!(leading::READ, 1.65);
+        assert_eq!(tracking::TIGHT, -0.02);
+        assert_eq!(tracking::LABEL, 0.06);
+    }
+}

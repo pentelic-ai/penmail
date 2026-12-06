@@ -12,6 +12,7 @@ mod compose;
 mod crash;
 mod encryption;
 mod icons;
+mod keys;
 mod motion;
 mod palette;
 mod rules;
@@ -261,108 +262,7 @@ fn on_open_url(s: &mut AppState, url: &str, _: &mut Tx) {
 }
 
 fn on_key(s: &mut AppState, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
-    if s.phase == Phase::Welcome && ev.key == rune::Key::Enter && !ev.mods.cmd {
-        return false;
-    }
-    if s.limit.is_some() || s.confirm_sign_out || s.vault.needs_screen() || s.approval.is_some() {
-        return false;
-    }
-    if s.phase == Phase::Inbox && ev.is_command(',') {
-        s.open_settings(settings::Section::Account);
-        return true;
-    }
-    if s.settings.is_some() {
-        return false;
-    }
-    if s.phase != Phase::Inbox || s.sheet.is_some() || s.compose.is_some() || s.palette.is_some() {
-        return false;
-    }
-    if s.shortcuts {
-        if matches!(ev.key, rune::Key::Escape) || ev.key == rune::Key::Text("?".into()) {
-            s.shortcuts = false;
-            return true;
-        }
-        return false;
-    }
-    if s.go_chord {
-        s.go_chord = false;
-        if let rune::Key::Text(t) = &ev.key {
-            use pm_core::MailboxRole as R;
-            let f = match t.as_str() {
-                "i" => Some(state::Folder::AllInboxes),
-                "s" => Some(state::Folder::Snoozed),
-                "t" => Some(state::Folder::Role(R::Sent)),
-                "d" => Some(state::Folder::Role(R::Drafts)),
-                "a" => Some(state::Folder::Role(R::Archive)),
-                _ => None,
-            };
-            if let Some(f) = f {
-                s.search = rune::TextEdit::new("");
-                s.before_search = None;
-                s.set_folder(f);
-                return true;
-            }
-        }
-    }
-    if ev.is_command('n') && ev.mods.shift {
-        s.open_add_account();
-        return true;
-    }
-    if ev.is_command('k') {
-        s.palette = Some(palette::Palette::new());
-        tx.focus("palette-input", false);
-        return true;
-    }
-    if ev.is_command('f') || (ev.key == rune::Key::Text("/".into()) && !ev.mods.cmd) {
-        tx.focus("search", true);
-        return true;
-    }
-    if ev.key == rune::Key::Escape && s.searching() {
-        s.close_search();
-        return true;
-    }
-    if ev.is_command('n') {
-        s.open_new_message();
-        return true;
-    }
-    if ev.is_command('z') && s.undo_last() {
-        return true;
-    }
-    let plain = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt;
-    let rune::Key::Text(t) = &ev.key else { return false };
-    if !plain {
-        return false;
-    }
-    use pm_core::DraftKind as K;
-    match t.as_str() {
-        "c" => s.open_new_message(),
-        "r" => s.open_answer(K::Reply),
-        "a" => s.open_answer(K::ReplyAll),
-        "f" => s.open_answer(K::Forward),
-        "z" => return s.undo_last(),
-        "j" | "k" => {
-            let vis = s.visible();
-            let pos = s.selected.and_then(|sel| vis.iter().position(|&v| v == sel));
-            let next = match (t.as_str(), pos) {
-                ("j", Some(p)) => vis.get(p + 1).or(vis.last()),
-                ("k", Some(p)) => vis.get(p.saturating_sub(1)),
-                _ => vis.first(),
-            };
-            if let Some(&n) = next {
-                s.select(n);
-            }
-        }
-        "e" => s.archive(),
-        "#" => s.delete(),
-        "s" => s.toggle_star(),
-        "u" => s.toggle_read(),
-        "v" => s.open_move(),
-        "h" => s.open_snooze(),
-        "?" => s.shortcuts = true,
-        "g" => s.go_chord = true,
-        _ => return false,
-    }
-    true
+    keys::handle(s, ev, tx)
 }
 
 /// Autosave: a changed draft is written at most every two seconds.
