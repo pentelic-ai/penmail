@@ -25,6 +25,17 @@ pub enum Phase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sheet {
     AddAccount,
+    /// The "Move to…" folder picker for the selected message.
+    Move,
+}
+
+/// One step `z` can take back.
+#[derive(Clone, Debug)]
+pub enum Undo {
+    /// A mail action in the op log.
+    Op { op: i64, what: &'static str },
+    /// Sample data (headless): the item as it was, and where.
+    Sample { index: usize, item: Box<ListItem>, what: &'static str },
 }
 
 /// The provider tiles on the add-account sheet.
@@ -249,6 +260,12 @@ pub struct AppState {
     pub outcome: Option<Outcome>,
     /// Seconds on the UI clock (for the undo countdown in headless runs and tests).
     pub clock_now: Option<i64>,
+    /// Mail actions `z` can undo, newest last.
+    pub undo: Vec<Undo>,
+    /// A one-line note in the status bar ("Archived · z to undo", an error).
+    pub notice: Option<(String, bool)>,
+    /// Folders offered by the move picker: (mailbox id, label).
+    pub move_targets: Vec<(pm_core::MailboxId, String)>,
 }
 
 impl AppState {
@@ -280,6 +297,9 @@ impl AppState {
             pending: None,
             outcome: None,
             clock_now: None,
+            undo: Vec::new(),
+            notice: None,
+            move_targets: Vec::new(),
         }
     }
 
@@ -404,6 +424,192 @@ impl AppState {
                     crate::worker::load_body(account, item.meta.clone());
                 }
             }
+        }
+    }
+}
+
+// ───────────────────────────── mail actions ─────────────────────────────
+
+impl AppState {
+    /// Applies `action` to the selected message: the store changes at once, the op log carries
+    /// it to the server, and `z` can take it back. Moves select the next message.
+    pub fn act(&mut self, action: pm_core::MailAction) {
+        let Some(idx) = self.selected else { return };
+        let Some(item) = self.items.get(idx).cloned() else { return };
+        let what = action.describe();
+        if self.sample {
+            self.undo.push(Undo::Sample { index: idx, item: Box::new(item.clone()), what });
+            if action.moves() {
+                self.items.remove(idx);
+                self.after_remove(idx);
+            } else {
+                self.items[idx].meta.flags = action.apply_flags(item.meta.flags);
+            }
+            self.unread = self.items.iter().filter(|i| i.meta.unread()).count() as u32;
+            self.notice = Some((format!("{what} · z to undo"), false));
+            return;
+        }
+        let Some(ctx) = crate::worker::ctx() else { return };
+        let Some(mut store) = crate::worker::open_store(&ctx) else { return };
+        match store.apply_action(&item.meta.id, &action, crate::compose::now()) {
+            Ok(op) => {
+                self.undo.push(Undo::Op { op, what });
+                self.undo.truncate_front(50);
+                self.notice = Some((format!("{what} · z to undo"), false));
+                if action.moves() {
+                    self.body = Body::default();
+                    let keep =
+                        self.items.get(idx + 1).or_else(|| idx.checked_sub(1).and_then(|p| self.items.get(p))).map(|i| i.meta.id.clone());
+                    self.reload_keep(keep);
+                } else {
+                    self.reload_from_store();
+                }
+                crate::worker::kick_ops();
+            }
+            Err(e) => self.notice = Some((format!("Couldn't do that: {e}"), true)),
+        }
+    }
+
+    fn after_remove(&mut self, idx: usize) {
+        self.selected = if self.items.is_empty() { None } else { Some(idx.min(self.items.len() - 1)) };
+        self.body = match self.selected {
+            Some(n) if self.sample => crate::sample::body(&self.items[n]),
+            _ => Body::default(),
+        };
+    }
+
+    pub fn archive(&mut self) {
+        if self.selected_mailbox_role() == Some(MailboxRole::Archive) {
+            self.act(pm_core::MailAction::MoveToRole { role: MailboxRole::Inbox });
+        } else {
+            self.act(pm_core::MailAction::MoveToRole { role: MailboxRole::Archive });
+        }
+    }
+
+    /// `#`: to Trash, or for good when it's already there.
+    pub fn delete(&mut self) {
+        if self.selected_mailbox_role() == Some(MailboxRole::Trash) {
+            self.act(pm_core::MailAction::Expunge);
+        } else {
+            self.act(pm_core::MailAction::MoveToRole { role: MailboxRole::Trash });
+        }
+    }
+
+    pub fn toggle_star(&mut self) {
+        if let Some(it) = self.selected_item() {
+            let on = !it.meta.flags.flagged;
+            self.act(pm_core::MailAction::Flagged { on });
+        }
+    }
+
+    pub fn toggle_read(&mut self) {
+        if let Some(it) = self.selected_item() {
+            let on = !it.meta.flags.seen;
+            self.act(pm_core::MailAction::Seen { on });
+        }
+    }
+
+    fn selected_mailbox_role(&self) -> Option<MailboxRole> {
+        let it = self.selected_item()?;
+        if self.sample {
+            return Some(MailboxRole::Inbox);
+        }
+        let store = crate::worker::ctx().and_then(|c| crate::worker::open_store(&c))?;
+        store.mailboxes(&it.meta.account).ok()?.into_iter().find(|m| m.id == it.meta.mailbox).map(|m| m.role)
+    }
+
+    /// `v`: the folder picker for the selected message.
+    pub fn open_move(&mut self) {
+        let Some(it) = self.selected_item().cloned() else { return };
+        self.move_targets = if self.sample {
+            ["Archive", "Receipts", "Projects/Fernhill", "Junk", "Trash"]
+                .iter()
+                .map(|n| (pm_core::MailboxId::for_remote(&it.meta.account, n), (*n).to_owned()))
+                .collect()
+        } else {
+            crate::worker::ctx()
+                .and_then(|c| crate::worker::open_store(&c))
+                .and_then(|s| s.mailboxes(&it.meta.account).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| m.id != it.meta.mailbox && !matches!(m.role, MailboxRole::Drafts | MailboxRole::All | MailboxRole::Flagged))
+                .map(|m| (m.id, m.remote_name))
+                .collect()
+        };
+        self.sheet = Some(Sheet::Move);
+    }
+
+    pub fn move_to(&mut self, n: usize) {
+        self.sheet = None;
+        if let Some((id, _)) = self.move_targets.get(n).cloned() {
+            self.act(pm_core::MailAction::MoveTo { mailbox: id });
+        }
+    }
+
+    /// `z`: undoes the newest action (an undo-send countdown comes first).
+    pub fn undo_last(&mut self) -> bool {
+        if self.pending.is_some() {
+            return self.undo_send();
+        }
+        let Some(u) = self.undo.pop() else { return false };
+        match u {
+            Undo::Sample { index, item, what } => {
+                let index = index.min(self.items.len());
+                if self.items.get(index).is_some_and(|i| i.meta.id == item.meta.id) {
+                    self.items[index] = *item;
+                } else {
+                    self.items.insert(index, *item);
+                }
+                self.selected = Some(index);
+                self.body = crate::sample::body(&self.items[index]);
+                self.unread = self.items.iter().filter(|i| i.meta.unread()).count() as u32;
+                self.notice = Some((format!("Undid: {what}"), false));
+            }
+            Undo::Op { op, what } => {
+                let Some(ctx) = crate::worker::ctx() else { return false };
+                let Some(mut store) = crate::worker::open_store(&ctx) else { return false };
+                let message = store.op(op).ok().flatten().map(|o| o.message);
+                if let Err(e) = store.undo_op(op, crate::compose::now()) {
+                    self.notice = Some((format!("Couldn't undo: {e}"), true));
+                    return true;
+                }
+                self.notice = Some((format!("Undid: {what}"), false));
+                self.reload_keep(message);
+                crate::worker::kick_ops();
+            }
+        }
+        true
+    }
+
+    /// The op runner finished some ops: refresh, and say so when the server refused one.
+    pub fn ops_finished(&mut self, outcomes: Vec<pm_sync::OpOutcome>) {
+        if let Some(e) = outcomes.iter().find_map(|o| o.result.as_ref().err().filter(|_| !o.retrying)) {
+            self.notice = Some((format!("The server refused a change, so it was undone: {e}"), true));
+        } else if outcomes.iter().any(|o| o.retrying) {
+            self.notice = Some(("Offline · changes will sync when the server is back".into(), true));
+        }
+        self.reload_from_store();
+    }
+
+    /// Reloads the list, keeping `keep` selected when it's still there.
+    fn reload_keep(&mut self, keep: Option<MessageId>) {
+        if let Some(k) = keep {
+            if let Some(n) = self.items.iter().position(|i| i.meta.id == k) {
+                self.selected = Some(n);
+            }
+        }
+        self.reload_from_store();
+    }
+}
+
+trait TruncateFront {
+    fn truncate_front(&mut self, n: usize);
+}
+
+impl<T> TruncateFront for Vec<T> {
+    fn truncate_front(&mut self, n: usize) {
+        if self.len() > n {
+            self.drain(..self.len() - n);
         }
     }
 }

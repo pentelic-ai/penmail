@@ -196,3 +196,142 @@ async fn send_saves_a_copy_to_sent() {
     assert_eq!(p.list_mailboxes().await.unwrap().iter().filter(|m| m.role == MailboxRole::Sent).count(), 1);
     assert_eq!(p.fetch_recent(sent, 10).await.unwrap().messages.len(), 2);
 }
+
+/// Server flags for a mailbox: (subject, seen, flagged).
+async fn server_view(p: &ImapProvider, remote: &str) -> Vec<(String, bool, bool)> {
+    let boxes = p.list_mailboxes().await.unwrap();
+    let Some(mb) = boxes.iter().find(|m| m.remote_name == remote) else { return Vec::new() };
+    let mut v: Vec<_> =
+        p.fetch_recent(mb, 50).await.unwrap().messages.into_iter().map(|m| (m.subject, m.flags.seen, m.flags.flagged)).collect();
+    v.sort();
+    v
+}
+
+#[tokio::test]
+#[ignore = "needs a local GreenMail (scripts/test-mail-server.sh start)"]
+async fn actions_replay_from_the_op_log() {
+    use pm_core::MailAction as A;
+    let user = unique_user("app-password-1").await;
+    let p = ImapProvider::new(AccountId::new("acc"), settings(&user), "app-password-1".into());
+    for i in 1..=4 {
+        p.append("INBOX", &sample(i, None), false).await.unwrap();
+    }
+    // GreenMail has no Trash: the first delete creates it, as with Archive. The conflict below
+    // needs it first, so it is created by another client.
+    let mut s = p.session().await.unwrap();
+    s.create("Trash").await.unwrap();
+    let _ = s.logout().await;
+    let account = Account {
+        id: AccountId::new("acc"),
+        provider: ProviderKind::Imap,
+        email: user.clone(),
+        display_name: None,
+        color: 0,
+        imap: Some(settings(&user)),
+    };
+    let mut store = Store::open_in_memory().unwrap();
+    store.upsert_account(&account).unwrap();
+    pm_sync::sync_account(&p, &account, &mut store, 50).await.unwrap();
+    let by_subject =
+        |store: &Store, s: &str| store.list(&ListFilter::AllInboxes, 50).unwrap().into_iter().find(|i| i.meta.subject == s).unwrap().meta;
+
+    let one = by_subject(&store, "Sample 1");
+    let two = by_subject(&store, "Sample 2");
+    let three = by_subject(&store, "Sample 3");
+    let four = by_subject(&store, "Sample 4");
+    store.apply_action(&one.id, &A::Seen { on: true }, 0).unwrap();
+    store.apply_action(&one.id, &A::Flagged { on: true }, 0).unwrap();
+    let arch = store.apply_action(&two.id, &A::MoveToRole { role: MailboxRole::Archive }, 0).unwrap();
+    store.apply_action(&three.id, &A::MoveToRole { role: MailboxRole::Trash }, 0).unwrap();
+    // Conflict: another client moves Sample 4 away before our star is replayed.
+    let mut other = p.session().await.unwrap();
+    other.select("INBOX").await.unwrap();
+    other.uid_mv(four.uid.to_string(), "Trash").await.unwrap();
+    let _ = other.logout().await;
+    store.apply_action(&four.id, &A::Flagged { on: true }, 0).unwrap();
+
+    let ops = store.claim_ops(0, 50).unwrap();
+    let results = p.apply(&ops).await;
+    let outcomes = pm_sync::record_results(&store, &ops, results, 0).unwrap();
+    assert!(outcomes.iter().all(|o| o.result.is_ok()), "{outcomes:?}");
+    // Sample 4 left INBOX before its star was replayed: the op reports Gone and the server wins.
+    assert_eq!(outcomes.last().unwrap().result, Ok(pm_sync::Applied::Gone));
+    assert!(store.open_ops().unwrap().is_empty());
+
+    assert_eq!(server_view(&p, "INBOX").await, [("Sample 1".to_owned(), true, true)]);
+    assert_eq!(server_view(&p, "Archive").await, [("Sample 2".to_owned(), false, false)]);
+    let trash: Vec<_> = server_view(&p, "Trash").await.into_iter().map(|t| t.0).collect();
+    assert_eq!(trash, ["Sample 3", "Sample 4"]);
+
+    // Undo the archive after it reached the server: restored to INBOX by Message-ID.
+    store.undo_op(arch, 1).unwrap().unwrap();
+    let ops = store.claim_ops(1, 50).unwrap();
+    let results = p.apply(&ops).await;
+    pm_sync::record_results(&store, &ops, results, 1).unwrap();
+    assert!(server_view(&p, "Archive").await.is_empty());
+    assert_eq!(server_view(&p, "INBOX").await.len(), 2);
+
+    // A resync agrees with the local view.
+    pm_sync::sync_account(&p, &account, &mut store, 50).await.unwrap();
+    let mut inbox: Vec<_> = store.list(&ListFilter::AllInboxes, 50).unwrap().into_iter().map(|i| i.meta.subject).collect();
+    inbox.sort();
+    assert_eq!(inbox, ["Sample 1", "Sample 2"]);
+
+    // Expunge from Trash.
+    pm_sync::sync_account(&p, &account, &mut store, 50).await.unwrap();
+    let trash_box = store.mailbox_by_role(&account.id, MailboxRole::Trash).unwrap().unwrap();
+    pm_sync::sync_mailbox(&p, &mut store, &trash_box, 50).await.unwrap();
+    let t3 =
+        store.list(&ListFilter::Mailbox(trash_box.id.clone()), 50).unwrap().into_iter().find(|i| i.meta.subject == "Sample 3").unwrap();
+    store.apply_action(&t3.meta.id, &A::Expunge, 2).unwrap();
+    let ops = store.claim_ops(2, 50).unwrap();
+    let results = p.apply(&ops).await;
+    pm_sync::record_results(&store, &ops, results, 2).unwrap();
+    let trash: Vec<_> = server_view(&p, "Trash").await.into_iter().map(|t| t.0).collect();
+    assert_eq!(trash, ["Sample 4"]);
+}
+
+#[tokio::test]
+#[ignore = "needs a local GreenMail (scripts/test-mail-server.sh start)"]
+async fn moves_fall_back_to_copy_and_expunge_without_move() {
+    use pm_core::MailAction as A;
+    use pm_sync::imap::Caps;
+    let user = unique_user("app-password-1").await;
+    let p = ImapProvider::new(AccountId::new("acc"), settings(&user), "app-password-1".into()).without(Caps {
+        mv: true,
+        uidplus: true,
+        ..Caps::default()
+    });
+    for i in 1..=3 {
+        p.append("INBOX", &sample(i, None), false).await.unwrap();
+    }
+    let account = Account {
+        id: AccountId::new("acc"),
+        provider: ProviderKind::Imap,
+        email: user.clone(),
+        display_name: None,
+        color: 0,
+        imap: Some(settings(&user)),
+    };
+    let mut store = Store::open_in_memory().unwrap();
+    store.upsert_account(&account).unwrap();
+    pm_sync::sync_account(&p, &account, &mut store, 50).await.unwrap();
+    // Another client's \Deleted message must survive our expunge (no UIDPLUS).
+    let mut other = p.session().await.unwrap();
+    other.select("INBOX").await.unwrap();
+    let st = other.store("3", "+FLAGS.SILENT (\\Deleted)").await.unwrap();
+    let _: Vec<_> = futures::TryStreamExt::try_collect(st).await.unwrap();
+    let _ = other.logout().await;
+    let one = store.list(&ListFilter::AllInboxes, 50).unwrap().into_iter().find(|i| i.meta.subject == "Sample 1").unwrap().meta;
+    store.apply_action(&one.id, &A::MoveToRole { role: MailboxRole::Archive }, 0).unwrap();
+    let ops = store.claim_ops(0, 50).unwrap();
+    let results = p.apply(&ops).await;
+    let out = pm_sync::record_results(&store, &ops, results, 0).unwrap();
+    assert_eq!(out[0].result, Ok(pm_sync::Applied::Done(Some("Archive".into()))));
+    assert_eq!(server_view(&p, "Archive").await.len(), 1);
+    let inbox: Vec<_> = server_view(&p, "INBOX").await.into_iter().map(|t| t.0).collect();
+    // Copied and flagged \Deleted; the plain EXPUNGE was skipped to spare Sample 3, so Sample 1
+    // stays until a later expunge, but hidden from Penmail's list.
+    assert!(inbox.contains(&"Sample 3".to_owned()));
+    assert!(store.list(&ListFilter::AllInboxes, 50).unwrap().iter().all(|i| i.meta.subject != "Sample 1"));
+}

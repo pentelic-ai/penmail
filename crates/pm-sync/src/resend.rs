@@ -29,4 +29,7 @@ impl Provider for ResendProvider {
     async fn send(&self, _: &Outgoing) -> Result<String> {
         Err(Error::Unsupported(NAME))
     }
+    async fn apply(&self, ops: &[pm_store::Op]) -> Vec<Result<crate::Applied>> {
+        ops.iter().map(|_| Err(Error::Unsupported(NAME))).collect()
+    }
 }

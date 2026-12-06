@@ -122,4 +122,34 @@ CREATE TABLE drafts (
 );
 CREATE INDEX drafts_by_state ON drafts (state, send_at);
 "#,
+    // 3: the durable op log for mail actions (archive, delete, flags, moves).
+    r#"
+CREATE TABLE ops (
+    id            INTEGER PRIMARY KEY,
+    message_id    TEXT NOT NULL,
+    account_id    TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    -- seen | flagged | move | expunge | restore (for the flag guard and grouping)
+    kind          TEXT NOT NULL,
+    action        TEXT NOT NULL,
+    -- Where the message was when the action was taken.
+    mailbox_id    TEXT NOT NULL,
+    remote_name   TEXT NOT NULL,
+    uid           INTEGER NOT NULL DEFAULT 0,
+    remote_id     TEXT,
+    header_id     TEXT,
+    flags_before  INTEGER NOT NULL DEFAULT 0,
+    -- pending | running | done | failed | cancelled
+    state         TEXT NOT NULL DEFAULT 'pending',
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    not_before    INTEGER NOT NULL DEFAULT 0,
+    -- The folder a move landed in, once done (to undo it).
+    dest          TEXT,
+    error         TEXT,
+    created_at    INTEGER NOT NULL
+);
+CREATE INDEX ops_by_state ON ops (state, not_before);
+CREATE INDEX ops_by_message ON ops (message_id, state);
+-- A message moved or deleted locally is hidden until the server catches up.
+ALTER TABLE messages ADD COLUMN hidden_by INTEGER;
+"#,
 ];

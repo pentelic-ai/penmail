@@ -327,6 +327,69 @@ pub struct Identity {
     pub is_default: bool,
 }
 
+/// Something the person does to a message. Applied to the local store at once (optimistic) and
+/// recorded in the op log, which replays it against the provider.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MailAction {
+    /// Mark read (`on`) or unread.
+    Seen { on: bool },
+    /// Star / flag, or clear it.
+    Flagged { on: bool },
+    /// Move to the account's folder with this role (Archive, Trash, Inbox, Junk …).
+    MoveToRole { role: MailboxRole },
+    /// Move to a specific folder.
+    MoveTo { mailbox: MailboxId },
+    /// Delete for good (from Trash).
+    Expunge,
+    /// Undo of a move that already reached the server: find the message (by Message-ID) in the
+    /// folder it was moved to and move it back to `to`.
+    Restore { to: MailboxId },
+}
+
+impl MailAction {
+    /// Whether the message leaves its folder.
+    pub const fn moves(&self) -> bool {
+        matches!(self, Self::MoveToRole { .. } | Self::MoveTo { .. } | Self::Expunge | Self::Restore { .. })
+    }
+
+    /// The flags after applying this action to `f` (moves leave them alone).
+    pub fn apply_flags(&self, mut f: Flags) -> Flags {
+        match self {
+            Self::Seen { on } => f.seen = *on,
+            Self::Flagged { on } => f.flagged = *on,
+            _ => {}
+        }
+        f
+    }
+
+    /// The action that undoes this one on a message whose flags were `before`, when there is a
+    /// simple inverse (flag changes). Moves are undone by cancelling or [`MailAction::Restore`].
+    pub fn inverse_flags(&self, before: Flags) -> Option<Self> {
+        match self {
+            Self::Seen { .. } => Some(Self::Seen { on: before.seen }),
+            Self::Flagged { .. } => Some(Self::Flagged { on: before.flagged }),
+            _ => None,
+        }
+    }
+
+    /// Words for the status bar and the undo hint.
+    pub fn describe(&self) -> &'static str {
+        match self {
+            Self::Seen { on: true } => "Marked read",
+            Self::Seen { on: false } => "Marked unread",
+            Self::Flagged { on: true } => "Starred",
+            Self::Flagged { on: false } => "Unstarred",
+            Self::MoveToRole { role: MailboxRole::Archive } => "Archived",
+            Self::MoveToRole { role: MailboxRole::Trash } => "Moved to Trash",
+            Self::MoveToRole { role: MailboxRole::Inbox } => "Moved to Inbox",
+            Self::MoveToRole { .. } | Self::MoveTo { .. } => "Moved",
+            Self::Expunge => "Deleted",
+            Self::Restore { .. } => "Restored",
+        }
+    }
+}
+
 /// What a compose window was opened for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -493,6 +556,21 @@ mod tests {
     fn initials() {
         assert_eq!(Address::new(Some("Mira Santos"), "m@x.example").initials(), "MS");
         assert_eq!(Address::new(None, "jordan@x.example").initials(), "JX");
+    }
+
+    #[test]
+    fn actions_flags_and_inverses() {
+        let before = Flags { seen: false, flagged: true, ..Flags::default() };
+        let a = MailAction::Seen { on: true };
+        assert!(a.apply_flags(before).seen);
+        assert_eq!(a.inverse_flags(before), Some(MailAction::Seen { on: false }));
+        assert_eq!(MailAction::Flagged { on: false }.inverse_flags(before), Some(MailAction::Flagged { on: true }));
+        let arch = MailAction::MoveToRole { role: MailboxRole::Archive };
+        assert!(arch.moves() && arch.inverse_flags(before).is_none());
+        assert_eq!(arch.apply_flags(before), before);
+        let json = serde_json::to_string(&arch).expect("json");
+        assert_eq!(json, r#"{"kind":"move_to_role","role":"archive"}"#);
+        assert_eq!(serde_json::from_str::<MailAction>(&json).expect("back"), arch);
     }
 
     #[test]

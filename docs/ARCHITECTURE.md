@@ -54,6 +54,16 @@ app/penmail     Rune UI shell: screens, sheets, the background worker
   - Drafts autosave to the store every 2 s and on close (`drafts` table, migration 2). They never leave the Mac until sent.
   - **Undo send:** sending queues the draft with `send_at = now + 10 s`. The worker's outbox claims due drafts atomically (`Store::claim_due`), so `z`/⌘Z either takes the draft back (`unqueue_draft`) and reopens it, or finds it already on its way.
   - IMAP sends over SMTP, then APPENDs a `\Seen` copy to the Sent folder (creating `Sent` if the server has none). A failed send becomes a failed draft with the reason; a send cut short by quitting is never retried by itself.
+- **Mail actions:** `e` archive, `#` delete, `s` star, `u` read/unread and `v` move, with buttons in the reader toolbar.
+  - **Optimistic:** `Store::apply_action` changes the row at once (moves and deletes hide it via `hidden_by`) and appends to the durable op log (`ops`, migration 3). An unsent flag change of the same kind is coalesced.
+  - **Replay:** the worker's op runner claims due ops and hands them to `Provider::apply` per account. IMAP uses one session: `UID STORE ±FLAGS`; `UID MOVE`, or `UID COPY` + `\Deleted` + `UID EXPUNGE` without MOVE. Without UIDPLUS a plain EXPUNGE only runs when no other message is marked `\Deleted`. A missing Archive or Trash is created.
+  - **Conflicts:** the server wins.
+    - A message that is no longer where the op expected it (found by UID, then by Message-ID) reports `Gone`, and the next sync shows where it went.
+    - A refusal fails the op and rolls back its local effect.
+    - Network trouble retries with backoff (5 s doubling to 5 min, 8 attempts).
+    - While an op is pending, sync doesn't overwrite that flag; after it lands, the server's flags rule again.
+  - **Undo (`z`, ⌘Z):** an op not yet sent is cancelled and rolled back. A flag change already sent gets its inverse. A move already sent gets a `Restore`, which finds the message by Message-ID in the folder it landed in and moves it back.
+  - Ops left running at a crash are requeued (every op is safe to repeat). Finished ops are pruned after 7 days.
 - **Reader:** HTML mail renders in the native WKWebView laid over the `reader-slot` element. Plain-text mail is drawn by Rune, so it shows up in headless snapshots too. Nothing Rune draws can sit over the webview, so it is hidden while a sheet is open.
 - **Headless:** `penmail --scene <name> --snap out.png` renders a screen with sample data. Headless runs never start the worker, so they don't touch the network or the Keychain. `scripts/shots.sh` renders every scene into `docs/shots/`.
 

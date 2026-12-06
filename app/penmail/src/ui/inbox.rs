@@ -101,11 +101,27 @@ fn toolbar(s: &AppState, i: &Ink) -> El {
                         .on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::Forward)),
                 )
                 .child(el().w(1.0).h(16.0).mx(6.0).fill(i.border))
-                .child(icon_button(i, "archive", "Archive", &icons::ARCHIVE))
+                .child(icon_button(i, "archive", "Archive", &icons::ARCHIVE).on_press(AppState::archive))
                 .child(icon_button(i, "snooze", "Snooze", &icons::CLOCK))
-                .child(icon_button(i, "star", "Star", &icons::STAR))
-                .child(icon_button(i, "trash", "Delete", &icons::TRASH)),
+                .child(star_button(s, i))
+                .child(icon_button(i, "unread", "Mark unread", &icons::MAIL).on_press(AppState::toggle_read))
+                .child(icon_button(i, "move", "Move to", &icons::FOLDER).on_press(AppState::open_move))
+                .child(icon_button(i, "trash", "Delete", &icons::TRASH).on_press(AppState::delete)),
         )
+}
+
+fn star_button(s: &AppState, i: &Ink) -> El {
+    let on = s.selected_item().is_some_and(|it| it.meta.flags.flagged);
+    row()
+        .key("star")
+        .role("button")
+        .label(if on { "Unstar" } else { "Star" })
+        .focusable(true)
+        .size(28.0, 28.0)
+        .center()
+        .hover_fill(i.hover)
+        .on_press(AppState::toggle_star)
+        .child(icon(&icons::STAR, 16.0).color(if on { i.warning } else { i.muted }))
 }
 
 // ───────────────────────────── sidebar ─────────────────────────────
@@ -328,6 +344,9 @@ fn msg_row(s: &AppState, idx: usize) -> El {
         if it.thread_count > 1 {
             top =
                 top.child(row().px(4.0).border(1.0, i.border).child(text(it.thread_count.to_string()).font(mono(size::XS)).color(i.muted)));
+        }
+        if m.flags.flagged {
+            top = top.child(icon(&icons::STAR, 12.0).color(i.warning));
         }
         top = top.child(text(short_time(m.date, now)).font(mono(size::XS)).color(i.muted));
         let subject = if m.subject.is_empty() { "(no subject)".to_owned() } else { m.subject.clone() };
@@ -663,7 +682,9 @@ fn full_time(ts: i64, now: i64) -> String {
 fn status(s: &AppState, i: &Ink) -> El {
     let syncing = !s.syncing_accounts.is_empty();
     let err = s.sync_errors.first();
-    let (dot, left) = if let Some((id, msg)) = err {
+    let (dot, left) = if let Some((msg, bad)) = &s.notice {
+        (if *bad { i.warning } else { i.accent }, msg.clone())
+    } else if let Some((id, msg)) = err {
         let who = s.account(id).map(|a| a.label().to_owned()).unwrap_or_default();
         (i.warning, format!("{who}: {msg}"))
     } else if syncing {
@@ -701,7 +722,13 @@ fn status(s: &AppState, i: &Ink) -> El {
                 .child(text(left).font(mono(size::XS)).color(i.muted).truncate()),
         )
         .child(text(center).font(mono(size::XS)).color(i.muted).truncate())
-        .child(row().grow(1.0).min_w(0.0).justify_end().child(text("j/k move · tab reader").font(mono(size::XS)).color(i.muted)))
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .justify_end()
+                .child(text("e archive · # delete · z undo · ? shortcuts").font(mono(size::XS)).color(i.muted)),
+        )
 }
 
 #[cfg(test)]
