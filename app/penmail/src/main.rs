@@ -514,7 +514,10 @@ fn main() -> std::process::ExitCode {
             rune::MenuItem::new("Check for Updates…", |_, _| updater::check()).id("check-for-updates").enabled(updater::linked()),
         );
     }
-    if !rune::is_headless() {
+    // `--scene NAME` in a debug build opens a live window on sample data (e.g. to check a native
+    // dialog): no sync worker, no Keychain, no network.
+    let sample_scene = cfg!(debug_assertions) && std::env::args().any(|a| a == "--scene");
+    if !rune::is_headless() && !sample_scene {
         let handle = app.handle();
         app = app.on_ready(move |_| {
             #[cfg(target_os = "macos")]

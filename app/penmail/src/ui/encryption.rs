@@ -43,12 +43,26 @@ fn save_key(s: &mut AppState, tx: &mut Tx) {
         ..FileDialogOptions::default()
     };
     tx.save_file(opts, move |s: &mut AppState, res, _tx| {
-        let Ok(Some(path)) = res else { return };
+        let path = match res {
+            Ok(Some(path)) => path,
+            // Cancelled: nothing to do.
+            Ok(None) => return,
+            Err(e) => {
+                if let Vault::Setup(st) = &mut s.vault {
+                    st.error =
+                        Some(format!("Couldn't open the Save panel ({e}). Use Copy instead and paste it into your password manager."));
+                }
+                return;
+            }
+        };
         let body = crate::encryption::recovery_file(&k, &email);
         let ok = std::fs::write(&path, body).is_ok();
         if let Vault::Setup(st) = &mut s.vault {
             if ok {
                 st.saved_to = Some(path.display().to_string());
+                // Saving it is exactly what the checkbox asks; tick it for them.
+                st.saved = true;
+                st.error = None;
             } else {
                 st.error = Some(format!("Couldn't write {}", path.display()));
             }
