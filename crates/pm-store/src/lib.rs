@@ -110,7 +110,7 @@ pub struct Coverage {
 
 impl Coverage {
     /// Adds another mailbox's coverage.
-    pub fn add(self, o: Coverage) -> Coverage {
+    pub fn combine(self, o: Coverage) -> Coverage {
         Coverage {
             stored: self.stored + o.stored,
             server: match (self.server, o.server) {
@@ -425,7 +425,7 @@ impl Store {
         let ids: Vec<String> = st.query_map([role.as_str()], |r| r.get(0))?.collect::<Result<_, _>>()?;
         let mut c = Coverage { complete: true, ..Coverage::default() };
         for id in ids {
-            c = c.add(self.coverage(&MailboxId::new(id))?);
+            c = c.combine(self.coverage(&MailboxId::new(id))?);
         }
         Ok(c)
     }
