@@ -274,11 +274,7 @@ fn digit_boxes(i: &Ink, code: &str) -> El {
 }
 
 fn small_spinner(i: &Ink) -> El {
-    let sq = |c| el().size(5.0, 5.0).fill(c);
-    col()
-        .gap(1.0)
-        .child(row().gap(1.0).child(sq(i.border_strong)).child(sq(i.accent)))
-        .child(row().gap(1.0).child(sq(i.accent)).child(sq(i.icon)))
+    crate::ui::parts::spinner("pair-spinner", crate::ui::parts::Spin::Sm, i.accent)
 }
 
 fn card(i: &Ink, ic: &'static rune::Icon, title: &str, tag: Option<&str>, body: El) -> El {
@@ -339,6 +335,7 @@ pub fn unlock(s: &AppState, i: &Ink) -> El {
         .key("recovery-input")
         .label("Recovery key")
         .placeholder("K7QFM-2X9PL-4D8RT-…", i.icon)
+        .caret_color(i.accent)
         .color(i.ink)
         .w_full()
         .px(12.0)

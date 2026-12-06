@@ -20,6 +20,11 @@ use crate::state::{AppState, Phase, Sheet};
 use crate::theme::ink;
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+    // Rune follows System Settings › Accessibility › Reduce motion on its own; this forces it on
+    // for headless recordings of the reduced variant.
+    if std::env::var_os("PENMAIL_REDUCE_MOTION").is_some() {
+        cx.reduced_motion(true);
+    }
     let i = ink();
     let screen = match s.phase {
         Phase::Loading => parts::window(&i, "Penmail", None, col().grow(1.0), parts::status_plain(&i, "", "")),
@@ -30,7 +35,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         Phase::Inbox if s.settings.is_some() => settings::view(s, &i),
         Phase::Inbox => inbox::inbox(s, cx, &i),
     };
-    let mut root = col().key("root").w_full().h_full().fill(i.bg).child(screen);
+    // Hover fills and colours ease in over `--dur-fast` and out a little slower (motion-05).
+    let (hover_in, hover_out) = (crate::motion::out(crate::motion::FAST), crate::motion::out(crate::motion::ROW));
+    let mut root = col().key("root").w_full().h_full().fill(i.bg).hover_motion_within(hover_in, hover_out).child(screen);
     // The recovery key and unlock screens come first; sheets wait behind them.
     let inbox = s.phase == Phase::Inbox && !s.vault.needs_screen() && s.settings.is_none();
     if inbox && s.sheet == Some(Sheet::AddAccount) {

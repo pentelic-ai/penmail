@@ -12,6 +12,7 @@ mod compose;
 mod crash;
 mod encryption;
 mod icons;
+mod motion;
 mod palette;
 mod rules;
 mod sample;
@@ -225,6 +226,21 @@ fn scenes() -> &'static [Scene] {
         ("limit-rules", |s| {
             sample::settings(s, settings::Section::Rules);
             s.limit = Some(account::Limit::Rules { used: 10, limit: 10 });
+        }),
+        ("first-sync", |s| {
+            sample::inbox(s);
+            s.items.clear();
+            s.selected = None;
+            s.body = state::Body::default();
+            for a in s.accounts.clone() {
+                s.syncing_accounts.insert(a.id);
+            }
+        }),
+        ("syncing", |s| {
+            sample::inbox(s);
+            if let Some(a) = s.accounts.first().cloned() {
+                s.syncing_accounts.insert(a.id);
+            }
         }),
         ("empty", |s| {
             s.sample = true;
