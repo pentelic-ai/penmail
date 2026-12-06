@@ -738,3 +738,126 @@ fn keys_preset_swaps_bindings_end_to_end() {
     key(&mut rt, "b");
     assert_eq!(rt.state.sheet, Some(Sheet::Snooze));
 }
+
+fn fill_of(rt: &Runtime<AppState>, key: &str) -> rune::Color {
+    rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("no element {key}")).fill
+}
+
+fn settle(rt: &mut Runtime<AppState>) {
+    rt.frame(1.0 / 60.0);
+    for _ in 0..60 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+}
+
+#[test]
+fn live_theme_switching_updates_chrome_rows_and_respects_appearance_pref() {
+    use crate::theme::{Appearance, Ink};
+
+    let mut rt = rt(crate::sample::inbox);
+    let dark = Ink::dark();
+    let light = Ink::light();
+    let second_row = rt.state.items[1].meta.id.to_string();
+
+    // Initial System + system_dark=true renders Dark everywhere, including virtual rows.
+    assert!(rt.state.is_dark());
+    assert_eq!(fill_of(&rt, "root"), dark.bg);
+    assert_eq!(fill_of(&rt, "list"), dark.surface);
+    assert_eq!(fill_of(&rt, "reader"), dark.surface);
+    assert_eq!(fill_of(&rt, &second_row), dark.surface);
+    rt.update(|s, _| s.select(1));
+    settle(&mut rt);
+    assert_eq!(fill_of(&rt, &second_row), dark.accent_soft);
+
+    // Live OS appearance flip to Light updates chrome AND invalidates memoized virtual rows.
+    rt.set_system_dark(false);
+    settle(&mut rt);
+    assert!(!rt.state.is_dark());
+    assert_eq!(fill_of(&rt, "root"), light.bg);
+    assert_eq!(fill_of(&rt, "list"), light.surface);
+    assert_eq!(fill_of(&rt, "reader"), light.surface);
+    assert_eq!(fill_of(&rt, &second_row), light.accent_soft);
+    rt.update(|s, _| s.select(0));
+    settle(&mut rt);
+    assert_eq!(fill_of(&rt, &second_row), light.surface);
+
+    // Cmd+Shift+L toggles live to Dark, overriding system_dark=false.
+    rt.key(KeyEvent { key: Key::Command('l'), mods: Mods { cmd: true, shift: true, ..Mods::default() } });
+    settle(&mut rt);
+    assert_eq!(rt.state.appearance, Appearance::Dark);
+    assert!(rt.state.is_dark());
+    assert_eq!(fill_of(&rt, "root"), dark.bg);
+    assert_eq!(fill_of(&rt, &second_row), dark.surface);
+
+    // Explicit Appearance::Light overrides system_dark=true.
+    rt.set_system_dark(true);
+    rt.update(|s, tx| s.set_appearance(Appearance::Light, tx));
+    settle(&mut rt);
+    assert!(!rt.state.is_dark());
+    assert_eq!(fill_of(&rt, "root"), light.bg);
+    assert_eq!(fill_of(&rt, &second_row), light.surface);
+
+    // Switching back to Appearance::System follows system_dark=true again immediately.
+    rt.update(|s, tx| s.set_appearance(Appearance::System, tx));
+    settle(&mut rt);
+    assert!(rt.state.is_dark());
+    assert_eq!(fill_of(&rt, "root"), dark.bg);
+}
+
+#[test]
+fn every_scene_renders_in_light_mode() {
+    for (name, setup) in crate::scenes() {
+        let mut s = AppState::new();
+        setup(&mut s);
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: false, scale: 2.0 });
+        rt.on_key = Some(crate::on_key);
+        rt.poll = Some(crate::poll);
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find("root").is_some(), "light scene {name}");
+        assert_eq!(fill_of(&rt, "root"), crate::theme::Ink::light().bg, "light scene {name}");
+    }
+}
+
+#[test]
+fn newsreader_font_registers_and_light_parts_use_light_overrides() {
+    use crate::theme::{Ink, READ_FAMILY, leading, read, read_italic, size};
+    use crate::ui::parts;
+
+    fn view(_s: &AppState, cx: &mut rune::Cx<AppState>) -> rune::El {
+        let i = Ink::for_dark(cx.system_dark());
+        rune::col()
+            .key("root")
+            .w_full()
+            .h_full()
+            .fill(i.bg)
+            .child(parts::kbd(&i, "K").key("kbd-sample"))
+            .child(parts::toggle(&i, "tgl-on", "On", true))
+            .child(parts::toggle(&i, "tgl-off", "Off", false))
+            .child(
+                rune::text("Long client threads in Newsreader.")
+                    .key("read-reg")
+                    .font(read(size::LG).lh(size::LG * leading::READ))
+                    .color(i.emphasis),
+            )
+            .child(rune::text("Unhurried reading.").key("read-ita").font(read_italic(size::LG)).color(i.muted))
+    }
+
+    let mut rt = Runtime::new(AppState::new(), view, (800.0, 400.0), Env { system_dark: false, scale: 2.0 });
+    let mut families = Vec::new();
+    for bytes in crate::theme::FONTS {
+        families.extend(rt.add_font(*bytes));
+    }
+    assert!(families.iter().any(|f| f == READ_FAMILY), "Newsreader not registered: {families:?}");
+    rt.frame(0.0);
+    // Kbd uses surface (#FFFFFF) in Light and hover (#242424) in Dark per components/kbd.css.
+    assert_eq!(fill_of(&rt, "kbd-sample"), Ink::light().surface);
+    rt.set_system_dark(true);
+    settle(&mut rt);
+    assert_eq!(fill_of(&rt, "kbd-sample"), Ink::dark().hover);
+    assert!(rt.find("read-reg").is_some());
+    assert!(rt.find("read-ita").is_some());
+}

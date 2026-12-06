@@ -37,7 +37,7 @@ pub fn sheet(s: &AppState, i: &Ink) -> El {
         .w(320.0)
         .fill(i.surface)
         .border(1.0, i.border_strong)
-        .shadow(12.0, 32.0, rune::Color::BLACK.alpha(0.45))
+        .shadow(12.0, 32.0, i.shadow)
         .anchored("snooze", Side::Bottom, Align::End, 4.0)
         .child(
             row()
@@ -46,6 +46,7 @@ pub fn sheet(s: &AppState, i: &Ink) -> El {
                 .px(14.0)
                 .center_y()
                 .justify_between()
+                .fill(i.subtle)
                 .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
                 .child(label("Snooze until", i.muted))
                 .child(label(format!("1-{} · esc", presets.len().max(1)), i.icon)),
@@ -76,6 +77,7 @@ pub fn sheet(s: &AppState, i: &Ink) -> El {
             .w_full()
             .px(14.0)
             .py(10.0)
+            .fill(i.subtle)
             .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
             .child(text("Snoozes are kept on this Mac and come back unread.").font(sans(size::XS, 400.0)).color(i.muted).wrap()),
     );

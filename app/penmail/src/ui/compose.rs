@@ -125,7 +125,7 @@ fn later_menu(s: &AppState, i: &Ink) -> El {
         .w(340.0)
         .fill(i.surface)
         .border(1.0, i.border_strong)
-        .shadow(12.0, 32.0, rune::Color::BLACK.alpha(0.45))
+        .shadow(12.0, 32.0, i.shadow)
         .anchored("compose-later", Side::Top, Align::End, 4.0)
         .child(
             row()
@@ -134,6 +134,7 @@ fn later_menu(s: &AppState, i: &Ink) -> El {
                 .px(14.0)
                 .center_y()
                 .justify_between()
+                .fill(i.subtle)
                 .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
                 .child(label("Send later", i.muted))
                 .child(if plus {
@@ -172,6 +173,7 @@ fn later_menu(s: &AppState, i: &Ink) -> El {
             .w_full()
             .px(14.0)
             .py(10.0)
+            .fill(i.subtle)
             .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
             .child(text(note).font(sans(size::XS, 400.0).lh(16.0)).color(i.muted).wrap().w(312.0)),
     )
@@ -185,6 +187,7 @@ fn from_menu(i: &Ink, c: &Compose) -> El {
         .w(520.0)
         .fill(i.surface)
         .border(1.0, i.border_strong)
+        .shadow(12.0, 32.0, i.shadow)
         .anchored("compose-from", Side::Bottom, Align::Start, 4.0)
         .child(
             row()
@@ -193,6 +196,7 @@ fn from_menu(i: &Ink, c: &Compose) -> El {
                 .px(14.0)
                 .center_y()
                 .justify_between()
+                .fill(i.subtle)
                 .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
                 .child(label(format!("Send from · {} identities", c.choices.len()), i.muted))
                 .child(label("Keys 1-9", i.icon)),
@@ -216,7 +220,13 @@ fn from_menu(i: &Ink, c: &Compose) -> El {
             .child(account_dot(ch.color, 8.0))
             .child(text(ch.address.email.clone()).font(mono(size::SM)).color(i.ink).truncate());
         if here {
-            r = r.child(row().px(6.0).border(1.0, i.accent).child(text("Received here").font(mono(size::XS)).color(i.accent)));
+            r = r.child(
+                row()
+                    .px(6.0)
+                    .fill(if on { i.surface } else { i.subtle })
+                    .border(1.0, i.border_strong)
+                    .child(text("Received here").font(mono(size::XS)).color(i.accent)),
+            );
         }
         r = r.child(el().grow(1.0)).child(text(ch.detail.clone()).font(sans(size::XS, 400.0)).color(i.muted).truncate());
         if on {
@@ -234,6 +244,7 @@ fn from_menu(i: &Ink, c: &Compose) -> El {
                 .px(14.0)
                 .py(10.0)
                 .gap(8.0)
+                .fill(i.subtle)
                 .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
                 .child(icon(&icons::ALERT, 14.0).color(i.icon))
                 .child(
@@ -304,7 +315,7 @@ pub fn window(s: &AppState, i: &Ink) -> [El; 2] {
         .child(
             row().grow(1.0).child(icon_button(i, "compose-close", "Close and keep draft", &icons::CLOSE).on_press(AppState::close_compose)),
         )
-        .child(label(c.title(), i.text))
+        .child(label(c.title(), i.muted))
         .child(
             row()
                 .grow(1.0)
@@ -407,7 +418,7 @@ pub fn window(s: &AppState, i: &Ink) -> [El; 2] {
         .gap(12.0)
         .center_y()
         .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
-        .child(text(format!("Undo for {UNDO_SECS}s after sending")).font(mono(size::XS)).color(i.icon))
+        .child(text(format!("Undo for {UNDO_SECS}s after sending")).font(mono(size::XS)).color(i.muted))
         .child(el().grow(1.0))
         .child(status.key("compose-status"))
         .child(later)
@@ -432,7 +443,7 @@ pub fn window(s: &AppState, i: &Ink) -> [El; 2] {
         .max_h(820.0)
         .fill(i.surface)
         .border(1.0, i.border_strong)
-        .shadow(24.0, 64.0, rune::Color::BLACK.alpha(0.5))
+        .shadow(24.0, 64.0, i.shadow)
         .child(head)
         .child(fields)
         .child(body)
@@ -442,7 +453,7 @@ pub fn window(s: &AppState, i: &Ink) -> [El; 2] {
     // Undo send rewinds the window back down from where it lifted (`undo-composer-in`).
     let enter = if c.restored.is_some() { crate::motion::window_rewind } else { crate::motion::window_in };
     let [scrim, mut layer] =
-        crate::motion::overlay("compose-layer", 0.45, |p| col().items_center().pt(72.0).child(p), panel, enter, (0.5, 0.42));
+        crate::motion::overlay("compose-layer", i, 0.45, |p| col().items_center().pt(72.0).child(p), panel, enter, (0.5, 0.42));
     if c.from_open {
         layer = layer.child(crate::motion::menu_in(from_menu(i, c)));
     }
@@ -467,7 +478,7 @@ pub fn toast(s: &AppState, i: &Ink) -> Option<El> {
             .center_y()
             .fill(i.surface)
             .border(1.0, accent)
-            .shadow(12.0, 32.0, rune::Color::BLACK.alpha(0.45))
+            .shadow(12.0, 32.0, i.shadow)
             .enter(crate::motion::rise(8.0), crate::motion::PANE)
     };
     let t = if let Some(p) = &s.pending {
@@ -517,7 +528,9 @@ pub fn toast(s: &AppState, i: &Ink) -> Option<El> {
                 .child(icon_button(i, "toast-close", "Dismiss", &icons::CLOSE).on_press(|s: &mut AppState| s.outcome = None)),
             Outcome::Failed { from, error } => shell("failed-toast", i.danger)
                 .child(icon(&icons::ALERT, 14.0).color(i.danger))
-                .child(text(format!("Couldn't send as {from}: {error}")).font(mono(size::XS)).color(i.danger).max_w(520.0).truncate())
+                .child(
+                    text(format!("Couldn't send as {from}: {error}")).font(sans(size::SM, 400.0)).color(i.emphasis).max_w(520.0).truncate(),
+                )
                 .child(button(i, "retry-send", "Open draft", None, Tone::Ghost, Size::Sm).on_press(AppState::retry_failed))
                 .child(icon_button(i, "toast-close", "Dismiss", &icons::CLOSE).on_press(|s: &mut AppState| s.outcome = None)),
         }

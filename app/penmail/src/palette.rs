@@ -22,6 +22,7 @@ pub enum Cmd {
     Search(String),
     AddMailbox,
     Shortcuts,
+    ToggleTheme,
 }
 
 /// One row: a group heading, a title, a hint and the shortcut.
@@ -82,6 +83,13 @@ pub fn commands(s: &AppState) -> Vec<Item> {
     }
     add("Penmail", "Add mailbox", String::new(), "", Cmd::AddMailbox);
     add("Penmail", "Keyboard shortcuts", String::new(), "?", Cmd::Shortcuts);
+    add(
+        "Penmail",
+        if s.is_dark() { "Switch to light theme" } else { "Switch to dark theme" },
+        "Dark / Light appearance".into(),
+        "⌘ ⇧ L",
+        Cmd::ToggleTheme,
+    );
     v
 }
 
@@ -161,6 +169,7 @@ pub fn run(s: &mut AppState, cmd: Cmd, tx: &mut Tx) {
         }
         Cmd::AddMailbox => s.open_add_account(),
         Cmd::Shortcuts => s.shortcuts = true,
+        Cmd::ToggleTheme => s.toggle_theme(tx),
     }
 }
 

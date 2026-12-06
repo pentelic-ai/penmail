@@ -90,7 +90,7 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
     let content: El = match (&s.body.html, &s.body.text) {
         // HTML mail: the sandboxed WKWebView is laid over this slot (see `main.rs`).
         (Some(_), _) if !rune::is_headless() => {
-            el().key("reader-slot").role("document").label("Message body").w_full().grow(1.0).min_h(240.0).fill(theme_paper())
+            el().key("reader-slot").role("document").label("Message body").w_full().grow(1.0).min_h(240.0).fill(i.surface)
         }
         (_, Some(t)) => plain_body(i, t),
         _ => text("Loading message…").font(mono(size::XS)).color(i.muted).mt(8.0),
@@ -144,11 +144,6 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
                     .transition_motion(crate::motion::out(crate::motion::PANE), crate::motion::out(crate::motion::FAST)),
             ),
     )
-}
-
-/// HTML mail is authored for white paper; the reader slot is white until the webview covers it.
-fn theme_paper() -> rune::Color {
-    rune::Color::WHITE
 }
 
 fn plain_body(i: &Ink, t: &str) -> El {

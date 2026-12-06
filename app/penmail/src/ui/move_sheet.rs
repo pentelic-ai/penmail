@@ -35,7 +35,7 @@ pub fn sheet(s: &AppState, i: &Ink) -> El {
         .w(300.0)
         .fill(i.surface)
         .border(1.0, i.border_strong)
-        .shadow(12.0, 32.0, rune::Color::BLACK.alpha(0.45))
+        .shadow(12.0, 32.0, i.shadow)
         .anchored("move", Side::Bottom, Align::End, 4.0)
         .child(
             row()
@@ -44,6 +44,7 @@ pub fn sheet(s: &AppState, i: &Ink) -> El {
                 .px(14.0)
                 .center_y()
                 .justify_between()
+                .fill(i.subtle)
                 .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
                 .child(label("Move to", i.muted))
                 .child(label("1-9 · esc", i.icon)),

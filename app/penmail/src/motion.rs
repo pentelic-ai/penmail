@@ -107,8 +107,12 @@ pub fn scrim(e: El) -> El {
 /// by `enter` with the scale origin `origin` (where the panel sits, in window fractions), so
 /// scaling the transparent layer looks like scaling the panel about it. Add both with
 /// `El::children`.
+/// The dark theme's scrim alpha (theme.rs), the reference the overlays' strengths are set on.
+const DARK_SCRIM_A: f32 = 0.56;
+
 pub fn overlay(
     key: &str,
+    ink: &crate::theme::Ink,
     alpha: f32,
     place: impl FnOnce(El) -> El,
     panel: El,
@@ -117,7 +121,9 @@ pub fn overlay(
 ) -> [El; 2] {
     let full = |e: El| e.pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
     [
-        scrim(full(rune::el().key(format!("{key}-scrim")).fill(rune::Color::BLACK.alpha(alpha)))),
+        // `alpha` is the overlay's strength on the dark theme; the light theme's softer scrim
+        // (brand-03) scales it by the same ratio.
+        scrim(full(rune::el().key(format!("{key}-scrim")).fill(ink.scrim.alpha(alpha * ink.scrim.a / DARK_SCRIM_A)))),
         enter(full(place(panel).key(key.to_owned())), rune::Vec2::new(origin.0, origin.1)),
     ]
 }

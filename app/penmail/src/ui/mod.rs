@@ -18,7 +18,7 @@ pub mod welcome;
 use rune::{Cx, El, col};
 
 use crate::state::{AppState, Phase, Sheet};
-use crate::theme::ink;
+use crate::theme::Ink;
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     // Rune follows System Settings › Accessibility › Reduce motion on its own; this forces it on
@@ -26,7 +26,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     if std::env::var_os("PENMAIL_REDUCE_MOTION").is_some() {
         cx.reduced_motion(true);
     }
-    let i = ink();
+    let system_dark = cx.system_dark();
+    s.record_system_dark(system_dark);
+    let i = Ink::for_dark(s.effective_dark(system_dark));
     let screen = match s.phase {
         Phase::Loading => parts::window(&i, "Penmail", None, col().grow(1.0), parts::status_plain(&i, "", "")),
         Phase::Welcome => welcome::welcome(s, &i),

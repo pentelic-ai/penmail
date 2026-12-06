@@ -1,6 +1,7 @@
 //! The app's state: which screen shows, what the inbox lists, and the forms.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use pm_cloud::{Me, SignIn};
@@ -277,6 +278,8 @@ pub struct AppState {
     pub reader_focused: bool,
     /// The reader shows this message id (the webview loaded it).
     pub shown: Option<MessageId>,
+    /// The theme last loaded into the HTML reader webview.
+    pub shown_theme: Option<pm_render::Theme>,
     /// The compose window, when open.
     pub compose: Option<Compose>,
     /// A sent message inside its undo window.
@@ -321,6 +324,10 @@ pub struct AppState {
     pub crash_reports: bool,
     /// Settings → Devices: approve new devices from this Mac (device preference).
     pub approve_devices: bool,
+    /// Settings > Appearance: Dark, Light or System (device preference).
+    pub appearance: crate::theme::Appearance,
+    /// Last `cx.system_dark()` observed by the view, so key/poll handlers know the live theme.
+    last_system_dark: AtomicBool,
     /// "Sign out of Penmail?" is showing.
     pub confirm_sign_out: bool,
     /// The offline banner was dismissed for this launch.
@@ -359,6 +366,7 @@ impl AppState {
             attachments_only: false,
             reader_focused: false,
             shown: None,
+            shown_theme: None,
             compose: None,
             pending: None,
             outcome: None,
@@ -384,6 +392,8 @@ impl AppState {
             settings: None,
             crash_reports: false,
             approve_devices: true,
+            appearance: crate::theme::cli_appearance().unwrap_or_default(),
+            last_system_dark: AtomicBool::new(true),
             approval: None,
             vault_synced_at: None,
         }
@@ -392,6 +402,39 @@ impl AppState {
     pub fn set_me(&mut self, me: Me) {
         self.me = Some(me);
         self.offline = None;
+    }
+
+    /// Records the latest OS/Rune `system_dark` value seen during `ui::view`.
+    pub fn record_system_dark(&self, dark: bool) {
+        self.last_system_dark.store(dark, Ordering::Relaxed);
+    }
+
+    /// Whether the UI should render in Dark mode given `system_dark`.
+    pub fn effective_dark(&self, system_dark: bool) -> bool {
+        self.appearance.is_dark(system_dark)
+    }
+
+    /// Whether the UI is currently rendered in Dark mode (using the last observed `system_dark`).
+    pub fn is_dark(&self) -> bool {
+        self.effective_dark(self.last_system_dark.load(Ordering::Relaxed))
+    }
+
+    /// Switches the appearance preference live without restarting, updates native window/app
+    /// chrome, and persists `pref.appearance` in the local store.
+    pub fn set_appearance(&mut self, appearance: crate::theme::Appearance, tx: &mut rune::Tx) {
+        self.appearance = appearance;
+        let scheme = appearance.color_scheme();
+        tx.set_color_scheme(scheme);
+        if !self.sample {
+            crate::worker::set_color_scheme(scheme);
+            crate::worker::set_pref(crate::account::keys::APPEARANCE, appearance.as_str());
+        }
+    }
+
+    /// Toggles live between Dark and Light based on the currently rendered theme.
+    pub fn toggle_theme(&mut self, tx: &mut rune::Tx) {
+        let next = if self.is_dark() { crate::theme::Appearance::Light } else { crate::theme::Appearance::Dark };
+        self.set_appearance(next, tx);
     }
 
     /// Opens Settings at `section` and loads what it shows.
@@ -1193,12 +1236,15 @@ impl AppState {
 }
 
 /// Parses and sanitizes a cached source for the reader.
+///
+/// `Body.html` keeps the sanitized body fragment so the reader can wrap it dynamically for Dark
+/// or Light mode and re-render live when the appearance changes.
 pub fn render_body(id: &MessageId, raw: &[u8]) -> Body {
     let parsed = pm_sync::parse::body(raw);
     let (html, blocked) = match &parsed.html {
         Some(h) => {
             let s = pm_render::sanitize(h, pm_render::Options::default());
-            (Some(pm_render::document(&s.html)), s.blocked_images)
+            (Some(s.html), s.blocked_images)
         }
         None => (None, 0),
     };

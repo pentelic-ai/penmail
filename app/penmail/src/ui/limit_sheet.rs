@@ -41,12 +41,14 @@ pub fn meter(i: &Ink, name: &str, value: &str, fill: f32) -> El {
 
 /// The FREE / PLUS badge (canvas `AccPlanBadge`).
 pub fn plan_badge(i: &Ink, plan: &str) -> El {
+    let plus = plan.eq_ignore_ascii_case("plus");
     row()
         .h(20.0)
         .px(7.0)
         .center()
-        .border(1.0, i.border_strong)
-        .child(text(plan).font(LABEL).text_case(rune::TextCase::Uppercase).color(i.emphasis))
+        .fill(if plus { i.ink } else { i.subtle })
+        .border(1.0, if plus { i.ink } else { i.border_strong })
+        .child(text(plan).font(LABEL).text_case(rune::TextCase::Uppercase).color(if plus { i.on_ink } else { i.text }))
 }
 
 pub fn sheet(s: &AppState, i: &Ink) -> [El; 2] {
@@ -133,11 +135,11 @@ pub fn sheet(s: &AppState, i: &Ink) -> [El; 2] {
         .w(560.0)
         .fill(i.surface)
         .border(1.0, i.border)
-        .shadow(12.0, 32.0, rune::Color::BLACK.alpha(0.5))
+        .shadow(12.0, 32.0, i.shadow)
         .child(top)
         .child(plus)
         .child(footer);
-    crate::motion::overlay("limit-layer", 0.55, |p| col().items_center().pt(38.0).child(p), panel, crate::motion::sheet_in, (0.5, 0.3))
+    crate::motion::overlay("limit-layer", i, 0.55, |p| col().items_center().pt(38.0).child(p), panel, crate::motion::sheet_in, (0.5, 0.3))
 }
 
 /// "Sign out of Penmail?": what happens, then Cancel / Sign out.
@@ -159,7 +161,7 @@ pub fn sign_out_sheet(s: &AppState, i: &Ink) -> [El; 2] {
         .w(480.0)
         .fill(i.surface)
         .border(1.0, i.border)
-        .shadow(12.0, 32.0, rune::Color::BLACK.alpha(0.5))
+        .shadow(12.0, 32.0, i.shadow)
         .child(
             col()
                 .padding(28.0)
@@ -194,6 +196,7 @@ pub fn sign_out_sheet(s: &AppState, i: &Ink) -> [El; 2] {
         );
     crate::motion::overlay(
         "sign-out-layer",
+        i,
         0.55,
         |p| col().items_center().justify_center().child(p),
         panel,

@@ -27,11 +27,11 @@
 use std::cell::{Cell, RefCell};
 
 use objc2::rc::Retained;
-use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::runtime::{AnyClass, AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
-use objc2_app_kit::{NSView, NSWorkspace};
+use objc2_app_kit::{NSColor, NSView, NSWorkspace};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSError, NSString, NSURL};
+use objc2_foundation::{NSError, NSString, NSURL, ns_string};
 use objc2_web_kit::{
     WKContentRuleList, WKContentRuleListStore, WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationType,
     WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWebpagePreferences, WKWebsiteDataStore, WKWindowFeatures,
@@ -53,6 +53,7 @@ thread_local! {
     static READER: RefCell<Option<Reader>> = const { RefCell::new(None) };
     static LAST: Cell<[f32; 4]> = const { Cell::new([0.0; 4]) };
     static HIDDEN: Cell<bool> = const { Cell::new(false) };
+    static THEME: Cell<crate::Theme> = const { Cell::new(crate::Theme::Dark) };
     static ON_EXIT: RefCell<ExitHook> = const { RefCell::new(None) };
 }
 
@@ -61,6 +62,10 @@ struct Reader {
     delegate: Retained<Delegate>,
     rules_ready: bool,
     pending_html: Option<String>,
+    /// The last sanitized body fragment loaded through [`load_body`], kept so [`set_theme`] can
+    /// re-wrap and reload it live without a restart.
+    loaded_body: Option<String>,
+    loaded_theme: Option<crate::Theme>,
 }
 
 #[derive(Default)]
@@ -162,10 +167,13 @@ pub fn attach(ns_view: *mut std::ffi::c_void) {
         web.setUIDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         web.setInspectable(cfg!(debug_assertions));
         web.setHidden(true);
+        apply_theme(&web, THEME.with(Cell::get));
         parent.addSubview(&web);
         (web, delegate)
     };
-    READER.with(|r| *r.borrow_mut() = Some(Reader { web, delegate, rules_ready: false, pending_html: None }));
+    READER.with(|r| {
+        *r.borrow_mut() = Some(Reader { web, delegate, rules_ready: false, pending_html: None, loaded_body: None, loaded_theme: None });
+    });
     LAST.with(|l| l.set([0.0; 4]));
     compile_rules(mtm);
 }
@@ -215,12 +223,70 @@ fn load_now(r: &mut Reader, html: &str) {
     unsafe { r.web.loadHTMLString_baseURL(&NSString::from_str(html), None) };
 }
 
+fn apply_theme(web: &WKWebView, theme: crate::Theme) {
+    let (r, g, b) = theme.surface_rgb();
+    objc2::rc::autoreleasepool(|_| {
+        // SAFETY: main-thread AppKit/WebKit calls on a live WKWebView.
+        unsafe {
+            let bg = NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0);
+            web.setUnderPageBackgroundColor(Some(&bg));
+            if let Some(class) = AnyClass::get(c"NSAppearance") {
+                let name = match theme {
+                    crate::Theme::Dark => ns_string!("NSAppearanceNameDarkAqua"),
+                    crate::Theme::Light => ns_string!("NSAppearanceNameAqua"),
+                };
+                let appearance: *mut AnyObject = msg_send![class, appearanceNamed: name];
+                let _: () = msg_send![web, setAppearance: appearance];
+            }
+        }
+    });
+}
+
+/// Updates the reader webview's background colour and native appearance to match `theme`.
+/// If a sanitized body was loaded via [`load_body`], re-wraps and reloads it live.
+pub fn set_theme(theme: crate::Theme) {
+    if THEME.with(|t| t.replace(theme)) == theme {
+        return;
+    }
+    READER.with(|r| {
+        let mut r = r.borrow_mut();
+        let Some(r) = r.as_mut() else { return };
+        apply_theme(&r.web, theme);
+        if let Some(body) = r.loaded_body.clone()
+            && r.loaded_theme != Some(theme)
+        {
+            let doc = crate::document_for(&body, theme);
+            r.loaded_theme = Some(theme);
+            if r.rules_ready { load_now(r, &doc) } else { r.pending_html = Some(doc) }
+        }
+    });
+}
+
 /// Shows a full HTML document (from [`crate::document`]) once the block list is in place.
 pub fn load(html: &str) {
     READER.with(|r| {
         let mut r = r.borrow_mut();
         let Some(r) = r.as_mut() else { return };
+        r.loaded_body = None;
+        r.loaded_theme = None;
         if r.rules_ready { load_now(r, html) } else { r.pending_html = Some(html.to_owned()) }
+    });
+}
+
+/// Wraps a sanitized HTML body fragment with `theme` and loads it into the reader, retaining
+/// the fragment so live theme switches reload automatically.
+pub fn load_body(body_html: &str, theme: crate::Theme) {
+    let prev = THEME.with(|t| t.replace(theme));
+    let doc = crate::document_for(body_html, theme);
+    READER.with(|r| {
+        let mut r = r.borrow_mut();
+        let Some(r) = r.as_mut() else { return };
+        if prev != theme {
+            apply_theme(&r.web, theme);
+        }
+        r.loaded_body = Some(body_html.to_owned());
+        r.loaded_theme = Some(theme);
+        if r.rules_ready { load_now(r, &doc) } else { r.pending_html = Some(doc) }
     });
 }
 

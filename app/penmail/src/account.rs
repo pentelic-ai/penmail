@@ -15,6 +15,8 @@ pub mod keys {
     pub const CRASH_REPORTS: &str = "pref.crash_reports";
     /// "Approve new devices from this Mac" (Settings → Devices). On unless set to "false".
     pub const APPROVE_DEVICES: &str = "pref.approve_devices";
+    /// Theme preference (Settings > Appearance): "dark", "light" or "system".
+    pub const APPEARANCE: &str = "pref.appearance";
 }
 
 /// `/me` as last seen, and when.

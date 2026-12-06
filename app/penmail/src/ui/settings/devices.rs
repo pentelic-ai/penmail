@@ -41,7 +41,7 @@ pub(super) fn devices(s: &AppState, i: &Ink) -> El {
                 .py(16.0)
                 .gap(32.0)
                 .center_y()
-                .fill(i.surface)
+                .fill(i.bg)
                 .border(1.0, i.border)
                 .child(
                     meter(i, "Devices", &format!("{used} of {l} devices on {plan}"), if l == 0 { 1.0 } else { used as f32 / l as f32 })

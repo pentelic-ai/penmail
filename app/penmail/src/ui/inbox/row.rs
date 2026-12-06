@@ -5,7 +5,7 @@ use rune::{El, col, el, icon, memo, row, text};
 use crate::icons;
 use crate::motion::{self, Enter};
 use crate::state::AppState;
-use crate::theme::{account_hue, mono, sans, size};
+use crate::theme::{Ink, account_hue, mono, sans, size};
 use crate::ui::parts::label;
 
 use super::{HEADER_H, ROW_H};
@@ -65,8 +65,7 @@ pub fn now(s: &AppState) -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
-pub(super) fn msg_row(s: &AppState, idx: usize) -> El {
-    let i = crate::theme::ink();
+pub(super) fn msg_row(s: &AppState, i: &Ink, idx: usize) -> El {
     let it = &s.items[idx];
     let m = &it.meta;
     let on = s.selected == Some(idx);
@@ -80,7 +79,7 @@ pub(super) fn msg_row(s: &AppState, idx: usize) -> El {
     let star_fx = s.fx.star_for(&m.id);
     let read_fx = s.fx.read_for(&m.id);
     let arrived = s.fx.arrived.contains(&m.id).then_some(s.fx.seq);
-    memo(m.id.as_str(), (on, unread, m.flags.bits(), header, it.thread_count, star_fx, read_fx, arrived), || {
+    memo(m.id.as_str(), (on, unread, m.flags.bits(), header, it.thread_count, star_fx, read_fx, arrived, i.is_dark()), || {
         let from = m.from.as_ref().map(|f| f.display().to_owned()).unwrap_or_else(|| "(no sender)".into());
         // `sender-dim` / `subject-dim`: colours cross-fade over `--dur-row` when read changes.
         let fade = motion::spring(motion::ROW);

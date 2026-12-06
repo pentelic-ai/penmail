@@ -307,6 +307,11 @@ fn poll(s: &mut AppState, _now: f64, tx: &mut Tx) -> bool {
     changed | poll_reader(s)
 }
 
+#[cfg(target_os = "macos")]
+fn reader_theme(dark: bool) -> pm_render::Theme {
+    if dark { pm_render::Theme::Dark } else { pm_render::Theme::Light }
+}
+
 fn poll_reader(s: &mut AppState) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -324,12 +329,15 @@ fn poll_reader(s: &mut AppState) -> bool {
         } else {
             None
         };
+        let theme = reader_theme(s.is_dark());
+        pm_render::reader::set_theme(theme);
         pm_render::reader::set_visible(want.is_some());
-        if want.is_some() && s.shown != want {
+        if want.is_some() && (s.shown != want || s.shown_theme != Some(theme)) {
             if let Some(html) = &s.body.html {
-                pm_render::reader::load(html);
+                pm_render::reader::load_body(html, theme);
             }
             s.shown = want;
+            s.shown_theme = Some(theme);
         }
         let f = pm_render::reader::has_focus();
         if f != s.reader_focused {
@@ -427,6 +435,9 @@ fn main() -> std::process::ExitCode {
     let mut app = App::new(spec)
         .chrome(rune::Chrome { full_size_content: true, traffic_lights: Some((16.0, 13.0)), drag_regions: true })
         .on_open_url(on_open_url);
+    if let Some(appearance) = theme::cli_appearance() {
+        app = app.color_scheme(appearance.color_scheme());
+    }
     #[cfg(target_os = "macos")]
     {
         // The app menu, right after About Penmail.
@@ -465,9 +476,12 @@ fn main() -> std::process::ExitCode {
                 });
             })
             .on_window_released(|_| pm_render::reader::detach())
-            .on_frame_drawn(|rt| match rt.presented("reader-slot") {
-                Some((r, _)) => pm_render::reader::set_frame(r),
-                None => pm_render::reader::set_frame([0.0; 4]),
+            .on_frame_drawn(|rt| {
+                pm_render::reader::set_theme(reader_theme(rt.state.effective_dark(rt.env.system_dark)));
+                match rt.presented("reader-slot") {
+                    Some((r, _)) => pm_render::reader::set_frame(r),
+                    None => pm_render::reader::set_frame([0.0; 4]),
+                }
             });
     }
     app.run();
