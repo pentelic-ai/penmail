@@ -9,6 +9,7 @@
 # command with pass/fail and seconds) plus a log per step, and prints the summary path.
 # Exits non-zero when any step fails. scripts/install-hooks.sh runs it before every push.
 set -uo pipefail
+zmodload zsh/datetime
 cd "${0:A:h}/.."
 
 RELEASE=0
@@ -76,10 +77,10 @@ PASSED=$([[ $FAILED == 0 ]] && echo true || echo false)
   echo "  \"passed\": $PASSED,"
   echo "  \"seconds\": $TOTAL,"
   echo "  \"steps\": ["
-  local_i=0
+  i=0
   for s in "${STEPS_JSON[@]}"; do
-    local_i=$((local_i + 1))
-    if [[ $local_i -lt ${#STEPS_JSON[@]} ]]; then echo "    $s,"; else echo "    $s"; fi
+    i=$((i + 1))
+    if [[ $i -lt ${#STEPS_JSON[@]} ]]; then echo "    $s,"; else echo "    $s"; fi
   done
   echo "  ]"
   echo "}"
