@@ -202,6 +202,7 @@ async fn send_through_the_api_with_threading_headers() {
         text: "Monthly. The annual plan is on the pricing page.".into(),
         in_reply_to: Some("inv-q-1@oakline.example".into()),
         references: vec!["inv-q-1@oakline.example".into()],
+        send_at: None,
     };
     assert_eq!(p.send(&out).await.unwrap(), "c9a0d1e2-0003-4b2c-8d3e-000000000003");
 }
@@ -242,4 +243,22 @@ fn both_timestamp_forms() {
     assert_eq!(ts("2026-10-09T14:37:40.951Z"), 1_791_556_660);
     assert_eq!(ts("2026-04-03 22:13:42.674981+00"), 1_775_254_422);
     assert_eq!(ts("garbage"), 0);
+}
+
+#[test]
+fn send_later_uses_scheduled_at() {
+    let mut out = Outgoing {
+        from: Address::new(None, "hello@harbor.example"),
+        to: vec![Address::new(None, "theo@oakline.example")],
+        cc: vec![],
+        bcc: vec![],
+        subject: "Monday".into(),
+        text: "See you then.".into(),
+        in_reply_to: None,
+        references: vec![],
+        send_at: None,
+    };
+    assert!(super::send_body(&out).get("scheduled_at").is_none());
+    out.send_at = Some(1_796_461_200); // Sat 5 Dec 2026 09:00 UTC
+    assert_eq!(super::send_body(&out)["scheduled_at"], "2026-12-05T09:00:00Z");
 }

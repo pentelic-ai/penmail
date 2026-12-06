@@ -240,6 +240,7 @@ async fn send_mail_body_and_token_retry() {
         text: "Restarted the export job.".into(),
         in_reply_to: Some("q3-3@lakeside.example".into()),
         references: vec!["q3-3@lakeside.example".into()],
+        send_at: None,
     };
     p.send(&out).await.unwrap();
 }
@@ -482,4 +483,26 @@ async fn leaves_an_unchanged_rule_alone_and_repairs_an_edited_one() {
     assert!(found[0].edited());
     p.install_rules(&penmail_rules()[..1]).await.unwrap();
     assert_eq!(patched.0.lock().unwrap()[0]["actions"]["moveToFolder"], "AQMkAArchive2026");
+}
+
+#[test]
+fn send_later_sets_the_deferred_send_time() {
+    let mut out = Outgoing {
+        from: Address::new(None, "support@fernhill.example"),
+        to: vec![Address::new(None, "mira@lakeside.example")],
+        cc: vec![],
+        bcc: vec![],
+        subject: "Monday".into(),
+        text: "See you then.".into(),
+        in_reply_to: None,
+        references: vec![],
+        send_at: None,
+    };
+    assert!(send_body(&out)["message"].get("singleValueExtendedProperties").is_none());
+    out.send_at = Some(1_796_461_200);
+    assert_eq!(
+        send_body(&out)["message"]["singleValueExtendedProperties"],
+        json!([{ "id": "SystemTime 0x3FEF", "value": "2026-12-05T09:00:00Z" }]),
+        "PidTagDeferredSendTime: Exchange holds it in the Outbox until then"
+    );
 }

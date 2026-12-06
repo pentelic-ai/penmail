@@ -252,6 +252,13 @@ pub fn send_body(msg: &Outgoing) -> Value {
     if !headers.is_empty() {
         body["headers"] = Value::Object(headers);
     }
+    // Send later: Resend holds the message until then (ISO 8601).
+    if let Some(at) = msg.send_at
+        && let Ok(t) = time::OffsetDateTime::from_unix_timestamp(at)
+        && let Ok(iso) = t.format(&time::format_description::well_known::Rfc3339)
+    {
+        body["scheduled_at"] = json!(iso);
+    }
     body
 }
 
@@ -355,6 +362,10 @@ impl Provider for ResendProvider {
             .map_err(|e| Error::Smtp(format!("network: {e}")))?;
         let v: Value = check(res).await.map_err(|e| Error::Smtp(e.to_string()))?.json().await.map_err(|e| Error::Smtp(e.to_string()))?;
         Ok(v["id"].as_str().unwrap_or_default().to_owned())
+    }
+
+    fn schedules(&self) -> bool {
+        true
     }
 
     async fn apply(&self, ops: &[pm_store::Op]) -> Vec<Result<Applied>> {

@@ -45,6 +45,8 @@ pub struct Compose {
     /// What was last written to the store, to skip saves with nothing new.
     pub saved: Option<String>,
     pub saved_at: Option<i64>,
+    /// The send-later picker is open (Plus).
+    pub later_open: bool,
 }
 
 /// A sent message inside its undo window.
@@ -72,6 +74,7 @@ impl Compose {
             from,
             received_on: None,
             from_open: false,
+            later_open: false,
             to: TextEdit::new(""),
             cc: TextEdit::new(""),
             bcc: TextEdit::new(""),

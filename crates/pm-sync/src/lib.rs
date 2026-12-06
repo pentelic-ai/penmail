@@ -79,6 +79,9 @@ pub struct Outgoing {
     /// The Message-ID being replied to, without angle brackets.
     pub in_reply_to: Option<String>,
     pub references: Vec<String>,
+    /// Send later: hand the message to the provider now with this delivery time (unix seconds),
+    /// where the provider can hold it (`Provider::schedules`). `None` sends at once.
+    pub send_at: Option<i64>,
 }
 
 impl Outgoing {
@@ -96,6 +99,7 @@ impl Outgoing {
             text: d.body.clone(),
             in_reply_to: d.in_reply_to.clone(),
             references: d.references.clone(),
+            send_at: None,
         };
         if out.to.is_empty() && out.cc.is_empty() && out.bcc.is_empty() {
             return Err(Error::Invalid("add at least one recipient".into()));
@@ -268,6 +272,13 @@ pub trait Provider: Send + Sync {
 
     /// Sends a message, returning its Message-ID.
     async fn send(&self, msg: &Outgoing) -> Result<String>;
+
+    /// Whether the provider can hold a message until `Outgoing::send_at` (Microsoft Graph's
+    /// deferred delivery, Resend's `scheduled_at`). IMAP/SMTP can't: Penmail keeps it in its own
+    /// outbox and sends it when the time comes, which needs Penmail running.
+    fn schedules(&self) -> bool {
+        false
+    }
 
     /// Brings several mailboxes up to date in one connection, each from its stored state. The
     /// default fetches the newest `window` headers of each (a full window, no deltas).

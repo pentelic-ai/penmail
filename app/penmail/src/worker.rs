@@ -1042,6 +1042,70 @@ pub fn queue_send(d: pm_core::Draft, send_at: i64) {
     });
 }
 
+/// Send later: saves the draft as scheduled. After a short undo window, a provider that can hold
+/// mail (Graph, Resend) gets it with its delivery time, so it goes out with the Mac off;
+/// otherwise the outbox sends it when the time comes.
+pub fn schedule_send(d: pm_core::Draft, at: i64) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let c2 = c.clone();
+        let id = d.id.clone();
+        let account = d.account.clone();
+        let saved = tokio::task::spawn_blocking(move || {
+            let store = open_store(&c2)?;
+            store.save_draft(&d).ok()?;
+            store.schedule_draft(&d.id, at, crate::compose::now()).ok()?;
+            store.account(&account).ok()
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(account) = saved else { return };
+        c.outbox.notify_one();
+        let holds = pm_sync::provider_for(&account, &c.secrets).is_ok_and(|p| p.schedules());
+        if !holds || at - crate::compose::now() <= crate::compose::UNDO_SECS {
+            return;
+        }
+        // The undo window first; a cancel in it takes the draft back before anything leaves.
+        tokio::time::sleep(Duration::from_secs(crate::compose::UNDO_SECS as u64)).await;
+        let c2 = c.clone();
+        let id2 = id.clone();
+        let claimed = tokio::task::spawn_blocking(move || open_store(&c2)?.claim_scheduled(&id2).ok().flatten()).await.ok().flatten();
+        if let Some(draft) = claimed {
+            hand_over(&c, draft, at).await;
+        }
+    });
+}
+
+/// Gives a scheduled message to a provider that delivers it at `at`.
+async fn hand_over(ctx: &Arc<Ctx>, d: pm_core::Draft, at: i64) {
+    let c = ctx.clone();
+    let account_id = d.account.clone();
+    let account = tokio::task::spawn_blocking(move || open_store(&c).and_then(|s| s.account(&account_id).ok())).await.ok().flatten();
+    let res = async {
+        let account = account.ok_or_else(|| pm_sync::Error::Other("that mailbox was removed".into()))?;
+        let mut out = pm_sync::Outgoing::from_draft(&d)?;
+        out.send_at = Some(at);
+        pm_sync::provider_for(&account, &ctx.secrets)?.send(&out).await
+    }
+    .await;
+    let c = ctx.clone();
+    let id = d.id.clone();
+    match res {
+        Ok(_) => {
+            let _ = tokio::task::spawn_blocking(move || open_store(&c).map(|s| s.delete_draft(&id))).await;
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            let m2 = msg.clone();
+            let _ = tokio::task::spawn_blocking(move || open_store(&c).map(|s| s.fail_draft(&id, &m2))).await;
+            let from = d.from.email.clone();
+            ctx.handle.update(move |s, _| s.send_finished(&d.id, crate::compose::Outcome::Failed { from, error: msg }));
+        }
+    }
+}
+
 /// Undo send: takes the draft back if the outbox hasn't started on it, and reopens it.
 pub fn undo_send(id: String) {
     let Some(ctx) = ctx() else { return };

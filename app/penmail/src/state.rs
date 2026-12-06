@@ -579,7 +579,7 @@ impl AppState {
     }
 
     /// Sample scenes use UTC so snapshots don't depend on the Mac's time zone.
-    fn snooze_offset(&self) -> time::UtcOffset {
+    pub fn snooze_offset(&self) -> time::UtcOffset {
         if self.sample { time::UtcOffset::UTC } else { crate::snooze::local_offset() }
     }
 
@@ -982,6 +982,42 @@ impl AppState {
         if !self.sample {
             crate::worker::queue_send(d, send_at);
         }
+    }
+
+    /// Send later (Plus): queues the message for `at`. Free accounts get the calm upsell instead.
+    pub fn send_later(&mut self, at: i64) {
+        let test = cfg!(debug_assertions) && std::env::var_os("PENMAIL_SEND_LATER_SECS").is_some();
+        if !self.me.as_ref().is_some_and(|m| m.is_plus()) && !test {
+            let (name, blurb) = crate::account::features::SEND_LATER;
+            if let Some(c) = self.compose.as_mut() {
+                c.later_open = false;
+            }
+            self.limit = Some(crate::account::Limit::Feature { name, blurb });
+            return;
+        }
+        let now = self.now_secs();
+        let Some(c) = self.compose.as_mut() else { return };
+        c.later_open = false;
+        if let Err(e) = c.validate() {
+            c.error = Some(e);
+            return;
+        }
+        let Some(d) = c.draft(now) else { return };
+        let from = d.from.email.clone();
+        self.compose = None;
+        let when = crate::snooze::until_label(at, now, self.snooze_offset());
+        self.notice = Some((format!("Scheduled for {when} from {from}"), false));
+        if !self.sample {
+            crate::worker::schedule_send(d, at);
+        }
+    }
+
+    /// Whether the account behind the open draft can hold mail itself (so it goes out with the
+    /// Mac off): Microsoft Graph and Resend.
+    pub fn compose_provider_holds(&self) -> bool {
+        let Some(c) = &self.compose else { return false };
+        let Some(ch) = c.choice() else { return false };
+        self.account(&ch.account).is_some_and(|a| matches!(a.provider, pm_core::ProviderKind::Graph | pm_core::ProviderKind::Resend))
     }
 
     /// Undo send from the toast (or `z`/⌘Z).

@@ -205,6 +205,23 @@ fn scenes() -> &'static [Scene] {
                 });
             }
         }),
+        ("send-later", |s| {
+            sample::inbox(s);
+            s.sample_me();
+            if let Some(me) = &mut s.me {
+                me.plan = "plus".into();
+            }
+            s.clock_now = Some(sample::now());
+            s.open_answer(pm_core::DraftKind::Reply);
+            if let Some(c) = s.compose.as_mut() {
+                c.later_open = true;
+            }
+        }),
+        ("send-later-free", |s| {
+            sample::inbox(s);
+            s.sample_me();
+            s.limit = Some(account::Limit::Feature { name: account::features::SEND_LATER.0, blurb: account::features::SEND_LATER.1 });
+        }),
         ("limit-rules", |s| {
             sample::settings(s, settings::Section::Rules);
             s.limit = Some(account::Limit::Rules { used: 10, limit: 10 });
