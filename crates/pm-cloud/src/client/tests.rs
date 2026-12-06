@@ -317,3 +317,20 @@ async fn pairing_calls() {
     Mock::given(method("DELETE")).and(path("/v1/pairing/gone")).respond_with(ResponseTemplate::new(404)).mount(&server).await;
     client.pairing_cancel("gone").await.unwrap();
 }
+
+#[tokio::test]
+async fn reports_the_app_version() {
+    let server = MockServer::start().await;
+    let (client, _) = signed_in(&server).await;
+    let ua = format!("Penmail/{}", crate::APP_VERSION);
+    Mock::given(method("POST"))
+        .and(path("/v1/activity/ping"))
+        .and(header("user-agent", ua.as_str()))
+        .and(body_partial_json(serde_json::json!({ "app_version": crate::APP_VERSION })))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+    client.ping().await.unwrap();
+    assert!(!crate::APP_VERSION.is_empty());
+}

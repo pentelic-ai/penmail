@@ -25,6 +25,13 @@ pub use flavor::Flavor;
 pub use pkce::{Callback, SignIn};
 pub use types::{Device, DeviceInfo, LimitCheck, Me, Pairing, PairingState, PlanLimits, Tokens, User, Vault};
 
+/// The version Penmail reports to the cloud (User-Agent, activity ping): `PENMAIL_VERSION` at
+/// build time (set by `scripts/bundle.sh` and `scripts/release.sh`), else the crate version.
+pub const APP_VERSION: &str = match option_env!("PENMAIL_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 /// Errors from the cloud client.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

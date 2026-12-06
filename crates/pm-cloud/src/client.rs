@@ -104,7 +104,7 @@ impl Client {
     pub fn with_base(base: impl Into<String>, tokens: TokenStore) -> Result<Self> {
         let http = reqwest::Client::builder()
             .timeout(TIMEOUT)
-            .user_agent(concat!("Penmail/", env!("CARGO_PKG_VERSION")))
+            .user_agent(format!("Penmail/{}", crate::APP_VERSION))
             .build()
             .map_err(|e| Error::Network(e.to_string()))?;
         Ok(Self { http, base: base.into().trim_end_matches('/').to_owned(), tokens, session: Arc::new(Mutex::new(Session::default())) })
@@ -357,7 +357,7 @@ impl Client {
 
     /// `POST /v1/activity/ping`: the once-a-day active flag.
     pub async fn ping(&self) -> Result<()> {
-        let body = serde_json::json!({ "app_version": env!("CARGO_PKG_VERSION") });
+        let body = serde_json::json!({ "app_version": crate::APP_VERSION });
         let r = self.authed(Method::POST, "/activity/ping", Some(&body), None).await?;
         check(r).await.map(|_| ())
     }
