@@ -38,7 +38,7 @@ pub struct DeviceInfo {
     pub app_version: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct User {
     pub id: String,
     pub email: String,
@@ -46,7 +46,7 @@ pub struct User {
     pub name: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanLimits {
     /// `null` means unlimited (Plus).
     pub devices: Option<u32>,
@@ -55,7 +55,7 @@ pub struct PlanLimits {
 }
 
 /// `GET /v1/me`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Me {
     pub user: User,
     /// `free` or `plus`.
@@ -70,6 +70,11 @@ pub struct Me {
 impl Me {
     pub fn is_plus(&self) -> bool {
         self.plan == "plus"
+    }
+
+    /// "Free" or "Plus", for badges.
+    pub fn plan_name(&self) -> &'static str {
+        if self.is_plus() { "Plus" } else { "Free" }
     }
 }
 

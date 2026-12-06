@@ -295,6 +295,14 @@ pub struct AppState {
     pub sample_items: Vec<ListItem>,
     /// `g` was pressed: the next letter picks a folder.
     pub go_chord: bool,
+    /// The plan-limit sheet, when one is showing.
+    pub limit: Option<crate::account::Limit>,
+    /// Working from cached limits: (days since the cloud last answered, days of grace left).
+    pub offline: Option<(i64, i64)>,
+    /// "Sign out of Penmail?" is showing.
+    pub confirm_sign_out: bool,
+    /// The offline banner was dismissed for this launch.
+    pub offline_dismissed: bool,
 }
 
 impl AppState {
@@ -336,11 +344,28 @@ impl AppState {
             shortcuts: false,
             sample_items: Vec::new(),
             go_chord: false,
+            limit: None,
+            offline: None,
+            offline_dismissed: false,
+            confirm_sign_out: false,
         }
     }
 
     pub fn set_me(&mut self, me: Me) {
         self.me = Some(me);
+        self.offline = None;
+    }
+
+    /// The cloud can't be reached: carry on with the cached plan and say so.
+    pub fn working_offline(&mut self, cached: Option<crate::account::CachedMe>, now: i64) {
+        if let Some(c) = cached {
+            self.offline = Some((c.days_offline(now), c.grace_days_left(now)));
+            if self.me.is_none() {
+                self.me = Some(c.me);
+            }
+        } else {
+            self.offline = Some((0, 30));
+        }
     }
 
     pub fn open_add_account(&mut self) {

@@ -4,6 +4,7 @@
 pub mod add_account;
 pub mod compose;
 pub mod inbox;
+pub mod limit_sheet;
 pub mod move_sheet;
 pub mod palette;
 pub mod parts;
@@ -47,6 +48,12 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         if s.shortcuts {
             root = root.child(shortcuts::sheet(s, &i));
         }
+    }
+    if s.limit.is_some() {
+        root = root.child(limit_sheet::sheet(s, &i));
+    }
+    if s.confirm_sign_out {
+        root = root.child(limit_sheet::sign_out_sheet(s, &i));
     }
     root
 }

@@ -373,3 +373,58 @@ fn every_triage_key_on_the_shortcuts_sheet_works() {
         assert!(all.contains(&k), "{k} missing from the shortcuts sheet");
     }
 }
+
+#[test]
+fn device_limit_sheet_shows_over_welcome_and_esc_closes_it() {
+    let mut rt = rt(|s| {
+        s.phase = Phase::Welcome;
+        s.limit = Some(crate::account::Limit::Devices { limit: 2 });
+    });
+    assert!(rt.find("limit-sheet").is_some());
+    assert!(rt.find("limit-devices").is_some(), "offers to sign a device out");
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.limit.is_none());
+}
+
+#[test]
+fn mailbox_limit_sheet_not_now() {
+    let mut rt = rt(|s| {
+        crate::sample::inbox(s);
+        s.limit = Some(crate::account::Limit::Mailboxes { used: 3, limit: 3, adding: None });
+    });
+    // Single-key shortcuts are off while it's open.
+    press(&mut rt, Key::Text("e".into()));
+    assert_eq!(rt.state.items.len(), rt.state.sample_items.len());
+    click(&mut rt, "limit-not-now");
+    assert!(rt.state.limit.is_none());
+}
+
+#[test]
+fn sign_out_asks_first() {
+    let mut rt = rt(crate::sample::inbox);
+    click(&mut rt, "sign-out");
+    assert!(rt.state.confirm_sign_out);
+    assert!(rt.find("sign-out-confirm").is_some());
+    click(&mut rt, "sign-out-cancel");
+    assert!(!rt.state.confirm_sign_out);
+    assert_eq!(rt.state.phase, Phase::Inbox);
+}
+
+#[test]
+fn offline_banner_shows_grace_and_dismisses() {
+    let mut rt = rt(|s| {
+        crate::sample::inbox(s);
+        let me: pm_cloud::Me = serde_json::from_value(serde_json::json!({
+            "user": {"id": "u1", "email": "alex@lakeside.example", "name": "Alex Rivera"},
+            "plan": "free", "plan_limits": {"devices": 2, "mailboxes": 3, "provider_rules": 10}
+        }))
+        .unwrap();
+        let now = 2_000_000_000;
+        s.working_offline(Some(crate::account::CachedMe { me, at: now - 9 * 86_400 }), now);
+    });
+    assert_eq!(rt.state.offline, Some((9, 21)));
+    assert!(rt.state.me.is_some(), "the cached plan stands in");
+    assert!(rt.find("offline-banner").is_some());
+    click(&mut rt, "offline-dismiss");
+    assert!(rt.find("offline-banner").is_none());
+}
