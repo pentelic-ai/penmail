@@ -558,7 +558,14 @@ pub fn handle(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 /// Top-level key handler parameterized by a [`Keymap`] so presets and custom overrides can swap
 /// bindings without changing dispatch logic.
 pub fn handle_with(keymap: &Keymap, s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    // Sample runs (headless recordings): F12 plays a new message arriving.
+    // Sample runs (headless recordings): F11 plays a mailbox connecting, F12 a new message.
+    if s.sample && ev.key == Key::Function(11) {
+        if let Some(a) = s.accounts.last() {
+            let n = s.fx.next();
+            s.fx.connected = Some((a.id.clone(), n));
+        }
+        return true;
+    }
     if s.sample && ev.key == Key::Function(12) {
         if s.reload_arrivals() {
             // At the top of the list, new mail slides in where the reader is looking; scrolled

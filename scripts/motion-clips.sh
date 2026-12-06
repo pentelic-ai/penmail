@@ -59,4 +59,5 @@ clip new-mail inbox 1.4 240,38,400,420 '[{"t":0.3,"type":"key","name":"F12"}]'
 clip unread-count inbox 1.6 240,38,400,120 '[{"t":0.3,"type":"key","name":"u"},{"t":0.9,"type":"key","name":"u"}]'
 clip toggle settings-privacy 1.4 880,200,440,80 '[{"t":0.3,"type":"tap","key":"crash-toggle"},{"t":0.9,"type":"tap","key":"crash-toggle"}]'
 clip copy encryption-setup 2.6 270,430,560,310 '[{"t":0.3,"type":"tap","key":"copy-key"},{"t":0.5,"type":"tap","key":"saved-check"}]'
+clip connected inbox 2.6 0,230,240,130 '[{"t":0.3,"type":"key","name":"F11"}]'
 rm -rf "$TMP"

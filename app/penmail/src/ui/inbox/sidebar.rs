@@ -116,7 +116,19 @@ pub(super) fn sidebar(s: &AppState, i: &Ink) -> El {
         let unread = s.items.iter().filter(|it| it.meta.account == a.id && it.meta.unread()).count() as u32;
         let count = if s.folder == Folder::AllInboxes || s.folder == f { Some(unread) } else { None };
         let failing = s.sync_errors.iter().any(|(id, _)| id == &a.id);
-        let lead_el = if failing { icon(&icons::ALERT, 12.0).color(i.warning) } else { account_dot(a.color, 8.0) };
+        let lead_el = match &s.fx.connected {
+            // `prov-*` (motion-06): the mailbox that just connected draws its ring and pops a tick
+            // over its dot, then settles back to the dot.
+            Some((id, n)) if id == &a.id && !failing => row()
+                .key(format!("connected-slot-{n}"))
+                .fill(rune::Color::TRANSPARENT)
+                .size(14.0, 14.0)
+                .center()
+                .child(motion::once(account_dot(a.color, 8.0).key(format!("connected-dot-{n}")), motion::CONNECTED_DOT))
+                .child(motion::connected_badge(14.0, i.success, i.success, *n).pin(Some(0.0), Some(0.0), None, None)),
+            _ if failing => icon(&icons::ALERT, 12.0).color(i.warning),
+            _ => account_dot(a.color, 8.0),
+        };
         nav = nav.child(side_item(i, format!("f-acct-{}", a.id), lead_el, a.label(), count, s.folder == f, f.clone()));
     }
     nav = nav.child(

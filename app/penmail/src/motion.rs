@@ -383,6 +383,8 @@ pub struct Fx {
     /// The error knock's second tap is owed, 140 ms after the first.
     pub knock: bool,
     pub knock_at: Option<std::time::Instant>,
+    /// (account, seq): a mailbox just connected; its sidebar row plays `prov-*`.
+    pub connected: Option<(pm_core::AccountId, u64)>,
     /// Rows the last sync brought in at the top (`arrive-row`).
     pub arrived: Vec<pm_core::MessageId>,
     /// Whether the unread count last went up (its digits roll up) or down.
@@ -443,6 +445,49 @@ pub fn row_exit(exit: RowExit) -> Option<(Transition, Anim)> {
 
 /// `arrive-flash`: the 2 pt accent hairline over a new row, fading over 600 ms.
 pub const ARRIVE_FLASH: &[Beat] = &[Beat::new(0.0), Beat::new(0.12), Beat::new(HERO as f64).opacity(0.0).easing(EASE_OUT)];
+
+/// `prov-ring-draw` + `prov-check-pop`: a mailbox just connected. A ring draws round its row's
+/// dot from 12 o'clock as the dot shrinks out, a tick pops 1.12× inside, then the badge settles
+/// back to the account dot.
+pub const CONNECTED_BADGE: &[Beat] = &[
+    Beat::new(0.0).scale(0.92).opacity(0.0),
+    Beat::new(0.10).scale(0.92).opacity(1.0).easing(EASE_OUT),
+    Beat::new(0.42).scale(1.12).easing(EASE_POP),
+    Beat::new(0.56).scale(1.0).easing(EASE_OUT),
+    Beat::new(1.6).scale(1.0),
+    Beat::new(1.84).scale(0.4).opacity(0.0).easing(EASE_OUT),
+];
+/// The account dot under the badge: shrinks out (`prov-logo-out`), then returns.
+pub const CONNECTED_DOT: &[Beat] =
+    &[Beat::new(0.0), Beat::new(0.16).scale(0.0).easing(EASE_OUT), Beat::new(1.76).scale(0.0), Beat::new(2.0).scale(1.0).easing(EASE_POP)];
+
+/// The connected badge: a ring that draws on and a tick that pops (`prov-*`), over the dot.
+pub fn connected_badge(d: f32, ring: rune::Color, tick: rune::Color, n: u64) -> El {
+    let r = d / 2.0 - 1.0;
+    let ring_shape = move |frac: f32| {
+        let pts: Vec<[f32; 2]> = (0..=40)
+            .map(|k| {
+                let t = (k as f32 / 40.0) * frac * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+                [d / 2.0 + r * t.cos(), d / 2.0 + r * t.sin()]
+            })
+            .collect();
+        rune::Shape::new().stroke(pts, 1.25, ring)
+    };
+    rune::el()
+        .key(format!("connected-{n}"))
+        .size(d, d)
+        .motion_intent(rune::MotionIntent::BOUNCE)
+        .child(
+            rune::el()
+                .key(format!("connected-ring-{n}"))
+                .size(d, d)
+                .shape(ring_shape(1.0))
+                .transition(Transition::draw())
+                .transition_motion(out(0.46), out(FAST)),
+        )
+        .child(rune::icon(&crate::icons::CHECK, d * 0.62).color(tick).pin(Some(d * 0.19), Some(d * 0.19), None, None))
+        .sequence(Sequence::new(CONNECTED_BADGE))
+}
 
 /// `star-pop`: a 0.84 press, a 1.15 fill peak on `--ease-pop`, then rest.
 pub const STAR_ON: &[Beat] = &[
