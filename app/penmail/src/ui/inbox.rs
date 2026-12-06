@@ -7,6 +7,7 @@ use pm_core::{MailboxRole, MessageMeta};
 use rune::{Cx, El, GrowthSpec, Key, KeyEvent, ScrollSpec, TextCase, Tx, col, el, icon, memo, row, text};
 
 use crate::icons;
+use crate::motion::{self, Enter};
 use crate::state::{AppState, Folder};
 use crate::theme::{Ink, LABEL, account_hue, mono, sans, size};
 use crate::ui::parts::{self, account_dot, avatar, chip, icon_button, kbd, label};
@@ -70,6 +71,7 @@ fn toolbar(s: &AppState, i: &Ink) -> El {
         .key("search")
         .label("Search mail")
         .placeholder(format!("Search all {n} mailbox{}", if n == 1 { "" } else { "es" }), i.icon)
+        .caret_color(i.accent)
         .color(i.ink)
         .grow(1.0)
         .min_w(0.0)
@@ -678,6 +680,14 @@ fn search_list(s: &AppState, i: &Ink, q: &str) -> El {
 }
 
 fn empty_list(s: &AppState, i: &Ink) -> El {
+    // First sync (`states-02`): skeleton rows with the highlight sweeping down the list.
+    if !s.accounts.is_empty() && !s.syncing_accounts.is_empty() {
+        let mut c = col().key("skeleton").role("status").label("Syncing").w_full().grow(1.0).min_h(0.0).clip_soft(0.0);
+        for n in 0..8 {
+            c = c.child(parts::skeleton_row(i, n, LIST_W));
+        }
+        return c;
+    }
     let (title, body) = if s.accounts.is_empty() {
         ("No mailboxes yet", "Add an IMAP mailbox to bring its mail here. Gmail is coming soon.")
     } else if !s.syncing_accounts.is_empty() {
@@ -685,14 +695,18 @@ fn empty_list(s: &AppState, i: &Ink) -> El {
     } else {
         ("Nothing here", "No messages match.")
     };
+    // `states-01`: the mark breathes (`nib-glow`); title and body rise in 90 ms apart (`zero-in`).
+    let zero = |e: El, n: f32| e.enter(motion::rise(6.0), 0.38).enter_delay(n * 0.09);
     let mut c = col()
+        .key(format!("empty-{title}"))
         .w_full()
         .grow(1.0)
         .center()
         .gap(8.0)
         .px(32.0)
-        .child(text(title).font(mono(size::MD)).color(i.emphasis))
-        .child(text(body).font(sans(size::SM, 400.0)).color(i.muted).wrap().align(rune::Align::Center));
+        .child(zero(motion::looped(icon(&icons::MARK, 24.0).color(i.border_strong).mb(8.0), motion::NIB_GLOW), 0.0))
+        .child(zero(text(title).font(mono(size::MD)).color(i.emphasis), 1.0))
+        .child(zero(text(body).font(sans(size::SM, 400.0)).color(i.muted).wrap().align(rune::Align::Center), 2.0));
     if s.accounts.is_empty() {
         c = c.child(
             parts::button(i, "empty-add", "Add mailbox", None, parts::Tone::Ghost, parts::Size::Sm)
@@ -884,7 +898,13 @@ fn thousands(n: u32) -> String {
 /// The 2 pt coverage bar under the list header while backfill runs.
 fn coverage_bar(s: &AppState, i: &Ink) -> El {
     let c = &s.coverage;
-    let Some(server) = c.server.filter(|n| *n > 0 && !c.complete && c.stored < *n) else { return el() };
+    let Some(server) = c.server.filter(|n| *n > 0 && !c.complete && c.stored < *n) else {
+        // Syncing with no count yet: the indeterminate sweep (canvas `StProgress`).
+        if !s.syncing_accounts.is_empty() && !s.items.is_empty() {
+            return parts::progress_sweep(i, "coverage", LIST_W);
+        }
+        return el();
+    };
     let frac = (c.stored as f32 / server as f32).clamp(0.02, 1.0);
     row()
         .key("coverage")
@@ -893,7 +913,18 @@ fn coverage_bar(s: &AppState, i: &Ink) -> El {
         .w_full()
         .h(2.0)
         .fill(i.border)
-        .child(el().h_full().w(LIST_W * frac).fill(i.accent))
+        // `sync-bar-*`: the fill springs to each new fraction.
+        .child(el().key("coverage-fill").h_full().w(LIST_W * frac).fill(i.accent).frame_motion(motion::spring(motion::PAGE)))
+}
+
+fn status_dot(c: rune::Color, live: Option<&'static [rune::Beat]>) -> El {
+    // Keyed by the loop so a state change starts the right one.
+    let key = match live {
+        Some(b) if std::ptr::eq(b, motion::SYNC_GLOW) => "status-dot-sync",
+        Some(_) => "status-dot-queue",
+        None => "status-dot",
+    };
+    parts::dot(c, live).key(key)
 }
 
 fn status(s: &AppState, i: &Ink) -> El {
@@ -922,6 +953,14 @@ fn status(s: &AppState, i: &Ink) -> El {
             None => (i.success, format!("{when} · {accts}")),
         }
     };
+    // The only idle loops: the syncing dot breathes (`sync-glow`), the offline dot pulses (`qpulse`).
+    let live = if s.offline.is_some() && s.notice.is_none() {
+        Some(motion::PULSE_QUEUE)
+    } else if s.notice.is_none() && err.is_none() && (syncing || coverage_label(&s.coverage).is_some()) {
+        Some(motion::SYNC_GLOW)
+    } else {
+        None
+    };
     let center = match s.selected_item() {
         Some(it) => format!("{} · replying as {}", s.folder_title(), it.account_email),
         None => s.folder_title(),
@@ -941,7 +980,7 @@ fn status(s: &AppState, i: &Ink) -> El {
                 .min_w(0.0)
                 .gap(6.0)
                 .center_y()
-                .child(el().size(6.0, 6.0).radius(3.0).fill(dot))
+                .child(status_dot(dot, live))
                 .child(text(left).font(mono(size::XS)).color(i.muted).truncate()),
         )
         .child(text(center).font(mono(size::XS)).color(i.muted).truncate())

@@ -896,6 +896,7 @@ fn rule_form(s: &AppState, i: &Ink, f: &crate::settings::RuleForm) -> El {
             .key(key)
             .label(ph)
             .placeholder(ph, i.icon)
+            .caret_color(i.accent)
             .color(i.ink)
             .w(320.0)
             .px(10.0)

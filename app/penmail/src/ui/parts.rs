@@ -3,6 +3,7 @@
 
 use rune::{Color, El, Icon, TextCase, TextEdit, Tx, col, el, icon, row, text, text_input};
 
+use crate::motion;
 use crate::state::AppState;
 use crate::theme::{Ink, LABEL, mono, sans, size};
 
@@ -93,6 +94,9 @@ pub fn button(i: &Ink, key: &str, label_text: &str, hint: Option<&str>, tone: To
         .hover_fill(hover)
         .border(1.0, border)
         .focus_ring(2.0, 2.0, i.accent)
+        // `btn-press`: `:active` scale(0.98) inside the resting frame, back on --ease-out.
+        .press_scale(0.98)
+        .press_motion(motion::out(motion::FAST), motion::out(motion::FAST))
         .child(text(label_text).font(sans(fs, 500.0)).color(fg));
     if let Some(hint) = hint {
         let hint_el = if hint == "↵" {
@@ -127,6 +131,7 @@ pub fn field(
         .key(key)
         .label(label_text)
         .placeholder(placeholder, i.icon)
+        .caret_color(i.accent)
         .color(i.ink)
         .w_full()
         .px(12.0)
@@ -204,7 +209,103 @@ pub fn icon_button(i: &Ink, key: &str, label_text: &str, ic: &'static Icon) -> E
         .size(28.0, 28.0)
         .center()
         .hover_fill(i.hover)
+        .press_scale(0.94)
+        .press_motion(motion::out(motion::FAST), motion::out(motion::FAST))
         .child(icon(ic, 16.0).color(i.muted))
+}
+
+/// Loader sizes (canvas `StSpinner`): sm 12, lg 24 pt (md 16 is unused in the app).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Spin {
+    Sm,
+    Lg,
+}
+
+/// The 2×2 loader (canvas `StSpinner`): four square cells light in turn, clockwise, every
+/// 720 ms. Under Reduce Motion it holds still with the first cell lit.
+pub fn spinner(key: &str, sz: Spin, c: Color) -> El {
+    let (d, gap) = match sz {
+        Spin::Sm => (12.0, 2.0),
+        Spin::Lg => (24.0, 3.0),
+    };
+    let cell = (d - gap) / 2.0;
+    let sq = |n: usize| el().key(format!("{key}-{n}")).size(cell, cell).fill(c).cycle(motion::spin_cell(n));
+    col()
+        .key(key)
+        .role("progressbar")
+        .label("Loading")
+        .size(d, d)
+        .gap(gap)
+        .child(row().gap(gap).child(sq(0)).child(sq(1)))
+        .child(row().gap(gap).child(sq(2)).child(sq(3)))
+}
+
+/// A 6 pt status dot; `live` pulses it (`livepulse`, `stbp`).
+pub fn dot(c: Color, live: Option<&'static [rune::Beat]>) -> El {
+    let d = el().size(6.0, 6.0).radius(3.0).fill(c);
+    match live {
+        Some(beats) => motion::looped(d, beats),
+        None => d,
+    }
+}
+
+/// A dot and a mono label that pulse together (account-02 "waiting for browser", `pl`).
+pub fn live_label(key: &str, c: Color, t: impl Into<String>, beats: &'static [rune::Beat]) -> El {
+    motion::looped(row().key(key).gap(6.0).center_y().child(dot(c, None)).child(text(t).font(mono(size::XS)).color(c)), beats)
+}
+
+/// A skeleton bone (canvas `StSkeletonRow`): a flat block with a highlight sweeping across.
+pub fn bone(i: &Ink, w: f32, h: f32, delay: f64) -> El {
+    el().w(w).h(h).fill(i.border).clip_soft(0.0).child(
+        el().pin(Some(0.0), Some(0.0), None, Some(0.0))
+            .w(w * 0.55)
+            .linear_gradient(
+                std::f32::consts::FRAC_PI_2,
+                [(0.0, Color::TRANSPARENT), (0.5, i.border_strong.alpha(0.65)), (1.0, Color::TRANSPARENT)],
+            )
+            .looping(motion::shimmer(delay)),
+    )
+}
+
+/// A list row's skeleton (canvas `StSkeletonRow`), for the first sync: the bone widths vary by
+/// row, and `n` staggers the sweep 120 ms a row.
+pub fn skeleton_row(i: &Ink, n: usize, w: f32) -> El {
+    let v = [(0.42, 0.76, 0.92, 0.38), (0.54, 0.64, 0.84, 0.46), (0.34, 0.86, 0.70, 0.32)][n % 3];
+    let delay = (n % 5) as f64 * 0.12;
+    let body = w - 14.0 - 16.0 - 16.0;
+    row()
+        .key(format!("skeleton-{n}"))
+        .w_full()
+        .gap(10.0)
+        .pl(14.0)
+        .pr(16.0)
+        .pt(12.0)
+        .pb(13.0)
+        .fill(i.surface)
+        .border_sides([0.0, 0.0, 1.0, 2.0], i.border)
+        .child(el().size(6.0, 6.0).mt(4.0).radius(3.0).fill(i.border))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(7.0)
+                .child(row().w_full().justify_between().child(bone(i, body * v.0, 12.0, delay)).child(bone(i, 32.0, 10.0, delay)))
+                .child(bone(i, body * v.1, 11.0, delay))
+                .child(bone(i, body * v.2, 10.0, delay))
+                .child(bone(i, body * v.3, 9.0, delay).mt(2.0)),
+        )
+}
+
+/// An indeterminate 2 pt progress bar (canvas `StProgress`): a 30 % segment sweeps across.
+pub fn progress_sweep(i: &Ink, key: &str, w: f32) -> El {
+    row()
+        .key(key)
+        .role("progressbar")
+        .w(w)
+        .h(2.0)
+        .fill(i.border)
+        .clip_soft(0.0)
+        .child(el().h_full().w(w * 0.3).fill(i.accent).looping(motion::progress_sweep()))
 }
 
 /// Opens a URL in the browser; ignores failure (the link is shown to copy). `PENMAIL_NO_OPEN=1`

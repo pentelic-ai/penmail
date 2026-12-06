@@ -227,7 +227,7 @@ fn microsoft(s: &AppState, i: &Ink) -> El {
         (None, true) => row()
             .gap(8.0)
             .center_y()
-            .child(el().size(6.0, 6.0).radius(3.0).fill(i.accent))
+            .child(crate::ui::parts::spinner("add-busy", crate::ui::parts::Spin::Sm, i.accent))
             .child(text("waiting for Microsoft in your browser").font(mono(size::XS)).color(i.accent)),
         (None, false) => row()
             .gap(8.0)
@@ -369,7 +369,7 @@ fn resend(s: &AppState, i: &Ink) -> El {
         (None, true) => row()
             .gap(8.0)
             .center_y()
-            .child(el().size(6.0, 6.0).radius(3.0).fill(i.accent))
+            .child(crate::ui::parts::spinner("add-busy", crate::ui::parts::Spin::Sm, i.accent))
             .child(text("checking the key with Resend").font(mono(size::XS)).color(i.accent)),
         (None, false) => row()
             .gap(8.0)
@@ -584,7 +584,7 @@ fn form(s: &AppState, i: &Ink) -> El {
         (None, true) => row()
             .gap(8.0)
             .center_y()
-            .child(el().size(6.0, 6.0).radius(3.0).fill(i.accent))
+            .child(crate::ui::parts::spinner("add-busy", crate::ui::parts::Spin::Sm, i.accent))
             .child(text("connecting · checking the password").font(mono(size::XS)).color(i.accent)),
         (None, false) => row()
             .gap(8.0)

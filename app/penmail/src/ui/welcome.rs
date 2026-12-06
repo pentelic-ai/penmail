@@ -4,6 +4,7 @@
 use rune::{El, Tx, col, el, icon, row, text};
 
 use crate::icons;
+use crate::motion;
 use crate::state::{AppState, Phase};
 use crate::theme::{Ink, mono, pixel, sans, size};
 use crate::ui::parts::{self, Size, Tone, button, label, status_plain, window};
@@ -126,15 +127,6 @@ pub fn welcome(_s: &AppState, i: &Ink) -> El {
     window(i, "Welcome", None, main, status_plain(i, "Open source · MIT · Your mail never touches our servers", &version))
 }
 
-/// The four-square pulse (canvas `StSpinner`, large).
-fn spinner(i: &Ink) -> El {
-    let sq = |c| el().size(11.0, 11.0).fill(c);
-    col()
-        .gap(2.0)
-        .child(row().gap(2.0).child(sq(i.border_strong)).child(sq(i.muted)))
-        .child(row().gap(2.0).child(sq(i.ink)).child(sq(i.icon)))
-}
-
 pub fn waiting(s: &AppState, i: &Ink) -> El {
     let url = if s.sign_in_url.is_empty() { "https://pentelic.ai/sign-in?client=penmail".to_owned() } else { s.sign_in_url.clone() };
     let copy_label = if s.copied { "Copied" } else { "Copy link" };
@@ -144,11 +136,7 @@ pub fn waiting(s: &AppState, i: &Ink) -> El {
             .center_y()
             .child(el().size(6.0, 6.0).radius(3.0).fill(i.danger))
             .child(text("sign-in failed").font(mono(size::XS)).color(i.danger)),
-        None => row()
-            .gap(6.0)
-            .center_y()
-            .child(el().size(6.0, 6.0).radius(3.0).fill(i.accent))
-            .child(text("waiting for browser").font(mono(size::XS)).color(i.accent)),
+        None => parts::live_label("waiting-label", i.accent, "waiting for browser", motion::PULSE_WAITING),
     };
     let link_box = col()
         .mt(36.0)
@@ -194,7 +182,7 @@ pub fn waiting(s: &AppState, i: &Ink) -> El {
         .w_full()
         .max_w(620.0)
         .items_center()
-        .child(spinner(i))
+        .child(parts::spinner("sign-in-spinner", parts::Spin::Lg, i.emphasis))
         .child(text("Finish signing in in your browser").font(mono(size::XXXL).tracking(-0.64).lh(36.0)).color(i.ink).mt(28.0))
         .child(
             text("We opened pentelic.ai in your default browser. Sign in there and Penmail picks up where you left off.")

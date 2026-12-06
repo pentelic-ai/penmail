@@ -84,6 +84,7 @@ pub fn palette(s: &AppState, i: &Ink) -> El {
         .key("palette-input")
         .label("Command")
         .placeholder("Search commands, mail, or accounts…", i.icon)
+        .caret_color(i.accent)
         .color(i.ink)
         .grow(1.0)
         .on_edit(|s: &mut AppState| &mut s.palette.as_mut().expect("palette").input)

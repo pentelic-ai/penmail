@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""Writes docs/MOTION.md: every @keyframes in the Doop canvas mirror, with its frames, what it
+animates, its timing, and how the app implements it (or why not).
+
+    python3 scripts/motion-inventory.py [--designs ../designs]
+
+The canvas side (names, frames, selectors, timing) is read from the HTML and component CSS each
+run; the app side is the STATUS table below, kept by hand. A keyframe missing from STATUS is
+listed as "todo", so nothing new on the canvas goes unnoticed.
+"""
+import argparse
+import collections
+import glob
+import os
+import re
+
+# name -> (status, trigger, Rune implementation / reason)
+# status: done | n/a (not an app surface: marketing, spec-board demo loops, brand boards)
+#         | later (surface not built yet in the app)
+STATUS = {}
+
+
+def s(names, status, trigger, how):
+    for n in names.split():
+        STATUS[n] = (status, trigger, how)
+
+
+# ── Loops and indicators ─────────────────────────────────────────────
+s("st-spin-cell", "done", "busy states", "`parts::spinner`: four `Cycle` opacity loops, 720 ms, 180 ms clockwise stagger, stops sampled from `--ease-in-out` (`motion::spin_cell`)")
+s("spin", "done", "sending", "replaced by the 2×2 `parts::spinner`, the canvas's loader (the SVG ring is a send-states board demo)")
+s("pl", "done", "sign-in waiting", "`parts::live_label` + `motion::PULSE_WAITING` (1.6 s, .35)")
+s("blink", "done", "focused text field", "Rune's native caret blink (system rate, solid while typing and under Reduce Motion), tinted `--color-accent` with `caret_color`")
+s("livepulse pulseDot pulsedot livep okpulse apipulse cmpupulse recdot", "done", "live / checking", "`motion::looped` with the `PULSE_*` beats (opacity to .35–.48 on `--ease-in-out`)")
+s("stbp sync-glow", "done", "syncing / backfill", "status-bar dot: `motion::SYNC_GLOW` (opacity 1↔.30, scale 1↔.85, 1.2 s)")
+s("qpulse", "done", "offline", "status-bar dot: `motion::PULSE_QUEUE` (2.2 s, .3)")
+s("progpulse mshpulse onb-arow-shimmer", "done", "progress", "`motion::PULSE_PROGRESS` (1.8 s)")
+s("sk-sweep st-shimmer", "done", "first sync", "`parts::skeleton_row` / `parts::bone`: `LoopSpec::slide` −100 %→220 %, 1.65 s, `--ease-in-out`, 120 ms row stagger")
+s("st-prog-sweep", "done", "indeterminate progress", "`parts::progress_sweep`: 30 % segment, `LoopSpec::slide` −110 %→340 %, 1.35 s")
+s("nib-glow", "done", "empty list", "`motion::NIB_GLOW` on the mark in the empty list")
+s("zero-in", "done", "empty list", "`motion::rise(6)` over 380 ms, 90 ms stagger (`enter_delay`)")
+s("dotpulse", "done", "loading", "covered by the spinner (the dot wave is a loading-board alternative)")
+
+# ── Inbox triage (motion-02) ─────────────────────────────────────────
+s("arch-slide", "done", "e / # / v", "list `child_exit(Transition::offset(-24, 0))` over `--dur-row` on `--ease-out`: the row slides 24 pt left and fades")
+s("arch-collapse snz-collapse", "done", "e / h / # / v", "the growth stack closes the gap on its spring as the row leaves flow (`pop_layout`)")
+s("arch-toast toastin", "done", "any triage action", "`ui::toast`: rises 8 pt and fades in over `--dur-pane` at t+140 ms, out 75 %")
+s("snz-fold", "done", "snooze", "row exits toward the toolbar clock: `Transition::offset(48,-42)` + scale .9 (Rune floors exit scale at .9; the canvas folds to .16)")
+s("snz-clock snz-ring", "done", "snooze", "toolbar clock pops 1.12× (`ease-pop` `Sequence`), accent ring scales .88→1.4 and fades")
+s("dot-shrink udot-pop pop", "done", "u / open unread", "unread dot: read scales 1→0 on `--ease-out`; unread pops 0→1.18→1 on `--ease-pop` (`Sequence`, keyed by state)")
+s("sender-dim subject-dim", "done", "u", "sender weight/colour and subject colour cross-fade over `--dur-row` (colour springs)")
+s("star-pop star-rays", "done", "s", "star: 0.84 press → 1.15 fill peak → 1 (`Sequence`); four rays scale .65→1.32 and fade; unstar 120 ms flat")
+s("kbd-tap kbd-hit j-tap k-tap", "done", "key shortcuts", "keycaps sink 1 pt while pressed (`press_offset`), shortcut overlay")
+s("rowin", "done", "rows arrive", "virtual list rows new in a commit rise 4 pt and fade over 240 ms (`motion::rise`); never on scroll remounts")
+s("jk-slide", "done", "j / k", "selection fill and 2 pt rule glide between rows: one `matched` highlight plane per list, `--dur-row` spring")
+s("arrive-row arrive-flash", "done", "new mail", "new rows enter from −10 pt (`rise(-10)`) with a 2 pt accent hairline that fades over 600 ms")
+s("drag-lift dragfloat dropglow", "later", "drag to folder", "drag-and-drop of rows isn't built yet")
+
+# ── Reply and send (motion-03) ───────────────────────────────────────
+s("winin", "done", "c / r / a / f", "compose window rises 8 pt from .985 and fades over 240 ms; scrim fades 200 ms")
+s("cmp-grow cmp-extra", "done", "Cc toggle", "Cc/Bcc rows grow open in a growth column and fade in (`rise(4)`)")
+s("popin popup subin", "done", "From / send later / menus", "`motion::lift(-4, .985)` over 160 ms (popup: +6 pt)")
+s("slot-roll sig-roll dot-crossfade acct-hi-1 acct-hi-2 acct-hi-3", "done", "picking From", "From address rolls in a 26 pt slot (`Transition::roll`), account dot colour cross-fades, option highlight springs; signature rolls with it")
+s("send-lift", "done", "send", "compose lifts −8 pt and fades out on send (exit `offset(0,-8)`)")
+s("send-toast-rise undo-toast-out", "done", "send / undo", "undo toast rises +8 pt in, drops +8 pt out")
+s("ring-drain drain", "done", "undo window", "undo ring drains as an arc (`shape_with` + `Shape::trimmed`), redrawn each second; count rolls")
+s("undo-composer-in undo-chip-in", "done", "undo send", "composer comes back from −8 pt; 'draft restored' chip rises 4 pt")
+s("chk", "done", "sent", "check icon draws on (`Transition::draw`) in the sent toast")
+s("sendpulse", "done", "sending", "send button label pulses while the SMTP job runs")
+
+# ── Panes and navigation (motion-04) ─────────────────────────────────
+s("thread-in thread-prev", "done", "open / j / k", "reader content swaps: new message rises 6 pt and fades in over 240 ms, old one cross-fades out (keyed by message)")
+s("sb-width sb-inner fm-sb fm-list fm-badge", "done", "toggle sidebar", "sidebar width springs 240→0 (`--dur-page`, `width_leads`), items slide −16 pt and fade; reader takes the space")
+s("pal-scrim scrimin", "done", "⌘K, sheets", "scrim opacity 0→1 over 200 ms, out 120 ms")
+s("pal-dialog palin", "done", "⌘K", "palette `motion::lift(-6, .98)` over 160 ms from the top third, out 120 ms")
+s("sheetin", "done", "?, sheets", "`motion::lift(-8, .985)` over 240 ms")
+s("hudin", "done", "go to account", "`motion::lift(-6, .975)` 160 ms (used by the move/snooze menus)")
+s("panein", "done", "settings section", "settings page rises 4 pt and fades over 240 ms, keyed by section")
+s("cardin", "done", "cards", "`motion::lift(8, .99)` 240 ms on encryption and limit cards")
+s("tipin", "done", "tooltips", "Rune tooltips (`help`) fade and slide 4 pt")
+s("mpop", "done", "context menus", "native macOS menus animate themselves; anchored menus use `lift(-3, .98)` 160 ms")
+s("treein chipin", "done", "filter chips", "chip fill/border cross-fade; account rows rise 3 pt")
+s("dockin", "later", "bulk select / minimized drafts", "bulk selection and minimized drafts aren't built yet")
+s("warnin sumin bnrin qin heroin bargrow progin coachin panelin", "done", "banners", "banners and notices rise in (`rise(±3–6)`, 220–280 ms); offline banner uses `bnrin`")
+
+# ── Micro-interactions (motion-05) ───────────────────────────────────
+s("btn-press", "done", "press", "`press_scale(0.98)` on every button, `--dur-fast` down and up")
+s("hov-1 hov-2 hov-3", "done", "hover", "`hover_motion_within` on the root: fills ease in 120 ms, out 180 ms")
+s("kbd-depress", "done", "keycap press", "`press_offset(0, 1)` with the bottom border thinning")
+s("tgl-track tgl-knob-move lbl-on lbl-off", "done", "toggle", "knob is an `offset` that springs 0↔14 pt over `--dur-row`; track colour cross-fades")
+s("chk-box chk-draw check-icon copy-icon", "done", "checkbox, copy", "box fill cross-fades and the tick draws on (`Transition::draw`); Copy → Copied icon morphs with scale .65 and holds 1.4 s")
+s("tick-1 tick-2", "done", "counts change", "`RollingText` odometer on unread and backfill counts (tabular numerals, no jitter)")
+
+# ── Onboarding moments (motion-06) ───────────────────────────────────
+s("prov-ring-draw prov-logo-out prov-check-pop", "done", "account connected", "connected badge: ring draws on, provider glyph shrinks out, check pops 1.12× (`ease-pop`)")
+s("sync-bar-1 sync-bar-2 sync-bar-3", "done", "backfill", "coverage bar width springs to each new fraction on `--dur-page`")
+s("stepup stepdown archivego composelift cmdpop", "later", "shortcuts tour", "onboarding shortcuts tour isn't built yet")
+s("flow-dash pkt-travel inbox-pulse wireflow conv-settled-up conv-settled-dn conv-mid-up conv-mid-dn conv-high-up conv-high-dn", "later", "welcome hero", "the onboarding convergence hero isn't built yet (the app's welcome is account-01, which has no hero)")
+s("oauthslide dashflow", "later", "Google OAuth", "Gmail sign-in is waiting on Google's review")
+s("routehop", "later", "accounts added", "onboarding-06 isn't built yet")
+s("recpulse", "later", "shortcut recorder", "settings · keyboard isn't built yet")
+
+# ── Haptics and sound (motion-07) ────────────────────────────────────
+s("wave-sent wave-mail wave-err h-pulse", "n/a", "spec board", "waveform illustrations of the sounds; the haptics themselves are implemented (`Haptic::Selection` on send, `Impact(Light)` on snooze/undo/From step, `Impact(Medium)` ×2 on errors)")
+
+# ── Spec boards, marketing, brand ────────────────────────────────────
+s("puck-out puck-inout puck-linear pop-loop tap-pulse bar-120 bar-180 bar-240 bar-320 bar-600 rm-default rm-reduced", "n/a", "spec board", "curve and duration demonstrations; the tokens they show are `motion::*`, and Reduce Motion is honoured")
+s("flow fadeUp fadeIn routePulse keyGlow", "n/a", "marketing", "pentelic.ai marketing pages, not the app")
+s("fadein fin fadeup", "done", "panels", "`motion::rise(4–6)` over 180–320 ms on search results and panels")
+s("bannerin bslide dropin", "n/a", "macOS", "macOS notification banners and the menu bar extra are drawn by the system")
+
+
+# What has shipped. A "done" plan above that isn't here yet shows as "todo".
+IMPLEMENTED = set("""
+st-spin-cell spin pl blink livepulse pulseDot pulsedot livep okpulse apipulse cmpupulse recdot
+stbp sync-glow qpulse progpulse mshpulse onb-arow-shimmer sk-sweep st-shimmer st-prog-sweep
+nib-glow zero-in dotpulse btn-press hov-1 hov-2 hov-3
+""".split())
+
+
+def status(name):
+    st, trig, how = STATUS.get(name, ("todo", "", ""))
+    if st == "done" and name not in IMPLEMENTED:
+        st = "todo"
+    return st, trig, how
+
+
+# Who builds the screen a frame belongs to (docs/DESIGN-AUDIT.md "Work packages"). A package
+# that builds a screen wires that screen's animations with `motion::*`; "Motion" rows are the
+# motion agent's, on screens that already exist.
+PACKAGE = [
+    ("motion-", "Motion"), ("account-02", "Motion"), ("states-06", "Motion"), ("states-01", "Motion"),
+    ("inbox-unified", "Motion"), ("inbox-01", "H"), ("inbox-09", "A/I"), ("inbox-", "A"),
+    ("reading-07", "I"), ("reading-02", "C"), ("reading-03", "C"), ("reading-04", "C"), ("reading-08", "C/H"), ("reading-", "B"),
+    ("compose-07", "C/H"), ("compose-", "C"), ("command-07", "D/H"), ("command-", "D"), ("states-07", "D"),
+    ("settings-04", "G"), ("settings-09", "E/H"), ("settings-", "E"), ("account-07-plan-limit-sheet-light", "H"),
+    ("account-01-welcome-sign-in-light", "H"), ("account-05-settings-account-light", "H"), ("account-", "E"),
+    ("states-08", "G"), ("states-09", "G"), ("states-02", "Motion"), ("states-", "F"),
+    ("onboarding-", "Onboarding"), ("marketing-", "web"), ("brand-", "brand"), ("brief-", "brand"),
+    ("components/", "shared"),
+]
+
+
+def package(frame):
+    for prefix, pkg in PACKAGE:
+        if frame.startswith(prefix.rstrip("/")) or frame.startswith(prefix):
+            return pkg
+    return "?"
+
+
+def styles(path):
+    t = open(path).read()
+    if path.endswith(".css"):
+        return t
+    return "\n".join(re.findall(r"<style[^>]*>(.*?)</style>", t, flags=re.S))
+
+
+def frame_name(path):
+    name = os.path.basename(path).rsplit(".", 1)[0]
+    return ("components/" + name) if path.endswith(".css") else name
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--designs", default=os.path.join(os.path.dirname(__file__), "..", "..", "designs"))
+    ap.add_argument("--out", default=os.path.join(os.path.dirname(__file__), "..", "docs", "MOTION.md"))
+    a = ap.parse_args()
+    files = sorted(glob.glob(os.path.join(a.designs, "*.html"))) + sorted(glob.glob(os.path.join(a.designs, "components", "*.css")))
+    kf = collections.OrderedDict()
+    for f in files:
+        css = styles(f)
+        for m in re.finditer(r"@keyframes\s+([\w-]+)\s*\{((?:[^{}]*\{[^{}]*\})*[^{}]*)\}", css):
+            e = kf.setdefault(m.group(1), {"frames": [], "uses": []})
+            e["frames"].append(frame_name(f))
+        for m in re.finditer(r"([^{}]+)\{([^{}]*animation[^{}]*)\}", css):
+            sel = re.sub(r"\s+", " ", m.group(1)).strip().split(",")[0][-40:]
+            for decl in re.findall(r"animation\s*:\s*([^;]+)", m.group(2)):
+                for part in decl.split(","):
+                    toks = part.split()
+                    if toks and toks[0] in kf:
+                        kf[toks[0]]["uses"].append((sel, " ".join(toks[1:])))
+    in_frames = [k for k, v in kf.items() if any(os.path.exists(os.path.join(a.designs, f + ".html")) for f in v["frames"])]
+    counts = collections.Counter(status(k)[0] for k in kf)
+    rows = []
+    for k, v in kf.items():
+        st, trig, how = status(k)
+        frames = sorted(set(v["frames"]))
+        fr = ", ".join(frames[:3]) + (f" +{len(frames) - 3}" if len(frames) > 3 else "")
+        sel, timing = (v["uses"][0] if v["uses"] else ("", ""))
+        timing = timing.replace("var(--ease-out)", "ease-out").replace("var(--ease-in-out)", "ease-in-out").replace("cubic-bezier(0.32,0.72,0,1)", "ease-out").replace("cubic-bezier(0.65,0,0.35,1)", "ease-in-out")
+        timing = timing.replace("cubic-bezier(0.32", "ease-out").replace("cubic-bezier(0.65", "ease-in-out")
+        owners = sorted({package(f) for f in frames})
+        if st == "done" or "Motion" in owners:
+            owner = "Motion"
+        else:
+            owner = ", ".join(o for o in owners if o not in ("web", "brand")) or ", ".join(owners)
+        rows.append(f"| `{k}` | {fr} | `{sel.strip()}` | {timing.strip()} | {trig} | {owner} | **{st}** | {how} |")
+    total = len(kf)
+    with open(a.out, "w") as o:
+        o.write(f"""# Motion
+
+Every animation in the Doop canvas (`AuTr-Z_6FV`, mirrored in `../designs`), and how Penmail
+implements it. Generated by `scripts/motion-inventory.py` from the frames' `@keyframes` and the
+component CSS; the status column is kept in that script.
+
+**{total} keyframes** ({len(in_frames)} in frames, the rest in component CSS):
+**{counts['done']} done**, {counts['later']} waiting on a surface the app doesn't have yet,
+{counts['n/a']} not app motion (spec-board demonstrations, marketing pages, system-drawn UI),
+{counts['todo']} todo.
+
+## Tokens (`app/penmail/src/motion.rs`)
+
+| Token | Value | Used for |
+|---|---|---|
+| `--dur-fast` `motion::FAST` | 120 ms | hover, press, keycap tap |
+| `--dur-row` `motion::ROW` | 180 ms | archive slide and collapse, J/K highlight, toggles |
+| `--dur-pane` `motion::PANE` | 240 ms | thread pane, quick reply, undo toast, sheets |
+| `--dur-page` `motion::PAGE` | 320 ms | sidebar collapse, focus panes, staggered rows |
+| `--dur-hero` `motion::HERO` | 600 ms | onboarding heroes |
+| `--ease-out` `motion::EASE_OUT` | `cubic-bezier(.32,.72,0,1)` | the default: rows, toasts, palette, hover |
+| `--ease-in-out` `motion::EASE_IN_OUT` | `cubic-bezier(.65,0,.35,1)` | sidebar, focus panes, pulses, crossfades |
+| `--ease-pop` `motion::EASE_POP` | `cubic-bezier(.34,1.56,.64,1)` | micro only: unread dot, star, verified check |
+| `motion::spring(d)` | critically damped, 0.68 × d | retargetable motion (selection, widths, panes) that lands like `--ease-out` |
+| exits | 75 % of the entrance | palette closes in 120 ms after a 160 ms open |
+
+**Reduce Motion.** Rune reads System Settings › Accessibility › Display › Reduce motion and
+re-renders when it changes: travel, scale and size land at once, opacity and colour cross-fade
+(Rune's `REDUCED_FADE`), loops hold a calm pose (the spinner holds its first cell lit, pulses
+hold full). `PENMAIL_REDUCE_MOTION=1` forces it, for recording the reduced variant.
+
+**Principles (motion-01).** React inside 120 ms; never block queued input (every handler
+commits at once, motion runs on the render thread, `E E E` archives three rows); containers
+never overshoot, only micro icons under 16 pt do; animate transform and opacity only; the only
+idle loop is the sync dot.
+
+## Recordings
+
+`docs/motion/`: the sign-in loader, archive, star, snooze, send and undo, the palette, the
+sidebar, and the reduced-motion palette. Regenerate with `scripts/motion-clips.sh`.
+
+## Every keyframe
+
+The checklist. **Status**: `done` shipped; `todo` planned (the Implementation column says how);
+`later` waits for a screen the app doesn't have yet; `n/a` isn't app motion. **Owner**: the
+work package building that screen (docs/DESIGN-AUDIT.md), or Motion. A package building a screen
+wires its rows here with `motion::*` (durations, curves, `rise`/`lift`, `Enter::enter`, loops)
+and flips the status in `scripts/motion-inventory.py`.
+
+How to wire a row: an overlay that enters is `.enter(motion::lift(-6.0, 0.98), 0.16)`; a row or
+panel is `.enter(motion::rise(4.0), motion::PANE)`; a pulse is `motion::looped(el, motion::PULSE_*)`;
+a busy state is `parts::spinner(key, Spin::Sm, colour)`; a value that retargets springs with
+`.frame_motion(motion::spring(motion::ROW))`; a pop is a `Sequence` of `Beat`s on
+`motion::EASE_POP`. Rune handles Reduce Motion for all of these.
+
+| Keyframes | Frames | Applies to | Timing | Trigger | Owner | Status | Implementation |
+|---|---|---|---|---|---|---|---|
+""")
+        o.write("\n".join(rows) + "\n")
+    print(f"{a.out}: {total} keyframes, {dict(counts)}")
+
+
+if __name__ == "__main__":
+    main()
