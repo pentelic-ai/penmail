@@ -24,7 +24,9 @@ pm-vault.workspace = true
 pm-rules.workspace = true
 serde.workspace = true
 base64.workspace = true
-rune.workspace = true
+# `native-file-dialog`: the real macOS Save panel for "Save as file" (recovery key). Without it
+# `Tx::save_file` has no native dialog and the button silently does nothing.
+rune = { workspace = true, features = ["native-file-dialog"] }
 tokio.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true
