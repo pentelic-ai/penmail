@@ -1,0 +1,27 @@
+//! The views, one module per screen, built from the small parts in [`parts`]. Every screen is
+//! drawn after a frame on the Doop canvas `AuTr-Z_6FV`.
+
+pub mod add_account;
+pub mod inbox;
+pub mod parts;
+pub mod welcome;
+
+use rune::{Cx, El, col};
+
+use crate::state::{AppState, Phase, Sheet};
+use crate::theme::ink;
+
+pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+    let i = ink();
+    let screen = match s.phase {
+        Phase::Loading => parts::window(&i, "Penmail", None, col().grow(1.0), parts::status_plain(&i, "", "")),
+        Phase::Welcome => welcome::welcome(s, &i),
+        Phase::Waiting => welcome::waiting(s, &i),
+        Phase::Inbox => inbox::inbox(s, cx, &i),
+    };
+    let mut root = col().key("root").w_full().h_full().fill(i.bg).child(screen);
+    if s.phase == Phase::Inbox && s.sheet == Some(Sheet::AddAccount) {
+        root = root.child(add_account::sheet(s, &i));
+    }
+    root
+}

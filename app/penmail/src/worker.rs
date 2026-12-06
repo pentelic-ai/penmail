@@ -1,0 +1,391 @@
+//! Background work: one tokio runtime off the UI thread for the cloud client and mail sync.
+//! Results come back as `AppHandle::update` closures, so the UI thread never blocks on the
+//! network or the Keychain.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use pm_cloud::{Client, DeviceInfo, Flavor, SignIn, TokenStore};
+use pm_core::{Account, AccountId, ImapSettings, MailboxRole, ProviderKind};
+use pm_crypto::keychain::{self, Scope, SecretStore};
+use pm_store::{Store, StoreKey};
+use rune::AppHandle;
+
+use crate::state::{self, AppState, Phase};
+
+/// How many of the newest messages per mailbox a sync fetches.
+pub const SYNC_LIMIT: u32 = 200;
+
+/// The worker's shared context.
+pub struct Ctx {
+    pub rt: tokio::runtime::Runtime,
+    pub handle: AppHandle<AppState>,
+    pub cloud: Client,
+    pub secrets: Arc<dyn SecretStore>,
+    pub data_dir: PathBuf,
+    pub store_key: Mutex<Option<StoreKey>>,
+}
+
+static CTX: OnceLock<Arc<Ctx>> = OnceLock::new();
+
+pub fn ctx() -> Option<Arc<Ctx>> {
+    CTX.get().cloned()
+}
+
+/// Where the store lives: `~/Library/Application Support/<bundle id>`, or `PENMAIL_DATA_DIR`.
+pub fn data_dir(flavor: Flavor) -> PathBuf {
+    if let Some(d) = std::env::var_os("PENMAIL_DATA_DIR") {
+        return PathBuf::from(d);
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    home.join("Library/Application Support").join(flavor.bundle_id())
+}
+
+/// Starts the worker. Headless runs (snapshots, scripts) never start it: they must not touch
+/// the network or the person's Keychain.
+pub fn start(handle: AppHandle<AppState>) {
+    let flavor = Flavor::current();
+    let secrets = keychain::system();
+    let tokens = TokenStore::new(secrets.clone(), flavor);
+    let Ok(cloud) = Client::new(flavor, tokens) else { return };
+    let Ok(rt) = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().thread_name("penmail-worker").build() else {
+        return;
+    };
+    let ctx = Arc::new(Ctx { rt, handle, cloud, secrets, data_dir: data_dir(flavor), store_key: Mutex::new(None) });
+    if CTX.set(ctx.clone()).is_err() {
+        return;
+    }
+    let c = ctx.clone();
+    ctx.rt.spawn(async move { launch(c).await });
+}
+
+/// Opens the store on the calling thread (each thread gets its own connection).
+pub fn open_store(ctx: &Ctx) -> Option<Store> {
+    let key = {
+        let mut k = ctx.store_key.lock().ok()?;
+        if k.is_none() {
+            *k = StoreKey::load_or_create(ctx.secrets.as_ref(), "default").ok();
+        }
+        k.clone()?
+    };
+    Store::open(&ctx.data_dir, key).ok()
+}
+
+/// Debug builds only: `PENMAIL_OFFLINE_DEV=1` skips the Pentelic sign-in so the shell can be
+/// driven against a local test mail server without the cloud, and
+/// `PENMAIL_DEV_IMAP=user:password@host:port` adds a plain-IMAP test account (SMTP on 3025).
+/// Release builds ignore both.
+fn offline_dev() -> bool {
+    cfg!(debug_assertions) && std::env::var("PENMAIL_OFFLINE_DEV").is_ok_and(|v| v == "1")
+}
+
+fn dev_imap() -> Option<NewImap> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    let spec = std::env::var("PENMAIL_DEV_IMAP").ok()?;
+    let (cred, hostport) = spec.rsplit_once('@')?;
+    let (user, pass) = cred.split_once(':')?;
+    let (host, port) = hostport.split_once(':')?;
+    let settings = ImapSettings {
+        imap: pm_core::Endpoint::new(host, port.parse().ok()?, pm_core::Security::Plain),
+        smtp: pm_core::Endpoint::new(host, 3025, pm_core::Security::Plain),
+        username: user.to_owned(),
+    };
+    Some(NewImap { email: user.to_owned(), name: Some("Fernhill support".into()), settings, password: pass.to_owned() })
+}
+
+async fn launch(ctx: Arc<Ctx>) {
+    if offline_dev() {
+        let store_ctx = ctx.clone();
+        let accounts = tokio::task::spawn_blocking(move || open_store(&store_ctx).and_then(|s| s.accounts().ok()).unwrap_or_default())
+            .await
+            .unwrap_or_default();
+        ctx.handle.update(|s, _| {
+            s.phase = Phase::Inbox;
+            s.reload_from_store();
+        });
+        if accounts.is_empty()
+            && let Some(new) = dev_imap()
+        {
+            add_imap_account(new);
+        }
+        for a in accounts {
+            spawn_account(&ctx, a);
+        }
+        return;
+    }
+    // Local data first: the inbox shows from the store before any network.
+    let store_ctx = ctx.clone();
+    let accounts = tokio::task::spawn_blocking(move || open_store(&store_ctx).and_then(|s| s.accounts().ok()).unwrap_or_default())
+        .await
+        .unwrap_or_default();
+    if ctx.cloud.has_session() {
+        let me = ctx.cloud.me().await;
+        let signed_in = match me {
+            Ok(me) => {
+                ctx.handle.update(move |s, _| s.set_me(me));
+                true
+            }
+            // Offline with a stored session: carry on with local data.
+            Err(pm_cloud::Error::Network(_)) => true,
+            Err(_) => false,
+        };
+        if signed_in {
+            ctx.handle.update(move |s, _| {
+                s.phase = Phase::Inbox;
+                s.reload_from_store();
+            });
+            for a in accounts {
+                spawn_account(&ctx, a);
+            }
+            return;
+        }
+    }
+    ctx.handle.update(|s, _| s.phase = Phase::Welcome);
+}
+
+/// Opens the sign-in page and remembers the attempt; the callback arrives through
+/// `App::on_open_url` and lands in [`finish_sign_in`].
+pub fn begin_sign_in(device_name: String) -> Option<SignIn> {
+    SignIn::start(Flavor::current(), device_name).ok()
+}
+
+/// Exchanges the callback's code, then loads `/me`.
+pub fn finish_sign_in(attempt: SignIn, url: String) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let cb = match attempt.accept_callback(&url) {
+            Ok(cb) => cb,
+            Err(e) => {
+                let msg = e.to_string();
+                c.handle.update(move |s, _| s.sign_in_error = Some(msg));
+                return;
+            }
+        };
+        let res = c.cloud.exchange(&attempt, &cb, &device_info()).await;
+        match res {
+            Ok(()) => {
+                let me = c.cloud.me().await.ok();
+                c.handle.update(move |s, _| {
+                    if let Some(me) = me {
+                        s.set_me(me);
+                    }
+                    s.sign_in = None;
+                    s.sign_in_error = None;
+                    s.phase = Phase::Inbox;
+                    s.reload_from_store();
+                    if s.accounts.is_empty() {
+                        s.open_add_account();
+                    }
+                });
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                c.handle.update(move |s, _| s.sign_in_error = Some(msg));
+            }
+        }
+    });
+}
+
+pub fn sign_out() {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let _ = c.cloud.sign_out().await;
+        c.handle.update(|s, _| {
+            s.me = None;
+            s.phase = Phase::Welcome;
+        });
+    });
+}
+
+/// This Mac, as the cloud's device list shows it.
+pub fn device_info() -> DeviceInfo {
+    DeviceInfo {
+        name: state::device_name(),
+        model: sysctl("hw.model").unwrap_or_else(|| "Mac".into()),
+        os: format!("macOS {}", sw_vers().unwrap_or_default()),
+        app_version: env!("CARGO_PKG_VERSION").into(),
+    }
+}
+
+fn sysctl(name: &str) -> Option<String> {
+    let out = std::process::Command::new("/usr/sbin/sysctl").args(["-n", name]).output().ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+fn sw_vers() -> Option<String> {
+    let out = std::process::Command::new("/usr/bin/sw_vers").arg("-productVersion").output().ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// The add-account form, as submitted.
+#[derive(Clone, Debug)]
+pub struct NewImap {
+    pub email: String,
+    pub name: Option<String>,
+    pub settings: ImapSettings,
+    pub password: String,
+}
+
+/// Checks the server and password, then saves the account (password to the Keychain) and
+/// starts syncing it.
+pub fn add_imap_account(new: NewImap) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let id = AccountId::new(pm_crypto::random_token(9).unwrap_or_else(|_| new.email.clone()));
+        let provider = pm_sync::imap::ImapProvider::new(id.clone(), new.settings.clone(), new.password.clone());
+        if let Err(e) = pm_sync::Provider::verify(&provider).await {
+            let msg = e.to_string();
+            c.handle.update(move |s, _| s.add.fail(msg));
+            return;
+        }
+        // Plan limits are the server's call.
+        let count = c.handle_count().await + 1;
+        if !offline_dev()
+            && let Ok(check) = c.cloud.check_mailbox_limit(count).await
+            && !check.allowed
+        {
+            let msg = format!("Your plan has room for {} mailboxes. Penmail Plus has no limit.", check.limit.unwrap_or(3));
+            c.handle.update(move |s, _| s.add.fail(msg));
+            return;
+        }
+        let c2 = c.clone();
+        let saved = tokio::task::spawn_blocking(move || -> Result<Account, String> {
+            let store = open_store(&c2).ok_or("couldn't open the local store")?;
+            let account = Account {
+                id: id.clone(),
+                provider: ProviderKind::Imap,
+                email: new.email.clone(),
+                display_name: new.name.clone(),
+                color: store.next_account_color().map_err(|e| e.to_string())?,
+                imap: Some(new.settings.clone()),
+            };
+            c2.secrets
+                .set(&account.credential_service(), &new.settings.username, new.password.as_bytes(), Scope::Device)
+                .map_err(|e| e.to_string())?;
+            store.upsert_account(&account).map_err(|e| e.to_string())?;
+            store
+                .upsert_identity(&pm_core::Identity {
+                    id: 0,
+                    account: account.id.clone(),
+                    email: account.email.clone(),
+                    name: new.name.clone(),
+                    signature: None,
+                    is_default: true,
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(account)
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        match saved {
+            Ok(account) => {
+                c.handle.update(|s, _| {
+                    s.add = state::AddAccount::default();
+                    s.sheet = None;
+                    s.reload_from_store();
+                });
+                spawn_account(&c, account);
+            }
+            Err(msg) => c.handle.update(move |s, _| s.add.fail(msg)),
+        }
+    });
+}
+
+impl Ctx {
+    async fn handle_count(self: &Arc<Self>) -> u32 {
+        let c = self.clone();
+        tokio::task::spawn_blocking(move || open_store(&c).and_then(|s| s.accounts().ok()).map(|a| a.len() as u32).unwrap_or(0))
+            .await
+            .unwrap_or(0)
+    }
+}
+
+/// Syncs an account now, then keeps an IDLE on its inbox and re-syncs on every change.
+pub fn spawn_account(ctx: &Arc<Ctx>, account: Account) {
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let mut backoff = Duration::from_secs(5);
+        loop {
+            match sync_once(&c, &account).await {
+                Ok(()) => backoff = Duration::from_secs(5),
+                Err(e) => {
+                    let (id, msg) = (account.id.clone(), e.to_string());
+                    c.handle.update(move |s, _| s.sync_error(&id, msg));
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(300));
+                    continue;
+                }
+            }
+            if account.provider != ProviderKind::Imap {
+                return;
+            }
+            let Some(provider) = imap_provider(&c, &account) else { return };
+            match provider.idle(std::future::pending()).await {
+                Ok(pm_sync::Change::MailboxChanged | pm_sync::Change::Timeout) => {}
+                Ok(pm_sync::Change::Stopped) => return,
+                Err(_) => tokio::time::sleep(backoff).await,
+            }
+        }
+    });
+}
+
+fn imap_provider(c: &Ctx, account: &Account) -> Option<pm_sync::imap::ImapProvider> {
+    let settings = account.imap.clone()?;
+    let secret = c.secrets.get(&account.credential_service(), &settings.username, Scope::Device).ok()??;
+    let password = String::from_utf8(secret.to_vec()).ok()?;
+    Some(pm_sync::imap::ImapProvider::new(account.id.clone(), settings, password))
+}
+
+async fn sync_once(c: &Arc<Ctx>, account: &Account) -> Result<(), pm_sync::Error> {
+    let id = account.id.clone();
+    c.handle.update(move |s, _| s.syncing(&id, true));
+    let provider = pm_sync::provider_for(account, c.secrets.as_ref())?;
+    // Network first (async), then write in a blocking section with this thread's connection.
+    let boxes = provider.list_mailboxes().await?;
+    let mut batches = Vec::new();
+    for m in boxes.iter().filter(|m| matches!(m.role, MailboxRole::Inbox | MailboxRole::Sent | MailboxRole::Drafts)) {
+        batches.push((m.clone(), provider.fetch_recent(m, SYNC_LIMIT).await?));
+    }
+    let c2 = c.clone();
+    let account = account.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), pm_sync::Error> {
+        let mut store = open_store(&c2).ok_or_else(|| pm_sync::Error::Other("couldn't open the local store".into()))?;
+        pm_sync::store_batches(&mut store, &account, &boxes, batches)?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| pm_sync::Error::Other(e.to_string()))??;
+    c.handle.update(|s, _| {
+        s.last_sync = Some(std::time::SystemTime::now());
+        s.syncing_accounts.clear();
+        s.reload_from_store();
+    });
+    Ok(())
+}
+
+/// Fetches and caches one message's source when it isn't cached yet, then shows it.
+pub fn load_body(account: Account, msg: pm_core::MessageMeta) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let Ok(provider) = pm_sync::provider_for(&account, c.secrets.as_ref()) else { return };
+        let Ok(raw) = provider.fetch_raw(&msg).await else { return };
+        let c2 = c.clone();
+        let id = msg.id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let body = pm_sync::parse::body(&raw);
+            if let Some(store) = open_store(&c2) {
+                let _ = store.put_body(&id, &raw, &body.text);
+            }
+        })
+        .await;
+        let id = msg.id.clone();
+        c.handle.update(move |s, _| s.body_loaded(&id));
+    });
+}
