@@ -80,7 +80,7 @@ pub(super) fn accounts(s: &AppState, i: &Ink) -> El {
                 .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
                 .child(text("No mailboxes connected").font(mono(size::MD)).color(i.ink))
                 .child(
-                    text("Add a Microsoft 365, iCloud, Fastmail, Resend, or custom IMAP account below.")
+                    text("Add a Microsoft 365, iCloud Mail, Fastmail, Resend Inboxes, Proton, Yahoo, Zoho, or custom IMAP account below.")
                         .font(sans(size::SM, 400.0))
                         .color(i.muted),
                 ),
@@ -319,10 +319,7 @@ pub(super) fn accounts(s: &AppState, i: &Ink) -> El {
         )
         .child(
             row().grow(1.0).min_w(0.0).gap(10.0).center_y().child(text("Add account").font(sans(size::SM, 500.0)).color(i.emphasis)).child(
-                text("Microsoft 365 · iCloud · Fastmail · IMAP/SMTP · Resend · Gmail (coming soon)")
-                    .font(mono(size::XS))
-                    .color(i.muted)
-                    .truncate(),
+                text("Microsoft 365 · iCloud Mail · Fastmail · Resend Inboxes · IMAP/SMTP").font(mono(size::XS)).color(i.muted).truncate(),
             ),
         )
         .child(kbd(i, "⌘N"));

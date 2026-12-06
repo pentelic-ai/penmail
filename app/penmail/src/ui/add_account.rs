@@ -145,7 +145,7 @@ pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         return false;
     }
     match s.add.choice {
-        ProviderChoice::ICloud | ProviderChoice::Fastmail | ProviderChoice::OtherImap => {
+        ProviderChoice::ICloud | ProviderChoice::Fastmail | ProviderChoice::Yahoo | ProviderChoice::Zoho | ProviderChoice::OtherImap => {
             let email = s.add.email.text.trim().to_owned();
             let valid = pm_core::compose::valid_email(&email)
                 && email.rsplit_once('@').is_some_and(|(_, d)| d.contains('.') && d.rsplit('.').next().is_some_and(|t| t.len() >= 2));
@@ -224,7 +224,7 @@ fn picker_key(s: &mut AppState, ev: &KeyEvent, _: &mut Tx) -> bool {
     }
     match &ev.key {
         Key::Text(t) => match t.parse::<usize>() {
-            Ok(n @ 1..=6) => {
+            Ok(n @ 1..=8) => {
                 choose(s, ProviderChoice::ALL[n - 1]);
                 true
             }
@@ -248,16 +248,17 @@ fn picker(s: &AppState, i: &Ink) -> El {
     };
     let p = ProviderChoice::ALL;
     let grid = col()
-        .mt(32.0)
+        .mt(24.0)
         .w_full()
         .gap(12.0)
         .child(row().w_full().gap(12.0).child(tile(s, i, 0, p[0])).child(tile(s, i, 1, p[1])).child(tile(s, i, 2, p[2])))
-        .child(row().w_full().gap(12.0).child(tile(s, i, 3, p[3])).child(tile(s, i, 4, p[4])).child(tile(s, i, 5, p[5])));
+        .child(row().w_full().gap(12.0).child(tile(s, i, 3, p[3])).child(tile(s, i, 4, p[4])).child(tile(s, i, 5, p[5])))
+        .child(row().w_full().gap(12.0).child(tile(s, i, 6, p[6])).child(tile(s, i, 7, p[7])).child(tile(s, i, 8, p[8])));
     let note = gmail_note(i).mt(16.0);
     let cont =
         button(i, "continue", &format!("Continue with {}", short_name(s.add.choice)), Some("↵"), Tone::Ink, Size::Md).on_press(proceed);
     let footer = row()
-        .mt(32.0)
+        .mt(24.0)
         .pt(20.0)
         .w_full()
         .justify_between()
@@ -310,11 +311,14 @@ pub(crate) fn gmail_note(i: &Ink) -> El {
 
 pub(crate) fn short_name(p: ProviderChoice) -> &'static str {
     match p {
+        ProviderChoice::Microsoft => "Microsoft",
         ProviderChoice::ICloud => "iCloud",
         ProviderChoice::Fastmail => "Fastmail",
-        ProviderChoice::OtherImap => "IMAP",
-        ProviderChoice::Microsoft => "Microsoft",
         ProviderChoice::Resend => "Resend",
+        ProviderChoice::Proton => "Proton",
+        ProviderChoice::Yahoo => "Yahoo",
+        ProviderChoice::Zoho => "Zoho",
+        ProviderChoice::OtherImap => "IMAP",
         ProviderChoice::Gmail => "Gmail",
     }
 }
@@ -422,7 +426,7 @@ fn microsoft(s: &AppState, i: &Ink) -> El {
     col()
         .w_full()
         .max_w(600.0)
-        .child(row().gap(12.0).center_y().child(badge(i, ProviderChoice::Microsoft).size(32.0, 32.0)).child(label("Outlook / Microsoft 365 · Microsoft Graph", i.muted)))
+        .child(row().gap(12.0).center_y().child(badge(i, ProviderChoice::Microsoft).size(32.0, 32.0)).child(label("Microsoft 365 / Outlook · Microsoft Graph", i.muted)))
         .child(text("Sign in to Microsoft").font(mono(size::XXL).tracking(-0.48)).color(i.ink).mt(16.0))
         .child(
             text("Works with Microsoft 365 work and school accounts and with Outlook.com. Penmail talks to Microsoft from this Mac; your mail never touches Pentelic servers.")
@@ -923,7 +927,7 @@ pub(crate) fn form(s: &AppState, i: &Ink) -> El {
         .child(field(
             i,
             "password",
-            "App password",
+            if p == ProviderChoice::Proton { "Bridge password" } else { "App password" },
             &a.password,
             "••••••••••••••••",
             Some(p.password_hint()),
@@ -1238,19 +1242,23 @@ pub(crate) fn form(s: &AppState, i: &Ink) -> El {
     let subtitle = match p {
         ProviderChoice::Fastmail => "Enter your email and a Fastmail app password. Servers resolve automatically.",
         ProviderChoice::ICloud => "Enter your email and an iCloud app password. Servers resolve automatically.",
+        ProviderChoice::Proton => "Enter your Proton address and the bridge password from Proton Mail Bridge on this Mac.",
+        ProviderChoice::Yahoo => "Enter your Yahoo email and an app password. Yahoo IMAP and SMTP servers are prefilled.",
+        ProviderChoice::Zoho => "Enter your Zoho email and an app password. Zoho IMAP and SMTP servers are prefilled.",
         _ => "Enter your email and an app password. Servers resolve automatically.",
+    };
+
+    let form_target = match p {
+        ProviderChoice::OtherImap => "your mail server",
+        ProviderChoice::Proton => "Proton Bridge",
+        _ => short_name(p),
     };
 
     col()
         .w_full()
         .max_w(600.0)
         .child(header)
-        .child(
-            text(format!("Sign in to {}", if p == ProviderChoice::OtherImap { "your mail server" } else { short_name(p) }))
-                .font(mono(size::XXL).tracking(-0.48))
-                .color(i.ink)
-                .mt(16.0),
-        )
+        .child(text(format!("Sign in to {form_target}")).font(mono(size::XXL).tracking(-0.48)).color(i.ink).mt(16.0))
         .child(text(subtitle).font(sans(size::MD, 400.0)).color(i.muted).mt(6.0).wrap())
         .child(card)
         .child(
@@ -1308,12 +1316,14 @@ pub fn sheet(s: &AppState, i: &Ink) -> El {
                 "Microsoft sign-in token stored in macOS Keychain · Direct to Microsoft Graph"
             } else if s.add.form && s.add.choice == ProviderChoice::Resend {
                 "API key stored in macOS Keychain · Direct to api.resend.com"
+            } else if s.add.form && s.add.choice == ProviderChoice::Proton {
+                "Bridge password stored in macOS Keychain · Local Proton Bridge (127.0.0.1)"
             } else if s.add.form {
                 "App password stored in macOS Keychain · Direct IMAP/SMTP"
             } else {
                 "Direct connections only · Mail never touches Pentelic servers"
             },
-            if s.add.form { "↵ connect · esc back" } else { "1-5 select · ↵ continue · esc cancel" },
+            if s.add.form { "↵ connect · esc back" } else { "1-8 select · ↵ continue · esc cancel" },
         ));
     // A full-window sheet: it rises in over the inbox (`panein`).
     el().key("add-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(crate::motion::pane_in(panel))

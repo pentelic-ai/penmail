@@ -59,6 +59,9 @@ fn titlebar(s: &AppState, i: &Ink, step: Step) -> El {
             crate::state::ProviderChoice::Microsoft => "Microsoft 365",
             crate::state::ProviderChoice::Fastmail => "Fastmail IMAP",
             crate::state::ProviderChoice::ICloud => "iCloud IMAP",
+            crate::state::ProviderChoice::Proton => "Proton Bridge",
+            crate::state::ProviderChoice::Yahoo => "Yahoo IMAP",
+            crate::state::ProviderChoice::Zoho => "Zoho IMAP",
             crate::state::ProviderChoice::OtherImap => "Manual IMAP",
             c => c.name(),
         },
@@ -189,12 +192,49 @@ mod tests {
         assert!(rt.find("hero").is_some());
         click(&mut rt, "onb-begin");
         assert_eq!(rt.state.onboarding.flow, Some(Step::Providers));
+        assert_eq!(
+            ProviderChoice::ALL,
+            [
+                ProviderChoice::Microsoft,
+                ProviderChoice::ICloud,
+                ProviderChoice::Fastmail,
+                ProviderChoice::Resend,
+                ProviderChoice::Proton,
+                ProviderChoice::Yahoo,
+                ProviderChoice::Zoho,
+                ProviderChoice::OtherImap,
+                ProviderChoice::Gmail,
+            ]
+        );
         // The inbox's single keys don't run behind onboarding: `c` doesn't open compose.
         press(&mut rt, text("c"));
         assert!(rt.state.compose.is_none());
-        // Gmail can't be chosen; iCloud's number key picks it, Return opens its form.
-        click(&mut rt, "provider-5");
+        // Gmail (index 8) can't be chosen; number keys 1-8 pick providers and prefill IMAP presets.
+        click(&mut rt, "provider-8");
         assert_ne!(rt.state.add.choice, ProviderChoice::Gmail);
+        // Proton (key 5) prefills Bridge localhost ports with STARTTLS.
+        press(&mut rt, text("5"));
+        assert_eq!(rt.state.add.choice, ProviderChoice::Proton);
+        click(&mut rt, "continue");
+        assert!(rt.state.add.form);
+        assert_eq!(rt.state.add.imap_host.text, "127.0.0.1");
+        assert_eq!(rt.state.add.imap_port.text, "1143");
+        assert_eq!(rt.state.add.smtp_port.text, "1025");
+        assert_eq!(rt.state.add.imap_security, Some(pm_core::Security::StartTls));
+        assert_eq!(rt.state.add.smtp_security, Some(pm_core::Security::StartTls));
+        press(&mut rt, Key::Escape);
+        // Yahoo (key 6) and Zoho (key 7) prefill their IMAP presets.
+        press(&mut rt, text("6"));
+        assert_eq!(rt.state.add.choice, ProviderChoice::Yahoo);
+        click(&mut rt, "continue");
+        assert_eq!(rt.state.add.imap_host.text, "imap.mail.yahoo.com");
+        press(&mut rt, Key::Escape);
+        press(&mut rt, text("7"));
+        assert_eq!(rt.state.add.choice, ProviderChoice::Zoho);
+        click(&mut rt, "continue");
+        assert_eq!(rt.state.add.imap_host.text, "imap.zoho.com");
+        press(&mut rt, Key::Escape);
+        // iCloud's number key picks it, Return opens its form.
         let icloud = ProviderChoice::ALL.iter().position(|p| *p == ProviderChoice::ICloud).unwrap() + 1;
         press(&mut rt, text(&icloud.to_string()));
         assert_eq!(rt.state.add.choice, ProviderChoice::ICloud);
@@ -234,9 +274,14 @@ mod tests {
     #[test]
     fn personalize_picks_theme_density_and_keymap() {
         let mut rt = rt(samples::personalize);
+        assert!(rt.state.onboarding.sample_match_theme);
         click(&mut rt, "look-1");
+        assert!(!rt.state.onboarding.sample_match_theme);
         click(&mut rt, "density-1");
+        // Keyboard scheme order matches Doop: Penmail default (0), Gmail (1), Superhuman (2).
         click(&mut rt, "preset-2");
+        assert_eq!(rt.state.onboarding.preset, crate::keys::Preset::Superhuman);
+        click(&mut rt, "preset-1");
         let o = &rt.state.onboarding;
         assert_eq!((rt.state.appearance, o.density, o.preset), (Look::Light, Density::Compact, crate::keys::Preset::Gmail));
         click(&mut rt, "onb-continue");
@@ -257,8 +302,12 @@ mod tests {
         assert!(rt.find("sync-panel").is_some());
         click(&mut rt, "sync-go-inbox");
         rt.state.select(0);
-        rt.frame(1.0 / 60.0);
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
         for n in 0..3 {
+            assert!(rt.find("coach-scrim").is_some(), "tour scrim on step {n}");
+            assert!(rt.find("coach-spotlight").is_some(), "tour spotlight on step {n}");
             assert!(rt.find(&format!("coach-{n}")).is_some(), "tour card {n}");
             click(&mut rt, "coach-next");
         }

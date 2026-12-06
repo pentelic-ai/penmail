@@ -224,7 +224,11 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
         .gap(8.0)
         .center_y()
         .fill(i.subtle)
-        .border(1.0, i.border)
+        .border(1.0, i.border);
+    if crate::onboarding::coach_step(s) == Some(0) {
+        route = route.child(account_dot(it.account_color, 8.0));
+    }
+    route = route
         .child(provider_badge(i, provider_choice, ProviderBadgeSize::Sm))
         .child(
             row()
