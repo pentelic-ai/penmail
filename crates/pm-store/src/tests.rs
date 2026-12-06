@@ -709,3 +709,149 @@ fn attachments_are_encrypted_on_disk_and_cleaned_up() {
     s.delete_message(&m.id).unwrap();
     assert!(!files[0].exists());
 }
+
+#[test]
+fn needs_reply_heuristic_filters_automated_and_answered_threads() {
+    let mut s = Store::open_in_memory().unwrap();
+    let a1 = account("a1", "support@fernhill.example");
+    s.upsert_account(&a1).unwrap();
+    let mb_in = inbox("a1");
+    s.upsert_mailbox(&mb_in).unwrap();
+    let mb_sent = Mailbox {
+        id: MailboxId::for_remote(&a1.id, "Sent"),
+        account: a1.id.clone(),
+        remote_name: "Sent".into(),
+        name: "Sent".into(),
+        role: MailboxRole::Sent,
+        uid_validity: Some(1),
+        unread: 0,
+        total: 0,
+    };
+    s.upsert_mailbox(&mb_sent).unwrap();
+
+    // 1. Human customer addressed to us -> needs reply.
+    let mut m_human = msg("a1", 1, "Export stuck", "m-human@lakeside.example", &[], 100);
+    m_human.from = Some(Address::new(Some("Mira Santos"), "mira@lakeside.example"));
+    m_human.to = vec![Address::new(None, "support@fernhill.example")];
+
+    // 2. Automated noreply sender -> excluded.
+    let mut m_bot = msg("a1", 2, "SSL renews", "m-bot@cloudflare.example", &[], 200);
+    m_bot.from = Some(Address::new(Some("Cloudflare"), "noreply@cloudflare.example"));
+    m_bot.to = vec![Address::new(None, "support@fernhill.example")];
+
+    // 3. Human message that we already replied to -> excluded.
+    let mut m_replied = msg("a1", 3, "Portal access", "m-replied@brightwater.example", &[], 300);
+    m_replied.from = Some(Address::new(Some("Jordan Lee"), "jordan@brightwater.example"));
+    m_replied.to = vec![Address::new(None, "support@fernhill.example")];
+
+    let mut my_reply = msg("a1", 4, "Re: Portal access", "m-my-reply@fernhill.example", &["m-replied@brightwater.example"], 350);
+    my_reply.mailbox = mb_sent.id.clone();
+    my_reply.id = MessageId::imap(&mb_sent.id, 1, 4);
+    my_reply.from = Some(Address::new(Some("Alex Rivera"), "support@fernhill.example"));
+    my_reply.to = vec![Address::new(None, "jordan@brightwater.example")];
+
+    // 4. Mailing list blast not addressed to our identity -> excluded.
+    let mut m_list = msg("a1", 5, "Weekly notes", "m-list@list.example", &[], 400);
+    m_list.from = Some(Address::new(Some("Sam Okafor"), "sam@oakline.example"));
+    m_list.to = vec![Address::new(None, "announce@list.example")];
+
+    s.upsert_messages(&mut [m_human.clone(), m_bot, m_replied, my_reply, m_list]).unwrap();
+
+    let nr = s.list(&ListFilter::NeedsReply, 50).unwrap();
+    assert_eq!(nr.len(), 1);
+    assert_eq!(nr[0].meta.id, m_human.id);
+    assert_eq!(s.needs_reply_count().unwrap(), 1);
+}
+
+#[test]
+fn starred_and_batch_ops_and_folder_order() {
+    let mut s = seeded();
+    let items = s.list(&ListFilter::AllInboxes, 50).unwrap();
+    let ids: Vec<MessageId> = items.iter().take(2).map(|i| i.meta.id.clone()).collect();
+    let ops = s.apply_batch_action(&ids, &MailAction::Flagged { on: true }, 1_000).unwrap();
+    assert_eq!(ops.len(), 2);
+    assert_eq!(s.starred_count().unwrap(), 2);
+    assert_eq!(s.list(&ListFilter::Starred, 50).unwrap().len(), 2);
+
+    // Custom folder order persists per account.
+    let a1 = AccountId::new("a1");
+    let order = vec![MailboxId::for_remote(&a1, "Clients"), MailboxId::for_remote(&a1, "INBOX")];
+    s.set_folder_order(&a1, &order).unwrap();
+    assert_eq!(s.folder_order(&a1).unwrap(), order);
+    assert!(!s.all_mailboxes().unwrap().is_empty());
+}
+
+#[test]
+fn cross_account_merged_conversations_link_by_message_id() {
+    let mut s = Store::open_in_memory().unwrap();
+    let a1 = account("a1", "support@fernhill.example");
+    let a2 = Account { color: 1, ..account("a2", "alex@northwind.example") };
+    s.upsert_account(&a1).unwrap();
+    s.upsert_account(&a2).unwrap();
+    let mb1 = inbox("a1");
+    let mb2 = inbox("a2");
+    s.upsert_mailbox(&mb1).unwrap();
+    s.upsert_mailbox(&mb2).unwrap();
+
+    let m1 = msg("a1", 1, "Can't export PDF", "root-export@lakeside.example", &[], 100);
+    let m2 = msg("a2", 1, "Can't export PDF", "followup-export@lakeside.example", &["root-export@lakeside.example"], 200);
+    let m3 = msg("a1", 2, "Payout", "other@stripe.example", &[], 150);
+    s.upsert_messages(&mut [m1.clone(), m2.clone(), m3]).unwrap();
+
+    let merged = s.list_merged(&ListFilter::AllInboxes, 50).unwrap();
+    assert_eq!(merged.len(), 2, "m1 and m2 collapse into one cross-account conversation");
+    let conv = merged.iter().find(|c| c.is_cross_account()).unwrap();
+    assert_eq!(conv.accounts.len(), 2);
+    assert_eq!(conv.item.meta.id, m2.id);
+    assert_eq!(conv.item.thread_count, 2);
+
+    let timeline = s.merged_thread(&m2.id).unwrap();
+    assert_eq!(timeline.len(), 2);
+    assert_eq!(timeline[0].meta.id, m1.id);
+    assert!(!timeline[0].merged_by_ref);
+    assert_eq!(timeline[1].meta.id, m2.id);
+    assert!(timeline[1].merged_by_ref);
+}
+
+#[test]
+fn follow_ups_resurface_unread_or_cancel_on_reply() {
+    let mut s = seeded();
+    let m = first(&s);
+    // Mark read first so we can verify resurfacing marks it unread.
+    s.set_flags(&m.id, Flags { seen: true, ..Flags::default() }).unwrap();
+    assert!(!s.message(&m.id).unwrap().unread());
+
+    let f1 = FollowUp {
+        id: "fu-1".into(),
+        account: m.account.clone(),
+        thread: m.thread.clone(),
+        message_id: Some(m.id.clone()),
+        header_id: m.message_id.clone(),
+        recipient: "mira@lakeside.example".into(),
+        subject: m.subject.clone(),
+        snippet: m.snippet.clone(),
+        sent_at: 1_000,
+        remind_at: 2_000,
+        triggered: false,
+    };
+    s.put_follow_up(&f1).unwrap();
+    assert_eq!(s.next_follow_up_wake().unwrap(), Some(2_000));
+    assert!(s.wake_due_follow_ups(1_999).unwrap().is_empty());
+
+    // Due with no reply -> resurfaces as unread!
+    let woke = s.wake_due_follow_ups(2_000).unwrap();
+    assert_eq!(woke.len(), 1);
+    assert!(woke[0].triggered);
+    assert!(s.message(&m.id).unwrap().unread(), "follow-up resurfaces thread as unread");
+    assert_eq!(s.next_follow_up_wake().unwrap(), None);
+
+    // If an external reply arrives before remind_at, the follow-up cancels automatically.
+    let f2 = FollowUp { id: "fu-2".into(), sent_at: 2_000, remind_at: 5_000, triggered: false, ..f1 };
+    s.put_follow_up(&f2).unwrap();
+    let refs: Vec<&str> = m.message_id.as_deref().into_iter().collect();
+    let mut reply = msg(m.account.as_str(), 99, "Re: Export", "reply@lakeside.example", &refs, 3_000);
+    reply.from = Some(Address::new(Some("Mira Santos"), "mira@lakeside.example"));
+    s.upsert_messages(&mut [reply]).unwrap();
+    assert!(s.wake_due_follow_ups(5_000).unwrap().is_empty());
+    assert!(s.follow_ups().unwrap().into_iter().all(|f| f.id != "fu-2"));
+}

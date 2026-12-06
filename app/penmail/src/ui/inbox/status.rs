@@ -101,6 +101,61 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
         let files = s.reader.file_attachments();
         let name = files.get(ql.index).map(|a| a.filename.as_str()).unwrap_or("Attachment");
         format!("Quick Look · {name} ({} of {})", ql.index + 1, files.len().max(1))
+    } else if !s.inbox.bulk_selected.is_empty() {
+        let n = s.inbox.bulk_selected.len();
+        let accts: std::collections::HashSet<&pm_core::AccountId> =
+            s.items.iter().filter(|it| s.inbox.is_checked(&it.meta.id)).map(|it| &it.meta.account).collect();
+        format!("{} · {n} selected · {} account{}", s.folder_title(), accts.len(), if accts.len() == 1 { "" } else { "s" })
+    } else if !s.inbox.account_filter.is_empty() {
+        let k = s.inbox.account_filter.len();
+        match s.selected_item() {
+            Some(it) => {
+                format!("{} · {k} mailbox{} filtered · replying as {}", s.folder_title(), if k == 1 { "" } else { "es" }, it.account_email)
+            }
+            None => format!("{} · {k} mailbox{} filtered", s.folder_title(), if k == 1 { "" } else { "es" }),
+        }
+    } else if s.folder == crate::state::Folder::NeedsReply {
+        let dens = if s.inbox.density == crate::inbox_view::Density::Compact { "compact" } else { "standard" };
+        let prev = if s.inbox.show_preview { "preview on" } else { "preview off" };
+        match s.selected_item() {
+            Some(it) => format!("Needs reply · {dens} · {prev} · replying as {}", it.account_email),
+            None => format!("Needs reply · {dens} · {prev}"),
+        }
+    } else if s.folder == crate::state::Folder::Snoozed {
+        let next = s
+            .inbox
+            .snoozed_until
+            .values()
+            .min()
+            .map(|&t| crate::inbox_view::snooze_return_pill(t, super::row::now(s), s.snooze_offset()).replace("Returns ", ""))
+            .unwrap_or_else(|| "none".into());
+        format!("Snoozed · {} thread{} · next return {next}", s.items.len(), if s.items.len() == 1 { "" } else { "s" })
+    } else if s.inbox.merged_mode && s.folder == crate::state::Folder::AllInboxes {
+        match s.selected_item() {
+            Some(it) => format!("Conversations · merged across mailboxes · replying as {}", it.account_email),
+            None => "Conversations · cross-mailbox merge on".into(),
+        }
+    } else if s.inbox.sidebar_collapsed {
+        match s.selected_item() {
+            Some(it) => format!("{} · 56px rail · replying as {}", s.folder_title(), it.account_email),
+            None => format!("{} · 56px rail", s.folder_title()),
+        }
+    } else if s.folder == crate::state::Folder::AllInboxes && s.inbox.show_briefing && !s.inbox.briefing_dismissed {
+        let b = super::briefing::summary(s);
+        format!("All Inboxes · morning briefing · {} new across {} mailboxes", b.total_new, b.active_mailboxes)
+    } else if let crate::state::Folder::Mailbox { account, name, .. } = &s.folder {
+        let acct = s.account(account).map(|a| a.label()).unwrap_or("Mailbox");
+        let drag = s
+            .inbox
+            .dragging_folder
+            .as_ref()
+            .and_then(|(_, mb_id)| s.inbox.mailboxes.iter().find(|m| &m.id == mb_id))
+            .map(|m| format!(" · dragging {}", m.name))
+            .unwrap_or_default();
+        match s.selected_item() {
+            Some(it) => format!("{acct} / {name}{drag} · replying as {}", it.account_email),
+            None => format!("{acct} / {name}{drag}"),
+        }
     } else if let Some(it) = s.selected_item() {
         if s.reader.blocked_trackers > 0 {
             let n = s.reader.blocked_trackers;
@@ -115,8 +170,24 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
     } else {
         s.folder_title()
     };
-    let right_hints = if s.reader.quick_look.is_some() {
+    let right = if s.reader.quick_look.is_some() {
         "Space close · ← → next file · ⌘K commands"
+    } else if !s.inbox.bulk_selected.is_empty() {
+        "E archive · H snooze · Esc clear"
+    } else if !s.inbox.account_filter.is_empty() {
+        "⌘K commands · Esc clear filter"
+    } else if s.folder == crate::state::Folder::NeedsReply {
+        "⌘K commands · V density"
+    } else if s.folder == crate::state::Folder::Snoozed {
+        "H reschedule · U unsnooze · ⌘K"
+    } else if s.inbox.merged_mode && s.folder == crate::state::Folder::AllInboxes {
+        "⌘K commands · G M toggle merge"
+    } else if s.inbox.sidebar_collapsed {
+        "⌘\\ expand sidebar · ⌘K commands"
+    } else if !s.inbox.expanded_accounts.is_empty() {
+        "⌘\\ collapse sidebar · ⌘K commands"
+    } else if s.folder == crate::state::Folder::AllInboxes && s.inbox.show_briefing && !s.inbox.briefing_dismissed {
+        "J triage · D dismiss · ⌘K commands"
     } else if s.body.blocked_images > 0 && !s.remote_images_allowed() {
         "L load images · E archive · ⌘K commands"
     } else if s.reader.forwarded_excerpt.is_some() {
@@ -145,7 +216,7 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
                 .child(text(left).font(mono(size::XS)).color(i.muted).truncate()),
         )
         .child(text(center).font(mono(size::XS)).color(i.muted).truncate())
-        .child(row().grow(1.0).min_w(0.0).justify_end().child(text(right_hints).font(mono(size::XS)).color(i.muted)))
+        .child(row().grow(1.0).min_w(0.0).justify_end().child(text(right).font(mono(size::XS)).color(i.muted)))
 }
 
 #[cfg(test)]

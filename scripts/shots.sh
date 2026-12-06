@@ -15,6 +15,8 @@ SCENES=(
   onboarding-welcome onboarding-providers onboarding-reconnect onboarding-microsoft onboarding-imap onboarding-resend
   onboarding-accounts onboarding-personalize onboarding-shortcuts onboarding-first-sync onboarding-first-inbox inbox-zero
   reading-01 reading-04 reading-05 reading-06 reading-09
+  inbox-unified inbox-needs-reply inbox-account-filter inbox-bulk-select inbox-snoozed inbox-merged
+  inbox-sidebar-tree inbox-collapsed-rail inbox-morning-briefing inbox-starred inbox-follow-ups compose-follow-up
 )
 for scene in "${SCENES[@]}"; do
   "$BIN" --scene "$scene" --theme dark --snap "docs/shots/$scene.png" --size 1440x900 --settle >/dev/null

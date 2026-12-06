@@ -1016,3 +1016,181 @@ fn reading_09_quick_look_keyboard_and_filmstrip_navigation() {
     press(&mut rt, Key::Escape);
     assert!(rt.state.reader.quick_look.is_none());
 }
+
+#[test]
+fn toggle_sidebar_button_and_cmd_backslash_collapse_to_rail() {
+    let mut rt = rt(crate::sample_inbox::inbox_unified);
+    assert!(!rt.state.inbox.sidebar_collapsed);
+    assert!(rt.find("sidebar-scroll").is_some());
+    click(&mut rt, "toggle-sidebar");
+    assert!(rt.state.inbox.sidebar_collapsed);
+    assert!(rt.find("sidebar-scroll").is_none());
+    assert!(rt.find("f-all").is_some());
+    rt.key(cmd('\\'));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(!rt.state.inbox.sidebar_collapsed);
+    assert!(rt.find("sidebar-scroll").is_some());
+}
+
+#[test]
+fn needs_reply_compact_density_and_preview_prefs() {
+    let mut rt = rt(crate::sample_inbox::inbox_unified);
+    key(&mut rt, "g");
+    key(&mut rt, "n");
+    assert_eq!(rt.state.folder, crate::state::Folder::NeedsReply);
+    key(&mut rt, "V");
+    assert_eq!(rt.state.inbox.density, crate::inbox_view::Density::Compact);
+    click(&mut rt, "chip-by-date");
+    assert_eq!(rt.state.inbox.group_by, crate::inbox_view::GroupBy::Date);
+    click(&mut rt, "chip-by-account");
+    assert_eq!(rt.state.inbox.group_by, crate::inbox_view::GroupBy::Account);
+    click(&mut rt, "density-seg-left");
+    assert_eq!(rt.state.inbox.density, crate::inbox_view::Density::Standard);
+    assert!(rt.state.inbox.show_preview);
+    rt.state.toggle_preview();
+    assert!(!rt.state.inbox.show_preview);
+}
+
+#[test]
+fn starred_view_shows_starred_messages() {
+    let mut rt = rt(crate::sample::inbox);
+    assert!(!rt.state.items[0].meta.flags.flagged);
+    key(&mut rt, "s");
+    assert!(rt.state.items[0].meta.flags.flagged);
+    key(&mut rt, "g");
+    key(&mut rt, "l");
+    assert_eq!(rt.state.folder, crate::state::Folder::Starred);
+    let vis = rt.state.visible();
+    assert_eq!(vis.len(), 1);
+    assert!(rt.state.items[vis[0]].meta.flags.flagged);
+}
+
+#[test]
+fn account_filter_multi_select_scopes_list_and_esc_resets() {
+    let mut rt = rt(crate::sample_inbox::inbox_unified);
+    let total = rt.state.visible().len();
+    let a1 = rt.state.accounts[1].id.clone();
+    let a3 = rt.state.accounts[3].id.clone();
+    click(&mut rt, &format!("filter-dot-{a1}"));
+    click(&mut rt, &format!("filter-dot-{a3}"));
+    assert_eq!(rt.state.inbox.account_filter.len(), 2);
+    assert!(rt.find("filter-summary-strip").is_some());
+    assert!(rt.find("filter-scope-footer").is_some());
+    let filtered = rt.state.visible();
+    assert!(filtered.len() < total);
+    assert!(filtered.iter().all(|&idx| {
+        let acct = &rt.state.items[idx].meta.account;
+        *acct == a1 || *acct == a3
+    }));
+    // Search respects the active account filter.
+    rt.state.search_for("export");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.visible().len(), 1);
+    // First Esc clears account filter; second Esc clears search.
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.inbox.account_filter.is_empty());
+    press(&mut rt, Key::Escape);
+    assert!(!rt.state.searching());
+}
+
+#[test]
+fn bulk_select_range_and_batch_archive_with_undo() {
+    let mut rt = rt(crate::sample_inbox::inbox_unified);
+    let initial = rt.state.items.len();
+    key(&mut rt, "x");
+    assert_eq!(rt.state.inbox.bulk_selected.len(), 1);
+    assert!(rt.find("bulk-dock").is_some());
+    assert!(rt.find("bulk-cta-clear").is_some());
+    click(&mut rt, "bulk-select-all");
+    assert_eq!(rt.state.inbox.bulk_selected.len(), initial);
+    key(&mut rt, "e");
+    assert!(rt.state.items.is_empty());
+    assert!(rt.state.inbox.bulk_selected.is_empty());
+    key(&mut rt, "z");
+    assert_eq!(rt.state.items.len(), initial);
+}
+
+#[test]
+fn snoozed_view_chips_and_unsnooze_now() {
+    let mut rt = rt(crate::sample_inbox::inbox_snoozed);
+    assert!(rt.find("snooze-sheet").is_some());
+    assert!(rt.find("reader-snooze-banner").is_some());
+    let before = rt.state.items.len();
+    click(&mut rt, "snooze-unsnooze-now");
+    assert_eq!(rt.state.sheet, None);
+    assert_eq!(rt.state.items.len(), before - 1);
+    click(&mut rt, "chip-snooze-scheduled");
+    assert!(rt.find("scheduled-rows").is_some());
+    click(&mut rt, "chip-snooze-all");
+    assert!(rt.find("scheduled-rows").is_none());
+}
+
+#[test]
+fn merged_conversations_toggle_and_mailbox_switch() {
+    let mut rt = rt(crate::sample_inbox::inbox_merged);
+    assert!(rt.state.inbox.merged_mode);
+    assert!(rt.find("merged-route-bar").is_some());
+    assert!(rt.find("merged-reply-bar").is_some());
+    let before = rt.state.inbox.merged_reply_account.clone();
+    click(&mut rt, "merged-switch-from");
+    assert_ne!(rt.state.inbox.merged_reply_account, before);
+    key(&mut rt, "g");
+    key(&mut rt, "m");
+    assert!(!rt.state.inbox.merged_mode);
+}
+
+#[test]
+fn sidebar_tree_expand_and_reorder() {
+    let mut rt = rt(crate::sample_inbox::inbox_sidebar_tree);
+    let acct3 = rt.state.accounts[3].id.clone();
+    let esc_mb = pm_core::MailboxId::for_remote(&acct3, "Escalations");
+    assert!(rt.find(&format!("tree-mb-{esc_mb}")).is_some());
+    rt.state.reorder_folder(acct3.clone(), esc_mb.clone(), 0);
+    let order = rt.state.inbox.folder_orders.get(&acct3).unwrap();
+    assert_eq!(order[0], esc_mb);
+}
+
+#[test]
+fn morning_briefing_counts_and_d_dismisses() {
+    let mut rt = rt(crate::sample_inbox::inbox_morning_briefing);
+    assert!(rt.find("morning-briefing").is_some());
+    assert!(rt.find("briefing-ai-slot").is_none());
+    key(&mut rt, "d");
+    assert!(rt.state.inbox.briefing_dismissed);
+    assert!(rt.find("morning-briefing").is_none());
+}
+
+#[test]
+fn follow_up_reminder_is_plus_gated_and_creates_entry_on_send() {
+    let mut rt = rt(crate::sample_inbox::inbox_unified);
+    // Free plan triggers calm Plus upsell.
+    rt.state.me.as_mut().unwrap().plan = "free".into();
+    key(&mut rt, "r");
+    rt.state.set_compose_follow_up(Some(3));
+    assert!(matches!(rt.state.limit, Some(crate::account::Limit::Feature { .. })));
+
+    // Plus plan allows follow-up reminder and creates it on send.
+    rt.state.limit = None;
+    rt.state.me.as_mut().unwrap().plan = "plus".into();
+    rt.state.set_compose_follow_up(Some(3));
+    assert_eq!(rt.state.compose.as_ref().unwrap().follow_up_days, Some(3));
+    rt.state.compose.as_mut().unwrap().body = rune::TextEdit::new("Checking in on the export.");
+    rt.state.send_compose();
+    assert_eq!(rt.state.inbox.follow_ups.len(), 1);
+
+    // Navigate to Follow-ups smart view via G F and verify reader + reschedule + dismiss.
+    key(&mut rt, "g");
+    key(&mut rt, "f");
+    assert_eq!(rt.state.folder, crate::state::Folder::SmartView(pm_store::SmartView::FollowUps));
+    let fu_id = rt.state.inbox.follow_ups[0].id.clone();
+    rt.state.inbox.selected_follow_up = Some(fu_id.clone());
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("followup-banner").is_some());
+    let before_at = rt.state.inbox.follow_ups[0].remind_at;
+    rt.state.reschedule_follow_up(&fu_id, 2);
+    assert!(rt.state.inbox.follow_ups[0].remind_at >= before_at);
+    rt.state.dismiss_follow_up(&fu_id);
+    assert!(rt.state.inbox.follow_ups.is_empty());
+}

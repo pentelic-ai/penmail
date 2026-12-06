@@ -87,6 +87,14 @@ pub enum Command {
     ToggleExpandThread,
     LoadRemoteImages,
     QuickLook,
+    ToggleSidebar,
+    ToggleDensity,
+    ToggleSelect,
+    DismissBriefing,
+    GoNeedsReply,
+    GoStarred,
+    GoFollowUps,
+    ToggleMerged,
 }
 
 impl Command {
@@ -121,6 +129,14 @@ impl Command {
             Command::ToggleExpandThread => "toggle-expand-thread",
             Command::LoadRemoteImages => "load-remote-images",
             Command::QuickLook => "quick-look",
+            Command::ToggleSidebar => "toggle-sidebar",
+            Command::ToggleDensity => "toggle-density",
+            Command::ToggleSelect => "toggle-select",
+            Command::DismissBriefing => "dismiss-briefing",
+            Command::GoNeedsReply => "go-needs-reply",
+            Command::GoStarred => "go-starred",
+            Command::GoFollowUps => "go-follow-ups",
+            Command::ToggleMerged => "toggle-merged",
         }
     }
 
@@ -155,6 +171,14 @@ impl Command {
             Command::ToggleExpandThread => "Expand or collapse thread",
             Command::LoadRemoteImages => "Load remote images",
             Command::QuickLook => "Quick Look attachment",
+            Command::ToggleSidebar => "Toggle sidebar",
+            Command::ToggleDensity => "Toggle compact density",
+            Command::ToggleSelect => "Select conversation",
+            Command::DismissBriefing => "Dismiss morning briefing",
+            Command::GoNeedsReply => "Go to Needs reply",
+            Command::GoStarred => "Go to Starred",
+            Command::GoFollowUps => "Go to Follow-ups",
+            Command::ToggleMerged => "Toggle merged conversations",
         }
     }
 
@@ -164,7 +188,7 @@ impl Command {
             Command::AddMailbox => "Connect another mailbox",
             Command::OpenPalette => "Jump to any mailbox, rule, or command",
             Command::FocusSearch => "Search messages across all accounts",
-            Command::CloseSearch => "Clear search and return to the folder",
+            Command::CloseSearch => "Clear selection, account filter, or search",
             Command::Compose => "Open composer with your default identity",
             Command::Reply => "Reply automatically from the receiving address",
             Command::ReplyAll => "Include all recipients on the active thread",
@@ -189,6 +213,14 @@ impl Command {
             Command::ToggleExpandThread => "Expand or collapse earlier messages in this thread",
             Command::LoadRemoteImages => "Load blocked remote images for this message",
             Command::QuickLook => "Preview the selected message's attachments",
+            Command::ToggleSidebar => "Collapse or expand the sidebar rail",
+            Command::ToggleDensity => "Switch between Standard and Compact message rows",
+            Command::ToggleSelect => "Toggle multi-select on the active conversation",
+            Command::DismissBriefing => "Hide the morning briefing digest card",
+            Command::GoNeedsReply => "Switch to conversations awaiting your reply",
+            Command::GoStarred => "Switch to Starred messages",
+            Command::GoFollowUps => "Switch to pending follow-up reminders",
+            Command::ToggleMerged => "Merge cross-mailbox threads into single timelines",
         }
     }
 
@@ -206,7 +238,14 @@ impl Command {
             | Command::GoArchive
             | Command::ToggleReadingMode
             | Command::ToggleExpandThread
-            | Command::QuickLook => Category::Navigation,
+            | Command::QuickLook
+            | Command::ToggleSidebar
+            | Command::ToggleDensity
+            | Command::DismissBriefing
+            | Command::GoNeedsReply
+            | Command::GoStarred
+            | Command::GoFollowUps
+            | Command::ToggleMerged => Category::Navigation,
             Command::Archive
             | Command::Delete
             | Command::ToggleStar
@@ -214,7 +253,8 @@ impl Command {
             | Command::Move
             | Command::Snooze
             | Command::Undo
-            | Command::LoadRemoteImages => Category::Triage,
+            | Command::LoadRemoteImages
+            | Command::ToggleSelect => Category::Triage,
             Command::Compose | Command::Reply | Command::ReplyAll | Command::Forward => Category::Compose,
             Command::OpenSettings | Command::AddMailbox | Command::ToggleShortcuts | Command::ToggleTheme => Category::Penmail,
         }
@@ -344,6 +384,14 @@ pub const DEFAULT_BINDINGS: &[Entry] = &[
     Entry::new(Command::ToggleExpandThread, Binding::plain('o')),
     Entry::new(Command::LoadRemoteImages, Binding::plain('l')),
     Entry::new(Command::QuickLook, Binding::plain(' ')),
+    Entry::new(Command::ToggleSidebar, Binding::cmd('\\')),
+    Entry::new(Command::ToggleDensity, Binding::plain('V')),
+    Entry::new(Command::ToggleSelect, Binding::plain('x')),
+    Entry::new(Command::DismissBriefing, Binding::plain('d')),
+    Entry::new(Command::GoNeedsReply, Binding::chord('g', 'n')),
+    Entry::new(Command::GoStarred, Binding::chord('g', 'l')),
+    Entry::new(Command::GoFollowUps, Binding::chord('g', 'f')),
+    Entry::new(Command::ToggleMerged, Binding::chord('g', 'm')),
 ];
 
 /// Superhuman-style preset: identical core triage with `h` snooze, `s` star, `g e` archive.
@@ -380,6 +428,14 @@ pub const SUPERHUMAN_BINDINGS: &[Entry] = &[
     Entry::new(Command::ToggleExpandThread, Binding::plain('o')),
     Entry::new(Command::LoadRemoteImages, Binding::plain('l')),
     Entry::new(Command::QuickLook, Binding::plain(' ')),
+    Entry::new(Command::ToggleSidebar, Binding::cmd('\\')),
+    Entry::new(Command::ToggleDensity, Binding::plain('V')),
+    Entry::new(Command::ToggleSelect, Binding::plain('x')),
+    Entry::new(Command::DismissBriefing, Binding::plain('d')),
+    Entry::new(Command::GoNeedsReply, Binding::chord('g', 'n')),
+    Entry::new(Command::GoStarred, Binding::chord('g', 'l')),
+    Entry::new(Command::GoFollowUps, Binding::chord('g', 'f')),
+    Entry::new(Command::ToggleMerged, Binding::chord('g', 'm')),
 ];
 
 /// Gmail-style preset: `b` snoozes, `g b` goes to Snoozed, `g a` goes to Archive.
@@ -416,6 +472,14 @@ pub const GMAIL_BINDINGS: &[Entry] = &[
     Entry::new(Command::ToggleExpandThread, Binding::plain('o')),
     Entry::new(Command::LoadRemoteImages, Binding::plain('l')),
     Entry::new(Command::QuickLook, Binding::plain(' ')),
+    Entry::new(Command::ToggleSidebar, Binding::cmd('\\')),
+    Entry::new(Command::ToggleDensity, Binding::plain('V')),
+    Entry::new(Command::ToggleSelect, Binding::plain('x')),
+    Entry::new(Command::DismissBriefing, Binding::plain('d')),
+    Entry::new(Command::GoNeedsReply, Binding::chord('g', 'n')),
+    Entry::new(Command::GoStarred, Binding::chord('g', 'l')),
+    Entry::new(Command::GoFollowUps, Binding::chord('g', 'f')),
+    Entry::new(Command::ToggleMerged, Binding::chord('g', 'm')),
 ];
 
 pub fn preset_entries(preset: Preset) -> &'static [Entry] {
@@ -551,12 +615,7 @@ pub fn execute(cmd: Command, s: &mut AppState, tx: &mut Tx) -> bool {
             tx.focus("palette-input", false);
         }
         Command::FocusSearch => tx.focus("search", true),
-        Command::CloseSearch => {
-            if !s.searching() {
-                return false;
-            }
-            s.close_search();
-        }
+        Command::CloseSearch => return s.handle_escape(),
         Command::Compose => s.open_new_message(),
         Command::Reply => s.open_answer(DraftKind::Reply),
         Command::ReplyAll => s.open_answer(DraftKind::ReplyAll),
@@ -603,6 +662,29 @@ pub fn execute(cmd: Command, s: &mut AppState, tx: &mut Tx) -> bool {
                 return false;
             }
         }
+        Command::ToggleSidebar => s.toggle_sidebar(),
+        Command::ToggleDensity => s.toggle_density(),
+        Command::ToggleSelect => {
+            if let Some(sel) = s.selected
+                && let Some(it) = s.items.get(sel)
+            {
+                let id = it.meta.id.clone();
+                let vis = s.visible();
+                let vis_pos = vis.iter().position(|&v| v == sel).unwrap_or(0);
+                s.toggle_bulk_select(id, vis_pos);
+            }
+        }
+        Command::DismissBriefing => {
+            if s.folder == Folder::AllInboxes && s.inbox.show_briefing && !s.inbox.briefing_dismissed {
+                s.dismiss_briefing();
+            } else {
+                return false;
+            }
+        }
+        Command::GoNeedsReply => go(s, Folder::NeedsReply),
+        Command::GoStarred => go(s, Folder::Starred),
+        Command::GoFollowUps => go(s, Folder::SmartView(pm_store::SmartView::FollowUps)),
+        Command::ToggleMerged => s.toggle_merged_mode(),
     }
     true
 }
@@ -667,6 +749,14 @@ pub fn handle_with(keymap: &Keymap, s: &mut AppState, ev: &KeyEvent, tx: &mut Tx
     if s.reader.overflow_open && ev.key == Key::Escape {
         s.reader.overflow_open = false;
         return true;
+    }
+    if !ev.mods.shift && !ev.mods.ctrl && !ev.mods.alt {
+        for (idx, digit) in ('1'..='8').enumerate() {
+            if ev.is_command(digit) {
+                s.select_account_by_index(idx);
+                return true;
+            }
+        }
     }
     if s.go_chord {
         s.go_chord = false;

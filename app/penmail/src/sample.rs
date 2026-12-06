@@ -218,6 +218,33 @@ pub fn inbox(s: &mut AppState) {
     s.body = body(&s.items[0]);
     apply_reader(s, 0);
     s.last_sync = Some(std::time::SystemTime::now());
+    let own: Vec<String> = s.accounts.iter().map(|a| a.email.clone()).collect();
+    s.inbox.account_unreads.clear();
+    for it in &s.items {
+        if it.meta.unread() {
+            *s.inbox.account_unreads.entry(it.meta.account.clone()).or_default() += 1;
+        }
+    }
+    s.inbox.needs_reply_count = s.items.iter().filter(|it| pm_store::is_needs_reply(&it.meta, &own, false)).count() as u32;
+    s.inbox.starred_count = s.items.iter().filter(|it| it.meta.flags.flagged).count() as u32;
+    for sv in [pm_store::SmartView::Customers, pm_store::SmartView::Receipts, pm_store::SmartView::DeploysAlerts] {
+        let n = s.items.iter().filter(|it| pm_store::matches_smart_view(sv, it, &own)).count() as u32;
+        s.inbox.smart_counts.insert(sv, n);
+    }
+    s.inbox.mailboxes = s
+        .accounts
+        .iter()
+        .map(|a| pm_core::Mailbox {
+            id: MailboxId::for_remote(&a.id, "INBOX"),
+            account: a.id.clone(),
+            remote_name: "INBOX".into(),
+            name: "Inbox".into(),
+            role: pm_core::MailboxRole::Inbox,
+            uid_validity: Some(1),
+            unread: s.inbox.account_unreads.get(&a.id).copied().unwrap_or(0),
+            total: s.items.iter().filter(|it| it.meta.account == a.id).count() as u32,
+        })
+        .collect();
 }
 
 /// The sample inbox repeated to `n` messages (perf checks on a long list).

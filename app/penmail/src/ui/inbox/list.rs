@@ -1,19 +1,25 @@
-//! The 400 pt message list pane: folder header, filter chips, virtualized rows, search mode
-//! and empty / first-sync states.
+//! The 400 pt message list pane: headers for All Inboxes, Needs reply, Snoozed & Scheduled,
+//! Folder tree views, Follow-ups, Search, Account filter bar + footer, Bulk selection mode +
+//! floating batch bar, Morning briefing hero card, virtualized rows, and empty/first-sync states.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 
-use rune::{El, GrowthSpec, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, row, text};
+use pm_core::MailboxRole;
+use pm_store::SmartView;
+use rune::{Color, El, GrowthSpec, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, row, text};
 
 use crate::icons;
+use crate::inbox_view::{Density, GroupBy, SnoozeFilter, follow_up_pill, snooze_return_pill};
 use crate::motion::{self, Enter};
 use crate::state::{AppState, Folder};
-use crate::theme::{Ink, mono, sans, size};
-use crate::ui::parts::{self, account_dot, chip, label};
+use crate::theme::{Ink, account_hue, mono, sans, size};
+use crate::ui::parts::{self, TagTone, account_dot, chip, kbd, label};
 
-use super::row::{day_bucket, msg_row, now};
+use super::briefing;
+use super::row::{msg_row, now, row_height_for, total_row_height};
 use super::status::coverage_bar;
-use super::{HEADER_H, LIST_W, ROW_H};
+use super::{LIST_W, ROW_H};
 
 fn list_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let plain = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt;
@@ -30,6 +36,12 @@ fn list_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Up => go(s, tx, pos.map_or(0, |p| p.saturating_sub(1))),
         Key::Text(t) if plain && t == "j" => go(s, tx, pos.map_or(0, |p| p + 1)),
         Key::Text(t) if plain && t == "k" => go(s, tx, pos.map_or(0, |p| p.saturating_sub(1))),
+        Key::Text(t) if plain && t == "x" => {
+            if let Some(p) = pos {
+                let id = s.items[vis[p]].meta.id.clone();
+                s.toggle_bulk_select(id, p);
+            }
+        }
         Key::Home => go(s, tx, 0),
         Key::End => go(s, tx, vis.len().saturating_sub(1)),
         #[cfg(target_os = "macos")]
@@ -42,20 +54,498 @@ fn list_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
-pub(super) fn list(s: &AppState, i: &Ink) -> El {
-    let vis = s.visible();
-    let n_unread = s.items.iter().filter(|it| it.meta.unread()).count() as u32;
-    let mut dots = row().gap(8.0).center_y();
+/// Compact segmented control (`Standard | Compact`, `Messages | Conversations`).
+fn segmented(i: &Ink, key: &str, left_label: &str, right_label: &str, right_active: bool, h: f32) -> (El, El, El) {
+    let seg_btn = |k: String, lbl: &str, active: bool, left_border: bool| {
+        let mut b = row()
+            .key(k)
+            .role("tab")
+            .label(lbl)
+            .focusable(true)
+            .h(h - 2.0)
+            .px(7.0)
+            .center()
+            .fill(if active { i.accent_soft } else { Color::TRANSPARENT })
+            .hover_fill(if active { i.accent_soft } else { i.hover })
+            .child(text(lbl).font(mono(size::XS)).color(if active { i.ink } else { i.muted }));
+        if left_border && active {
+            b = b.border_sides([0.0, 0.0, 0.0, 1.0], i.border_strong);
+        }
+        b
+    };
+    let shell = row().key(key).h(h).fill(i.bg).border(1.0, i.border).center_y();
+    let l = seg_btn(format!("{key}-left"), left_label, !right_active, false);
+    let r = seg_btn(format!("{key}-right"), right_label, right_active, true);
+    (shell, l, r)
+}
+
+/// Clickable `InbAccountFilterDot` row (`inbox-unified`, `inbox-03`, `inbox-06`).
+fn account_filter_row(s: &AppState, i: &Ink) -> El {
+    let filtering = !s.inbox.account_filter.is_empty();
+    let mut dots = row().gap(if filtering { 3.0 } else { 8.0 }).center_y();
     for a in &s.accounts {
-        dots = dots.child(account_dot(a.color, 8.0));
+        let id = a.id.clone();
+        let selected = filtering && s.inbox.account_filter.contains(&a.id);
+        let dimmed = filtering && !selected;
+        let mut dot_btn = row()
+            .key(format!("filter-dot-{}", a.id))
+            .role("button")
+            .label(format!("Filter by {}", a.label()))
+            .help(a.label())
+            .focusable(true)
+            .size(if filtering { 18.0 } else { 14.0 }, if filtering { 18.0 } else { 14.0 })
+            .radius(9.0)
+            .center()
+            .fill(if selected { i.accent_soft } else { Color::TRANSPARENT })
+            .hover_fill(if selected { i.accent_soft } else { i.hover })
+            .border(1.0, if selected { i.accent } else { Color::TRANSPARENT })
+            .on_press(move |s: &mut AppState| s.toggle_account_filter(id.clone()))
+            .child(account_dot(a.color, 8.0));
+        if dimmed {
+            dot_btn = dot_btn.opacity(0.36);
+        }
+        dots = dots.child(dot_btn);
     }
-    let n_acc = s.accounts.len();
-    if let Folder::Search(q) = &s.folder {
-        return search_list(s, i, q);
+
+    let right: El = if filtering {
+        row()
+            .key("filter-reset")
+            .role("button")
+            .label("Reset account filter")
+            .focusable(true)
+            .on_press(AppState::clear_account_filter)
+            .child(text("Reset").font(mono(size::XS)).color(i.accent))
+    } else if s.inbox.merged_mode {
+        row()
+            .gap(4.0)
+            .center_y()
+            .child(text("cross-mailbox").font(mono(size::XS)).color(i.muted))
+            .child(text("on").font(mono(size::XS)).color(i.accent))
+    } else {
+        let multi = matches!(s.folder, Folder::AllInboxes | Folder::Starred | Folder::NeedsReply | Folder::SmartView(_));
+        text(if multi { "all mailboxes" } else { "one mailbox" }).font(mono(size::XS)).color(i.icon)
+    };
+
+    row()
+        .w_full()
+        .mt(10.0)
+        .pb(if filtering { 10.0 } else { 0.0 })
+        .gap(if filtering { 6.0 } else { 10.0 })
+        .center_y()
+        .child(label("From", i.muted))
+        .child(dots)
+        .child(el().grow(1.0))
+        .child(right)
+}
+
+/// Active account filter summary strip (`inbox-03-account-filter.html`).
+fn account_filter_strip(s: &AppState, i: &Ink) -> El {
+    let n_sel = s.inbox.account_filter.len();
+    let n_tot = s.accounts.len();
+    let mut labels = row().gap(10.0).center_y();
+    for id in s.inbox.account_filter.iter().take(2) {
+        if let Some(a) = s.account(id) {
+            let local = a.email.split_once('@').map(|(l, _)| format!("{l}@")).unwrap_or_else(|| a.email.clone());
+            labels = labels
+                .child(row().gap(4.0).center_y().child(account_dot(a.color, 6.0)).child(text(local).font(mono(size::XS)).color(i.muted)));
+        }
     }
+    row()
+        .key("filter-summary-strip")
+        .w_full()
+        .py(7.0)
+        .px(16.0)
+        .center_y()
+        .justify_between()
+        .fill(i.bg)
+        .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
+        .enter(motion::rise(-3.0), motion::ROW)
+        .child(
+            row()
+                .key("filter-clear-tag")
+                .role("button")
+                .label("Clear mailbox filter")
+                .on_press(AppState::clear_account_filter)
+                .child(parts::tag(i, &format!("Showing {n_sel} of {n_tot} mailboxes"), TagTone::Accent, false, true)),
+        )
+        .child(labels)
+}
+
+/// Filtered scope footer pinned at the bottom of the list (`inbox-03-account-filter.html`).
+fn account_filter_footer(s: &AppState, i: &Ink) -> El {
+    let other_accts = s.accounts.len().saturating_sub(s.inbox.account_filter.len());
+    let other_unread: u32 = s
+        .accounts
+        .iter()
+        .filter(|a| !s.inbox.account_filter.contains(&a.id))
+        .map(|a| {
+            s.inbox
+                .account_unreads
+                .get(&a.id)
+                .copied()
+                .unwrap_or_else(|| s.items.iter().filter(|it| it.meta.account == a.id && it.meta.unread()).count() as u32)
+        })
+        .sum();
+    row()
+        .key("filter-scope-footer")
+        .w_full()
+        .py(10.0)
+        .px(16.0)
+        .gap(8.0)
+        .center_y()
+        .justify_between()
+        .fill(i.bg)
+        .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
+        .child(
+            text(format!("{other_unread} unread in {other_accts} other mailbox{}", if other_accts == 1 { "" } else { "es" }))
+                .font(mono(size::XS))
+                .color(i.muted)
+                .truncate(),
+        )
+        .child(
+            row()
+                .key("filter-show-all")
+                .role("button")
+                .label("Show all mailboxes")
+                .gap(6.0)
+                .center_y()
+                .on_press(AppState::clear_account_filter)
+                .child(text("Show all").font(mono(size::XS)).color(i.accent))
+                .child(kbd(i, "Esc")),
+        )
+}
+
+/// Bulk multi-select range bar (`inbox-04-bulk-select.html`).
+fn bulk_mode_strip(s: &AppState, i: &Ink) -> El {
+    let range_text = match s.inbox.bulk_range {
+        Some((lo, hi)) => format!("Range {}-{}", lo + 1, hi + 1),
+        None => format!("{} selected", s.inbox.bulk_selected.len()),
+    };
+    let all_checked = !s.visible().is_empty() && s.inbox.bulk_selected.len() == s.visible().len();
+    row()
+        .key("bulk-strip")
+        .w_full()
+        .py(7.0)
+        .pl(14.0)
+        .pr(16.0)
+        .gap(10.0)
+        .center_y()
+        .fill(i.bg)
+        .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
+        .child(
+            row()
+                .key("bulk-master-check")
+                .role("checkbox")
+                .label("Toggle select all")
+                .size(14.0, 14.0)
+                .radius(3.0)
+                .center()
+                .fill(if s.inbox.bulk_selected.is_empty() { i.surface } else { i.accent })
+                .border(1.0, if s.inbox.bulk_selected.is_empty() { i.border_strong } else { i.accent })
+                .on_press(|s: &mut AppState| {
+                    if s.inbox.bulk_selected.is_empty() {
+                        s.select_all_visible();
+                    } else {
+                        s.inbox.clear_bulk();
+                    }
+                })
+                .child(icon(if all_checked { &icons::CHECK } else { &icons::MINUS }, 10.0).color(i.on_accent)),
+        )
+        .child(text(range_text).font(mono(size::XS)).color(i.emphasis))
+        .child(parts::tag(i, "⇧ Shift-click", TagTone::Accent, false, false))
+        .child(el().grow(1.0))
+        .child(
+            row()
+                .key("bulk-select-all")
+                .role("button")
+                .label("Select all")
+                .on_press(AppState::select_all_visible)
+                .child(text("Select all").font(mono(size::XS)).color(i.muted)),
+        )
+}
+
+/// Floating bulk action dock pinned at bottom of the message list (`inbox-04-bulk-select.html`).
+fn bulk_floating_bar(s: &AppState, i: &Ink) -> El {
+    let n = s.inbox.bulk_selected.len();
+    let mut acct_colors: Vec<(pm_core::AccountId, u8)> = Vec::new();
+    for it in &s.items {
+        if s.inbox.is_checked(&it.meta.id) && !acct_colors.iter().any(|(a, _)| a == &it.meta.account) {
+            acct_colors.push((it.meta.account.clone(), it.account_color));
+        }
+    }
+    let n_accts = acct_colors.len();
+    let mut dots = row().gap(4.0).center_y();
+    for (_, hue) in acct_colors.iter().take(4) {
+        dots = dots.child(account_dot(*hue, 6.0));
+    }
+
+    let dock_btn = |key: &str, lbl: &str, hint: Option<&str>, primary: bool| {
+        let mut r = row()
+            .key(key)
+            .role("button")
+            .label(lbl)
+            .focusable(true)
+            .h(28.0)
+            .px(7.0)
+            .gap(5.0)
+            .center_y()
+            .fill(if primary { i.subtle } else { Color::TRANSPARENT })
+            .hover_fill(i.hover)
+            .border(1.0, if primary { i.border } else { Color::TRANSPARENT })
+            .press_scale(0.98)
+            .child(text(lbl).font(sans(size::XS, 500.0)).color(if primary { i.ink } else { i.emphasis }));
+        if let Some(k) = hint {
+            r = r.child(kbd(i, k));
+        }
+        r
+    };
+
+    col()
+        .key("bulk-dock")
+        .pin(Some(10.0), None, Some(10.0), Some(12.0))
+        .fill(i.bg)
+        .border(1.0, i.border_strong)
+        .shadow(12.0, 32.0, i.shadow)
+        .enter(motion::rise(10.0), motion::PANE)
+        .child(
+            row()
+                .w_full()
+                .h(30.0)
+                .px(12.0)
+                .gap(8.0)
+                .center_y()
+                .fill(i.subtle)
+                .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+                .child(dots)
+                .child(
+                    text(format!("{n} selected · {n_accts} account{}", if n_accts == 1 { "" } else { "s" }))
+                        .font(mono(size::XS))
+                        .color(i.ink),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    row()
+                        .key("bulk-dock-clear")
+                        .role("button")
+                        .label("Clear selection")
+                        .gap(5.0)
+                        .center_y()
+                        .on_press(|s: &mut AppState| s.inbox.clear_bulk())
+                        .child(text("Clear").font(mono(size::XS)).color(i.muted))
+                        .child(kbd(i, "Esc")),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .h(38.0)
+                .px(5.0)
+                .gap(2.0)
+                .center_y()
+                .justify_between()
+                .child(dock_btn("bulk-archive", "Archive", Some("E"), true).on_press(AppState::archive))
+                .child(dock_btn("bulk-snooze", "Snooze", Some("H"), false).on_press(AppState::open_snooze))
+                .child(el().w(1.0).h(16.0).fill(i.border))
+                .child(dock_btn("bulk-move", "Move", None, false).on_press(AppState::open_move))
+                .child(dock_btn("bulk-label", "Label", None, false).on_press(AppState::open_move))
+                .child(dock_btn("bulk-mark-read", "Mark read", None, false).on_press(AppState::toggle_read)),
+        )
+}
+
+/// Header for Needs reply (`inbox-02-compact-needs-reply.html`): compact rhythm, By account /
+/// By date chips, Standard | Compact density toggle, and preview toggle.
+fn needs_reply_header(s: &AppState, i: &Ink, vis_len: usize) -> El {
+    let (seg_shell, seg_std, seg_cmp) = segmented(i, "density-seg", "Standard", "Compact", s.inbox.density == Density::Compact, 22.0);
+    let seg = seg_shell
+        .child(seg_std.on_press(|s: &mut AppState| s.set_density(Density::Standard)))
+        .child(seg_cmp.on_press(|s: &mut AppState| s.set_density(Density::Compact)));
+
+    col()
+        .w_full()
+        .pt(8.0)
+        .px(16.0)
+        .pb(7.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .items_end()
+                .child(text("Needs reply").font(mono(size::XL).tracking(-0.4)).color(i.ink).truncate())
+                .child(
+                    row().key("toggle-preview").role("button").label("Toggle preview").on_press(AppState::toggle_preview).child(
+                        text(format!("{vis_len} open · preview {}", if s.inbox.show_preview { "on" } else { "off" }))
+                            .font(mono(size::XS))
+                            .color(i.muted),
+                    ),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .mt(6.0)
+                .gap(6.0)
+                .center_y()
+                .child(
+                    chip(i, "By account", None, false, s.inbox.group_by == GroupBy::Account)
+                        .key("chip-by-account")
+                        .on_press(|s: &mut AppState| s.set_group_by(GroupBy::Account)),
+                )
+                .child(
+                    chip(i, "By date", None, false, s.inbox.group_by == GroupBy::Date)
+                        .key("chip-by-date")
+                        .on_press(|s: &mut AppState| s.set_group_by(GroupBy::Date)),
+                )
+                .child(el().grow(1.0))
+                .child(seg),
+        )
+}
+
+/// Header for Snoozed & Scheduled (`inbox-05-snoozed-scheduled.html`).
+fn snoozed_header(s: &AppState, i: &Ink) -> El {
+    let n_all = s.items.len() as u32;
+    let now_ts = now(s);
+    let n_72h =
+        s.items.iter().filter(|it| s.inbox.snoozed_until.get(&it.meta.id).copied().unwrap_or(0) <= now_ts + 72 * 3600).count() as u32;
+    let n_sched = s.inbox.scheduled_drafts.len() as u32;
+    let distinct_accts: HashSet<&pm_core::AccountId> = s.items.iter().map(|it| &it.meta.account).collect();
+
+    col()
+        .w_full()
+        .pt(14.0)
+        .px(16.0)
+        .pb(10.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+        .child(
+            row().w_full().justify_between().items_end().child(text("Snoozed").font(mono(size::XL).tracking(-0.4)).color(i.ink)).child(
+                text(format!(
+                    "{n_all} thread{} · {} account{}",
+                    if n_all == 1 { "" } else { "s" },
+                    distinct_accts.len(),
+                    if distinct_accts.len() == 1 { "" } else { "s" }
+                ))
+                .font(mono(size::XS))
+                .color(i.muted),
+            ),
+        )
+        .child(
+            row()
+                .mt(10.0)
+                .gap(6.0)
+                .child(
+                    chip(i, "All", Some(n_all), false, s.inbox.snooze_filter == SnoozeFilter::All)
+                        .key("chip-snooze-all")
+                        .on_press(|s: &mut AppState| s.inbox.snooze_filter = SnoozeFilter::All),
+                )
+                .child(
+                    chip(i, "Next 72h", Some(n_72h), false, s.inbox.snooze_filter == SnoozeFilter::Next72h)
+                        .key("chip-snooze-72h")
+                        .on_press(|s: &mut AppState| s.inbox.snooze_filter = SnoozeFilter::Next72h),
+                )
+                .child(
+                    chip(i, "Scheduled send", Some(n_sched), false, s.inbox.snooze_filter == SnoozeFilter::ScheduledSend)
+                        .key("chip-snooze-scheduled")
+                        .on_press(|s: &mut AppState| s.inbox.snooze_filter = SnoozeFilter::ScheduledSend),
+                ),
+        )
+}
+
+/// Scheduled drafts list when the "Scheduled send" chip is active in Snoozed (`inbox-05`).
+fn scheduled_drafts_list(s: &AppState, i: &Ink) -> El {
+    if s.inbox.scheduled_drafts.is_empty() {
+        return col()
+            .w_full()
+            .grow(1.0)
+            .center()
+            .gap(8.0)
+            .px(32.0)
+            .child(text("No scheduled sends").font(mono(size::MD)).color(i.emphasis))
+            .child(
+                text("Use the clock button in Compose to schedule a message for later.")
+                    .font(sans(size::SM, 400.0))
+                    .color(i.muted)
+                    .wrap()
+                    .align(rune::Align::Center),
+            );
+    }
+    let now_ts = now(s);
+    let mut c = col().key("scheduled-rows").w_full();
+    for d in &s.inbox.scheduled_drafts {
+        let color = s.account(&d.account).map(|a| a.color).unwrap_or(0);
+        let when = d
+            .send_at
+            .map(|t| snooze_return_pill(t, now_ts, s.snooze_offset()).replace("Returns", "Sends"))
+            .unwrap_or_else(|| "Scheduled".into());
+        let draft_id = d.id.clone();
+        c = c.child(
+            row()
+                .key(format!("sched-{}", d.id))
+                .w_full()
+                .h(ROW_H)
+                .pl(14.0)
+                .pr(16.0)
+                .py(10.0)
+                .gap(10.0)
+                .fill(i.surface)
+                .hover_fill(i.hover)
+                .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+                .child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(2.0).fill(account_hue(color)))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(6.0)
+                                .center_y()
+                                .child(text(format!("To: {}", d.to)).font(sans(size::MD, 500.0)).color(i.ink).grow(1.0).truncate())
+                                .child(
+                                    row()
+                                        .key(format!("sched-cancel-{}", d.id))
+                                        .role("button")
+                                        .label("Cancel send")
+                                        .on_press(move |s: &mut AppState| {
+                                            s.inbox.scheduled_drafts.retain(|x| x.id != draft_id);
+                                            if !s.sample {
+                                                crate::worker::undo_send(draft_id.clone());
+                                            }
+                                            s.notice = Some(("Scheduled send cancelled and returned to Drafts".into(), false));
+                                        })
+                                        .child(text("Cancel").font(mono(size::XS)).color(i.accent)),
+                                ),
+                        )
+                        .child(
+                            text(if d.subject.is_empty() { "(no subject)".into() } else { d.subject.clone() })
+                                .font(sans(size::SM, 400.0))
+                                .color(i.emphasis)
+                                .truncate(),
+                        )
+                        .child(text(pm_core::snippet_of(&d.body, 120)).font(sans(size::SM, 400.0)).color(i.muted).truncate())
+                        .child(
+                            row()
+                                .w_full()
+                                .mt(4.0)
+                                .gap(6.0)
+                                .center_y()
+                                .child(text(format!("from {}", d.from.email)).font(mono(size::XS)).color(i.icon).grow(1.0).truncate())
+                                .child(parts::tag(i, &when, TagTone::Accent, true, false)),
+                        ),
+                ),
+        );
+    }
+    col().key("list-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(c)
+}
+
+/// Follow-ups smart view list (Plus, lead decision 6).
+fn follow_ups_view(s: &AppState, i: &Ink) -> El {
+    let now_ts = now(s);
+    let n_due = s.inbox.follow_ups.iter().filter(|f| f.triggered || f.remind_at <= now_ts).count();
+    let n_all = s.inbox.follow_ups.len();
     let head = col()
         .w_full()
-        .pt(16.0)
+        .pt(14.0)
         .px(16.0)
         .pb(10.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
@@ -64,126 +554,438 @@ pub(super) fn list(s: &AppState, i: &Ink) -> El {
                 .w_full()
                 .justify_between()
                 .items_end()
-                .child(text(s.folder_title()).font(mono(size::XL).tracking(-0.4)).color(i.ink).truncate())
-                .child(
+                .child(text("Follow-ups").font(mono(size::XL).tracking(-0.4)).color(i.ink))
+                .child(text(format!("{n_due} due · {n_all} tracked")).font(mono(size::XS)).color(i.muted)),
+        )
+        .child(row().mt(10.0).gap(6.0).child(chip(i, "All", Some(n_all as u32), false, true)).child(chip(
+            i,
+            "Resurfaced",
+            Some(n_due as u32),
+            true,
+            false,
+        )));
+
+    let body = if s.inbox.follow_ups.is_empty() {
+        col()
+            .w_full()
+            .grow(1.0)
+            .center()
+            .gap(8.0)
+            .px(32.0)
+            .child(icon(&icons::BELL, 22.0).color(i.border_strong))
+            .child(text("No pending follow-ups").font(mono(size::MD)).color(i.emphasis))
+            .child(
+                text("Turn on \"Remind if no reply\" when sending a message to resurface it unread if nobody replies.")
+                    .font(sans(size::SM, 400.0))
+                    .color(i.muted)
+                    .wrap()
+                    .align(rune::Align::Center),
+            )
+    } else {
+        let mut c = col().key("followup-rows").w_full();
+        let mut wrote_due = false;
+        let mut wrote_wait = false;
+        for f in &s.inbox.follow_ups {
+            let due = f.triggered || f.remind_at <= now_ts;
+            if due && !wrote_due {
+                wrote_due = true;
+                c = c.child(
                     row()
-                        .child(crate::ui::parts::rolling_number(
-                            "head-unread",
-                            i64::from(s.unread),
-                            mono(size::XS),
-                            i.muted,
-                            s.fx.unread_rose,
-                        ))
-                        .child(
-                            text(format!(" unread · {n_acc} account{}", if n_acc == 1 { "" } else { "s" }))
-                                .font(mono(size::XS))
-                                .color(i.muted),
-                        ),
-                ),
+                        .w_full()
+                        .h(26.0)
+                        .px(16.0)
+                        .gap(8.0)
+                        .center_y()
+                        .fill(i.bg)
+                        .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+                        .child(icon(&icons::BELL, 13.0).color(i.accent))
+                        .child(label("Due · resurfaced unread", i.accent)),
+                );
+            } else if !due && !wrote_wait {
+                wrote_wait = true;
+                c = c.child(
+                    row()
+                        .w_full()
+                        .h(26.0)
+                        .px(16.0)
+                        .gap(8.0)
+                        .center_y()
+                        .fill(i.bg)
+                        .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+                        .child(icon(&icons::CLOCK, 13.0).color(i.icon))
+                        .child(label("Waiting for reply", i.muted)),
+                );
+            }
+            let color = s.account(&f.account).map(|a| a.color).unwrap_or(0);
+            let email = s.account(&f.account).map(|a| a.email.clone()).unwrap_or_default();
+            let on = s.inbox.selected_follow_up.as_deref() == Some(f.id.as_str());
+            let pill = follow_up_pill(f, now_ts, s.snooze_offset());
+            let fu_id = f.id.clone();
+            c = c.child(
+                row()
+                    .key(format!("fu-row-{}", f.id))
+                    .role("listitem")
+                    .label(format!("{}, {}", f.recipient, f.subject))
+                    .focusable(true)
+                    .w_full()
+                    .h(ROW_H)
+                    .gap(10.0)
+                    .pl(14.0)
+                    .pr(16.0)
+                    .pt(10.0)
+                    .pb(12.0)
+                    .fill(if on { i.accent_soft } else { i.surface })
+                    .hover_fill(if on { i.accent_soft } else { i.hover })
+                    .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+                    .on_press(move |s: &mut AppState| s.inbox.selected_follow_up = Some(fu_id.clone()))
+                    .child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(2.0).fill(account_hue(color)))
+                    .child(el().size(6.0, 6.0).mt(7.0).radius(3.0).fill(if due { i.accent } else { Color::TRANSPARENT }))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                row().w_full().gap(6.0).center_y().child(
+                                    text(f.recipient.clone())
+                                        .font(sans(size::MD, if due { 600.0 } else { 400.0 }))
+                                        .color(i.ink)
+                                        .grow(1.0)
+                                        .truncate(),
+                                ),
+                            )
+                            .child(text(f.subject.clone()).font(sans(size::SM, 400.0)).color(i.emphasis).truncate())
+                            .child(text(f.snippet.clone()).font(sans(size::SM, 400.0)).color(i.muted).truncate())
+                            .child(
+                                row()
+                                    .w_full()
+                                    .mt(4.0)
+                                    .gap(6.0)
+                                    .center_y()
+                                    .child(text(format!("↗ {email}")).font(mono(size::XS)).color(i.icon).grow(1.0).truncate())
+                                    .child(parts::tag(i, &pill, if due { TagTone::Accent } else { TagTone::Warning }, true, false)),
+                            ),
+                    ),
+            );
+        }
+        col().key("list-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(c)
+    };
+
+    col().key("list").w(LIST_W).h_full().min_h(0.0).fill(i.surface).border_sides([0.0, 1.0, 0.0, 1.0], i.border).child(head).child(body)
+}
+
+/// Header for an individual folder selected from the sidebar tree (`inbox-07-sidebar-tree.html`).
+fn mailbox_folder_header(s: &AppState, i: &Ink, account: &pm_core::AccountId, name: &str, breadcrumb: &str) -> El {
+    let color = s.account(account).map(|a| a.color).unwrap_or(0);
+    let total = s.items.len() as u32;
+    let unread = s.items.iter().filter(|it| it.meta.unread()).count() as u32;
+
+    // Offer child subfolder chips if any mailboxes nest beneath this folder.
+    let prefix = format!("{name}/");
+    let children: Vec<(String, u32)> = s
+        .inbox
+        .mailboxes
+        .iter()
+        .filter(|m| &m.account == account && m.remote_name.starts_with(&prefix))
+        .map(|m| (m.name.clone(), m.unread))
+        .collect();
+
+    let mut chips = row()
+        .mt(10.0)
+        .gap(6.0)
+        .child(chip(i, "All", Some(total), false, !s.unread_only && s.inbox.folder_subfilter.is_none()).key("chip-all").on_press(
+            |s: &mut AppState| {
+                s.unread_only = false;
+                s.inbox.folder_subfilter = None;
+            },
+        ))
+        .child(chip(i, "Unread", Some(unread), false, s.unread_only).key("chip-unread").on_press(|s: &mut AppState| {
+            s.unread_only = !s.unread_only;
+        }));
+    for (sub_name, sub_cnt) in children.into_iter().take(2) {
+        let active = s.inbox.folder_subfilter.as_deref() == Some(sub_name.as_str());
+        let sn = sub_name.clone();
+        chips =
+            chips.child(chip(i, &sub_name, (sub_cnt > 0).then_some(sub_cnt), false, active).key(format!("chip-sub-{sub_name}")).on_press(
+                move |s: &mut AppState| {
+                    if s.inbox.folder_subfilter.as_deref() == Some(sn.as_str()) {
+                        s.inbox.folder_subfilter = None;
+                    } else {
+                        s.inbox.folder_subfilter = Some(sn.clone());
+                    }
+                },
+            ));
+    }
+
+    col()
+        .w_full()
+        .pt(14.0)
+        .px(16.0)
+        .pb(10.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+        .child(
+            row()
+                .gap(6.0)
+                .mb(4.0)
+                .center_y()
+                .child(account_dot(color, 6.0))
+                .child(text(breadcrumb.to_owned()).font(mono(size::XS)).color(i.muted).truncate()),
         )
         .child(
             row()
-                .mt(12.0)
-                .gap(6.0)
-                .child(chip(i, "All", None, false, !s.unread_only && !s.attachments_only).key("chip-all").on_press(|s: &mut AppState| {
-                    s.unread_only = false;
-                    s.attachments_only = false;
-                }))
-                .child(crate::ui::parts::chip_rolling(i, "chip-unread", "Unread", n_unread, s.fx.unread_rose, s.unread_only).on_press(
-                    |s: &mut AppState| {
-                        s.unread_only = !s.unread_only;
-                    },
-                ))
-                .child(chip(i, "Attachments", None, false, s.attachments_only).key("chip-attach").on_press(|s: &mut AppState| {
-                    s.attachments_only = !s.attachments_only;
-                })),
+                .w_full()
+                .justify_between()
+                .items_end()
+                .child(text(name.to_owned()).font(mono(size::XL).tracking(-0.4)).color(i.ink).truncate())
+                .child(text(format!("{total} threads · {unread} unread")).font(mono(size::XS)).color(i.muted)),
         )
-        .child(
-            row().mt(12.0).gap(10.0).center_y().child(label("From", i.muted)).child(dots).child(el().grow(1.0)).child(
-                text(if s.folder == Folder::AllInboxes { "all mailboxes" } else { "one mailbox" }).font(mono(size::XS)).color(i.icon),
-            ),
-        );
-    let body = if vis.is_empty() {
+        .child(chips)
+}
+
+pub(super) fn list(s: &AppState, i: &Ink) -> El {
+    if let Folder::Search(q) = &s.folder {
+        return search_list(s, i, q);
+    }
+    if s.folder == Folder::SmartView(SmartView::FollowUps) {
+        return follow_ups_view(s, i);
+    }
+    let vis = s.visible();
+    let filtering_accts = !s.inbox.account_filter.is_empty();
+    let bulk_active = s.inbox.bulk_mode || !s.inbox.bulk_selected.is_empty();
+    let briefing_visible =
+        s.folder == Folder::AllInboxes && s.inbox.show_briefing && !s.inbox.briefing_dismissed && !bulk_active && !filtering_accts;
+
+    let n_unread: u32 = if filtering_accts {
+        s.accounts
+            .iter()
+            .filter(|a| s.inbox.account_filter.contains(&a.id))
+            .map(|a| {
+                s.inbox
+                    .account_unreads
+                    .get(&a.id)
+                    .copied()
+                    .unwrap_or_else(|| s.items.iter().filter(|it| it.meta.account == a.id && it.meta.unread()).count() as u32)
+            })
+            .sum()
+    } else if s.folder == Folder::AllInboxes && s.unread > 0 {
+        s.unread
+    } else {
+        s.items.iter().filter(|it| it.meta.unread()).count() as u32
+    };
+
+    let n_nr: u32 = if filtering_accts {
+        s.items.iter().filter(|it| s.inbox.account_filter.contains(&it.meta.account) && s.item_needs_reply(it)).count() as u32
+    } else if s.folder == Folder::AllInboxes && s.inbox.needs_reply_count > 0 {
+        s.inbox.needs_reply_count
+    } else {
+        s.items.iter().filter(|it| s.item_needs_reply(it)).count() as u32
+    };
+
+    let head = match &s.folder {
+        Folder::NeedsReply => needs_reply_header(s, i, vis.len()),
+        Folder::Snoozed => snoozed_header(s, i),
+        Folder::Mailbox { account, name, breadcrumb, .. } => mailbox_folder_header(s, i, account, name, breadcrumb),
+        _ => {
+            let n_acc = if filtering_accts { s.inbox.account_filter.len() } else { s.accounts.len() };
+            let title_right: El = if bulk_active && !s.inbox.bulk_selected.is_empty() {
+                let distinct: HashSet<&pm_core::AccountId> =
+                    s.items.iter().filter(|it| s.inbox.is_checked(&it.meta.id)).map(|it| &it.meta.account).collect();
+                text(format!(
+                    "{} selected · {} account{}",
+                    s.inbox.bulk_selected.len(),
+                    distinct.len(),
+                    if distinct.len() == 1 { "" } else { "s" }
+                ))
+                .font(mono(size::XS))
+                .color(i.accent)
+            } else if s.inbox.merged_mode && s.folder == Folder::AllInboxes {
+                let (seg_shell, seg_msg, seg_conv) = segmented(i, "view-mode-seg", "Messages", "Conversations", true, 24.0);
+                seg_shell
+                    .child(seg_msg.on_press(|s: &mut AppState| s.set_merged_mode(false)))
+                    .child(seg_conv.on_press(|s: &mut AppState| s.set_merged_mode(true)))
+            } else if briefing_visible {
+                let active_n = briefing::summary(s).active_mailboxes;
+                text(format!("{n_unread} unread · {active_n} active")).font(mono(size::XS)).color(i.muted)
+            } else if s.folder == Folder::Starred {
+                let distinct: HashSet<&pm_core::AccountId> = s.items.iter().map(|it| &it.meta.account).collect();
+                text(format!("{} starred · {} account{}", s.items.len(), distinct.len(), if distinct.len() == 1 { "" } else { "s" }))
+                    .font(mono(size::XS))
+                    .color(i.muted)
+            } else {
+                row()
+                    .child(crate::ui::parts::rolling_number("head-unread", i64::from(n_unread), mono(size::XS), i.muted, s.fx.unread_rose))
+                    .child(
+                        text(format!(" unread · {n_acc} account{}", if n_acc == 1 { "" } else { "s" })).font(mono(size::XS)).color(i.muted),
+                    )
+            };
+
+            let all_selected = !s.unread_only && !s.attachments_only && !s.inbox.needs_reply_only && !s.inbox.merged_only;
+            let chips = if s.inbox.merged_mode && s.folder == Folder::AllInboxes {
+                let n_merged = s.inbox.merged_info.values().filter(|c| c.is_cross_account()).count() as u32;
+                row()
+                    .mt(10.0)
+                    .gap(6.0)
+                    .child(chip(i, "All", None, false, all_selected).key("chip-all").on_press(|s: &mut AppState| {
+                        s.unread_only = false;
+                        s.attachments_only = false;
+                        s.inbox.needs_reply_only = false;
+                        s.inbox.merged_only = false;
+                    }))
+                    .child(chip(i, "Merged", Some(n_merged), true, s.inbox.merged_only).key("chip-merged").on_press(|s: &mut AppState| {
+                        s.inbox.merged_only = !s.inbox.merged_only;
+                    }))
+                    .child(crate::ui::parts::chip_rolling(i, "chip-unread", "Unread", n_unread, s.fx.unread_rose, s.unread_only).on_press(
+                        |s: &mut AppState| {
+                            s.unread_only = !s.unread_only;
+                        },
+                    ))
+                    .child(chip(i, "Needs reply", Some(n_nr), false, s.inbox.needs_reply_only).key("chip-needs-reply").on_press(
+                        |s: &mut AppState| {
+                            s.inbox.needs_reply_only = !s.inbox.needs_reply_only;
+                        },
+                    ))
+            } else {
+                row()
+                    .mt(if briefing_visible { 8.0 } else { 10.0 })
+                    .gap(6.0)
+                    .child(chip(i, "All", None, false, all_selected).key("chip-all").on_press(|s: &mut AppState| {
+                        s.unread_only = false;
+                        s.attachments_only = false;
+                        s.inbox.needs_reply_only = false;
+                    }))
+                    .child(crate::ui::parts::chip_rolling(i, "chip-unread", "Unread", n_unread, s.fx.unread_rose, s.unread_only).on_press(
+                        |s: &mut AppState| {
+                            s.unread_only = !s.unread_only;
+                        },
+                    ))
+                    .child(
+                        chip(i, "Needs reply", (n_nr > 0).then_some(n_nr), true, s.inbox.needs_reply_only)
+                            .key("chip-needs-reply")
+                            .on_press(|s: &mut AppState| {
+                                s.inbox.needs_reply_only = !s.inbox.needs_reply_only;
+                            }),
+                    )
+                    .child(chip(i, "Attachments", None, false, s.attachments_only).key("chip-attach").on_press(|s: &mut AppState| {
+                        s.attachments_only = !s.attachments_only;
+                    }))
+            };
+
+            let mut hdr_inner = col()
+                .w_full()
+                .pt(if briefing_visible { 12.0 } else { 14.0 })
+                .px(16.0)
+                .pb(if filtering_accts || bulk_active {
+                    0.0
+                } else if briefing_visible {
+                    8.0
+                } else {
+                    10.0
+                })
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .items_end()
+                        .child(text(s.folder_title()).font(mono(size::XL).tracking(-0.4)).color(i.ink).truncate())
+                        .child(title_right),
+                )
+                .child(chips);
+
+            if !briefing_visible && !bulk_active {
+                hdr_inner = hdr_inner.child(account_filter_row(s, i));
+            }
+            let mut hdr =
+                col().key("list-head-std").w_full().border_sides([0.0, 0.0, 1.0, 0.0], i.border).child(hdr_inner.key("list-hdr-inner"));
+            if bulk_active {
+                hdr = hdr.child(bulk_mode_strip(s, i).mt(12.0));
+            } else if filtering_accts {
+                hdr = hdr.child(account_filter_strip(s, i));
+            }
+            hdr
+        }
+    };
+
+    let body = if s.folder == Folder::Snoozed && s.inbox.snooze_filter == SnoozeFilter::ScheduledSend {
+        scheduled_drafts_list(s, i)
+    } else if vis.is_empty() {
         empty_list(s, i)
     } else {
-        let row_ink = *i;
-        let rows = col()
-            .key("rows")
-            .role("list")
-            .label("Messages")
-            .w_full()
-            .growth(GrowthSpec { spring: motion::SPRING_PANE, ..GrowthSpec::default() })
-            .virtual_rows(
-                vis.len(),
-                ROW_H,
-                |s: &AppState, n| s.visible_at(n).map_or(Cow::Borrowed(""), |k| Cow::Borrowed(s.items[k].meta.id.as_str())),
-                move |s: &AppState, n| match s.visible_at(n) {
-                    Some(k) => msg_row(s, &row_ink, k),
-                    None => el(),
-                },
-            )
-            .virtual_row_heights(|s: &AppState, n| {
-                let now = now(s);
-                let k = s.visible_at(n)?;
-                let first = n == 0
-                    || s.visible_at(n - 1).is_none_or(|p| day_bucket(s.items[p].meta.date, now) != day_bucket(s.items[k].meta.date, now));
-                Some(if first { ROW_H + HEADER_H } else { ROW_H })
-            })
-            .reveal_selected(true)
-            .virtual_selected_row(s.selected_item().map(|it| it.meta.id.as_str()));
+        let rows = message_rows(s, i, vis.clone(), "Messages");
         // `arch-slide` / `snz-fold`: a row the action removed leaves its way while the stack
         // closes the gap on its growth spring (`arch-collapse`).
         let rows = match motion::row_exit(s.fx.exit) {
             Some((t, curve)) => rows.child_exit(t).child_exit_motion(curve),
             None => rows,
-        }
-        .on_key(list_key);
-        col().key("list-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(rows)
+        };
+        col()
+            .key("list-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .pb(if !s.inbox.bulk_selected.is_empty() { 84.0 } else { 0.0 })
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(rows)
     };
-    col()
+
+    let mut pane = col()
         .key("list")
         .w(LIST_W)
         .h_full()
         .min_h(0.0)
         .fill(i.surface)
         .border_sides([0.0, 1.0, 0.0, 1.0], i.border)
-        .child(head)
-        .child(coverage_bar(s, i))
-        .child(body)
+        .child(head.key("list-head"))
+        .child(coverage_bar(s, i).key("list-coverage"));
+    if briefing_visible {
+        pane = pane.child(briefing::card(s, i));
+    }
+    pane = pane.child(body);
+    if filtering_accts {
+        pane = pane.child(account_filter_footer(s, i));
+    }
+    if !s.inbox.bulk_selected.is_empty() {
+        pane = pane.child(bulk_floating_bar(s, i));
+    }
+    pane
 }
 
 fn result_rows(s: &AppState, i: &Ink) -> El {
-    let vis = s.visible();
+    message_rows(s, i, s.visible(), "Results")
+}
+
+/// The virtual message list. `vis` (the visible item indices) is computed once per view and
+/// shared by the row closures, so a 10k-row list doesn't refilter once per row; rows read their
+/// neighbours from it for group headers and bulk ranges.
+fn message_rows(s: &AppState, i: &Ink, vis: Vec<usize>, label: &str) -> El {
+    let vis = std::rc::Rc::new(vis);
     let row_ink = *i;
+    let (v_key, v_row, v_h) = (vis.clone(), vis.clone(), vis.clone());
     col()
         .key("rows")
         .role("list")
-        .label("Results")
+        .label(label)
         .w_full()
         .growth(GrowthSpec { spring: motion::SPRING_PANE, ..GrowthSpec::default() })
         .virtual_rows(
             vis.len(),
-            ROW_H,
-            |s: &AppState, n| s.visible_at(n).map_or(Cow::Borrowed(""), |k| Cow::Borrowed(s.items[k].meta.id.as_str())),
-            move |s: &AppState, n| match s.visible_at(n) {
-                Some(k) => msg_row(s, &row_ink, k),
-                None => el(),
+            row_height_for(s),
+            move |s: &AppState, n| match v_key.get(n).and_then(|&k| s.items.get(k)) {
+                Some(it) => Cow::Borrowed(it.meta.id.as_str()),
+                None => Cow::Borrowed(""),
+            },
+            move |s: &AppState, n| match v_row.get(n) {
+                Some(&k) if k < s.items.len() => msg_row(s, &row_ink, &v_row, n, k),
+                _ => el(),
             },
         )
-        .virtual_row_heights(|s: &AppState, n| {
-            let now = now(s);
-            let k = s.visible_at(n)?;
-            let first = n == 0
-                || s.visible_at(n - 1).is_none_or(|p| day_bucket(s.items[p].meta.date, now) != day_bucket(s.items[k].meta.date, now));
-            Some(if first { ROW_H + HEADER_H } else { ROW_H })
-        })
+        .virtual_row_heights(move |s: &AppState, n| (n < v_h.len() && v_h[n] < s.items.len()).then(|| total_row_height(s, &v_h, n)))
         .reveal_selected(true)
         .virtual_selected_row(s.selected_item().map(|it| it.meta.id.as_str()))
         .on_key(list_key)
 }
 
 /// The list in search mode, after "Command · 03 Search": the operators as chips, the count,
-/// and the matches.
+/// and the matches (scoped to `account_filter` when active).
 fn search_list(s: &AppState, i: &Ink, q: &str) -> El {
     let parsed = pm_store::query::parse(q);
     let mut chips = row().mt(12.0).gap(6.0).wrap();
@@ -206,6 +1008,8 @@ fn search_list(s: &AppState, i: &Ink, q: &str) -> El {
             .child(row().h(24.0).px(8.0).center_y().border(1.0, i.border).child(text(w.clone()).font(sans(size::XS, 400.0)).color(i.text)));
     }
     let n = s.items.len();
+    let scope =
+        if s.inbox.account_filter.is_empty() { "local index".to_owned() } else { format!("{} filtered", s.inbox.account_filter.len()) };
     let head = col()
         .w_full()
         .pt(16.0)
@@ -214,7 +1018,7 @@ fn search_list(s: &AppState, i: &Ink, q: &str) -> El {
         .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
         .child(
             row().w_full().justify_between().items_end().child(text("Search").font(mono(size::XL).tracking(-0.4)).color(i.ink)).child(
-                text(format!("{}{n} result{} · local index", if n >= 500 { "500+ " } else { "" }, if n == 1 { "" } else { "s" }))
+                text(format!("{}{n} result{} · {scope}", if n >= 500 { "500+ " } else { "" }, if n == 1 { "" } else { "s" }))
                     .font(mono(size::XS))
                     .color(i.muted),
             ),
@@ -247,6 +1051,14 @@ fn empty_list(s: &AppState, i: &Ink) -> El {
         ("No mailboxes yet", "Add an IMAP mailbox to bring its mail here. Gmail is coming soon.")
     } else if !s.syncing_accounts.is_empty() {
         ("Syncing", "Fetching the newest mail from your servers.")
+    } else if s.folder == Folder::NeedsReply {
+        ("All caught up", "No threads are waiting for your reply.")
+    } else if s.folder == Folder::Starred {
+        ("Nothing starred", "Press S on any message to star it here.")
+    } else if s.folder == Folder::Snoozed {
+        ("Nothing snoozed", "Press H on any message to snooze it until later.")
+    } else if s.folder == Folder::Role(MailboxRole::Drafts) {
+        ("No drafts", "Press C to start a new message.")
     } else {
         ("Nothing here", "No messages match.")
     };

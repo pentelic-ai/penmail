@@ -15,6 +15,7 @@
 
 mod migrations;
 pub mod query;
+pub mod views;
 
 use std::path::{Path, PathBuf};
 
@@ -27,6 +28,10 @@ use pm_crypto::keychain::{Scope, SecretStore};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 pub use migrations::MIGRATIONS;
+pub use views::{
+    FollowUp, MergedAccount, MergedConversation, SmartView, SnoozedEntry, ThreadMessage, is_automated_sender, is_needs_reply,
+    matches_smart_view,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -182,8 +187,14 @@ pub struct Op {
 pub enum ListFilter {
     /// Every account's inbox (snoozed messages hidden).
     AllInboxes,
+    /// Messages needing a reply (heuristic, not AI).
+    NeedsReply,
+    /// Every starred/flagged message across accounts.
+    Starred,
     /// Every snoozed message, soonest first.
     Snoozed,
+    /// Built-in cross-account smart view.
+    SmartView(SmartView),
     /// One account's inbox.
     AccountInbox(AccountId),
     /// One mailbox.
@@ -634,12 +645,19 @@ impl Store {
 
     /// The newest messages for a list, newest first.
     pub fn list(&self, filter: &ListFilter, limit: usize) -> Result<Vec<ListItem>> {
+        if matches!(filter, ListFilter::NeedsReply) {
+            return self.list_needs_reply(limit);
+        }
+        if let ListFilter::SmartView(sv) = filter {
+            return self.list_smart_view(*sv, limit);
+        }
         const AWAKE: &str =
             "NOT EXISTS (SELECT 1 FROM snoozes z WHERE z.key = coalesce(m.message_id, m.id) AND z.account_id = m.account_id)";
         let inbox = format!("mb.role = 'inbox' AND {AWAKE}");
         let inbox_acct = format!("{inbox} AND m.account_id = ?2");
         let (cond, arg): (&str, String) = match filter {
             ListFilter::AllInboxes => (&inbox, String::new()),
+            ListFilter::Starred => ("(m.flags & 2) != 0", String::new()),
             ListFilter::Snoozed => (
                 "EXISTS (SELECT 1 FROM snoozes z WHERE z.key = coalesce(m.message_id, m.id) AND z.account_id = m.account_id)",
                 String::new(),
@@ -647,6 +665,7 @@ impl Store {
             ListFilter::AccountInbox(a) => (&inbox_acct, a.to_string()),
             ListFilter::Mailbox(id) => ("m.mailbox_id = ?2", id.to_string()),
             ListFilter::Role(r) => ("mb.role = ?2", r.as_str().to_owned()),
+            ListFilter::NeedsReply | ListFilter::SmartView(_) => unreachable!(),
         };
         let order = match filter {
             ListFilter::Snoozed => {

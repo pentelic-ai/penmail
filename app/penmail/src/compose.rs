@@ -52,6 +52,10 @@ pub struct Compose {
     /// Reopened by undo send: the window rewinds into place with a "draft restored" chip,
     /// shown until the draft is edited (this is its fingerprint then).
     pub restored: Option<String>,
+    /// Follow-up reminder if no reply in N days (Plus, lead decision 6).
+    pub follow_up_days: Option<u32>,
+    /// The follow-up reminder picker is open.
+    pub follow_up_open: bool,
 }
 
 /// A sent message inside its undo window.
@@ -82,6 +86,8 @@ impl Compose {
             later_open: false,
             from_dir: 0,
             restored: None,
+            follow_up_days: None,
+            follow_up_open: false,
             to: TextEdit::new(""),
             cc: TextEdit::new(""),
             bcc: TextEdit::new(""),

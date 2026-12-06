@@ -17,6 +17,14 @@ pub mod keys {
     pub const APPROVE_DEVICES: &str = "pref.approve_devices";
     /// Theme preference (Settings > Appearance): "dark", "light" or "system".
     pub const APPEARANCE: &str = "pref.appearance";
+    /// Message list density: "standard" or "compact".
+    pub const DENSITY: &str = "pref.density";
+    /// Message list snippet previews: "true" or "false".
+    pub const PREVIEW: &str = "pref.preview";
+    /// Collapsed 56 pt icon rail: "true" or "false".
+    pub const SIDEBAR_COLLAPSED: &str = "pref.sidebar_collapsed";
+    /// Cross-account merged conversations mode: "true" or "false".
+    pub const MERGED_CONVERSATIONS: &str = "pref.merged_conversations";
 }
 
 /// `/me` as last seen, and when.
@@ -112,6 +120,10 @@ pub mod features {
     pub const SEND_LATER: (&str, &str) = (
         "Send later",
         "Schedule a message for the right moment. Penmail Plus adds send later, follow-up reminders, templates and smart folders across your mailboxes.",
+    );
+    pub const FOLLOW_UPS: (&str, &str) = (
+        "Follow-up reminders",
+        "Remind yourself if nobody replies in a few days and resurface the thread unread. Penmail Plus adds follow-up reminders, send later, templates and smart folders.",
     );
 }
 

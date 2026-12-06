@@ -12,6 +12,7 @@ mod compose;
 mod crash;
 mod encryption;
 mod icons;
+mod inbox_view;
 mod keys;
 mod macos;
 mod motion;
@@ -20,6 +21,7 @@ mod palette;
 mod reader_state;
 mod rules;
 mod sample;
+mod sample_inbox;
 mod settings;
 mod snooze;
 mod state;
@@ -45,6 +47,18 @@ fn scenes() -> &'static [Scene] {
             s.sign_in_url = "https://pentelic.ai/sign-in?client=penmail&state=Zq3…&code_challenge=E9Mel…".into();
         }),
         ("inbox", sample::inbox),
+        ("inbox-unified", sample_inbox::inbox_unified),
+        ("inbox-needs-reply", sample_inbox::inbox_needs_reply),
+        ("inbox-account-filter", sample_inbox::inbox_account_filter),
+        ("inbox-bulk-select", sample_inbox::inbox_bulk_select),
+        ("inbox-snoozed", sample_inbox::inbox_snoozed),
+        ("inbox-merged", sample_inbox::inbox_merged),
+        ("inbox-sidebar-tree", sample_inbox::inbox_sidebar_tree),
+        ("inbox-collapsed-rail", sample_inbox::inbox_collapsed_rail),
+        ("inbox-morning-briefing", sample_inbox::inbox_morning_briefing),
+        ("inbox-starred", sample_inbox::inbox_starred),
+        ("inbox-follow-ups", sample_inbox::inbox_follow_ups),
+        ("compose-follow-up", sample_inbox::compose_follow_up),
         ("add", |s| {
             sample::inbox(s);
             s.open_add_account();
