@@ -29,6 +29,13 @@ fi
 VOLNAME=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleName' "$APP/Contents/Info.plist")
 rm -f "$DMG"
 "$VENV/bin/dmgbuild" -s scripts/dmg-settings.py -D app="${APP:A}" -D root="$PWD" "$VOLNAME" "$DMG"
+# The app as people will copy it out of the DMG must verify strictly (no Finder detritus).
+MNT=$(mktemp -d)
+hdiutil attach -quiet -nobrowse -readonly -mountpoint "$MNT" "$DMG"
+STRICT=0
+codesign --verify --deep --strict "$MNT/${APP:t}" && STRICT=1
+hdiutil detach -quiet "$MNT"; rmdir "$MNT"
+[[ $STRICT == 1 ]] || { echo "error: ${APP:t} inside the DMG fails codesign --verify --deep --strict" >&2; exit 1; }
 codesign --force --timestamp --sign "$IDENTITY" "$DMG"
 codesign --verify --strict --verbose=2 "$DMG"
 

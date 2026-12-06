@@ -12,7 +12,7 @@ format = "ULFO"
 filesystem = "APFS"
 files = [app]
 symlinks = {"Applications": "/Applications"}
-hide_extensions = [name]
+# No hide_extensions: it sets com.apple.FinderInfo on the bundle, which `codesign --strict` rejects.
 badge_icon = None
 background = os.path.join(root, "bundle", "dmg", "background.png")
 window_rect = ((200, 160), (640, 400))
