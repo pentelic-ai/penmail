@@ -1,0 +1,68 @@
+# Penmail architecture
+
+Penmail is a Rust workspace: a Rune UI binary on top of small crates that know nothing about the UI. Mail goes straight from this Mac to each provider. The Pentelic cloud only sees the account, its devices and an encrypted vault blob.
+
+```
+app/penmail     Rune UI shell: screens, sheets, the background worker
+  │
+  ├── pm-cloud    Pentelic cloud API: PKCE sign-in, token refresh, /me, vault, limits
+  ├── pm-sync     providers behind one trait: IMAP/SMTP now; Microsoft Graph, Resend next
+  ├── pm-store    SQLite (SQLCipher) + FTS5, encrypted body cache on disk
+  ├── pm-render   HTML sanitizer + the sandboxed WKWebView reader
+  ├── pm-crypto   vault encryption, recovery keys, Keychain
+  ├── pm-rules    rules engine (empty until M3)
+  └── pm-core     domain types shared by all of the above
+```
+
+## The crates
+
+- **pm-core:** `Account`, `Mailbox`, `MessageMeta`, `Identity`, flags, ids and the shared error type. No I/O.
+- **pm-store:** one SQLite database per install, encrypted at rest with SQLCipher (CommonCrypto on macOS) under a 256-bit key kept in the Keychain on this device only.
+  - Tables: `accounts` (server settings, never credentials), `mailboxes` (with UIDVALIDITY/UIDNEXT), `messages` (headers, flags, thread id, snippet) and `identities`.
+  - FTS5 indexes headers and snippets (`messages_fts`) and body text (`bodies_fts`, contentless).
+  - Raw messages are files under `bodies/`, each sealed with XChaCha20-Poly1305.
+  - Migrations are append-only, tracked by `PRAGMA user_version`.
+  - Threads join by `References`/`In-Reply-To`, in either arrival order.
+- **pm-sync:** the `Provider` trait (`verify`, `list_mailboxes`, `fetch_recent`, `fetch_raw`, `send`).
+  - `ImapProvider` uses `async-imap` over tokio with the system TLS stack, and `lettre` for SMTP. It maps SPECIAL-USE folders to roles, fetches the newest N headers plus small bodies, and IDLEs on INBOX.
+  - Passwords are read from the Keychain by `Account::credential_service`.
+  - Graph and Resend are stubs until M2. Gmail is "coming soon".
+- **pm-cloud:** the client for `api.pentelic.ai/v1`.
+  - `SignIn` makes the PKCE verifier/challenge and `state`, builds the `pentelic.ai/sign-in` URL and checks the `penmail://auth/callback` URL.
+  - `Client` exchanges the code, keeps the rotating refresh token in the Keychain, refreshes before expiry and once on a 401, and signs out when a refresh is refused.
+  - Also covers `/me`, devices, vault (with `If-Match`), limits, ping and logout.
+  - The flavour fixes the API, the URL scheme and the client id; `CLOUD_URL` overrides the API origin.
+- **pm-crypto:**
+  - `VaultKey` (random 256-bit), `seal`/`open` (XChaCha20-Poly1305 with a versioned header and AAD).
+  - `RecoveryKey`: 30 Crockford base32 characters in six groups. An argon2id key-wrapping key wraps the vault key (`KeyWrap`, uploaded as `key_wrap_b64`).
+  - `keychain`: device-scope items for passwords and tokens, and a synchronizable (iCloud Keychain) item in `P3299KUW6U.ai.pentelic.penmail` for the vault key.
+- **pm-render:**
+  - `sanitize` (ammonia, an inline-style allowlist, `<style>` scrubbing, remote images blocked and counted) and `document` (adds a CSP that allows nothing remote).
+  - `reader`: the spike's WKWebView. JavaScript is off, a non-persistent store is used, a compiled content rule list blocks every URL, and a navigation delegate sends links to the browser. The webview follows a Rune slot's drawn rect every frame.
+
+## The app
+
+- **Threads:** the UI runs on the main thread. A `worker` owns a tokio runtime for the network, the Keychain and store writes, and posts results back with `AppHandle::update`. Each thread opens its own store connection.
+- **Sign-in:**
+  1. "Continue with Pentelic account" makes a `SignIn` and opens the URL.
+  2. Rune's `App::on_open_url` (its `kAEGetURL` Apple Event handler) delivers `penmail://auth/callback?code&state`.
+  3. The worker exchanges the code, stores the refresh token and loads `/me`.
+- **Accounts:** the add-mailbox sheet verifies the server and password first, asks the cloud whether the plan allows another mailbox, then saves the account and its password (to the Keychain) and starts a sync loop: sync, IDLE, sync on change.
+- **Reader:** HTML mail renders in the native WKWebView laid over the `reader-slot` element. Plain-text mail is drawn by Rune, so it shows up in headless snapshots too. Nothing Rune draws can sit over the webview, so it is hidden while a sheet is open.
+- **Headless:** `penmail --scene <name> --snap out.png` renders a screen with sample data. Headless runs never start the worker, so they don't touch the network or the Keychain. `scripts/shots.sh` renders every scene into `docs/shots/`.
+
+## Flavours
+
+| | Production | Dev (staging) |
+|---|---|---|
+| Build | `cargo build -p penmail` | `cargo build -p penmail --features dev` |
+| Bundle id | `ai.pentelic.penmail` | `ai.pentelic.penmail.dev` |
+| URL scheme | `penmail://` | `penmail-dev://` |
+| Cloud | `https://api.pentelic.ai` | `https://api-staging.pentelic.ai` |
+| Sign-in `client` | `penmail` | `penmail-dev` |
+
+## What's next
+
+- **M2:** Microsoft Graph and Resend providers, CONDSTORE/QRESYNC, compose and send UI (NSTextView body island), search UI, snooze.
+- **M3:** vault sync and recovery-key flow, devices, plan-limit UI, rules.
+- **M4:** Sparkle 2 updates and a signed DMG in CI.

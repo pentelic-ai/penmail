@@ -26,6 +26,35 @@ Penmail brings Gmail, Google Workspace, Microsoft 365, Outlook, Resend Inboxes, 
 
 Penmail is free. You sign in with a free Pentelic account, which syncs your setup (identities, signatures, rules, settings) across your devices with end-to-end encryption; Pentelic holds no keys. **Penmail Plus** ($4.99/month) adds unlimited devices, mailboxes and rules, plus send later, follow-up reminders and templates. See [pricing](https://pentelic.ai/pricing) and the [privacy policy](https://pentelic.ai/privacy).
 
+## Build and run
+
+Penmail is a Rust workspace with a [Rune](https://github.com/anomalyco/rune) UI. You need macOS 15 or later, Xcode's command line tools and [rustup](https://rustup.rs); the pinned toolchain in `rust-toolchain.toml` installs itself on the first build.
+
+```sh
+cargo run -p penmail                      # production flavour (api.pentelic.ai, penmail://)
+cargo run -p penmail --features dev       # staging flavour (api-staging.pentelic.ai, penmail-dev://)
+cargo test --workspace                    # unit and UI tests; network tests are #[ignore]d
+scripts/shots.sh                          # render every screen headless into docs/shots/
+```
+
+`CLOUD_URL` points the app at another cloud API (a local server, say). The browser sign-in only returns to the app when the app is a bundle with its URL scheme registered, so for the full sign-in round trip build one:
+
+```sh
+scripts/bundle.sh --dev                   # build/Penmail Dev.app, signed; add --notarize to notarize
+```
+
+To try mail without a real account, run the local test server and seed it with sample mail:
+
+```sh
+scripts/test-mail-server.sh start
+curl -X POST localhost:8080/api/user -H 'content-type: application/json' \
+  -d '{"email":"support@fernhill.example","login":"support@fernhill.example","password":"app-password-1"}'
+cargo run -p pm-sync --example seed_test_mail
+cargo test -p pm-sync --test greenmail -- --ignored --test-threads 1
+```
+
+How the pieces fit is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
 ## Licence
 
 [MIT](LICENSE). The source code is public so anyone can read and audit it; Penmail runs with a free Pentelic account. Penmail is made by [Pentelic](https://pentelic.ai), and Penmail Plus subscriptions fund its development.
