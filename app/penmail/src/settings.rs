@@ -17,6 +17,7 @@ pub enum Section {
     AccountDetail,
     Identities,
     Signatures,
+    Notifications,
     Rules,
     Appearance,
     Keyboard,
@@ -27,12 +28,13 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL_NAV: [Section; 10] = [
+    pub const ALL_NAV: [Section; 11] = [
         Self::Accounts,
         Self::Identities,
         Self::Signatures,
         Self::Rules,
         Self::Appearance,
+        Self::Notifications,
         Self::Keyboard,
         Self::Privacy,
         Self::Account,
@@ -46,6 +48,7 @@ impl Section {
             Self::AccountDetail => "Account detail",
             Self::Identities => "Identities & routing",
             Self::Signatures => "Signatures",
+            Self::Notifications => "Notifications",
             Self::Rules => "Rules",
             Self::Appearance => "Appearance",
             Self::Keyboard => "Keyboard",
@@ -63,6 +66,7 @@ impl Section {
             Self::Signatures => "set-signatures",
             Self::Rules => "set-rules",
             Self::Appearance => "set-appearance",
+            Self::Notifications => "set-notifications",
             Self::Keyboard => "set-keyboard",
             Self::Privacy => "set-privacy",
             Self::Account => "set-account",
@@ -103,6 +107,12 @@ impl Section {
                 ("Font size", "font size 12 13 14 15 16"),
                 ("Reading pane font", "reading font inter newsreader"),
                 ("App icon", "app icon dock dark nib light paper pixel"),
+            ],
+            Self::Notifications => &[
+                ("Notify me for", "notifications banners all new mail needs reply vip only"),
+                ("Quiet hours", "quiet hours do not disturb focus schedule"),
+                ("VIP senders", "vip senders domain always notify"),
+                ("Sound & badge", "sound badge dock unread count menu bar"),
             ],
             Self::Keyboard => &[
                 ("Keyboard shortcuts", "keyboard shortcuts rebind record conflict reset"),

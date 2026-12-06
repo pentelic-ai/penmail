@@ -27,9 +27,9 @@
 use std::cell::{Cell, RefCell};
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
-use objc2_app_kit::{NSColor, NSView, NSWorkspace};
+use objc2::runtime::{AnyClass, AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
+use objc2::{ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2_app_kit::{NSColor, NSEvent, NSMenu, NSMenuItem, NSView, NSWorkspace};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSError, NSString, NSURL, ns_string};
 use objc2_web_kit::{
@@ -58,7 +58,23 @@ pub const RULES_ALLOW_IMAGES: &str = r#"[
 const RULES_ID: &str = "penmail-block-remote";
 const RULES_ALLOW_IMAGES_ID: &str = "penmail-allow-remote-images";
 
+/// Actions triggered from the HTML reader's native macOS context menu (`NSMenu`) or `mailto:` links.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContextAction {
+    OpenLink(String),
+    CopyLink(String),
+    ComposeMailto(String),
+    Reply,
+    ReplyAll,
+    Forward,
+    Archive,
+    Snooze,
+    ToggleRead,
+    CopyMessageLink,
+}
+
 type ExitHook = Option<Box<dyn Fn(bool)>>;
+type ContextMenuHook = Option<Box<dyn Fn(ContextAction)>>;
 
 thread_local! {
     static READER: RefCell<Option<Reader>> = const { RefCell::new(None) };
@@ -66,10 +82,12 @@ thread_local! {
     static HIDDEN: Cell<bool> = const { Cell::new(false) };
     static THEME: Cell<crate::Theme> = const { Cell::new(crate::Theme::Dark) };
     static ON_EXIT: RefCell<ExitHook> = const { RefCell::new(None) };
+    static ON_CONTEXT: RefCell<ContextMenuHook> = const { RefCell::new(None) };
+    static MENU_TARGET: RefCell<Option<Retained<MenuTarget>>> = const { RefCell::new(None) };
 }
 
 struct Reader {
-    web: Retained<WKWebView>,
+    web: Retained<PenmailWebView>,
     delegate: Retained<Delegate>,
     block_rules: Option<Retained<WKContentRuleList>>,
     allow_image_rules: Option<Retained<WKContentRuleList>>,
@@ -81,6 +99,142 @@ struct Reader {
     loaded_theme: Option<crate::Theme>,
     loaded_allow_images: bool,
 }
+
+fn emit_context(action: ContextAction) {
+    ON_CONTEXT.with(|hook| {
+        if let Some(f) = hook.borrow().as_ref() {
+            f(action);
+        }
+    });
+}
+
+/// Registers a callback invoked on the main thread when the user picks a Penmail item from the
+/// HTML reader's native `NSMenu` or clicks a `mailto:` link inside an HTML message.
+pub fn install_context_menu_handler(on_action: impl Fn(ContextAction) + 'static) {
+    ON_CONTEXT.with(|hook| *hook.borrow_mut() = Some(Box::new(on_action)));
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements; MenuTarget has no ivars and no Drop.
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PenmailReaderMenuTarget"]
+    struct MenuTarget;
+
+    impl MenuTarget {
+        #[unsafe(method(penmailReaderAction:))]
+        fn handle_action(&self, sender: &NSMenuItem) {
+            let action = match sender.tag() {
+                1 => ContextAction::Reply,
+                2 => ContextAction::ReplyAll,
+                3 => ContextAction::Forward,
+                4 => ContextAction::Archive,
+                5 => ContextAction::Snooze,
+                6 => ContextAction::ToggleRead,
+                7 => ContextAction::CopyMessageLink,
+                _ => return,
+            };
+            emit_context(action);
+        }
+    }
+);
+
+fn menu_target(mtm: MainThreadMarker) -> Retained<MenuTarget> {
+    MENU_TARGET.with(|slot| {
+        if let Some(t) = slot.borrow().as_ref() {
+            return t.clone();
+        }
+        let target: Retained<MenuTarget> = {
+            let this = MenuTarget::alloc(mtm).set_ivars(());
+            // SAFETY: standard `-[NSObject init]` on a freshly allocated NSObject subclass.
+            unsafe { msg_send![super(this), init] }
+        };
+        *slot.borrow_mut() = Some(target.clone());
+        target
+    })
+}
+
+/// Filters noisy browser-only items from WebKit's context menu and appends Penmail message actions.
+fn customize_reader_menu(menu: &NSMenu, mtm: MainThreadMarker) {
+    const BLOCKED_IDS: &[&str] = &[
+        "WKMenuItemIdentifierReload",
+        "WKMenuItemIdentifierGoBack",
+        "WKMenuItemIdentifierGoForward",
+        "WKMenuItemIdentifierOpenLinkInNewWindow",
+        "WKMenuItemIdentifierDownloadLinkedFile",
+        "WKMenuItemIdentifierOpenImageInNewWindow",
+        "WKMenuItemIdentifierDownloadImage",
+        "WKMenuItemIdentifierOpenFrameInNewWindow",
+    ];
+    let items = menu.itemArray();
+    for item in items.iter() {
+        // SAFETY: `NSMenuItem.identifier` is a standard AppKit property returning `Option<NSString>`.
+        let ident: Option<Retained<NSString>> = unsafe { msg_send![&*item, identifier] };
+        if let Some(id) = ident {
+            let id_str = id.to_string();
+            if BLOCKED_IDS.iter().any(|b| *b == id_str) || (!cfg!(debug_assertions) && id_str == "WKMenuItemIdentifierInspectElement") {
+                menu.removeItem(&item);
+            }
+        }
+    }
+    if menu.numberOfItems() > 0 {
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+    }
+    let target = menu_target(mtm);
+    let action_sel: Sel = sel!(penmailReaderAction:);
+    let entries: &[Option<(&str, isize)>] = &[
+        Some(("Reply", 1)),
+        Some(("Reply All", 2)),
+        Some(("Forward", 3)),
+        None,
+        Some(("Archive", 4)),
+        Some(("Snooze…", 5)),
+        Some(("Mark Read / Unread", 6)),
+        Some(("Copy Message Link", 7)),
+    ];
+    for entry in entries {
+        match entry {
+            Some((title, tag)) => {
+                // SAFETY: `initWithTitle:action:keyEquivalent:` on a freshly allocated `NSMenuItem`.
+                let item = unsafe {
+                    NSMenuItem::initWithTitle_action_keyEquivalent(
+                        NSMenuItem::alloc(mtm),
+                        &NSString::from_str(title),
+                        Some(action_sel),
+                        &NSString::from_str(""),
+                    )
+                };
+                item.setTag(*tag);
+                // SAFETY: `target` is retained in thread-local `MENU_TARGET` for process lifetime.
+                unsafe { item.setTarget(Some(&target)) };
+                menu.addItem(&item);
+            }
+            None => menu.addItem(&NSMenuItem::separatorItem(mtm)),
+        }
+    }
+}
+
+define_class!(
+    // SAFETY: WKWebView supports standard AppKit subclassing for `willOpenMenu:withEvent:`;
+    // PenmailWebView adds no ivars and no Drop.
+    #[unsafe(super = WKWebView)]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PenmailWKWebView"]
+    struct PenmailWebView;
+
+    impl PenmailWebView {
+        #[unsafe(method(willOpenMenu:withEvent:))]
+        fn will_open_menu(&self, menu: &NSMenu, event: &NSEvent) {
+            // SAFETY: forwarding to `-[WKWebView willOpenMenu:withEvent:]` on the main thread.
+            unsafe {
+                let _: () = msg_send![super(self), willOpenMenu: menu, withEvent: event];
+            }
+            if let Some(mtm) = MainThreadMarker::new() {
+                customize_reader_menu(menu, mtm);
+            }
+        }
+    }
+);
 
 #[derive(Default)]
 struct DelegateIvars {
@@ -108,7 +262,7 @@ define_class!(
                 return;
             }
             if kind == WKNavigationType::LinkActivated {
-                open_external(&url_str);
+                open_external_or_mailto(&url_str);
             }
             handler.call((WKNavigationActionPolicy::Cancel,));
         }
@@ -127,7 +281,7 @@ define_class!(
             // SAFETY: property reads on a live WKNavigationAction, main thread.
             let url = unsafe { action.request().URL() }.and_then(|u| u.absoluteString()).map(|s| s.to_string());
             if let Some(url) = url {
-                open_external(&url);
+                open_external_or_mailto(&url);
             }
             None
         }
@@ -138,6 +292,23 @@ define_class!(
 pub fn is_openable(url: &str) -> bool {
     let lower = url.trim().to_ascii_lowercase();
     lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
+}
+
+fn open_external_or_mailto(url: &str) {
+    if url.trim().to_ascii_lowercase().starts_with("mailto:") {
+        let handled = ON_CONTEXT.with(|hook| {
+            if let Some(f) = hook.borrow().as_ref() {
+                f(ContextAction::ComposeMailto(url.to_owned()));
+                true
+            } else {
+                false
+            }
+        });
+        if handled {
+            return;
+        }
+    }
+    open_external(url);
 }
 
 fn open_external(url: &str) {
@@ -172,7 +343,10 @@ pub fn attach(ns_view: *mut std::ffi::c_void) {
         prefs.setJavaScriptCanOpenWindowsAutomatically(false);
         prefs.setTabFocusesLinks(true);
         let frame = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(10.0, 10.0));
-        let web = WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), frame, &config);
+        let web: Retained<PenmailWebView> = {
+            let this = PenmailWebView::alloc(mtm).set_ivars(());
+            msg_send![super(this), initWithFrame: frame, configuration: &*config]
+        };
         let delegate: Retained<Delegate> = {
             let this = Delegate::alloc(mtm).set_ivars(DelegateIvars::default());
             msg_send![super(this), init]

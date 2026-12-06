@@ -46,6 +46,10 @@ pub fn ctx() -> Option<Arc<Ctx>> {
     CTX.get().cloned()
 }
 
+pub fn handle() -> Option<AppHandle<AppState>> {
+    CTX.get().map(|c| c.handle.clone())
+}
+
 /// Where the store lives: `~/Library/Application Support/<bundle id>`, or `PENMAIL_DATA_DIR`.
 pub fn data_dir(flavor: Flavor) -> PathBuf {
     if let Some(d) = std::env::var_os("PENMAIL_DATA_DIR") {
@@ -182,10 +186,94 @@ async fn op_runner(ctx: Arc<Ctx>) {
             if mine.is_empty() {
                 continue;
             }
-            let results = match pm_sync::provider_for(account, &ctx.secrets) {
-                Ok(p) => p.apply(&mine).await,
-                Err(e) => mine.iter().map(|_| Err(pm_sync::Error::Other(e.to_string()))).collect(),
-            };
+            let mut results: Vec<Result<pm_sync::Applied, pm_sync::Error>> = Vec::with_capacity(mine.len());
+            let mut synced_targets: Vec<Account> = Vec::new();
+            match pm_sync::provider_for(account, &ctx.secrets) {
+                Ok(p) => {
+                    let has_cross = mine.iter().any(|o| matches!(o.action, pm_core::MailAction::CopyThenArchive { .. }));
+                    if !has_cross {
+                        results = p.apply(&mine).await;
+                    } else {
+                        for op in &mine {
+                            match &op.action {
+                                pm_core::MailAction::CopyThenArchive { target_account, target_remote_name, .. } => {
+                                    let Some(dst) = accounts.iter().find(|a| &a.id == target_account) else {
+                                        results.push(Err(pm_sync::Error::Invalid("target account no longer connected".into())));
+                                        continue;
+                                    };
+                                    let c_raw = ctx.clone();
+                                    let msg_id = op.message.clone();
+                                    let cached = tokio::task::spawn_blocking(move || {
+                                        open_store(&c_raw).and_then(|s| s.body(&msg_id).ok().flatten())
+                                    })
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                    let raw = match cached {
+                                        Some(bytes) => Ok(bytes),
+                                        None => {
+                                            let stub = pm_core::MessageMeta {
+                                                id: op.message.clone(),
+                                                account: op.account.clone(),
+                                                mailbox: op.mailbox.clone(),
+                                                uid: op.uid,
+                                                remote_id: op.remote_id.clone(),
+                                                message_id: op.header_id.clone(),
+                                                in_reply_to: None,
+                                                references: Vec::new(),
+                                                thread: pm_core::ThreadId::new(op.message.as_str()),
+                                                from: None,
+                                                to: Vec::new(),
+                                                cc: Vec::new(),
+                                                subject: String::new(),
+                                                snippet: String::new(),
+                                                date: op.created_at,
+                                                flags: op.flags_before,
+                                                size: 0,
+                                                has_attachments: false,
+                                            };
+                                            p.fetch_raw(&stub).await
+                                        }
+                                    };
+                                    let raw = match raw {
+                                        Ok(b) => b,
+                                        Err(e) => {
+                                            results.push(Err(e));
+                                            continue;
+                                        }
+                                    };
+                                    let target_provider = match pm_sync::provider_for(dst, &ctx.secrets) {
+                                        Ok(tp) => tp,
+                                        Err(e) => {
+                                            results.push(Err(pm_sync::Error::Other(e.to_string())));
+                                            continue;
+                                        }
+                                    };
+                                    if let Err(e) = target_provider.append_raw(target_remote_name, &raw, true).await {
+                                        results.push(Err(e));
+                                        continue;
+                                    }
+                                    // Copy succeeded: now archive source message through source provider.
+                                    let mut single = p.apply(std::slice::from_ref(op)).await;
+                                    let res = single.pop().unwrap_or(Ok(pm_sync::Applied::Done(None)));
+                                    if res.is_ok() && !synced_targets.iter().any(|a| a.id == dst.id) {
+                                        synced_targets.push(dst.clone());
+                                    }
+                                    results.push(res);
+                                }
+                                _ => {
+                                    let mut single = p.apply(std::slice::from_ref(op)).await;
+                                    results.push(single.pop().unwrap_or(Ok(pm_sync::Applied::Done(None))));
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) => results = mine.iter().map(|_| Err(pm_sync::Error::Other(e.to_string()))).collect(),
+            }
+            for dst in synced_targets {
+                spawn_sync_once(&ctx, dst);
+            }
             let c = ctx.clone();
             let recorded =
                 tokio::task::spawn_blocking(move || open_store(&c).and_then(|s| pm_sync::record_results(&s, &mine, results, now).ok()))
@@ -278,6 +366,23 @@ async fn launch(ctx: Arc<Ctx>) {
     let c = ctx.clone();
     let prefs = tokio::task::spawn_blocking(move || {
         let s = open_store(&c)?;
+        let notify =
+            s.kv(crate::macos::notify::pref_keys::CONFIG).ok().flatten().and_then(|v| crate::macos::notify::NotifyPrefs::from_json(&v));
+        let muted: Vec<pm_core::ThreadId> = s
+            .kv(crate::macos::notify::pref_keys::MUTED_THREADS)
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(pm_core::ThreadId::new)
+            .collect();
+        let blocked: Vec<String> = s
+            .kv(crate::macos::notify::pref_keys::BLOCKED_SENDERS)
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
+            .unwrap_or_default();
         Some((
             s.kv(crate::account::keys::CRASH_REPORTS).ok().flatten().as_deref() == Some("true"),
             s.kv(crate::account::keys::APPROVE_DEVICES).ok().flatten().as_deref() != Some("false"),
@@ -290,7 +395,7 @@ async fn launch(ctx: Arc<Ctx>) {
             crate::search::load_saved(&s),
             s.indexed_message_count().unwrap_or(0),
             crate::compose::parse_undo_secs(s.kv(crate::account::keys::UNDO_SEND_SECS).ok().flatten().as_deref()),
-            load_prefs(&s),
+            (load_prefs(&s), notify, muted, blocked),
         ))
     })
     .await
@@ -300,8 +405,20 @@ async fn launch(ctx: Arc<Ctx>) {
     // Apple FoundationModels: macOS 26+ Apple silicon with Apple Intelligence on. Checked on
     // this Mac only (no network). Elsewhere every AI surface stays hidden.
     let ai_avail = tokio::task::spawn_blocking(pm_ai::availability).await.unwrap_or(pm_ai::Availability::UnsupportedDevice);
-    if let Some((crash, approve, appearance, density, preview, collapsed, merged, recent, saved, indexed, undo_secs, (app_prefs, keymap))) =
-        prefs
+    if let Some((
+        crash,
+        approve,
+        appearance,
+        density,
+        preview,
+        collapsed,
+        merged,
+        recent,
+        saved,
+        indexed,
+        undo_secs,
+        ((app_prefs, keymap), notify_prefs, muted, blocked),
+    )) = prefs
     {
         let saved_appearance = if crate::theme::cli_appearance().is_none() { appearance } else { None };
         if let Some(a) = saved_appearance {
@@ -324,6 +441,11 @@ async fn launch(ctx: Arc<Ctx>) {
             s.undo_send_secs = undo_secs;
             s.prefs = app_prefs;
             s.set_keymap_loaded(keymap);
+            if let Some(np) = notify_prefs {
+                s.macos.notify = np;
+            }
+            s.macos.muted_threads = muted.into_iter().collect();
+            s.macos.blocked_senders = blocked.into_iter().collect();
             let ai_on = s.prefs.privacy.ai_summaries;
             s.set_ai_status(ai_avail, ai_on);
         });
@@ -1031,11 +1153,49 @@ pub fn delete_account() {
 
 /// Saves a device-only preference (`pref.*`; never synced).
 pub fn set_pref(key: &'static str, value: &'static str) {
+    set_pref_owned(key, value.to_owned());
+}
+
+/// Saves a dynamic device-only preference string (`pref.*`; never synced).
+pub fn set_pref_owned(key: &'static str, value: String) {
     let Some(ctx) = ctx() else { return };
     let c = ctx.clone();
     ctx.rt.spawn_blocking(move || {
         if let Some(s) = open_store(&c) {
-            let _ = s.set_kv(key, value);
+            let _ = s.set_kv(key, &value);
+        }
+    });
+}
+
+/// Triggers an immediate sync pass for all stored accounts.
+pub fn sync_all() {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let c2 = c.clone();
+        let accounts = tokio::task::spawn_blocking(move || open_store(&c2).and_then(|s| s.accounts().ok()).unwrap_or_default())
+            .await
+            .unwrap_or_default();
+        for a in accounts {
+            spawn_sync_once(&c, a);
+        }
+    });
+}
+
+/// Triggers an immediate sync pass for one account by id.
+pub fn sync_account_id(id: AccountId) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let c2 = c.clone();
+        let acct = tokio::task::spawn_blocking(move || {
+            open_store(&c2).and_then(|s| s.accounts().ok()).and_then(|list| list.into_iter().find(|a| a.id == id))
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(a) = acct {
+            spawn_sync_once(&c, a);
         }
     });
 }
@@ -1605,9 +1765,10 @@ async fn sync_once(c: &Arc<Ctx>, account: &Account) -> Result<(), pm_sync::Error
     let deltas = provider.sync_deltas(&reqs, SYNC_LIMIT).await?;
     let c2 = c.clone();
     let a2 = account.clone();
-    let ruled = tokio::task::spawn_blocking(move || -> Result<usize, pm_sync::Error> {
+    let (ruled, fresh_inbox) = tokio::task::spawn_blocking(move || -> Result<(usize, Vec<pm_core::MessageMeta>), pm_sync::Error> {
         let mut store = open_store(&c2).ok_or_else(|| pm_sync::Error::Other("couldn't open the local store".into()))?;
         let mut ruled = 0;
+        let mut all_fresh = Vec::new();
         for (m, d) in wanted.iter().zip(deltas) {
             // New inbox mail goes through the rules that run on this Mac (iCloud, Resend, IMAP
             // without Sieve). Only mail that arrived since the last pass, never the first sync.
@@ -1620,16 +1781,18 @@ async fn sync_once(c: &Arc<Ctx>, account: &Account) -> Result<(), pm_sync::Error
             pm_sync::store_delta(&mut store, m, d)?;
             if !fresh.is_empty() {
                 ruled += crate::rules::run_local(&mut store, &a2, &fresh, crate::compose::now());
+                all_fresh.extend(fresh);
             }
         }
-        Ok(ruled)
+        Ok((ruled, all_fresh))
     })
     .await
     .map_err(|e| pm_sync::Error::Other(e.to_string()))??;
     if ruled > 0 {
         kick_ops();
     }
-    c.handle.update(|s, tx| {
+    let notify_email = account.email.clone();
+    c.handle.update(move |s, tx| {
         s.last_sync = Some(std::time::SystemTime::now());
         s.syncing_accounts.clear();
         // New mail glides in (`arrive-row`): a sync commit has no input behind it, so Rune would
@@ -1637,6 +1800,23 @@ async fn sync_once(c: &Arc<Ctx>, account: &Account) -> Result<(), pm_sync::Error
         if s.reload_arrivals() {
             tx.animated();
             tx.scroll_to("list-scroll", 0.0, 0.0);
+        }
+        if !fresh_inbox.is_empty() {
+            let own: Vec<String> = s.accounts.iter().map(|a| a.email.clone()).collect();
+            let now_mins = crate::macos::notify::current_local_mins();
+            for msg in &fresh_inbox {
+                if let Some(decision) = crate::macos::notify::should_notify(
+                    &s.macos.notify,
+                    msg,
+                    &notify_email,
+                    &own,
+                    &s.macos.muted_threads,
+                    &s.macos.blocked_senders,
+                    now_mins,
+                ) {
+                    crate::macos::notify::post_mail(&s.macos.notify, msg, &notify_email, decision.play_sound);
+                }
+            }
         }
     });
     Ok(())

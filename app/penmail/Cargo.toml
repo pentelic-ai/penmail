@@ -31,13 +31,16 @@ base64.workspace = true
 # `native-file-dialog`: the real macOS Save panel for "Save as file" (recovery key). Without it
 # `Tx::save_file` has no native dialog and the button silently does nothing.
 rune = { workspace = true, features = ["native-file-dialog"] }
+rune-notify.workspace = true
 tokio.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true
 time.workspace = true
+url.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2.workspace = true
+block2.workspace = true
 objc2-foundation.workspace = true
 objc2-app-kit.workspace = true
 

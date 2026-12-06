@@ -1946,3 +1946,158 @@ fn ai_mock_provider_end_to_end_flows_into_app_state() {
     assert!(rt.find("ai-quick-reply-1").is_some());
     assert!(rt.find("briefing-ai-slot").is_some());
 }
+
+#[test]
+fn settings_notifications_toggles_quiet_hours_and_vips() {
+    let mut rt = rt(crate::sample::inbox);
+    click(&mut rt, "open-settings");
+    click(&mut rt, "set-notifications");
+    assert_eq!(rt.state.settings.as_ref().map(|s| s.section), Some(crate::settings::Section::Notifications));
+
+    let was_needs = rt.state.macos.notify.only_needs_reply;
+    click(&mut rt, "notify-only-needs-reply");
+    assert_eq!(rt.state.macos.notify.only_needs_reply, !was_needs);
+
+    let was_quiet = rt.state.macos.notify.quiet_hours_enabled;
+    click(&mut rt, "notify-quiet-toggle");
+    assert_eq!(rt.state.macos.notify.quiet_hours_enabled, !was_quiet);
+
+    let prev_seq = rt.state.macos.test_banner_seq;
+    click(&mut rt, "notify-send-test");
+    assert_eq!(rt.state.macos.test_banner_seq, prev_seq + 1);
+    assert!(rt.state.notice.is_some());
+
+    let before_vips = rt.state.macos.notify.vips.len();
+    click(&mut rt, "vip-add-btn");
+    assert!(rt.state.macos.vip_input.is_some());
+    type_into(&mut rt, "vip-add-input", "theo@oakline.example");
+    press(&mut rt, Key::Enter);
+    assert!(rt.state.macos.vip_input.is_none());
+    assert_eq!(rt.state.macos.notify.vips.len(), before_vips + 1);
+    assert_eq!(rt.state.macos.notify.vips.last().unwrap().address, "theo@oakline.example");
+
+    let idx = rt.state.macos.notify.vips.len() - 1;
+    assert_eq!(rt.state.macos.notify.vips[idx].schedule, crate::macos::notify::VipSchedule::Always);
+    settle(&mut rt);
+    click(&mut rt, &format!("vip-sched-{idx}"));
+    assert_eq!(rt.state.macos.notify.vips[idx].schedule, crate::macos::notify::VipSchedule::Daytime);
+}
+
+#[test]
+fn context_menu_opens_on_right_click_triggers_reply_as_and_dismisses() {
+    let mut rt = rt(crate::sample::inbox);
+    let first_id = rt.state.items[0].meta.id.to_string();
+    let (x, y) = rt.find(&first_id).expect("first row");
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    rt.frame(1.0 / 60.0);
+    assert!(matches!(rt.state.macos.context_menu.as_ref().map(|m| &m.kind), Some(crate::macos::menus::ContextMenuKind::MessageRow { .. })));
+
+    // Open Reply as submenu and pick the second sending identity
+    click(&mut rt, "ctx-reply-as");
+    assert_eq!(rt.state.macos.context_menu.as_ref().and_then(|m| m.submenu), Some(crate::macos::menus::RowSubmenu::ReplyAs));
+    click(&mut rt, "ctx-reply-as-1");
+    assert!(rt.state.macos.context_menu.is_none());
+    assert!(rt.state.compose.is_some());
+    assert_eq!(rt.state.compose.as_ref().unwrap().from, 1);
+
+    // Close compose cleanly (C's header: discard), settle exit animation, right-click again, Escape dismisses
+    // Reply-as lands in C's inline reply; close it the way its own Esc does.
+    rt.update(|s, _| s.close_compose());
+    settle(&mut rt);
+    assert!(rt.state.compose.is_none());
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.macos.context_menu.is_some());
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.macos.context_menu.is_none());
+
+    // Right-click a sidebar account and expand its folder tree
+    let (ax, ay) = rt.find("f-acct-sample-0").expect("sidebar account");
+    rt.secondary_down(ax, ay);
+    rt.secondary_up(ax, ay);
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "ctx-acct-expand");
+    assert!(rt.state.inbox.expanded_accounts.contains(&pm_core::AccountId::new("sample-0")));
+}
+
+#[test]
+fn cross_account_drop_and_folder_reorder_work_and_undo() {
+    let mut rt = rt(crate::sample::inbox);
+    let target_acct = rt.state.accounts[1].clone();
+    rt.state.expand_account(&target_acct.id);
+    rt.frame(1.0 / 60.0);
+    let folders = rt.state.account_folders(&target_acct.id);
+    let invoices = folders.iter().find(|m| m.name == "Invoices").cloned().expect("Invoices folder");
+
+    // Drag message from sample-0 onto sample-1/Invoices (cross-account copy-then-archive)
+    let src_id = rt.state.items[0].meta.id.clone();
+    assert_ne!(rt.state.items[0].meta.account, target_acct.id);
+    let before_len = rt.state.items.len();
+    rt.state.drop_message_on_target(
+        &src_id,
+        crate::macos::drag::DropTarget::Mailbox {
+            account_id: target_acct.id.clone(),
+            account_label: target_acct.label().to_owned(),
+            account_color: target_acct.color,
+            mailbox_id: invoices.id.clone(),
+            mailbox_name: invoices.name.clone(),
+            remote_name: invoices.remote_name.clone(),
+            role: invoices.role,
+        },
+    );
+    assert_eq!(rt.state.items.len(), before_len - 1);
+    assert!(rt.state.notice.as_ref().is_some_and(|(msg, _)| msg.contains("Copied to")));
+
+    // Undo restores the archived source item
+    assert!(rt.state.undo_last());
+    assert_eq!(rt.state.items.len(), before_len);
+
+    // Reordering within the account goes through A's sidebar tree (one folder order).
+    let first_id = folders[1].id.clone();
+    let last_id = folders.last().unwrap().id.clone();
+    rt.state.reorder_folder(target_acct.id.clone(), last_id.clone(), 1);
+    let after = rt.state.account_folders(&target_acct.id);
+    assert_eq!(after[1].id, last_id);
+    assert_eq!(after[2].id, first_id);
+}
+
+#[test]
+fn mailto_and_message_links_open_compose_and_select() {
+    let mut rt = rt(crate::sample::inbox);
+    let second_id = rt.state.items[2].meta.id.clone();
+    let link = crate::macos::services::format_message_link(&second_id);
+
+    rt.state.open_settings(crate::settings::Section::Notifications);
+    rt.update(move |s, tx| crate::on_open_url(s, &link, tx));
+    assert!(rt.state.settings.is_none());
+    assert_eq!(rt.state.selected, Some(2));
+
+    rt.update(|s, tx| crate::on_open_url(s, "mailto:jordan@brightwater.example?subject=Q3%20Export&body=Ready%20for%20review", tx));
+    let compose = rt.state.compose.as_ref().expect("compose opened from mailto");
+    assert_eq!(compose.to.text, "jordan@brightwater.example");
+    assert_eq!(compose.subject.text, "Q3 Export");
+    assert!(compose.body.text.starts_with("Ready for review"));
+}
+
+#[test]
+fn menubar_popover_filters_accounts_and_archives_in_place() {
+    let mut s = AppState::new();
+    crate::sample::inbox(&mut s);
+    s.macos.menubar.hovered_row = s.items.first().map(|it| it.meta.id.clone());
+    let mut rt = Runtime::new(s, crate::ui::menubar::window_view, (320.0, 420.0), Env { system_dark: true, scale: 2.0 });
+    rt.frame(0.0);
+    assert!(rt.find("menubar-popover").is_some());
+
+    // Filter by first account dot, then reset to All
+    click(&mut rt, "mb-dot-sample-0");
+    assert_eq!(rt.state.macos.menubar.account_filter, Some(pm_core::AccountId::new("sample-0")));
+    click(&mut rt, "mb-filter-all");
+    assert_eq!(rt.state.macos.menubar.account_filter, None);
+
+    // Hover row 0 quick Archive removes the message
+    let before = rt.state.items.len();
+    click(&mut rt, "mb-archive-0");
+    assert_eq!(rt.state.items.len(), before - 1);
+}

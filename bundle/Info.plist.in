@@ -32,6 +32,50 @@
 				<string>@SCHEME@</string>
 			</array>
 		</dict>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>Mailto URL</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>mailto</string>
+			</array>
+		</dict>
+	</array>
+	<key>NSServices</key>
+	<array>
+		<dict>
+			<key>NSMenuItem</key>
+			<dict>
+				<key>default</key>
+				<string>Send with Penmail</string>
+			</dict>
+			<key>NSMessage</key>
+			<string>sendWithPenmail</string>
+			<key>NSPortName</key>
+			<string>Penmail</string>
+			<key>NSSendTypes</key>
+			<array>
+				<string>NSStringPboardType</string>
+				<string>public.utf8-plain-text</string>
+				<string>public.url</string>
+			</array>
+		</dict>
+		<dict>
+			<key>NSMenuItem</key>
+			<dict>
+				<key>default</key>
+				<string>New Penmail Message with Selection</string>
+			</dict>
+			<key>NSMessage</key>
+			<string>sendWithPenmail</string>
+			<key>NSPortName</key>
+			<string>Penmail</string>
+			<key>NSSendTypes</key>
+			<array>
+				<string>NSStringPboardType</string>
+				<string>public.utf8-plain-text</string>
+			</array>
+		</dict>
 	</array>
 	<key>LSMinimumSystemVersion</key>
 	<string>15.0</string>

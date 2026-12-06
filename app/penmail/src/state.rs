@@ -395,6 +395,8 @@ pub struct AppState {
     pub keymap: crate::keys::Keymap,
     /// On-device AI (Apple FoundationModels): thread summaries, quick replies, morning briefing.
     pub ai: crate::ai::AiState,
+    /// macOS integration state (notifications, Dock badge, menu bar extra, context menus, drag-and-drop).
+    pub macos: crate::macos::MacosState,
 }
 
 impl AppState {
@@ -470,6 +472,7 @@ impl AppState {
             compose_spec_board: false,
             prefs: crate::settings::Prefs::default(),
             keymap: crate::keys::Keymap::default(),
+            macos: crate::macos::MacosState::default(),
         }
     }
 
@@ -2818,4 +2821,346 @@ pub fn device_name() -> String {
         }
     }
     "Mac".into()
+}
+
+/// Package G (macOS integration) helpers on [`AppState`].
+impl AppState {
+    /// Selects a message by id if present in the current list.
+    pub fn select_message_id(&mut self, id: &MessageId) -> bool {
+        if let Some(idx) = self.items.iter().position(|it| &it.meta.id == id) {
+            self.select(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Applies `action` to an explicit `message_id` (used by context menus, notifications, and menu bar extra).
+    pub fn act_on_message(&mut self, id: &MessageId, action: pm_core::MailAction) {
+        let prev = self.selected;
+        if self.select_message_id(id) {
+            if matches!(
+                action,
+                pm_core::MailAction::Seen { on: true }
+                    | pm_core::MailAction::MoveToRole { .. }
+                    | pm_core::MailAction::CopyThenArchive { .. }
+            ) {
+                crate::macos::notify::remove_message(id);
+            }
+            self.act(action);
+            if let Some(p) = prev
+                && p < self.items.len()
+                && self.items[p].meta.id != *id
+                && !self.items.is_empty()
+            {
+                self.selected = Some(p.min(self.items.len() - 1));
+            }
+        }
+    }
+
+    /// Snoozes an explicit `message_id` until Unix timestamp `until`.
+    pub fn snooze_message(&mut self, id: &MessageId, until: i64) {
+        if self.select_message_id(id) {
+            crate::macos::notify::remove_message(id);
+            self.snooze_selected(until);
+        }
+    }
+
+    /// Opens the composer pre-populated from a `mailto:` URL or macOS Services selection.
+    pub fn open_mailto(&mut self, draft: &crate::macos::services::MailtoDraft) {
+        self.settings = None;
+        self.phase = Phase::Inbox;
+        if self.accounts.is_empty() {
+            self.notice = Some(("Add a mailbox before composing a message".into(), true));
+            return;
+        }
+        let mut c = Compose::new_message(self.sender_choices(), self.accounts.first().map(|a| &a.id));
+        if !draft.to.is_empty() {
+            c.to = TextEdit::new(draft.to.join(", "));
+        }
+        if !draft.cc.is_empty() {
+            c.cc = TextEdit::new(draft.cc.join(", "));
+            c.show_cc = true;
+        }
+        if !draft.bcc.is_empty() {
+            c.bcc = TextEdit::new(draft.bcc.join(", "));
+            c.show_cc = true;
+        }
+        if let Some(subj) = &draft.subject {
+            c.subject = TextEdit::new(subj.clone());
+        }
+        if let Some(body) = &draft.body {
+            c.body = TextEdit::new(format!("{body}{}", c.body.text)).with_return_inserts_newline(true);
+        }
+        c.in_reply_to = draft.in_reply_to.clone();
+        self.compose = Some(c);
+    }
+
+    /// Opens a reply to `msg_id` with a specific sending identity pre-selected (`Reply as…`).
+    pub fn open_reply_as(&mut self, msg_id: &MessageId, account_id: &AccountId, email: &str) {
+        self.compose = None;
+        if !self.select_message_id(msg_id) {
+            return;
+        }
+        self.open_answer(pm_core::DraftKind::Reply);
+        if let Some(c) = self.compose.as_mut()
+            && let Some(pos) = c.choices.iter().position(|ch| &ch.account == account_id && ch.address.email.eq_ignore_ascii_case(email))
+        {
+            c.from = pos;
+        }
+    }
+
+    /// Sends a quick inline reply from a macOS Notification Center inline-reply action.
+    pub fn send_quick_reply(&mut self, msg_id: &MessageId, reply_text: &str) {
+        if !self.select_message_id(msg_id) {
+            return;
+        }
+        self.compose = None;
+        self.open_answer(pm_core::DraftKind::Reply);
+        if let Some(c) = self.compose.as_mut() {
+            c.body = TextEdit::new(format!("{}{}", reply_text.trim(), c.body.text)).with_return_inserts_newline(true);
+        }
+        self.send_compose();
+        crate::macos::notify::remove_message(msg_id);
+    }
+
+    /// Executes a drag-and-drop onto a sidebar folder target (same-account move, or cross-account
+    /// copy-then-archive through the op log).
+    pub fn drop_message_on_target(&mut self, msg_id: &MessageId, target: crate::macos::drag::DropTarget) {
+        let Some(item) = self.items.iter().find(|it| &it.meta.id == msg_id).cloned() else {
+            return;
+        };
+        let cross = target.is_cross_account(&item.meta.account);
+        let dst_label = target.destination_label();
+        let action = match target {
+            crate::macos::drag::DropTarget::Role { role, .. } => pm_core::MailAction::MoveToRole { role },
+            crate::macos::drag::DropTarget::AccountInbox { account_id, .. } => {
+                let target_mb = pm_core::MailboxId::for_remote(&account_id, "INBOX");
+                if cross {
+                    pm_core::MailAction::CopyThenArchive {
+                        target_account: account_id,
+                        target_mailbox: target_mb,
+                        target_remote_name: "INBOX".into(),
+                    }
+                } else {
+                    pm_core::MailAction::MoveToRole { role: MailboxRole::Inbox }
+                }
+            }
+            crate::macos::drag::DropTarget::Mailbox { account_id, mailbox_id, remote_name, .. } => {
+                if cross {
+                    pm_core::MailAction::CopyThenArchive {
+                        target_account: account_id,
+                        target_mailbox: mailbox_id,
+                        target_remote_name: remote_name,
+                    }
+                } else {
+                    pm_core::MailAction::MoveTo { mailbox: mailbox_id }
+                }
+            }
+        };
+        self.act_on_message(msg_id, action);
+        if cross {
+            self.toast(&format!("Copied to {dst_label} & archived"));
+            self.notice = Some((format!("Copied to {dst_label} & archived · z to undo"), false));
+        } else {
+            self.toast(&format!("Moved to {dst_label}"));
+            self.notice = Some((format!("Moved to {dst_label} · z to undo"), false));
+        }
+    }
+
+    /// Toggles mute on the currently selected thread.
+    pub fn toggle_mute_selected(&mut self) {
+        if let Some(id) = self.selected_item().map(|it| it.meta.id.clone()) {
+            self.toggle_mute_message(&id);
+        }
+    }
+
+    /// Toggles notification mute on `msg_id`'s thread and persists locally.
+    pub fn toggle_mute_message(&mut self, msg_id: &MessageId) {
+        let Some(thread) = self.items.iter().find(|it| &it.meta.id == msg_id).map(|it| it.meta.thread.clone()) else {
+            return;
+        };
+        if self.macos.muted_threads.remove(&thread) {
+            self.toast("Thread unmuted");
+        } else {
+            self.macos.muted_threads.insert(thread);
+            self.toast("Thread muted");
+        }
+        if !self.sample {
+            let list: Vec<String> = self.macos.muted_threads.iter().map(|t| t.as_str().to_owned()).collect();
+            if let Ok(json) = serde_json::to_string(&list) {
+                crate::worker::set_pref_owned(crate::macos::notify::pref_keys::MUTED_THREADS, json);
+            }
+        }
+    }
+
+    /// Blocks the sender of the selected message.
+    pub fn block_selected_sender(&mut self) {
+        if let Some(id) = self.selected_item().map(|it| it.meta.id.clone()) {
+            self.block_message_sender(&id);
+        }
+    }
+
+    /// Blocks the sender of `msg_id` (silences future notifications and moves message to Trash).
+    pub fn block_message_sender(&mut self, msg_id: &MessageId) {
+        let Some(addr) = self
+            .items
+            .iter()
+            .find(|it| &it.meta.id == msg_id)
+            .and_then(|it| it.meta.from.as_ref())
+            .map(|a| a.email.trim().to_ascii_lowercase())
+        else {
+            return;
+        };
+        self.macos.blocked_senders.insert(addr.clone());
+        if !self.sample {
+            let list: Vec<String> = self.macos.blocked_senders.iter().cloned().collect();
+            if let Ok(json) = serde_json::to_string(&list) {
+                crate::worker::set_pref_owned(crate::macos::notify::pref_keys::BLOCKED_SENDERS, json);
+            }
+        }
+        self.act_on_message(msg_id, pm_core::MailAction::MoveToRole { role: MailboxRole::Trash });
+        self.toast(&format!("Blocked {addr}"));
+    }
+
+    /// Toggles a local label on `msg_id` (context menu Label submenu).
+    pub fn toggle_message_label(&mut self, msg_id: &MessageId, label: &str) {
+        let entry = self.macos.message_labels.entry(msg_id.clone()).or_default();
+        if let Some(pos) = entry.iter().position(|l| l == label) {
+            entry.remove(pos);
+            self.toast(&format!("Removed label {label}"));
+        } else {
+            entry.push(label.to_owned());
+            self.toast(&format!("Labeled {label}"));
+        }
+    }
+
+    /// An account's sidebar folders in A's tree order (`inbox.folder_orders`), for G's drop
+    /// targets and the context menu's Move to submenu.
+    pub fn account_folders(&self, account_id: &AccountId) -> Vec<pm_core::Mailbox> {
+        let Some(acct) = self.account(account_id) else { return Vec::new() };
+        let ord = self.inbox.folder_orders.get(account_id).map(Vec::as_slice).unwrap_or(&[]);
+        crate::inbox_view::build_account_tree(acct, &self.inbox.mailboxes, ord).into_iter().map(|n| n.mailbox).collect()
+    }
+
+    /// Expands an account's folder tree (G's drag auto-expand and context menu).
+    pub fn expand_account(&mut self, account_id: &AccountId) {
+        self.ensure_account_folders(account_id);
+        self.inbox.expanded_accounts.insert(account_id.clone());
+    }
+
+    /// Sample scenes only: gives an account that has just an Inbox a few user folders so the
+    /// drag-to-folder and Move to scenes have targets. Live accounts read `inbox.mailboxes` from
+    /// the store (`reload_from_store`).
+    pub fn ensure_account_folders(&mut self, account_id: &AccountId) {
+        if !self.sample || self.inbox.mailboxes.iter().any(|m| &m.account == account_id && m.role == MailboxRole::Other) {
+            return;
+        }
+        let names: &[(&str, MailboxRole, u32)] = if account_id.as_str().contains('1') {
+            &[("Invoices", MailboxRole::Other, 3), ("Payouts", MailboxRole::Other, 18), ("Tax 2026", MailboxRole::Other, 12)]
+        } else {
+            &[("Clients", MailboxRole::Other, 5), ("Escalations", MailboxRole::Other, 2), ("Archive · FY25", MailboxRole::Archive, 0)]
+        };
+        if !self.inbox.mailboxes.iter().any(|m| &m.account == account_id && m.role == MailboxRole::Inbox) {
+            self.inbox.mailboxes.push(pm_core::Mailbox {
+                id: pm_core::MailboxId::for_remote(account_id, "INBOX"),
+                account: account_id.clone(),
+                remote_name: "INBOX".into(),
+                name: "Inbox".into(),
+                role: MailboxRole::Inbox,
+                uid_validity: Some(1),
+                unread: 0,
+                total: 4,
+            });
+        }
+        for (name, role, unread) in names {
+            self.inbox.mailboxes.push(pm_core::Mailbox {
+                id: pm_core::MailboxId::for_remote(account_id, name),
+                account: account_id.clone(),
+                remote_name: (*name).into(),
+                name: (*name).into(),
+                role: *role,
+                uid_validity: Some(1),
+                unread: *unread,
+                total: *unread + 4,
+            });
+        }
+    }
+
+    /// Persists `s.macos.notify` to the local encrypted SQLite `kv` store (`pref.notify.config`).
+    pub fn persist_notify_prefs(&mut self) {
+        if !self.sample {
+            crate::worker::set_pref_owned(crate::macos::notify::pref_keys::CONFIG, self.macos.notify.to_json());
+        }
+        self.macos.last_dock_badge = None;
+        self.macos.last_menu_sig = None;
+    }
+
+    /// Requests macOS to set Penmail as the default `mailto:` handler.
+    pub fn request_default_mail_app(&mut self) {
+        if self.sample {
+            self.notice = Some(("Registered Penmail as default mail app".into(), false));
+            return;
+        }
+        let handle = crate::worker::handle();
+        crate::macos::services::set_as_default_mail_app(move |res| {
+            if let Some(h) = handle {
+                h.update(move |s, _| {
+                    s.macos.last_menu_sig = None;
+                    s.notice = Some(match res {
+                        Ok(()) => ("Penmail is now your default mail app".into(), false),
+                        Err(e) => (e, true),
+                    });
+                });
+            }
+        });
+    }
+
+    /// Triggers an immediate sync pass across all connected accounts.
+    pub fn sync_all_accounts(&mut self) {
+        if self.sample {
+            self.toast("All mailboxes synced");
+            return;
+        }
+        crate::worker::sync_all();
+    }
+
+    /// Triggers an immediate sync pass for one account.
+    pub fn sync_account(&mut self, account_id: &AccountId) {
+        if self.sample {
+            self.toast("Mailbox synced");
+            return;
+        }
+        crate::worker::sync_account_id(account_id.clone());
+    }
+
+    /// Marks every currently visible unread message as read.
+    pub fn mark_all_visible_read(&mut self) {
+        let ids: Vec<MessageId> = self
+            .visible()
+            .into_iter()
+            .filter_map(|idx| {
+                let it = &self.items[idx];
+                it.meta.unread().then(|| it.meta.id.clone())
+            })
+            .collect();
+        for id in ids {
+            self.act_on_message(&id, pm_core::MailAction::Seen { on: true });
+        }
+    }
+
+    /// Marks every unread message in `account_id` as read.
+    pub fn mark_account_read(&mut self, account_id: &AccountId) {
+        let ids: Vec<MessageId> =
+            self.items.iter().filter(|it| &it.meta.account == account_id && it.meta.unread()).map(|it| it.meta.id.clone()).collect();
+        for id in ids {
+            self.act_on_message(&id, pm_core::MailAction::Seen { on: true });
+        }
+    }
+
+    /// Messages awaiting a human reply (used by Dock badge and Menu Bar Extra popover).
+    pub fn needs_reply_items(&self) -> Vec<ListItem> {
+        let own: Vec<String> = self.accounts.iter().map(|a| a.email.clone()).collect();
+        self.items.iter().filter(|it| crate::macos::notify::looks_needs_reply(&it.meta, &own)).cloned().collect()
+    }
 }

@@ -36,6 +36,7 @@ pm-ai = { path = "crates/pm-ai" }
 # same URL and rev (Rune's crates/rune/README.md, "Depending on Rune"). Bump all of them together.
 rune = { git = "https://github.com/anomalyco/rune", rev = "05dcf2b7eb50ba58de38ce3c6d6462442411fa37" }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "05dcf2b7eb50ba58de38ce3c6d6462442411fa37", default-features = false }
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "05dcf2b7eb50ba58de38ce3c6d6462442411fa37" }
 
 async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio"] }
 async-trait = "0.1"
@@ -70,7 +71,7 @@ zeroize = { version = "1.9", features = ["derive"] }
 objc2 = "0.6"
 block2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSString", "NSURL", "NSURLRequest", "NSArray", "NSError", "NSGeometry", "NSObject", "NSData", "NSDictionary", "NSValue", "block2"] }
-objc2-app-kit = { version = "0.3", features = ["NSView", "NSWindow", "NSEvent", "NSResponder", "NSWorkspace", "NSColor", "NSPasteboard", "objc2-core-foundation"] }
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSView", "NSWindow", "NSEvent", "NSResponder", "NSWorkspace", "NSColor", "NSPasteboard", "NSMenu", "NSMenuItem", "NSDockTile", "NSSound", "NSImage", "objc2-core-foundation"] }
 objc2-web-kit = { version = "0.3", features = ["WKWebView", "WKWebViewConfiguration", "WKPreferences", "WKWebpagePreferences", "WKWebsiteDataStore", "WKNavigationDelegate", "WKNavigationAction", "WKNavigation", "WKContentRuleList", "WKContentRuleListStore", "WKUserContentController", "WKFrameInfo", "WKUIDelegate", "WKWindowFeatures", "objc2-app-kit", "block2"] }
 objc2-core-foundation = { version = "0.3", features = ["CFCGTypes"] }
 

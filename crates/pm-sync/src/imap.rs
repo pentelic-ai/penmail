@@ -451,7 +451,8 @@ impl Provider for ImapProvider {
         if ops.is_empty() {
             return Vec::new();
         }
-        let needs_boxes = ops.iter().any(|o| matches!(o.action, pm_core::MailAction::MoveToRole { .. }));
+        let needs_boxes =
+            ops.iter().any(|o| matches!(o.action, pm_core::MailAction::MoveToRole { .. } | pm_core::MailAction::CopyThenArchive { .. }));
         let boxes = if needs_boxes {
             match self.list_mailboxes().await {
                 Ok(b) => b,
@@ -475,6 +476,10 @@ impl Provider for ImapProvider {
         }
         let _ = s.logout().await;
         out
+    }
+
+    async fn append_raw(&self, mailbox: &str, raw: &[u8], seen: bool) -> Result<()> {
+        self.append(mailbox, raw, seen).await
     }
 }
 
@@ -824,7 +829,7 @@ impl ImapProvider {
                 let _: Vec<_> = st.try_collect().await.map_err(imap_err)?;
                 Ok(crate::Applied::Done(None))
             }
-            A::MoveToRole { .. } | A::MoveTo { .. } | A::Restore { .. } => {
+            A::MoveToRole { .. } | A::MoveTo { .. } | A::Restore { .. } | A::CopyThenArchive { .. } => {
                 let dest = match &op.action {
                     A::MoveToRole { role } => match dest_of(*role) {
                         Some(d) => d,
@@ -835,6 +840,13 @@ impl ImapProvider {
                             name.to_owned()
                         }
                         None => return Err(Error::Imap(format!("this account has no {} folder", role.as_str()))),
+                    },
+                    A::CopyThenArchive { .. } => match dest_of(MailboxRole::Archive) {
+                        Some(d) => d,
+                        None => {
+                            s.create("Archive").await.map_err(imap_err)?;
+                            "Archive".to_owned()
+                        }
                     },
                     A::MoveTo { mailbox } | A::Restore { to: mailbox } => remote_name(mailbox, &self.account),
                     _ => unreachable!(),

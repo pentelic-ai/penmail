@@ -218,6 +218,10 @@ pub mod haptic {
     pub const UNDO_SEND: Haptic = Haptic::Impact(ImpactStrength::Medium);
     /// An SMTP or auth error (`generic` ×2, a knock); the second follows 140 ms later.
     pub const ERROR: Haptic = Haptic::Impact(ImpactStrength::Heavy);
+    /// Message row or folder lifts into a drag (`alignment`, a crisp pick-up detent).
+    pub const DRAG_LIFT: Haptic = Haptic::Impact(ImpactStrength::Light);
+    /// Dragged message crosses onto a valid sidebar drop folder (`levelChange`).
+    pub const DROP_TARGET: Haptic = Haptic::Selection;
 }
 
 /// Plays the haptics state asked for since the last frame. Call from `poll`.
@@ -445,6 +449,13 @@ pub fn looped_shadow(e: El, c: rune::Color) -> El {
     e.box_shadow(rune::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.0, color: c, inset: true })
         .shadow_sequence(rune::ShadowSequence::new(PULSE).repeating())
 }
+/// `dragfloat` (states-09): floating dragged message card gently bobs 3 pt over 2.6 s.
+pub const DRAG_FLOAT: &[Beat] =
+    &[Beat::new(0.0), Beat::new(1.3).translate(0.0, -3.0).easing(EASE_IN_OUT), Beat::new(2.6).translate(0.0, 0.0).easing(EASE_IN_OUT)];
+
+/// `dropglow` (states-09): active sidebar folder drop target pulses gently over 1.8 s.
+pub const DROP_GLOW: &[Beat] =
+    &[Beat::new(0.0).opacity(1.0), Beat::new(0.9).opacity(0.78).easing(EASE_IN_OUT), Beat::new(1.8).opacity(1.0).easing(EASE_IN_OUT)];
 
 /// Runs a repeating keyframe loop on `e`.
 pub fn looped(e: El, beats: &'static [Beat]) -> El {

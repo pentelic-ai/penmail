@@ -860,6 +860,11 @@ pub(super) fn list(s: &AppState, i: &Ink) -> El {
                 ))
                 .font(mono(size::XS))
                 .color(i.accent)
+            } else if let Some(drag) = &s.macos.drag.row {
+                // G's drag (`states-09`): the header counts what's in flight.
+                text(format!("moving {} thread{}", drag.thread_count, if drag.thread_count == 1 { "" } else { "s" }))
+                    .font(mono(size::XS))
+                    .color(i.accent)
             } else if s.inbox.merged_mode && s.folder == Folder::AllInboxes {
                 let (seg_shell, seg_msg, seg_conv) = segmented(i, "view-mode-seg", "Messages", "Conversations", true, 24.0);
                 seg_shell

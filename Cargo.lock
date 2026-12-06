@@ -3255,6 +3255,7 @@ name = "penmail"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "block2 0.6.2",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
@@ -3269,10 +3270,12 @@ dependencies = [
  "pm-vault",
  "reqwest",
  "rune",
+ "rune-notify",
  "serde",
  "serde_json",
  "time",
  "tokio",
+ "url",
 ]
 
 [[package]]
@@ -4169,6 +4172,22 @@ dependencies = [
 name = "rune-motion"
 version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=05dcf2b7eb50ba58de38ce3c6d6462442411fa37#05dcf2b7eb50ba58de38ce3c6d6462442411fa37"
+
+[[package]]
+name = "rune-notify"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=05dcf2b7eb50ba58de38ce3c6d6462442411fa37#05dcf2b7eb50ba58de38ce3c6d6462442411fa37"
+dependencies = [
+ "async-channel 2.5.0",
+ "async-io",
+ "block2 0.6.2",
+ "futures-lite",
+ "objc2 0.6.5",
+ "windows",
+ "windows-core",
+ "windows-registry",
+ "zbus",
+]
 
 [[package]]
 name = "rune-spell"

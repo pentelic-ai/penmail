@@ -54,7 +54,7 @@ s("kbd-tap kbd-hit j-tap k-tap", "done", "key shortcuts", "these show a key bein
 s("rowin", "done", "rows arrive", "virtual list rows new in a commit (undo, new mail) rise 4 pt and fade over 240 ms (`motion::rise`) as the stack opens; never on scroll remounts or the first frame")
 s("jk-slide", "done", "j / k / click", "one selection plane glides between rows: a `matched` element in the selected row, `matched_in_place`, `--dur-row` spring")
 s("arrive-row arrive-flash", "done", "new mail", "`AppState::reload_arrivals` marks rows a sync brought in at the top: they drop in from −10 pt under a 2 pt accent hairline that fades over 600 ms (`ARRIVE_FLASH`) and the list glides to the top. The sample plays it on F12")
-s("drag-lift dragfloat dropglow", "later", "drag to folder", "drag-and-drop of rows isn't built yet")
+s("drag-lift dragfloat dropglow", "done", "drag to folder", "row drag lifts with `motion::haptic::DRAG_LIFT`, floating card bobs via `motion::DRAG_FLOAT` (2.6 s, -3 pt), active sidebar drop folder pulses via `motion::DROP_GLOW` (1.8 s)")
 
 # ── Reply and send (motion-03) ───────────────────────────────────────
 s("winin", "done", "c / r / a / f", "`motion::window_in`: compose rises 8 pt from .985 over 240 ms as the scrim fades 200 ms")
@@ -110,7 +110,7 @@ s("routehop", "done", "accounts added", "`ui/onboarding/setup.rs`: the routing a
 s("recpulse", "done", "shortcut recorder", "`ui::settings::keyboard`: `motion::looped` pulse on the recording badge and dot")
 
 # ── Haptics and sound (motion-07) ────────────────────────────────────
-s("wave-sent wave-mail wave-err h-pulse", "done", "haptics", "the waveforms illustrate the haptics, now played through `motion::haptic`: sent `levelChange`, snooze and undo send `generic`, each From step `alignment`, an error a double `generic` 140 ms apart. Sounds stay off (opt-in in the frame; no sound setting yet). The archive swipe detent and drag lift wait for swipe and drag (package G)")
+s("wave-sent wave-mail wave-err h-pulse", "done", "haptics", "the waveforms illustrate the haptics, now played through `motion::haptic`: sent `levelChange`, snooze and undo send `generic`, each From step `alignment`, drag lift `alignment`, drop target `levelChange`, an error a double `generic` 140 ms apart; notification sounds configurable in Settings > Notifications")
 
 # ── Spec boards, marketing, brand ────────────────────────────────────
 s("puck-out puck-inout puck-linear pop-loop tap-pulse bar-120 bar-180 bar-240 bar-320 bar-600 rm-default rm-reduced", "n/a", "spec board", "curve and duration demonstrations; the tokens they show are `motion::*`, and Reduce Motion is honoured")
@@ -139,6 +139,7 @@ chipin dockin popin treein tipin heroin bargrow sb-width
 winin popin popup chk drain dockin sendpulse warnin toastin fadein cmp-grow cmp-extra
 recpulse
 sumin
+drag-lift dragfloat dropglow
 """.split())
 
 

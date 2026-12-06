@@ -10,7 +10,7 @@ SCENES=(
   welcome waiting inbox add add-imap add-microsoft add-resend compose reply reply-from forward
   undo send-failed move archived backfill search palette palette-filtered snooze shortcuts
   limit-mailboxes limit-devices offline sign-out encryption-setup encryption-unlock approve-device
-  settings-account settings-devices settings-plan settings-rules settings-privacy rules-new
+  settings-account settings-devices settings-plan settings-rules settings-privacy settings-notifications rules-new
   limit-rules send-later send-later-free first-sync syncing empty
   onboarding-welcome onboarding-providers onboarding-reconnect onboarding-microsoft onboarding-imap onboarding-resend
   onboarding-accounts onboarding-personalize onboarding-shortcuts onboarding-first-sync onboarding-first-inbox inbox-zero
@@ -21,6 +21,7 @@ SCENES=(
   settings-accounts settings-account-detail settings-identities settings-signatures settings-appearance settings-keyboard
   reading-summary morning-briefing settings-privacy-ai
   compose-autocomplete compose-markdown compose-schedule compose-templates compose-send-states compose-focus compose-drafts reply-sending
+  menubar context-menu drag-folder
 )
 for scene in "${SCENES[@]}"; do
   "$BIN" --scene "$scene" --theme dark --snap "docs/shots/$scene.png" --size 1440x900 --settle >/dev/null

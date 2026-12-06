@@ -1234,7 +1234,7 @@ impl Store {
                         Err(e) => Err(e),
                     };
                 }
-                if matches!(op.action, MailAction::MoveToRole { .. } | MailAction::MoveTo { .. }) {
+                if matches!(op.action, MailAction::MoveToRole { .. } | MailAction::MoveTo { .. } | MailAction::CopyThenArchive { .. }) {
                     // Show it again where it was; the restore op moves it back on the server.
                     self.conn.execute("UPDATE messages SET hidden_by = NULL WHERE id = ?1", [op.message.as_str()])?;
                     let dest = op.dest.clone().unwrap_or_default();
@@ -1759,6 +1759,7 @@ fn op_kind(a: &MailAction) -> &'static str {
         MailAction::Seen { .. } => "seen",
         MailAction::Flagged { .. } => "flagged",
         MailAction::MoveToRole { .. } | MailAction::MoveTo { .. } => "move",
+        MailAction::CopyThenArchive { .. } => "cross_move",
         MailAction::Expunge => "expunge",
         MailAction::Restore { .. } => "restore",
     }
