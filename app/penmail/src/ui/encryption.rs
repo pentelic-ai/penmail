@@ -104,7 +104,7 @@ fn grid(i: &Ink, groups: &[String]) -> El {
             .px(20.0)
             .gap(16.0)
             .center_y()
-            .border_sides([0.0, 0.0, 0.0, if n % 3 == 0 { 0.0 } else { 1.0 }], i.border)
+            .border_sides([0.0, 0.0, 0.0, if n.is_multiple_of(3) { 0.0 } else { 1.0 }], i.border)
             .child(text(format!("{:02}", n + 1)).font(mono(size::XS)).color(i.icon))
             .child(text(g).font(mono(size::XXL).tracking(4.8)).color(i.ink).selectable(true))
     };

@@ -309,10 +309,8 @@ fn start_pairing(c: Arc<Ctx>) {
                 Err(_) => continue,
             };
             let Some(theirs) = key32(slot.responder_key.as_deref()) else { continue };
-            if slot.state == PairingState::Responded {
-                if c2.cloud.pairing_reveal(&id, &mine).await.is_err() {
-                    continue;
-                }
+            if slot.state == PairingState::Responded && c2.cloud.pairing_reveal(&id, &mine).await.is_err() {
+                continue;
             }
             if !shown {
                 shown = true;
