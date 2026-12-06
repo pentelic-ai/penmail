@@ -42,7 +42,7 @@ pub(super) fn view(s: &AppState, i: &Ink) -> (El, El) {
     }
     let mut list = col().key("accounts-list").mt(24.0).w_full().fill(i.surface).border(1.0, i.border);
     for (k, (a, st)) in s.accounts.iter().zip(&states).enumerate() {
-        list = list.child(stagger(account_row(i, k, a, *st), k, 0.05));
+        list = list.child(stagger(account_row(s, i, k, a, *st), k, 0.05));
     }
     let more = onboarding::plan_line(s);
     let add = row()
@@ -97,7 +97,7 @@ pub(super) fn view(s: &AppState, i: &Ink) -> (El, El) {
     )
 }
 
-fn account_row(i: &Ink, k: usize, a: &pm_core::Account, st: Sync) -> El {
+fn account_row(s: &AppState, i: &Ink, k: usize, a: &pm_core::Account, st: Sync) -> El {
     let right: El = match st {
         Sync::Synced { stored } => row()
             .gap(8.0)
@@ -149,9 +149,9 @@ fn account_row(i: &Ink, k: usize, a: &pm_core::Account, st: Sync) -> El {
         .center_y()
         .border_sides([if k > 0 { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0], i.border)
         .child(account_dot(a.color, 8.0))
-        .child(provider_badge(i, onboarding::choice_for(a), ProviderBadgeSize::Sm))
+        .child(provider_badge(i, s.provider_choice(a), ProviderBadgeSize::Sm))
         .child(text(a.email.clone()).font(mono(size::SM)).color(i.ink))
-        .child(text(onboarding::provider_name(a)).font(sans(size::SM, 400.0)).color(i.muted).grow(1.0).truncate())
+        .child(text(s.provider_name(a)).font(sans(size::SM, 400.0)).color(i.muted).grow(1.0).truncate())
         .child(right)
 }
 

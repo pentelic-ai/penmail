@@ -440,21 +440,7 @@ pub fn added(s: &mut AppState, id: Option<&AccountId>) {
 
 /// The add-account tile that connects `a`.
 pub fn choice_for(a: &Account) -> ProviderChoice {
-    match a.provider {
-        ProviderKind::Graph => ProviderChoice::Microsoft,
-        ProviderKind::Resend => ProviderChoice::Resend,
-        ProviderKind::Gmail => ProviderChoice::Gmail,
-        ProviderKind::Imap => {
-            let host = a.imap.as_ref().map(|i| i.imap.host.as_str()).unwrap_or("");
-            if host.ends_with("mail.me.com") {
-                ProviderChoice::ICloud
-            } else if host.ends_with("fastmail.com") {
-                ProviderChoice::Fastmail
-            } else {
-                ProviderChoice::OtherImap
-            }
-        }
-    }
+    crate::provider::choice_for(a, None)
 }
 
 /// What reconnecting `a` asks for.
@@ -759,18 +745,6 @@ pub fn sync_state(s: &AppState, a: &Account) -> Sync {
         return Sync::Queued;
     }
     Sync::Synced { stored: server.unwrap_or(stored).max(stored) }
-}
-
-/// "Microsoft 365", "Fastmail · IMAP".
-pub fn provider_name(a: &Account) -> &'static str {
-    match choice_for(a) {
-        ProviderChoice::Microsoft => "Microsoft 365",
-        ProviderChoice::Resend => "Resend Inboxes",
-        ProviderChoice::ICloud => "iCloud · IMAP",
-        ProviderChoice::Fastmail => "Fastmail · IMAP",
-        ProviderChoice::OtherImap => "IMAP / SMTP",
-        ProviderChoice::Gmail => "Google Workspace",
-    }
 }
 
 /// "12,408".

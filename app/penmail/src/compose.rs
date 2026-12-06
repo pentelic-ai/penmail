@@ -927,6 +927,17 @@ impl Compose {
 
     /// Updates autocomplete suggestions for `field` from local `contacts`.
     pub fn update_autocomplete(&mut self, field: RecipientField, contacts: &[Contact], accounts: &[Account]) {
+        self.update_autocomplete_with(field, contacts, accounts, |_| None);
+    }
+
+    /// Updates autocomplete suggestions for `field` using each account's setup [`ProviderChoice`] when known.
+    pub fn update_autocomplete_with(
+        &mut self,
+        field: RecipientField,
+        contacts: &[Contact],
+        accounts: &[Account],
+        choice_of: impl Fn(&Account) -> Option<crate::state::ProviderChoice>,
+    ) {
         let q = self.field_edit(field).text.trim().to_owned();
         if q.is_empty() {
             if self.autocomplete.as_ref().is_some_and(|a| a.field == field) {
@@ -947,7 +958,7 @@ impl Compose {
                 continue;
             }
             let Some(acct) = accounts.iter().find(|a| a.id == ct.account) else { continue };
-            let provider = provider_label(acct);
+            let provider = crate::provider::product_name(acct, choice_of(acct)).to_owned();
             suggestions.push(ContactSuggestion {
                 account: acct.id.clone(),
                 from_email: acct.email.clone(),
@@ -1266,18 +1277,6 @@ impl Compose {
     }
 }
 
-/// Human-friendly concise provider name for From pills, pickers, and autocomplete headers.
-pub fn provider_label(a: &Account) -> String {
-    match (a.provider, &a.imap) {
-        (ProviderKind::Imap, Some(s)) if s.imap.host.contains("icloud") || s.imap.host.contains("me.com") => "iCloud".into(),
-        (ProviderKind::Imap, Some(s)) if s.imap.host.contains("fastmail") => "Fastmail · IMAP".into(),
-        (ProviderKind::Imap, _) => "IMAP".into(),
-        (ProviderKind::Graph, _) => "Microsoft 365".into(),
-        (ProviderKind::Resend, _) => "Resend Inboxes".into(),
-        (p, _) => p.as_str().to_owned(),
-    }
-}
-
 /// Short signature chip name derived from an account or identity display name.
 fn short_sig_label(name: Option<&str>, email: &str) -> String {
     if let Some(n) = name.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1286,17 +1285,20 @@ fn short_sig_label(name: Option<&str>, email: &str) -> String {
     email.split('@').nth(1).and_then(|d| d.split('.').next()).unwrap_or("Default").to_owned()
 }
 
-/// Every address the person can send as: each account's identities, else its own address.
-pub fn from_choices(accounts: &[Account], identities: impl Fn(&AccountId) -> Vec<Identity>) -> Vec<FromChoice> {
+/// Every address the person can send as, resolving each account's provider label with its saved
+/// setup [`ProviderChoice`] when known.
+pub fn from_choices_with(
+    accounts: &[Account],
+    identities: impl Fn(&AccountId) -> Vec<Identity>,
+    choice_of: impl Fn(&Account) -> Option<crate::state::ProviderChoice>,
+) -> Vec<FromChoice> {
     let mut out = Vec::new();
     for a in accounts {
+        let prov = crate::provider::product_name(a, choice_of(a)).to_owned();
         let detail = match (a.provider, &a.imap) {
-            (ProviderKind::Imap, Some(s)) => format!("IMAP · {}", s.smtp.host),
-            (ProviderKind::Graph, _) => "Microsoft 365".into(),
-            (ProviderKind::Resend, _) => "Resend Inboxes".into(),
-            (p, _) => p.as_str().to_owned(),
+            (ProviderKind::Imap, Some(s)) if prov == "IMAP" => format!("IMAP · {}", s.smtp.host),
+            _ => prov.clone(),
         };
-        let prov = provider_label(a);
         let ids = identities(&a.id);
         if ids.is_empty() {
             out.push(FromChoice {

@@ -11,7 +11,7 @@ use crate::motion::{self, Enter};
 use crate::reader_state::ReadingSection;
 use crate::state::AppState;
 use crate::theme::{Ink, leading, mono, read, read_italic, sans, size};
-use crate::ui::parts::{ProviderBadgeSize, account_dot, avatar, icon_button, icon_button_active, kbd, label, provider_kind_badge};
+use crate::ui::parts::{ProviderBadgeSize, account_dot, avatar, icon_button, icon_button_active, kbd, label, provider_badge};
 
 pub fn view(s: &AppState, i: &Ink) -> El {
     let Some(rm) = &s.reader.reading_mode else {
@@ -30,7 +30,7 @@ pub fn view(s: &AppState, i: &Ink) -> El {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| from.display())
         .to_owned();
-    let provider_kind = s.account(&m.account).map(|a| a.provider).unwrap_or(pm_core::ProviderKind::Imap);
+    let provider_choice = s.account(&m.account).map(|a| s.provider_choice(a)).unwrap_or(crate::state::ProviderChoice::OtherImap);
     let pct = rm.scroll_pct.clamp(0.02, 1.0);
     let pct_int = (rm.scroll_pct * 100.0).round() as u32;
     let starred = m.flags.flagged;
@@ -178,11 +178,7 @@ pub fn view(s: &AppState, i: &Ink) -> El {
         .center_y()
         .gap(12.0)
         .child(
-            row()
-                .gap(10.0)
-                .center_y()
-                .child(provider_kind_badge(i, provider_kind, ProviderBadgeSize::Sm))
-                .child(label(&rm.eyebrow, i.muted)),
+            row().gap(10.0).center_y().child(provider_badge(i, provider_choice, ProviderBadgeSize::Sm)).child(label(&rm.eyebrow, i.muted)),
         )
         .child(text(format!("{} min read", rm.read_minutes)).font(mono(size::XS)).color(i.muted));
 

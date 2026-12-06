@@ -2290,10 +2290,12 @@ fn cross_account_copy_shows_progress_until_ops_report() {
     let mut rt = rt(crate::sample::inbox);
     rt.update(|s, _| {
         s.macos.copy_progress = Some(crate::macos::drag::CopyProgress {
+            op_id: None,
             source_email: "support@fernhill.example".into(),
             source_color: 3,
             dest_label: "billing@northwind / Invoices".into(),
             dest_color: Some(1),
+            stage: crate::macos::drag::CopyStage::Queued,
             done_text: "Copied to billing@northwind / Invoices & archived".into(),
         });
     });
@@ -2323,4 +2325,272 @@ fn states_04_replies_from_healthy_mailbox_while_outlook_needs_sign_in() {
     let c = rt.state.compose.as_ref().expect("inline reply open");
     assert_eq!(c.surface, crate::compose::ComposeSurface::Inline);
     assert_eq!(c.sender_email(), "support@fernhill.example");
+}
+
+#[test]
+fn reading_02_from_dropdown_anchors_above_pill_and_shows_product_names() {
+    let mut rt = rt(crate::sample_inbox::reading_02);
+    settle(&mut rt);
+    let els = rt.elements();
+    let pill = els.iter().find(|e| e.key.as_deref() == Some("compose-from")).expect("compose-from pill").rect;
+    let menu = els.iter().find(|e| e.key.as_deref() == Some("compose-from-menu")).expect("compose-from-menu").rect;
+    // ElementInfo.rect is [x, y, w, h]. Menu floats above the From pill (over the message) and aligns with its left edge.
+    let menu_bottom = menu[1] + menu[3];
+    assert!(menu_bottom < pill[1], "expected menu bottom ({menu_bottom}) above From pill top ({})", pill[1]);
+    assert!((menu[0] - pill[0]).abs() <= 2.0, "expected menu left ({}) aligned to From pill left ({})", menu[0], pill[0]);
+    assert!((menu[2] - 548.0).abs() <= 2.0, "expected 548 pt width matching Doop, got {}", menu[2]);
+
+    let c = rt.state.compose.as_ref().expect("inline reply open");
+    let labels: Vec<&str> = c.choices.iter().map(|ch| ch.provider_label.as_str()).collect();
+    assert_eq!(
+        labels,
+        vec!["Google Workspace", "Google Workspace", "Microsoft 365", "Microsoft 365", "Resend", "Resend", "Fastmail", "iCloud",]
+    );
+}
+
+#[test]
+fn saved_setup_provider_choice_drives_identities_hud_and_sidebar() {
+    let mut rt = rt(|s| {
+        crate::sample_inbox::inbox_unified(s);
+        // Replace account 0's host with a custom proxy host, then record ProviderChoice::Fastmail.
+        if let Some(im) = s.accounts[0].imap.as_mut() {
+            im.imap.host = "mail.custom-proxy.example".into();
+        }
+        let key = crate::rules::mailbox_key(&s.accounts[0]);
+        s.prefs.account_prefs_mut(&key).provider_choice = Some(ProviderChoice::Fastmail);
+    });
+    assert_eq!(rt.state.provider_name(&rt.state.accounts[0]), "Fastmail");
+    let choices = rt.state.sender_choices();
+    assert_eq!(choices[0].provider_label, "Fastmail");
+
+    // Account HUD shows the resolved product name.
+    rt.update(|s, _| s.account_hud = Some(1));
+    rt.frame(1.0 / 60.0);
+    let hud_texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(hud_texts.iter().any(|t| t.contains("alex@northwind.example · Fastmail")), "HUD texts: {hud_texts:?}");
+
+    // Collapsed rail tooltip includes the resolved product name.
+    rt.update(|s, _| {
+        s.account_hud = None;
+        s.inbox.sidebar_collapsed = true;
+        s.inbox.rail_hover = Some(crate::inbox_view::RailHover {
+            key: format!("f-acct-{}", s.accounts[0].id),
+            label: s.accounts[0].label().to_owned(),
+            provider: Some(s.provider_name(&s.accounts[0]).to_owned()),
+            unread: Some(9),
+            dot_hue: Some(0),
+            shortcut: Some("⌘1".into()),
+            y_hint: 300,
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    let tip_texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(tip_texts.iter().any(|t| t.contains("Fastmail")), "rail tooltip texts: {tip_texts:?}");
+}
+
+#[test]
+fn live_cross_account_copy_fake_imap_drives_progress_panel_to_undo_toast() {
+    use pm_core::{
+        Account, AccountId, Address, Endpoint, Flags, ImapSettings, Mailbox, MailboxId, MailboxRole, MessageMeta, ProviderKind, Security,
+        ThreadId,
+    };
+    use pm_sync::fake_imap::{AppendFault, FakeImap};
+
+    let tokio_rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let (mut store, src_acct, dst_acct, op_id, raw) = {
+        let mut store = pm_store::Store::open_in_memory().unwrap();
+        let src = Account {
+            id: AccountId::new("live-src"),
+            provider: ProviderKind::Imap,
+            email: "support@fernhill.example".into(),
+            display_name: Some("Fernhill support".into()),
+            color: 3,
+            imap: Some(ImapSettings {
+                imap: Endpoint::new("imap.fernhill.example", 993, Security::Plain),
+                smtp: Endpoint::new("smtp.fernhill.example", 465, Security::Plain),
+                username: "support@fernhill.example".into(),
+            }),
+            aliases: Vec::new(),
+        };
+        let dst = Account {
+            id: AccountId::new("live-dst"),
+            provider: ProviderKind::Imap,
+            email: "billing@northwind.example".into(),
+            display_name: Some("billing@northwind".into()),
+            color: 1,
+            imap: Some(ImapSettings {
+                imap: Endpoint::new("imap.gmail.com", 993, Security::Plain),
+                smtp: Endpoint::new("smtp.gmail.com", 465, Security::Plain),
+                username: "billing@northwind.example".into(),
+            }),
+            aliases: Vec::new(),
+        };
+        store.upsert_account(&src).unwrap();
+        store.upsert_account(&dst).unwrap();
+        let src_inbox = Mailbox {
+            id: MailboxId::for_remote(&src.id, "INBOX"),
+            account: src.id.clone(),
+            remote_name: "INBOX".into(),
+            name: "Inbox".into(),
+            role: MailboxRole::Inbox,
+            uid_validity: Some(1),
+            unread: 1,
+            total: 1,
+        };
+        let src_archive = Mailbox {
+            id: MailboxId::for_remote(&src.id, "Archive"),
+            account: src.id.clone(),
+            remote_name: "Archive".into(),
+            name: "Archive".into(),
+            role: MailboxRole::Archive,
+            uid_validity: Some(1),
+            unread: 0,
+            total: 0,
+        };
+        let dst_invoices = Mailbox {
+            id: MailboxId::for_remote(&dst.id, "Invoices"),
+            account: dst.id.clone(),
+            remote_name: "Invoices".into(),
+            name: "Invoices".into(),
+            role: MailboxRole::Other,
+            uid_validity: Some(1),
+            unread: 0,
+            total: 0,
+        };
+        store.upsert_mailbox(&src_inbox).unwrap();
+        store.upsert_mailbox(&src_archive).unwrap();
+        store.upsert_mailbox(&dst_invoices).unwrap();
+        let msg_id = pm_core::MessageId::imap(&src_inbox.id, 1, 77);
+        let meta = MessageMeta {
+            id: msg_id.clone(),
+            account: src.id.clone(),
+            mailbox: src_inbox.id.clone(),
+            uid: 77,
+            remote_id: None,
+            message_id: Some("<live-77@oakline.example>".into()),
+            in_reply_to: None,
+            references: Vec::new(),
+            thread: ThreadId::new("t-live-77"),
+            from: Some(Address::new(Some("Sam Okafor"), "sam@oakline.example")),
+            to: vec![Address::new(None, "support@fernhill.example")],
+            cc: Vec::new(),
+            subject: "Invoice INV-2291".into(),
+            snippet: "Attached invoice.".into(),
+            date: 1_764_800_000,
+            flags: Flags::default(),
+            size: 140,
+            has_attachments: false,
+        };
+        store.upsert_messages(&mut [meta]).unwrap();
+        let op_id = store
+            .apply_action(
+                &msg_id,
+                &pm_core::MailAction::CopyThenArchive {
+                    target_account: dst.id.clone(),
+                    target_mailbox: dst_invoices.id.clone(),
+                    target_remote_name: "Invoices".into(),
+                },
+                1_764_800_100,
+            )
+            .unwrap();
+        let raw = b"From: Sam Okafor <sam@oakline.example>\r\nTo: support@fernhill.example\r\nSubject: Invoice INV-2291\r\n\r\nRevised PDF attached.\r\n".to_vec();
+        (store, src, dst, op_id, raw)
+    };
+
+    let mut ui = rt(crate::sample::inbox);
+    ui.update(|s, _| {
+        s.macos.copy_progress = Some(crate::macos::drag::CopyProgress {
+            op_id: Some(op_id),
+            source_email: src_acct.email.clone(),
+            source_color: src_acct.color,
+            dest_label: "billing@northwind / Invoices".into(),
+            dest_color: Some(dst_acct.color),
+            stage: crate::macos::drag::CopyStage::Queued,
+            done_text: "Copied to billing@northwind / Invoices & archived".into(),
+        });
+    });
+    ui.frame(1.0 / 60.0);
+    assert!(ui.find("copy-progress").is_some(), "progress panel visible before pm-sync starts");
+
+    // Unrelated op completion must NOT clear this in-flight cross-account copy.
+    ui.update(|s, _| {
+        s.ops_finished(vec![pm_sync::OpOutcome {
+            op: op_id + 999,
+            account: src_acct.id.clone(),
+            result: Ok(pm_sync::Applied::Done(None)),
+            retrying: false,
+        }]);
+    });
+    ui.frame(1.0 / 60.0);
+    assert!(ui.find("copy-progress").is_some(), "unrelated op must not dismiss copy progress");
+
+    // Run real pm_sync::cross_account_copy against two in-memory fake IMAP servers (no network).
+    let src_server = FakeImap::new();
+    src_server.insert_message("INBOX", 77, raw.clone());
+    let dst_server = FakeImap::new();
+    dst_server.ensure_mailbox("Invoices");
+
+    let ops = store.claim_ops(1_764_800_100, 10).unwrap();
+    let (res, emitted) = tokio_rt.block_on(async {
+        let src_p = src_server.provider(src_acct.id.clone(), &src_acct.email);
+        let dst_p = dst_server.provider(dst_acct.id.clone(), &dst_acct.email);
+        let mut events = Vec::new();
+        let res = pm_sync::cross_account_copy(&ops[0], None, &src_p, &dst_p, "Invoices", |ev| events.push(ev)).await;
+        (res, events)
+    });
+    assert!(res.is_ok());
+    assert_eq!(dst_server.appended().len(), 1);
+    assert_eq!(dst_server.appended()[0].raw, raw);
+    assert!(!src_server.has_uid("INBOX", 77));
+
+    // Replay every live pm-sync event into AppState and verify the UI transitions through stages -> undo toast.
+    for ev in emitted {
+        let is_done = matches!(ev, pm_sync::CopyEvent::Completed { .. });
+        ui.update(move |s, _| s.on_copy_event(ev));
+        ui.frame(1.0 / 60.0);
+        if !is_done {
+            assert!(ui.find("copy-progress").is_some(), "progress panel stays mounted during intermediate stage");
+            assert!(ui.state.fx.toast.is_none(), "no premature undo toast before completion");
+        }
+    }
+    let outcomes = pm_sync::record_results(&store, &ops, vec![res], 1_764_800_105).unwrap();
+    ui.update(move |s, _| s.ops_finished(outcomes));
+    ui.frame(1.0 / 60.0);
+
+    assert!(ui.state.macos.copy_progress.is_none());
+    assert!(ui.find("copy-progress").is_none());
+    assert!(ui.find("triage-toast-layer").is_some(), "undo toast replaces progress panel after completion");
+    assert!(ui.find("toast-undo").is_some(), "undo button is mounted on the handoff toast");
+    assert_eq!(ui.state.fx.toast.as_ref().unwrap().text, "Copied to billing@northwind / Invoices & archived");
+
+    // Permanent IMAP refusal clears progress panel without emitting a false "Copied" undo toast.
+    dst_server.set_append_fault(AppendFault::Reject("Mailbox full".into()));
+    src_server.insert_message("INBOX", 78, raw);
+    let fail_op = pm_store::Op { uid: 78, id: op_id + 1, ..ops[0].clone() };
+    ui.update(|s, _| {
+        s.fx.toast = None;
+        s.macos.copy_progress = Some(crate::macos::drag::CopyProgress {
+            op_id: Some(fail_op.id),
+            source_email: src_acct.email.clone(),
+            source_color: src_acct.color,
+            dest_label: "billing@northwind / Invoices".into(),
+            dest_color: Some(dst_acct.color),
+            stage: crate::macos::drag::CopyStage::Queued,
+            done_text: "Copied to billing@northwind / Invoices & archived".into(),
+        });
+    });
+    let fail_events = tokio_rt.block_on(async {
+        let src_p = src_server.provider(src_acct.id.clone(), &src_acct.email);
+        let dst_p = dst_server.provider(dst_acct.id.clone(), &dst_acct.email);
+        let mut events = Vec::new();
+        let _ = pm_sync::cross_account_copy(&fail_op, None, &src_p, &dst_p, "Invoices", |ev| events.push(ev)).await;
+        events
+    });
+    for ev in fail_events {
+        ui.update(move |s, _| s.on_copy_event(ev));
+        ui.frame(1.0 / 60.0);
+    }
+    assert!(ui.state.macos.copy_progress.is_none());
+    assert!(ui.state.fx.toast.is_none(), "refusal must not show a Copied undo toast");
+    assert!(ui.state.notice.as_ref().is_some_and(|(m, err)| *err && m.contains("Couldn't copy message")));
 }

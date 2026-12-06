@@ -68,15 +68,49 @@ impl DropTarget {
     }
 }
 
-/// A cross-account copy in flight after a drop (`states-09`): shown until the op runner reports.
+/// Stage of an in-flight cross-account copy reported by `pm-sync`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CopyStage {
+    #[default]
+    Queued,
+    Fetching,
+    Appending {
+        bytes: usize,
+    },
+    Archiving,
+}
+
+/// A cross-account copy in flight after a drop (`states-09`): shown until `pm-sync` reports.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CopyProgress {
+    /// Op-log id when driven by the live `pm-sync` worker (`None` in sample shots).
+    pub op_id: Option<i64>,
     pub source_email: String,
     pub source_color: u8,
     pub dest_label: String,
     pub dest_color: Option<u8>,
+    /// Live copy stage reported by `pm_sync::cross_account_copy`.
+    pub stage: CopyStage,
     /// What the toast says once the copy lands.
     pub done_text: String,
+}
+
+impl CopyProgress {
+    pub fn status_label(&self) -> &'static str {
+        match self.stage {
+            CopyStage::Queued | CopyStage::Fetching | CopyStage::Appending { .. } => "Copying",
+            CopyStage::Archiving => "Archiving",
+        }
+    }
+
+    pub fn fraction(&self) -> Option<f32> {
+        match self.stage {
+            CopyStage::Queued => None,
+            CopyStage::Fetching => Some(0.25),
+            CopyStage::Appending { .. } => Some(0.65),
+            CopyStage::Archiving => Some(0.90),
+        }
+    }
 }
 
 /// An active message-row drag session (`states-09` Panel 02).

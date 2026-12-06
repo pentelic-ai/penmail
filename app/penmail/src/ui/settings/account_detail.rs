@@ -6,13 +6,10 @@
 use rune::{Color, El, Key, KeyEvent, TextEdit, Tx, col, el, icon, row, text, text_input};
 
 use crate::icons;
-use crate::settings::{
-    DetailMenu, HUE_NAMES, ReplyRule, SyncWindow, format_bytes, format_count, hue_name, provider_choice_for_account, provider_display_name,
-    setting_keys,
-};
+use crate::settings::{DetailMenu, HUE_NAMES, ReplyRule, SyncWindow, format_bytes, format_count, hue_name, setting_keys};
 use crate::state::AppState;
 use crate::theme::{Ink, account_hue, mono, sans, size};
-use crate::ui::parts::{ProviderBadgeSize, Size, Tone, account_badge, account_dot, button, chip, label, toggle};
+use crate::ui::parts::{ProviderBadgeSize, Size, Tone, account_dot, button, chip, label, provider_badge, toggle};
 
 use super::{open, sec_head_sm, select_btn, set_row_compact, set_row_styled};
 
@@ -115,7 +112,7 @@ fn remove_alias(s: &mut AppState, id: &pm_core::AccountId, alias_email: &str) {
     s.notice = Some((format!("Removed alias {alias_email}"), false));
 }
 
-fn connection_cells(a: &pm_core::Account, has_error: bool) -> [(&'static str, String, bool); 4] {
+fn connection_cells(a: &pm_core::Account, choice: crate::state::ProviderChoice, has_error: bool) -> [(&'static str, String, bool); 4] {
     match a.provider {
         pm_core::ProviderKind::Graph => [
             ("Auth", "Microsoft OAuth 2.0".into(), false),
@@ -132,9 +129,11 @@ fn connection_cells(a: &pm_core::Account, has_error: bool) -> [(&'static str, St
         pm_core::ProviderKind::Imap | pm_core::ProviderKind::Gmail => {
             let imap_ep = a.imap.as_ref().map(|s| format!("{}:{}", s.imap.host, s.imap.port)).unwrap_or_else(|| "imap:993".into());
             let smtp_ep = a.imap.as_ref().map(|s| format!("{}:{}", s.smtp.host, s.smtp.port)).unwrap_or_else(|| "smtp:465".into());
-            let auth = match provider_choice_for_account(a) {
+            let auth = match choice {
                 crate::state::ProviderChoice::ICloud => "iCloud app password",
                 crate::state::ProviderChoice::Fastmail => "Fastmail app password",
+                crate::state::ProviderChoice::Gmail => "Google app password",
+                crate::state::ProviderChoice::Microsoft => "Microsoft 365 password",
                 _ => "IMAP password · Keychain",
             };
             [
@@ -193,7 +192,8 @@ pub(super) fn account_detail(s: &AppState, i: &Ink) -> El {
     let ap = s.prefs.account_prefs(&acct_key);
     let stats = st.loaded.account_stats.get(&id).copied().unwrap_or_default();
     let has_error = s.sync_errors.iter().any(|(eid, _)| eid == &id);
-    let provider_name = provider_display_name(a);
+    let provider_choice = s.provider_choice(a);
+    let provider_name = s.provider_name(a);
 
     // Header
     let mut title_line = row()
@@ -228,7 +228,7 @@ pub(super) fn account_detail(s: &AppState, i: &Ink) -> El {
         .justify_between()
         .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
         .child(
-            row().gap(14.0).center_y().grow(1.0).min_w(0.0).child(account_badge(i, a, ProviderBadgeSize::Md)).child(
+            row().gap(14.0).center_y().grow(1.0).min_w(0.0).child(provider_badge(i, provider_choice, ProviderBadgeSize::Md)).child(
                 col().gap(4.0).min_w(0.0).child(title_line).child(
                     row()
                         .gap(8.0)
@@ -257,7 +257,7 @@ pub(super) fn account_detail(s: &AppState, i: &Ink) -> El {
                     }
                     if let Some(acct) = s.account(&reauth_id).cloned() {
                         s.open_add_account();
-                        s.add.choice = provider_choice_for_account(&acct);
+                        s.add.choice = s.provider_choice(&acct);
                         s.add.form = true;
                         s.add.email = TextEdit::new(acct.email);
                         s.add.prefill_servers();
@@ -613,7 +613,7 @@ pub(super) fn account_detail(s: &AppState, i: &Ink) -> El {
         ));
 
     // Connection, sync & alerts section
-    let cells = connection_cells(a, has_error);
+    let cells = connection_cells(a, provider_choice, has_error);
     let mut conn_grid = row().w_full().border_sides([0.0, 0.0, 1.0, 0.0], i.border);
     for (idx, (lbl, val, is_ok)) in cells.into_iter().enumerate() {
         let mut cell = col()

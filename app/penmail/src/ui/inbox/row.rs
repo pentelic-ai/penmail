@@ -123,22 +123,13 @@ pub(super) fn total_row_height(s: &AppState, vis: &[usize], vis_pos: usize) -> f
     if has_header_at(s, vis, vis_pos) { base + header_height_for(s) } else { base }
 }
 
-fn provider_short(p: pm_core::ProviderKind) -> &'static str {
-    match p {
-        pm_core::ProviderKind::Graph => "Microsoft 365",
-        pm_core::ProviderKind::Resend => "Resend Inboxes",
-        pm_core::ProviderKind::Imap => "IMAP",
-        pm_core::ProviderKind::Gmail => "Gmail",
-    }
-}
-
 fn render_group_header(s: &AppState, i: &Ink, vis: &[usize], vis_pos: usize, group: &RowGroup) -> El {
     let h = header_height_for(s);
     match group {
         RowGroup::Account(acct_id) => {
             let count = vis.iter().filter(|&&idx| &s.items[idx].meta.account == acct_id).count();
             let (email, color, provider) = match s.account(acct_id) {
-                Some(a) => (a.email.clone(), a.color, provider_short(a.provider)),
+                Some(a) => (a.email.clone(), a.color, s.provider_name(a)),
                 None => (acct_id.to_string(), 0, ""),
             };
             row()

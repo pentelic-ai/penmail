@@ -15,7 +15,7 @@ use crate::reader_state::{
 };
 use crate::state::AppState;
 use crate::theme::{Ink, account_hue, mono, paper_ink, sans, size};
-use crate::ui::parts::{self, ProviderBadgeSize, Size, Tone, account_dot, avatar, button, kbd, label, provider_kind_badge};
+use crate::ui::parts::{self, ProviderBadgeSize, Size, Tone, account_dot, avatar, button, kbd, label, provider_badge};
 use crate::ui::quick_look::file_icon;
 
 use super::row::{now, short_time};
@@ -123,13 +123,12 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
     }
     let m = &it.meta;
     let now = now(s);
-    let provider_kind = s.account(&m.account).map(|a| a.provider).unwrap_or(pm_core::ProviderKind::Imap);
-    let provider = s.reader.route_provider_override.clone().unwrap_or_else(|| match s.account(&m.account) {
-        Some(a) if a.provider == pm_core::ProviderKind::Graph => "Microsoft 365".to_owned(),
-        Some(a) if a.provider == pm_core::ProviderKind::Resend => "Resend Inboxes".to_owned(),
-        Some(a) => a.imap.as_ref().map(|im| format!("IMAP · {}", im.imap.host)).unwrap_or_default(),
-        None => String::new(),
-    });
+    let provider_choice = s.account(&m.account).map(|a| s.provider_choice(a)).unwrap_or(crate::state::ProviderChoice::OtherImap);
+    let provider = s
+        .reader
+        .route_provider_override
+        .clone()
+        .unwrap_or_else(|| s.account(&m.account).map(|a| s.provider_name(a).to_owned()).unwrap_or_default());
     let from = m.from.clone().unwrap_or_else(|| pm_core::Address::new(None, ""));
     let to_line = {
         let to =
@@ -226,7 +225,7 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
         .center_y()
         .fill(i.subtle)
         .border(1.0, i.border)
-        .child(provider_kind_badge(i, provider_kind, ProviderBadgeSize::Sm))
+        .child(provider_badge(i, provider_choice, ProviderBadgeSize::Sm))
         .child(
             row()
                 .gap(5.0)

@@ -170,6 +170,7 @@ fn account_row(s: &AppState, i: &Ink, a: &Account, tree_mode: bool) -> El {
             .key(format!("f-acct-{}", a.id))
             .role("listitem")
             .label(a.label())
+            .help(format!("{} · {}", a.email, s.provider_name(a)))
             .focusable(true)
             .h(30.0)
             .mx(8.0)
@@ -214,6 +215,7 @@ fn account_row(s: &AppState, i: &Ink, a: &Account, tree_mode: bool) -> El {
         .key(format!("f-acct-{}", a.id))
         .role("listitem")
         .label(a.label())
+        .help(format!("{} · {}", a.email, s.provider_name(a)))
         .focusable(true)
         .focus_selected(active)
         .h(30.0)
@@ -340,12 +342,7 @@ fn tree_item(s: &AppState, i: &Ink, a: &Account, node: &TreeNode, idx: usize) ->
     let drop_target = s.inbox.drop_target_folder.as_ref() == Some(&mb.id) || g_drop;
     let pl = if node.indent >= 2 { 42.0 } else { 28.0 };
 
-    let provider_label = match a.provider {
-        pm_core::ProviderKind::Graph => "Microsoft 365 folder",
-        pm_core::ProviderKind::Resend => "Resend folder",
-        pm_core::ProviderKind::Imap => "IMAP folder",
-        pm_core::ProviderKind::Gmail => "Folder",
-    };
+    let provider_label = format!("{} folder", s.provider_name(a));
     let breadcrumb = format!("{} / {provider_label}", a.email);
     let target_folder = Folder::Mailbox { account: a.id.clone(), mailbox: mb.id.clone(), name: mb.name.clone(), breadcrumb };
 
@@ -534,11 +531,15 @@ fn collapsed_rail(s: &AppState, i: &Ink) -> El {
         } else {
             Color::TRANSPARENT
         };
+        let help_text = match &hover_info.provider {
+            Some(p) => format!("{} · {p}", hover_info.label),
+            None => hover_info.label.clone(),
+        };
         let mut r = row()
             .key(key)
             .role("listitem")
             .label(hover_info.label.clone())
-            .help(hover_info.label.clone())
+            .help(help_text)
             .focusable(true)
             .focus_selected(active)
             .size(36.0, h)
@@ -589,6 +590,7 @@ fn collapsed_rail(s: &AppState, i: &Ink) -> El {
             RailHover {
                 key: "f-all".into(),
                 label: "All Inboxes".into(),
+                provider: None,
                 unread: (s.unread > 0).then_some(s.unread),
                 dot_hue: None,
                 shortcut: Some("G I".into()),
@@ -605,6 +607,7 @@ fn collapsed_rail(s: &AppState, i: &Ink) -> El {
             RailHover {
                 key: "f-needs-reply".into(),
                 label: "Needs reply".into(),
+                provider: None,
                 unread: (s.inbox.needs_reply_count > 0).then_some(s.inbox.needs_reply_count),
                 dot_hue: None,
                 shortcut: Some("G N".into()),
@@ -621,6 +624,7 @@ fn collapsed_rail(s: &AppState, i: &Ink) -> El {
             RailHover {
                 key: "f-snoozed".into(),
                 label: "Snoozed".into(),
+                provider: None,
                 unread: (s.inbox.snoozed_count > 0).then_some(s.inbox.snoozed_count),
                 dot_hue: None,
                 shortcut: Some("G S".into()),
@@ -637,6 +641,7 @@ fn collapsed_rail(s: &AppState, i: &Ink) -> El {
             RailHover {
                 key: "f-starred".into(),
                 label: "Starred".into(),
+                provider: None,
                 unread: (s.inbox.starred_count > 0).then_some(s.inbox.starred_count),
                 dot_hue: None,
                 shortcut: None,
@@ -653,6 +658,7 @@ fn collapsed_rail(s: &AppState, i: &Ink) -> El {
             RailHover {
                 key: "f-sent".into(),
                 label: "Sent".into(),
+                provider: None,
                 unread: None,
                 dot_hue: None,
                 shortcut: Some("G T".into()),
@@ -669,6 +675,7 @@ fn collapsed_rail(s: &AppState, i: &Ink) -> El {
             RailHover {
                 key: "f-drafts".into(),
                 label: "Drafts".into(),
+                provider: None,
                 unread: (s.inbox.drafts_count > 0).then_some(s.inbox.drafts_count),
                 dot_hue: None,
                 shortcut: Some("G D".into()),
@@ -692,6 +699,7 @@ fn collapsed_rail(s: &AppState, i: &Ink) -> El {
             RailHover {
                 key,
                 label: a.label().to_owned(),
+                provider: Some(s.provider_name(a).to_owned()),
                 unread: (unread > 0).then_some(unread),
                 dot_hue: Some(a.color),
                 shortcut,
@@ -712,7 +720,15 @@ fn collapsed_rail(s: &AppState, i: &Ink) -> El {
             ic_for(smart_view_icon(sv), s.folder == f),
             s.folder == f,
             cnt.is_some(),
-            RailHover { key, label: sv.title().to_owned(), unread: cnt, dot_hue: None, shortcut: None, y_hint: 540 + (idx as u32) * 30 },
+            RailHover {
+                key,
+                label: sv.title().to_owned(),
+                provider: None,
+                unread: cnt,
+                dot_hue: None,
+                shortcut: None,
+                y_hint: 540 + (idx as u32) * 30,
+            },
             f,
         ));
     }
@@ -775,6 +791,9 @@ pub(super) fn rail_tooltip(s: &AppState, i: &Ink) -> Option<El> {
         tip = tip.child(account_dot(hue, 6.0));
     }
     tip = tip.child(text(h.label.clone()).font(sans(size::XS, 500.0)).color(i.ink));
+    if let Some(p) = &h.provider {
+        tip = tip.child(text(format!("· {p}")).font(mono(size::XS)).color(i.muted));
+    }
     if let Some(n) = h.unread {
         tip = tip.child(text(format!("· {n} unread")).font(mono(size::XS)).color(i.muted));
     }

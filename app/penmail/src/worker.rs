@@ -202,7 +202,13 @@ async fn op_runner(ctx: Arc<Ctx>) {
                             match &op.action {
                                 pm_core::MailAction::CopyThenArchive { target_account, target_remote_name, .. } => {
                                     let Some(dst) = accounts.iter().find(|a| &a.id == target_account) else {
-                                        results.push(Err(pm_sync::Error::Invalid("target account no longer connected".into())));
+                                        let err = "target account no longer connected".to_owned();
+                                        let op_id = op.id;
+                                        let err_ui = err.clone();
+                                        ctx.handle.update(move |s, _| {
+                                            s.on_copy_event(pm_sync::CopyEvent::Failed { op: op_id, error: err_ui, retrying: false });
+                                        });
+                                        results.push(Err(pm_sync::Error::Invalid(err)));
                                         continue;
                                     };
                                     let c_raw = ctx.clone();
@@ -213,53 +219,31 @@ async fn op_runner(ctx: Arc<Ctx>) {
                                     .await
                                     .ok()
                                     .flatten();
-                                    let raw = match cached {
-                                        Some(bytes) => Ok(bytes),
-                                        None => {
-                                            let stub = pm_core::MessageMeta {
-                                                id: op.message.clone(),
-                                                account: op.account.clone(),
-                                                mailbox: op.mailbox.clone(),
-                                                uid: op.uid,
-                                                remote_id: op.remote_id.clone(),
-                                                message_id: op.header_id.clone(),
-                                                in_reply_to: None,
-                                                references: Vec::new(),
-                                                thread: pm_core::ThreadId::new(op.message.as_str()),
-                                                from: None,
-                                                to: Vec::new(),
-                                                cc: Vec::new(),
-                                                subject: String::new(),
-                                                snippet: String::new(),
-                                                date: op.created_at,
-                                                flags: op.flags_before,
-                                                size: 0,
-                                                has_attachments: false,
-                                            };
-                                            p.fetch_raw(&stub).await
-                                        }
-                                    };
-                                    let raw = match raw {
-                                        Ok(b) => b,
-                                        Err(e) => {
-                                            results.push(Err(e));
-                                            continue;
-                                        }
-                                    };
                                     let target_provider = match pm_sync::provider_for(dst, &ctx.secrets) {
                                         Ok(tp) => tp,
                                         Err(e) => {
-                                            results.push(Err(pm_sync::Error::Other(e.to_string())));
+                                            let err = e.to_string();
+                                            let op_id = op.id;
+                                            let err_ui = err.clone();
+                                            ctx.handle.update(move |s, _| {
+                                                s.on_copy_event(pm_sync::CopyEvent::Failed { op: op_id, error: err_ui, retrying: false });
+                                            });
+                                            results.push(Err(pm_sync::Error::Other(err)));
                                             continue;
                                         }
                                     };
-                                    if let Err(e) = target_provider.append_raw(target_remote_name, &raw, true).await {
-                                        results.push(Err(e));
-                                        continue;
-                                    }
-                                    // Copy succeeded: now archive source message through source provider.
-                                    let mut single = p.apply(std::slice::from_ref(op)).await;
-                                    let res = single.pop().unwrap_or(Ok(pm_sync::Applied::Done(None)));
+                                    let handle = ctx.handle.clone();
+                                    let res = pm_sync::cross_account_copy(
+                                        op,
+                                        cached,
+                                        p.as_ref(),
+                                        target_provider.as_ref(),
+                                        target_remote_name,
+                                        move |ev| {
+                                            handle.update(move |s, _| s.on_copy_event(ev));
+                                        },
+                                    )
+                                    .await;
                                     if res.is_ok() && !synced_targets.iter().any(|a| a.id == dst.id) {
                                         synced_targets.push(dst.clone());
                                     }
@@ -343,7 +327,7 @@ fn dev_imap() -> Option<NewImap> {
         smtp: pm_core::Endpoint::new(host, 3025, pm_core::Security::Plain),
         username: user.to_owned(),
     };
-    Some(NewImap { email: user.to_owned(), name: Some("Fernhill support".into()), settings, password: pass.to_owned() })
+    Some(NewImap { email: user.to_owned(), name: Some("Fernhill support".into()), settings, password: pass.to_owned(), choice: None })
 }
 
 async fn launch(ctx: Arc<Ctx>) {
@@ -1366,6 +1350,19 @@ pub struct NewImap {
     pub name: Option<String>,
     pub settings: ImapSettings,
     pub password: String,
+    pub choice: Option<crate::state::ProviderChoice>,
+}
+
+fn persist_provider_choice(store: &Store, account: &Account, choice: crate::state::ProviderChoice) {
+    use std::collections::BTreeMap;
+    let mut map: BTreeMap<String, crate::settings::AccountPrefs> =
+        crate::vault::setting(store, crate::settings::setting_keys::ACCOUNT_PREFS)
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+    map.entry(crate::rules::mailbox_key(account)).or_default().provider_choice = Some(choice);
+    if let Ok(v) = serde_json::to_value(&map) {
+        let _ = crate::vault::set_setting(store, crate::settings::setting_keys::ACCOUNT_PREFS, &v);
+    }
 }
 
 /// Checks the server and password, then saves the account (password to the Keychain) and
@@ -1421,6 +1418,9 @@ pub fn add_imap_account(new: NewImap) {
                     is_default: true,
                 })
                 .map_err(|e| e.to_string())?;
+            if let Some(choice) = new.choice {
+                persist_provider_choice(&store, &account, choice);
+            }
             Ok(account)
         })
         .await
@@ -1428,7 +1428,14 @@ pub fn add_imap_account(new: NewImap) {
         match saved {
             Ok(account) => {
                 let id = account.id.clone();
-                c.handle.update(move |s, tx| mailbox_added(s, tx, &id));
+                let key = crate::rules::mailbox_key(&account);
+                let choice = new.choice;
+                c.handle.update(move |s, tx| {
+                    if let Some(ch) = choice {
+                        s.prefs.account_prefs_mut(&key).provider_choice = Some(ch);
+                    }
+                    mailbox_added(s, tx, &id);
+                });
                 crate::sync::kick();
                 spawn_account(&c, account);
             }
@@ -1495,6 +1502,7 @@ pub fn add_resend_account(new: NewResend) {
                         })
                         .map_err(|e| e.to_string())?;
                 }
+                persist_provider_choice(&store, &account, crate::state::ProviderChoice::Resend);
                 Ok(account)
             })
             .await
@@ -1504,7 +1512,11 @@ pub fn add_resend_account(new: NewResend) {
         match res {
             Ok(account) => {
                 let id = account.id.clone();
-                c.handle.update(move |s, tx| mailbox_added(s, tx, &id));
+                let key = crate::rules::mailbox_key(&account);
+                c.handle.update(move |s, tx| {
+                    s.prefs.account_prefs_mut(&key).provider_choice = Some(crate::state::ProviderChoice::Resend);
+                    mailbox_added(s, tx, &id);
+                });
                 crate::sync::kick();
                 spawn_account(&c, account);
             }
@@ -1581,6 +1593,7 @@ pub fn add_microsoft_account(login_hint: Option<String>) {
                         is_default: true,
                     })
                     .map_err(|e| e.to_string())?;
+                persist_provider_choice(&store, &account, crate::state::ProviderChoice::Microsoft);
                 Ok(account)
             })
             .await
@@ -1590,7 +1603,11 @@ pub fn add_microsoft_account(login_hint: Option<String>) {
         match res {
             Ok(account) => {
                 let id = account.id.clone();
-                c.handle.update(move |s, tx| mailbox_added(s, tx, &id));
+                let key = crate::rules::mailbox_key(&account);
+                c.handle.update(move |s, tx| {
+                    s.prefs.account_prefs_mut(&key).provider_choice = Some(crate::state::ProviderChoice::Microsoft);
+                    mailbox_added(s, tx, &id);
+                });
                 crate::sync::kick();
                 spawn_account(&c, account);
             }

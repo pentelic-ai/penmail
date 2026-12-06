@@ -126,7 +126,7 @@ pub fn sync_panel(s: &AppState, i: &Ink) -> El {
                 .border_sides([if k > 0 { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0], i.border)
                 .child(account_dot(a.color, 6.0))
                 .child(text(a.email.clone()).font(mono(size::XS)).color(i.ink).w(240.0).truncate())
-                .child(text(onboarding::provider_name(a)).font(sans(size::SM, 400.0)).color(i.muted).grow(1.0).truncate())
+                .child(text(s.provider_name(a)).font(sans(size::SM, 400.0)).color(i.muted).grow(1.0).truncate())
                 .child(right)
                 .enter(motion::rise(4.0), motion::PANE)
                 .enter_delay(k as f32 * 0.05),
@@ -337,14 +337,7 @@ pub fn zero(s: &AppState, i: &Ink) -> El {
 fn providers(s: &AppState) -> String {
     let mut names: Vec<&str> = Vec::new();
     for a in &s.accounts {
-        let n = match onboarding::choice_for(a) {
-            crate::state::ProviderChoice::Microsoft => "Microsoft 365",
-            crate::state::ProviderChoice::Resend => "Resend",
-            crate::state::ProviderChoice::ICloud => "iCloud",
-            crate::state::ProviderChoice::Fastmail => "Fastmail",
-            crate::state::ProviderChoice::Gmail => "Google Workspace",
-            crate::state::ProviderChoice::OtherImap => "IMAP",
-        };
+        let n = s.provider_name(a);
         if !names.contains(&n) {
             names.push(n);
         }

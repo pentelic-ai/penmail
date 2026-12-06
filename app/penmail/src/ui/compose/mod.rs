@@ -33,6 +33,13 @@ pub fn window(s: &AppState, i: &Ink) -> Vec<El> {
     }
 }
 
+/// Anchored From identity picker for the docked inline reply composer (`reading-02` / `08`),
+/// mounted at the window root so it floats over the message above `"compose-from"`.
+pub fn inline_from_menu(s: &AppState, i: &Ink) -> Option<El> {
+    let c = s.compose.as_ref().filter(|c| c.surface == ComposeSurface::Inline && c.from_open)?;
+    Some(popovers::from_menu(i, c, true))
+}
+
 /// View function for the detached secondary native Compose window (`SharedWindowSpec<AppState>`).
 pub fn standalone_window_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     if std::env::var_os("PENMAIL_REDUCE_MOTION").is_some() {
@@ -77,10 +84,13 @@ pub fn sync_autocomplete(s: &mut AppState) -> bool {
     }
     let contacts = s.contacts.clone();
     let accounts = s.accounts.clone();
+    let acct_prefs = s.prefs.account_prefs.clone();
     if let Some(c) = s.compose.as_mut() {
         c.autocomplete_synced = active.clone();
         match active {
-            Some((field, _)) => c.update_autocomplete(field, &contacts, &accounts),
+            Some((field, _)) => c.update_autocomplete_with(field, &contacts, &accounts, |a| {
+                acct_prefs.get(&crate::rules::mailbox_key(a)).and_then(|p| p.provider_choice)
+            }),
             None => c.autocomplete = None,
         }
         return true;

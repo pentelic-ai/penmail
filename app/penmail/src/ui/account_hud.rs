@@ -7,7 +7,7 @@ use crate::icons;
 use crate::motion::{self, Enter};
 use crate::state::{AppState, Folder};
 use crate::theme::{Ink, mono, sans, size};
-use crate::ui::cmd_parts::{self, kbd_cap, provider_name};
+use crate::ui::cmd_parts::{self, kbd_cap};
 use crate::ui::parts::{account_dot, label};
 
 const HUD_W: f32 = 480.0;
@@ -109,7 +109,7 @@ pub fn hud(s: &AppState, i: &Ink) -> El {
             .child(row().w(16.0).center().child(account_dot(a.color, 8.0)))
             .child(
                 col().grow(1.0).min_w(0.0).gap(2.0).child(top).child(
-                    text(format!("{} · {}", a.email, provider_name(a)))
+                    text(format!("{} · {}", a.email, s.provider_name(a)))
                         .font(mono(size::XS))
                         .color(if cur { i.text } else { i.muted })
                         .truncate(),

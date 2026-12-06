@@ -97,7 +97,8 @@ fn submit(s: &mut AppState) {
     s.add.error = None;
     let email = s.add.email.text.trim().to_owned();
     let password = s.add.password.text.clone();
-    crate::worker::add_imap_account(crate::worker::NewImap { email, name: None, settings, password });
+    let choice = Some(s.add.choice);
+    crate::worker::add_imap_account(crate::worker::NewImap { email, name: None, settings, password, choice });
 }
 
 fn picker_key(s: &mut AppState, ev: &KeyEvent, _: &mut Tx) -> bool {

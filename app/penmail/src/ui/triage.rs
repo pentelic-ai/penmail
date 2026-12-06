@@ -11,7 +11,7 @@ use crate::icons;
 use crate::motion::{self, Enter};
 use crate::state::AppState;
 use crate::theme::{Ink, account_hue, mono, sans, size};
-use crate::ui::cmd_parts::{self, cmd_triage_key, kbd_cap, provider_name};
+use crate::ui::cmd_parts::{self, cmd_triage_key, kbd_cap};
 use crate::ui::inbox::{now as inbox_now, short_time};
 use crate::ui::parts::{self, Size, Tone, account_dot, avatar, button, chip, label};
 
@@ -196,7 +196,7 @@ pub fn view(s: &AppState, i: &Ink) -> El {
             .child(label(format!("Message {pos_num} of {}", t.total.max(1)), i.emphasis))
             .child(up_next);
 
-        let provider = s.account(&cur.meta.account).map(provider_name).unwrap_or("IMAP");
+        let provider = s.account(&cur.meta.account).map(|a| s.provider_name(a)).unwrap_or("IMAP");
         let card_header = row()
             .w_full()
             .h(38.0)

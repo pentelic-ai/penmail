@@ -15,13 +15,9 @@ use crate::motion::{self, Enter};
 use crate::search::{SearchFacet, thousands_u64};
 use crate::state::AppState;
 use crate::theme::{Ink, account_hue, mono, sans, size};
-use crate::ui::cmd_parts::{
-    self, cmd_facet_row, cmd_query_chip, highlighted_text, kbd_cap, provider_name, query_syntax_text, term_highlight_ranges,
-};
+use crate::ui::cmd_parts::{self, cmd_facet_row, cmd_query_chip, highlighted_text, kbd_cap, query_syntax_text, term_highlight_ranges};
 use crate::ui::inbox::{now as inbox_now, short_time};
-use crate::ui::parts::{
-    self, ProviderBadgeSize, Size, Tone, account_dot, avatar, button, chip, icon_button, kbd, label, provider_kind_badge,
-};
+use crate::ui::parts::{self, ProviderBadgeSize, Size, Tone, account_dot, avatar, button, chip, icon_button, kbd, label, provider_badge};
 
 /// Keys inside the search bar across Suggest, Results and No-Results.
 pub fn search_input_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -882,7 +878,7 @@ fn grouped_results_col(s: &AppState, i: &Ink, terms: &[String], now: i64) -> El 
         let acct = s.account(&aid);
         let hue = acct.map(|a| a.color).unwrap_or(items[0].1.account_color);
         let email = acct.map(|a| a.email.as_str()).unwrap_or(items[0].1.account_email.as_str());
-        let prov = acct.map(provider_name).unwrap_or("IMAP");
+        let prov = acct.map(|a| s.provider_name(a)).unwrap_or("IMAP");
         let grp_count = s.search_ui.sample_account_totals.get(&aid).copied().unwrap_or(items.len());
         content = content.child(
             row()
@@ -1035,8 +1031,8 @@ fn preview_pane(s: &AppState, i: &Ink, terms: &[String], chip_count: usize, now:
     };
     let m = &it.meta;
     let acct = s.account(&m.account);
-    let prov = acct.map(provider_name).unwrap_or("IMAP");
-    let prov_kind = acct.map(|a| a.provider).unwrap_or(pm_core::ProviderKind::Imap);
+    let prov = acct.map(|a| s.provider_name(a)).unwrap_or("IMAP");
+    let prov_choice = acct.map(|a| s.provider_choice(a)).unwrap_or(crate::state::ProviderChoice::OtherImap);
     let from = m.from.clone().unwrap_or_else(|| pm_core::Address::new(None, ""));
     let to_addr = m.to.first().map(|a| a.email.clone()).unwrap_or_else(|| it.account_email.clone());
 
@@ -1080,7 +1076,7 @@ fn preview_pane(s: &AppState, i: &Ink, terms: &[String], chip_count: usize, now:
         .center_y()
         .fill(i.subtle)
         .border(1.0, i.border)
-        .child(provider_kind_badge(i, prov_kind, ProviderBadgeSize::Sm))
+        .child(provider_badge(i, prov_choice, ProviderBadgeSize::Sm))
         .child(text("Landed in").font(sans(size::SM, 400.0)).color(i.text))
         .child(text(it.account_email.clone()).font(mono(size::SM)).color(i.emphasis))
         .child(text(format!("· {prov}")).font(sans(size::SM, 400.0)).color(i.text).truncate())
