@@ -1,0 +1,35 @@
+[package]
+name = "pm-cloud"
+description = "Client for the Pentelic cloud API: app sign-in (PKCE), token refresh, /me, vault and limits."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# Staging flavour: `penmail-dev://`, `api-staging.pentelic.ai`, client `penmail-dev`.
+staging = []
+
+[dependencies]
+pm-core.workspace = true
+pm-crypto.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+wiremock.workspace = true
+
+[lints]
+workspace = true
