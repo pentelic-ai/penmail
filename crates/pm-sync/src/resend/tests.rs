@@ -1,0 +1,245 @@
+//! Resend Inboxes against fixtures in the API's documented shapes (`tests/fixtures/resend`),
+//! served by wiremock.
+#![allow(clippy::unwrap_used)]
+
+use pm_core::{Account, AccountId, Address, MailboxRole, ProviderKind};
+use pm_store::{ListFilter, Store};
+use wiremock::matchers::{body_partial_json, header, header_exists, method, path, query_param, query_param_is_missing};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use super::*;
+use crate::{Outgoing, Provider};
+
+fn fixture(name: &str, base: &str) -> String {
+    std::fs::read_to_string(format!("{}/tests/fixtures/resend/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap().replace("{BASE}", base)
+}
+
+fn json_fixture(name: &str, base: &str) -> Value {
+    serde_json::from_str(&fixture(name, base)).unwrap()
+}
+
+const KEY: &str = "re_test_fixture_key";
+
+async fn setup() -> (MockServer, ResendProvider) {
+    let server = MockServer::start().await;
+    let p = ResendProvider::new(
+        AccountId::new("rs"),
+        KEY.into(),
+        vec!["hello@harbor.example".into(), "alerts@harbor.example".into()],
+        reqwest::Client::new(),
+    )
+    .with_base(server.uri());
+    (server, p)
+}
+
+fn account() -> Account {
+    Account {
+        id: AccountId::new("rs"),
+        provider: ProviderKind::Resend,
+        email: "hello@harbor.example".into(),
+        display_name: Some("Harbor".into()),
+        color: 4,
+        imap: None,
+        aliases: vec!["alerts@harbor.example".into()],
+    }
+}
+
+#[tokio::test]
+async fn first_sync_pages_then_only_new_mail() {
+    let (server, p) = setup().await;
+    let base = server.uri();
+    let to = "hello@harbor.example,alerts@harbor.example";
+    Mock::given(method("GET"))
+        .and(path("/emails/receiving"))
+        .and(query_param("to", to))
+        .and(query_param("after", "b2f1c3d4-0002-4a1b-9c2d-000000000002"))
+        .and(header("authorization", format!("Bearer {KEY}").as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json_fixture("receiving-page2.json", &base)))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/emails/receiving"))
+        .and(query_param("to", to))
+        .and(query_param_is_missing("after"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json_fixture("receiving-page1.json", &base)))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/emails"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json_fixture("sent.json", &base)))
+        .mount(&server)
+        .await;
+
+    let mut store = Store::open_in_memory().unwrap();
+    store.upsert_account(&account()).unwrap();
+    assert_eq!(store.accounts().unwrap()[0].aliases, ["alerts@harbor.example"]);
+    let boxes = p.list_mailboxes().await.unwrap();
+    assert_eq!(boxes.iter().map(|m| m.role).collect::<Vec<_>>(), [MailboxRole::Inbox, MailboxRole::Sent]);
+    for m in &boxes {
+        store.upsert_mailbox(m).unwrap();
+    }
+    let reqs: Vec<_> = boxes.iter().map(|m| crate::delta_request(&store, m).unwrap()).collect();
+    let deltas = p.sync_deltas(&reqs, 200).await.unwrap();
+    assert_eq!(deltas[0].messages.len(), 3, "both pages of received mail");
+    assert_eq!(deltas[0].backfill_done, Some(true));
+    assert_eq!(deltas[0].token.as_deref(), Some("b2f1c3d4-0003-4a1b-9c2d-000000000003"));
+    let inv = deltas[0].messages.iter().find(|m| m.subject == "Invoice #1042 question").unwrap();
+    assert_eq!(inv.from, Some(Address::new(Some("Theo Marsh"), "theo@oakline.example")));
+    assert_eq!(inv.cc[0].email, "billing@northwind.example");
+    assert!(inv.has_attachments && inv.unread());
+    assert_eq!(inv.date, 1_796_383_200);
+    assert_eq!(inv.message_id.as_deref(), Some("inv-q-1@oakline.example"));
+    // Sent keeps only this account's mail (the team may send from other domains).
+    assert_eq!(deltas[1].messages.len(), 1);
+    assert_eq!(deltas[1].messages[0].subject, "Re: Invoice #1042 question");
+    assert!(deltas[1].messages[0].flags.seen);
+    assert_eq!(deltas[1].messages[0].date, 1_796_384_712);
+    for (m, d) in boxes.iter().zip(deltas) {
+        crate::store_delta(&mut store, m, d).unwrap();
+    }
+    // Resend's list carries no In-Reply-To/References, so the sent reply is its own thread
+    // until its source is fetched.
+    assert_eq!(store.list(&ListFilter::AllInboxes, 50).unwrap().len(), 3);
+
+    // Next pass: from the top until the newest id seen.
+    Mock::given(method("GET"))
+        .and(path("/emails/receiving"))
+        .and(query_param_is_missing("after"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json_fixture("receiving-new.json", &base)))
+        .mount(&server)
+        .await;
+    let inbox = &boxes[0];
+    let req = crate::delta_request(&store, inbox).unwrap();
+    assert_eq!(req.token.as_deref(), Some("b2f1c3d4-0003-4a1b-9c2d-000000000003"));
+    let d = p.sync_deltas(&[req], 200).await.unwrap().remove(0);
+    assert_eq!(d.mode, SyncMode::Token);
+    assert_eq!(d.messages.len(), 1, "stops at the known newest id");
+    assert_eq!(d.token.as_deref(), Some("b2f1c3d4-0004-4a1b-9c2d-000000000004"));
+    crate::store_delta(&mut store, inbox, d).unwrap();
+    assert_eq!(store.list(&ListFilter::AllInboxes, 50).unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn backfill_continues_after_the_oldest_stored() {
+    let (server, p) = setup().await;
+    let base = server.uri();
+    Mock::given(method("GET"))
+        .and(path("/emails/receiving"))
+        .and(query_param("after", "b2f1c3d4-0002-4a1b-9c2d-000000000002"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json_fixture("receiving-page2.json", &base)))
+        .mount(&server)
+        .await;
+    let inbox = p.list_mailboxes().await.unwrap().remove(0);
+    let req = DeltaRequest {
+        mailbox: inbox,
+        state: Default::default(),
+        lowest_uid: None,
+        token: None,
+        oldest_date: None,
+        oldest_remote_id: Some("b2f1c3d4-0002-4a1b-9c2d-000000000002".into()),
+    };
+    let d = p.backfill(&req, 100).await.unwrap();
+    assert_eq!(d.messages.len(), 1);
+    assert_eq!(d.backfill_done, Some(true));
+}
+
+#[tokio::test]
+async fn body_from_the_raw_download_else_rebuilt() {
+    let (server, p) = setup().await;
+    let base = server.uri();
+    Mock::given(method("GET"))
+        .and(path("/emails/receiving/b2f1c3d4-0002-4a1b-9c2d-000000000002"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json_fixture("received-email.json", &base)))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/raw/b2f1c3d4-0002"))
+        .and(query_param("Signature", "fixture"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(fixture("raw.eml", &base)))
+        .mount(&server)
+        .await;
+    let inbox = p.list_mailboxes().await.unwrap().remove(0);
+    let e: Email = serde_json::from_value(json_fixture("received-email.json", &base)).unwrap();
+    let m = p.meta(&inbox.id, &e);
+    let raw = p.fetch_raw(&m).await.unwrap();
+    let body = crate::parse::body(&raw);
+    assert!(body.text.contains("monthly or annual"));
+    assert_eq!(crate::parse::parse(&raw).message_id.as_deref(), Some("inv-q-1@oakline.example"));
+    // Without a download URL the JSON is turned into a message.
+    let mut v = json_fixture("received-email.json", &base);
+    v["raw"] = Value::Null;
+    let rebuilt = rebuild(&v);
+    let parsed = crate::parse::parse(&rebuilt);
+    assert_eq!(parsed.subject, "Invoice #1042 question");
+    assert!(crate::parse::body(&rebuilt).text.contains("Theo"));
+}
+
+#[tokio::test]
+async fn send_through_the_api_with_threading_headers() {
+    let (server, p) = setup().await;
+    Mock::given(method("POST"))
+        .and(path("/emails"))
+        .and(header_exists("idempotency-key"))
+        .and(body_partial_json(json!({
+            "from": "Harbor <hello@harbor.example>",
+            "to": ["Theo Marsh <theo@oakline.example>"],
+            "bcc": ["audit@harbor.example"],
+            "subject": "Re: Invoice #1042 question",
+            "text": "Monthly. The annual plan is on the pricing page.",
+            "headers": {"In-Reply-To": "<inv-q-1@oakline.example>", "References": "<inv-q-1@oakline.example>"}
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json_fixture("send-response.json", "")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let out = Outgoing {
+        from: Address::new(Some("Harbor"), "hello@harbor.example"),
+        to: vec![Address::new(Some("Theo Marsh"), "theo@oakline.example")],
+        cc: vec![],
+        bcc: vec![Address::new(None, "audit@harbor.example")],
+        subject: "Re: Invoice #1042 question".into(),
+        text: "Monthly. The annual plan is on the pricing page.".into(),
+        in_reply_to: Some("inv-q-1@oakline.example".into()),
+        references: vec!["inv-q-1@oakline.example".into()],
+    };
+    assert_eq!(p.send(&out).await.unwrap(), "c9a0d1e2-0003-4b2c-8d3e-000000000003");
+}
+
+#[tokio::test]
+async fn bad_key_is_a_login_error_and_actions_stay_local() {
+    let (server, p) = setup().await;
+    Mock::given(method("GET"))
+        .and(path("/emails/receiving"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json_fixture("error-401.json", "")))
+        .mount(&server)
+        .await;
+    let e = p.verify().await.unwrap_err();
+    assert!(matches!(e, Error::Login(_)), "{e:?}");
+    assert!(!format!("{p:?}").contains(KEY), "the key never shows in Debug");
+    let op = pm_store::Op {
+        id: 1,
+        message: message_id(&AccountId::new("rs"), "x"),
+        account: AccountId::new("rs"),
+        action: pm_core::MailAction::MoveToRole { role: MailboxRole::Archive },
+        mailbox: MailboxId::new("rs/inbox"),
+        remote_name: "inbox".into(),
+        uid: 0,
+        remote_id: Some("x".into()),
+        header_id: None,
+        flags_before: Flags::default(),
+        state: pm_store::OpState::Running,
+        attempts: 1,
+        dest: None,
+        error: None,
+        created_at: 0,
+    };
+    assert_eq!(p.apply(&[op]).await[0].as_ref().unwrap(), &Applied::Done(None));
+}
+
+#[test]
+fn both_timestamp_forms() {
+    assert_eq!(ts("2026-10-09T14:37:40.951Z"), 1_791_556_660);
+    assert_eq!(ts("2026-04-03 22:13:42.674981+00"), 1_775_254_422);
+    assert_eq!(ts("garbage"), 0);
+}

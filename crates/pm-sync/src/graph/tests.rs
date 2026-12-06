@@ -119,6 +119,7 @@ async fn delta_pages_then_incremental_with_removals() {
         display_name: None,
         color: 0,
         imap: None,
+        aliases: vec![],
     };
     let mut store = pm_store::Store::open_in_memory().unwrap();
     store.upsert_account(&account).unwrap();
@@ -192,6 +193,7 @@ async fn expired_delta_token_starts_over() {
         lowest_uid: None,
         token: Some(format!("{base}/me/mailFolders/AQMkAInbox/messages/delta?$deltatoken=stale")),
         oldest_date: None,
+        oldest_remote_id: None,
     };
     let d = p.sync_deltas(&[req], 200).await.unwrap().remove(0);
     assert_eq!(d.mode, SyncMode::Full);
@@ -353,7 +355,14 @@ async fn backfill_pages_below_the_oldest_date() {
         unread: 0,
         total: 0,
     };
-    let req = DeltaRequest { mailbox: inbox, state: Default::default(), lowest_uid: None, token: None, oldest_date: Some(1_793_491_200) };
+    let req = DeltaRequest {
+        mailbox: inbox,
+        state: Default::default(),
+        lowest_uid: None,
+        token: None,
+        oldest_date: Some(1_793_491_200),
+        oldest_remote_id: None,
+    };
     let d = p.backfill(&req, 50).await.unwrap();
     assert_eq!(d.messages.len(), 1);
     assert_eq!(d.backfill_done, Some(true));

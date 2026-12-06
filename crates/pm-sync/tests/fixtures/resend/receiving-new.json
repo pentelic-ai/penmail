@@ -1,0 +1,30 @@
+{
+  "object": "list",
+  "has_more": true,
+  "data": [
+    {
+      "id": "b2f1c3d4-0004-4a1b-9c2d-000000000004",
+      "to": ["hello@harbor.example"],
+      "from": "Mira Santos <mira@lakeside.example>",
+      "created_at": "2026-12-04T15:10:00.000Z",
+      "subject": "Re: Invoice #1042 question",
+      "bcc": [],
+      "cc": null,
+      "reply_to": [],
+      "message_id": "<inv-q-2@lakeside.example>",
+      "attachments": []
+    },
+    {
+      "id": "b2f1c3d4-0003-4a1b-9c2d-000000000003",
+      "to": ["alerts@harbor.example"],
+      "from": "Coolify <deploy@coolify.example>",
+      "created_at": "2026-12-04T13:59:10.402Z",
+      "subject": "Deployment failed on penmail-site (main)",
+      "bcc": [],
+      "cc": [],
+      "reply_to": [],
+      "message_id": "<deploy-77@coolify.example>",
+      "attachments": []
+    }
+  ]
+}

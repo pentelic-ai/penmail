@@ -334,9 +334,164 @@ fn microsoft(s: &AppState, i: &Ink) -> El {
         )
 }
 
+fn resend_ready(a: &crate::state::AddAccount) -> bool {
+    !a.busy && pm_core::compose::valid_email(a.email.text.trim()) && a.password.text.trim().starts_with("re_") && resend_aliases(a).is_ok()
+}
+
+fn resend_aliases(a: &crate::state::AddAccount) -> Result<Vec<String>, String> {
+    Ok(pm_core::compose::parse_addresses(&a.aliases.text)?.into_iter().map(|x| x.email).collect())
+}
+
+fn submit_resend(s: &mut AppState) {
+    if !resend_ready(&s.add) {
+        return;
+    }
+    let Ok(aliases) = resend_aliases(&s.add) else { return };
+    s.add.busy = true;
+    s.add.error = None;
+    crate::worker::add_resend_account(crate::worker::NewResend {
+        email: s.add.email.text.trim().to_owned(),
+        aliases,
+        key: s.add.password.text.trim().to_owned(),
+    });
+}
+
+/// Resend Inboxes: an address on the verified domain, more addresses, and an API key with
+/// sending and receiving access. After pentelic.ai/docs/connect-resend-inboxes.
+fn resend(s: &AppState, i: &Ink) -> El {
+    let a = &s.add;
+    let state_line = match (&a.error, a.busy) {
+        (Some(e), _) => row()
+            .gap(8.0)
+            .center_y()
+            .child(el().size(6.0, 6.0).radius(3.0).fill(i.danger))
+            .child(text(e.clone()).font(mono(size::XS)).color(i.danger).wrap().grow(1.0)),
+        (None, true) => row()
+            .gap(8.0)
+            .center_y()
+            .child(el().size(6.0, 6.0).radius(3.0).fill(i.accent))
+            .child(text("checking the key with Resend").font(mono(size::XS)).color(i.accent)),
+        (None, false) => row()
+            .gap(8.0)
+            .center_y()
+            .child(el().size(6.0, 6.0).radius(3.0).fill(i.icon))
+            .child(text("ready to connect · nothing sent yet").font(mono(size::XS)).color(i.muted)),
+    };
+    let line = |l: &str, v: String| {
+        row()
+            .w_full()
+            .h(22.0)
+            .center_y()
+            .child(text(l.to_owned()).font(mono(size::XS)).color(i.muted).w(180.0))
+            .child(text(v).font(mono(size::XS)).color(i.emphasis).grow(1.0).truncate())
+    };
+    let domain = a
+        .email
+        .text
+        .trim()
+        .rsplit_once('@')
+        .map(|(_, d)| d.to_owned())
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| "harbor.example".into());
+    let card = col()
+        .mt(22.0)
+        .w_full()
+        .fill(i.surface)
+        .border(1.0, i.border)
+        .border_layout()
+        .child(
+            col()
+                .w_full()
+                .py(22.0)
+                .px(24.0)
+                .gap(18.0)
+                .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+                .child(field(i, "email", "Address", &a.email, "hello@harbor.example", None, false, |s| &mut s.add.email))
+                .child(field(
+                    i,
+                    "aliases",
+                    "More addresses on this domain",
+                    &a.aliases,
+                    &format!("alerts@{domain}, support@{domain}"),
+                    Some("Optional. Mail to any of them lands here, and replies go out as the address it was sent to."),
+                    false,
+                    |s| &mut s.add.aliases,
+                ))
+                .child(field(
+                    i,
+                    "password",
+                    "Resend API key",
+                    &a.password,
+                    "re_••••••••••••••••",
+                    Some("Create one in Resend › API Keys with Sending and Receiving access, limited to this domain."),
+                    true,
+                    |s| &mut s.add.password,
+                )),
+        )
+        .child(
+            col()
+                .w_full()
+                .pt(16.0)
+                .pb(18.0)
+                .px(24.0)
+                .fill(i.bg)
+                .child(
+                    row()
+                        .w_full()
+                        .mb(10.0)
+                        .justify_between()
+                        .child(label("Connection", i.muted))
+                        .child(text("direct from this Mac").font(mono(size::XS)).color(i.muted)),
+                )
+                .child(line("Receiving", "api.resend.com/emails/receiving".into()))
+                .child(line("Sending", "api.resend.com/emails".into()))
+                .child(line("API key", "macOS Keychain · this Mac only".into()))
+                .child(line("New mail", "checked every 60 s while Penmail is open".into()))
+                .child(row().w_full().mt(8.0).pt(10.0).border_sides([1.0, 0.0, 0.0, 0.0], i.border).child(state_line)),
+        );
+    let go = button(i, "connect", if a.busy { "Connecting…" } else { "Connect Resend" }, Some("↵"), Tone::Ink, Size::Md);
+    let go = if resend_ready(a) { go.on_press(submit_resend).default_button() } else { disabled(go) };
+    col()
+        .w_full()
+        .max_w(600.0)
+        .child(
+            row()
+                .gap(12.0)
+                .center_y()
+                .child(badge(i, ProviderChoice::Resend).size(32.0, 32.0))
+                .child(label("Resend Inboxes · Receiving API", i.muted)),
+        )
+        .child(text("Connect Resend Inboxes").font(mono(size::XXL).tracking(-0.48)).color(i.ink).mt(16.0))
+        .child(
+            text("Read mail received on a domain verified with Resend, and reply through the Resend API. Your key stays on this Mac.")
+                .font(sans(size::MD, 400.0))
+                .color(i.muted)
+                .mt(6.0)
+                .wrap(),
+        )
+        .child(card)
+        .child(
+            row()
+                .mt(22.0)
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(button(i, "back", "Back", None, Tone::Quiet, Size::Md).on_press(|s: &mut AppState| {
+                    if !s.add.busy {
+                        s.add.form = false;
+                        s.add.error = None;
+                    }
+                }))
+                .child(go),
+        )
+}
+
 fn form(s: &AppState, i: &Ink) -> El {
     if s.add.choice == ProviderChoice::Microsoft {
         return microsoft(s, i);
+    }
+    if s.add.choice == ProviderChoice::Resend {
+        return resend(s, i);
     }
     let a = &s.add;
     let p = a.choice;
@@ -551,12 +706,14 @@ pub fn sheet(s: &AppState, i: &Ink) -> El {
             i,
             if s.add.form && s.add.choice == ProviderChoice::Microsoft {
                 "Microsoft sign-in token stored in macOS Keychain · Direct to Microsoft Graph"
+            } else if s.add.form && s.add.choice == ProviderChoice::Resend {
+                "API key stored in macOS Keychain · Direct to the Resend API"
             } else if s.add.form {
                 "App password stored in macOS Keychain · Direct IMAP/SMTP"
             } else {
                 "Direct connections only · Mail never touches Pentelic servers"
             },
-            if s.add.form { "↵ connect · esc back" } else { "1-3 select · ↵ continue · esc cancel" },
+            if s.add.form { "↵ connect · esc back" } else { "1-5 select · ↵ continue · esc cancel" },
         ));
     el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(panel)
 }

@@ -15,6 +15,7 @@ fn account(id: &str, email: &str) -> Account {
             smtp: Endpoint::new("smtp.lakeside.example", 465, Security::Tls),
             username: email.into(),
         }),
+        aliases: vec![],
     }
 }
 
