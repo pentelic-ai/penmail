@@ -266,6 +266,8 @@ pub struct AppState {
     pub notice: Option<(String, bool)>,
     /// Folders offered by the move picker: (mailbox id, label).
     pub move_targets: Vec<(pm_core::MailboxId, String)>,
+    /// How much of the inboxes is stored locally (the sync-coverage indicator).
+    pub coverage: pm_store::Coverage,
 }
 
 impl AppState {
@@ -300,6 +302,7 @@ impl AppState {
             undo: Vec::new(),
             notice: None,
             move_targets: Vec::new(),
+            coverage: pm_store::Coverage::default(),
         }
     }
 
@@ -376,6 +379,7 @@ impl AppState {
         let keep = self.selected_item().map(|i| i.meta.id.clone());
         self.items = store.list(&self.folder.filter(), 500).unwrap_or_default();
         self.unread = store.unread_inbox_count().unwrap_or(0);
+        self.coverage = store.coverage_by_role(MailboxRole::Inbox).unwrap_or_default();
         self.selected =
             keep.and_then(|id| self.items.iter().position(|i| i.meta.id == id)).or(if self.items.is_empty() { None } else { Some(0) });
         self.load_selected_body(&store);

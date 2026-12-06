@@ -499,7 +499,16 @@ fn list(s: &AppState, i: &Ink) -> El {
             .on_key(list_key);
         col().key("list-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(rows)
     };
-    col().key("list").w(LIST_W).h_full().min_h(0.0).fill(i.surface).border_sides([0.0, 1.0, 0.0, 1.0], i.border).child(head).child(body)
+    col()
+        .key("list")
+        .w(LIST_W)
+        .h_full()
+        .min_h(0.0)
+        .fill(i.surface)
+        .border_sides([0.0, 1.0, 0.0, 1.0], i.border)
+        .child(head)
+        .child(coverage_bar(s, i))
+        .child(body)
 }
 
 fn empty_list(s: &AppState, i: &Ink) -> El {
@@ -679,6 +688,43 @@ fn full_time(ts: i64, now: i64) -> String {
 
 // ───────────────────────────── status bar ─────────────────────────────
 
+/// "1,240 of 3,812 messages on this Mac · fetching older" while backfill runs; `None` once
+/// everything is stored.
+pub fn coverage_label(c: &pm_store::Coverage) -> Option<String> {
+    let server = c.server?;
+    if c.complete || c.stored >= server {
+        return None;
+    }
+    Some(format!("{} of {} on this Mac · fetching older", thousands(c.stored), thousands(server)))
+}
+
+fn thousands(n: u32) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (k, ch) in s.chars().enumerate() {
+        if k > 0 && (s.len() - k) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// The 2 pt coverage bar under the list header while backfill runs.
+fn coverage_bar(s: &AppState, i: &Ink) -> El {
+    let c = &s.coverage;
+    let Some(server) = c.server.filter(|n| *n > 0 && !c.complete && c.stored < *n) else { return el() };
+    let frac = (c.stored as f32 / server as f32).clamp(0.02, 1.0);
+    row()
+        .key("coverage")
+        .role("progressbar")
+        .label(coverage_label(c).unwrap_or_default())
+        .w_full()
+        .h(2.0)
+        .fill(i.border)
+        .child(el().h_full().w(LIST_W * frac).fill(i.accent))
+}
+
 fn status(s: &AppState, i: &Ink) -> El {
     let syncing = !s.syncing_accounts.is_empty();
     let err = s.sync_errors.first();
@@ -697,7 +743,11 @@ fn status(s: &AppState, i: &Ink) -> El {
             Some(n) if n < 3600 => format!("synced {}m ago", n / 60),
             Some(n) => format!("synced {}h ago", n / 3600),
         };
-        (i.success, format!("{when} · {} account{}", s.accounts.len(), if s.accounts.len() == 1 { "" } else { "s" }))
+        let accts = format!("{} account{}", s.accounts.len(), if s.accounts.len() == 1 { "" } else { "s" });
+        match coverage_label(&s.coverage) {
+            Some(c) => (i.accent, c),
+            None => (i.success, format!("{when} · {accts}")),
+        }
     };
     let center = match s.selected_item() {
         Some(it) => format!("{} · replying as {}", s.folder_title(), it.account_email),
@@ -734,6 +784,16 @@ fn status(s: &AppState, i: &Ink) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coverage_labels() {
+        let c = pm_store::Coverage { stored: 1240, server: Some(3812), complete: false };
+        assert_eq!(coverage_label(&c).as_deref(), Some("1,240 of 3,812 on this Mac · fetching older"));
+        assert_eq!(coverage_label(&pm_store::Coverage { complete: true, ..c }), None);
+        assert_eq!(coverage_label(&pm_store::Coverage { server: None, ..c }), None);
+        assert_eq!(thousands(1_000_000), "1,000,000");
+        assert_eq!(thousands(999), "999");
+    }
 
     #[test]
     fn time_labels() {

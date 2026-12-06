@@ -141,6 +141,12 @@ pub fn open_store(ctx: &Ctx) -> Option<Store> {
         let mut k = ctx.store_key.lock().ok()?;
         if k.is_none() {
             *k = StoreKey::load_or_create(ctx.secrets.as_ref(), "default").ok();
+            // Debug builds: let a live test run read the store afterwards (`--dump-store`).
+            if cfg!(debug_assertions)
+                && let (Some(path), Some(key)) = (std::env::var_os("PENMAIL_STORE_KEY_OUT"), k.as_ref())
+            {
+                let _ = std::fs::write(path, key.as_bytes());
+            }
         }
         k.clone()?
     };
@@ -386,9 +392,17 @@ pub fn spawn_account(ctx: &Arc<Ctx>, account: Account) {
     let c = ctx.clone();
     ctx.rt.spawn(async move {
         let mut backoff = Duration::from_secs(5);
+        let mut backfilled = false;
         loop {
             match sync_once(&c, &account).await {
-                Ok(()) => backoff = Duration::from_secs(5),
+                Ok(()) => {
+                    backoff = Duration::from_secs(5);
+                    if !backfilled {
+                        backfilled = true;
+                        let (c2, a2) = (c.clone(), account.clone());
+                        c.rt.spawn(async move { backfill(&c2, &a2).await });
+                    }
+                }
                 Err(e) => {
                     let (id, msg) = (account.id.clone(), e.to_string());
                     c.handle.update(move |s, _| s.sync_error(&id, msg));
@@ -417,21 +431,39 @@ fn imap_provider(c: &Ctx, account: &Account) -> Option<pm_sync::imap::ImapProvid
     Some(pm_sync::imap::ImapProvider::new(account.id.clone(), settings, password))
 }
 
+/// Folders kept in sync (the rest are fetched when opened).
+fn synced_role(r: MailboxRole) -> bool {
+    matches!(r, MailboxRole::Inbox | MailboxRole::Sent | MailboxRole::Drafts | MailboxRole::Archive | MailboxRole::Trash)
+}
+
+/// One incremental pass: the folder list, then every synced folder's delta in one connection
+/// (CONDSTORE/QRESYNC where the server has them, else UIDs).
 async fn sync_once(c: &Arc<Ctx>, account: &Account) -> Result<(), pm_sync::Error> {
     let id = account.id.clone();
     c.handle.update(move |s, _| s.syncing(&id, true));
     let provider = pm_sync::provider_for(account, c.secrets.as_ref())?;
     // Network first (async), then write in a blocking section with this thread's connection.
     let boxes = provider.list_mailboxes().await?;
-    let mut batches = Vec::new();
-    for m in boxes.iter().filter(|m| matches!(m.role, MailboxRole::Inbox | MailboxRole::Sent | MailboxRole::Drafts)) {
-        batches.push((m.clone(), provider.fetch_recent(m, SYNC_LIMIT).await?));
-    }
+    let wanted: Vec<_> = boxes.iter().filter(|m| synced_role(m.role)).cloned().collect();
+    let (c2, b2, a2) = (c.clone(), boxes.clone(), account.clone());
+    let reqs = tokio::task::spawn_blocking(move || -> Result<Vec<pm_sync::DeltaRequest>, pm_sync::Error> {
+        let store = open_store(&c2).ok_or_else(|| pm_sync::Error::Other("couldn't open the local store".into()))?;
+        for m in &b2 {
+            store.upsert_mailbox(m)?;
+        }
+        let ids: Vec<_> = b2.iter().map(|m| m.id.clone()).collect();
+        store.retain_mailboxes(&a2.id, &ids)?;
+        b2.iter().filter(|m| synced_role(m.role)).map(|m| pm_sync::delta_request(&store, m)).collect()
+    })
+    .await
+    .map_err(|e| pm_sync::Error::Other(e.to_string()))??;
+    let deltas = provider.sync_deltas(&reqs, SYNC_LIMIT).await?;
     let c2 = c.clone();
-    let account = account.clone();
     tokio::task::spawn_blocking(move || -> Result<(), pm_sync::Error> {
         let mut store = open_store(&c2).ok_or_else(|| pm_sync::Error::Other("couldn't open the local store".into()))?;
-        pm_sync::store_batches(&mut store, &account, &boxes, batches)?;
+        for (m, d) in wanted.iter().zip(deltas) {
+            pm_sync::store_delta(&mut store, m, d)?;
+        }
         Ok(())
     })
     .await
@@ -442,6 +474,43 @@ async fn sync_once(c: &Arc<Ctx>, account: &Account) -> Result<(), pm_sync::Error
         s.reload_from_store();
     });
     Ok(())
+}
+
+/// Messages fetched per backfill step.
+const BACKFILL_BATCH: u32 = 100;
+
+/// Fetches older mail in the background, a batch at a time with a pause between, until every
+/// synced folder reaches its oldest message. Stops at the first error (the next launch resumes).
+async fn backfill(c: &Arc<Ctx>, account: &Account) {
+    let Ok(provider) = pm_sync::provider_for(account, c.secrets.as_ref()) else { return };
+    loop {
+        let (c2, a2) = (c.clone(), account.clone());
+        let next = tokio::task::spawn_blocking(move || {
+            let store = open_store(&c2)?;
+            let boxes = store.mailboxes(&a2.id).ok()?;
+            boxes
+                .into_iter()
+                .filter(|m| synced_role(m.role))
+                .find(|m| store.coverage(&m.id).is_ok_and(|cov| !cov.complete))
+                .map(|m| (store.lowest_uid(&m.id).ok().flatten(), m))
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some((below, mailbox)) = next else { break };
+        let Ok(d) = provider.backfill(&mailbox, below, BACKFILL_BATCH).await else { break };
+        let c2 = c.clone();
+        let ok = tokio::task::spawn_blocking(move || open_store(&c2).and_then(|mut s| pm_sync::store_delta(&mut s, &mailbox, d).ok()))
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+        if !ok {
+            break;
+        }
+        c.handle.update(|s, _| s.reload_from_store());
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
 }
 
 /// Fetches and caches one message's source when it isn't cached yet, then shows it.

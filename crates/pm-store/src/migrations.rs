@@ -152,4 +152,13 @@ CREATE INDEX ops_by_message ON ops (message_id, state);
 -- A message moved or deleted locally is hidden until the server catches up.
 ALTER TABLE messages ADD COLUMN hidden_by INTEGER;
 "#,
+    // 4: incremental sync and backfill coverage.
+    r#"
+-- How many messages the server reported (EXISTS), for the coverage indicator.
+ALTER TABLE mailboxes ADD COLUMN server_total INTEGER;
+-- Set once backfill has reached the oldest message.
+ALTER TABLE mailboxes ADD COLUMN backfill_done INTEGER NOT NULL DEFAULT 0;
+-- A provider's opaque delta token (Microsoft Graph deltaLink, Resend cursor).
+ALTER TABLE mailboxes ADD COLUMN sync_token TEXT;
+"#,
 ];

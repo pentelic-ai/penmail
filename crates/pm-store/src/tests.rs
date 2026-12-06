@@ -464,3 +464,33 @@ fn crash_recovery_and_pruning() {
     s.finish_op(op, None).unwrap();
     assert_eq!(s.prune_ops(100).unwrap(), 1);
 }
+
+#[test]
+fn coverage_flag_deltas_and_removals() {
+    let mut s = seeded();
+    let mb = inbox("a1").id;
+    s.set_server_total(&mb, 10).unwrap();
+    assert_eq!(s.coverage(&mb).unwrap(), Coverage { stored: 3, server: Some(10), complete: false });
+    assert_eq!(s.lowest_uid(&mb).unwrap(), Some(1));
+    s.set_backfill_done(&mb, true).unwrap();
+    assert!(s.coverage_by_role(MailboxRole::Inbox).unwrap().complete);
+    // Flag changes by UID; a pending local star survives the server's stale view.
+    let m = first(&s);
+    s.apply_action(&m.id, &MailAction::Flagged { on: true }, 1).unwrap();
+    let n = s
+        .update_flags(
+            &mb,
+            &[(1, Flags { seen: true, ..Flags::default() }), (2, Flags { flagged: true, ..Flags::default() }), (99, Flags::default())],
+        )
+        .unwrap();
+    assert_eq!(n, 2);
+    let f1 = s.message(&m.id).unwrap().flags;
+    assert!(f1.seen && f1.flagged);
+    // Expunged by UID; deleted by id.
+    assert_eq!(s.remove_uids(&mb, &[2, 50]).unwrap(), 1);
+    assert_eq!(s.delete_message(&m.id).unwrap(), 1);
+    assert_eq!(s.uids(&mb).unwrap(), vec![3]);
+    // Tokens for providers with delta links.
+    s.set_sync_token(&mb, Some("delta-1")).unwrap();
+    assert_eq!(s.sync_token(&mb).unwrap().as_deref(), Some("delta-1"));
+}

@@ -335,3 +335,118 @@ async fn moves_fall_back_to_copy_and_expunge_without_move() {
     assert!(inbox.contains(&"Sample 3".to_owned()));
     assert!(store.list(&ListFilter::AllInboxes, 50).unwrap().iter().all(|i| i.meta.subject != "Sample 1"));
 }
+
+/// A fresh Dovecot user (any name logs in with the shared test password).
+fn dovecot(user: &str) -> ImapSettings {
+    let host = env("PENMAIL_TEST_IMAP_HOST", "127.0.0.1");
+    ImapSettings {
+        imap: Endpoint::new(host.clone(), env("PENMAIL_TEST_DOVECOT_PORT", "3144").parse().unwrap(), Security::Plain),
+        smtp: Endpoint::new(host, 3025, Security::Plain),
+        username: user.to_owned(),
+    }
+}
+
+async fn run_delta(p: &ImapProvider, store: &mut Store, account: &Account) -> Vec<pm_sync::SyncMode> {
+    let boxes = p.list_mailboxes().await.unwrap();
+    for m in &boxes {
+        store.upsert_mailbox(m).unwrap();
+    }
+    let inbox: Vec<_> = boxes.into_iter().filter(|m| m.role == MailboxRole::Inbox).collect();
+    let reqs: Vec<_> = inbox.iter().map(|m| pm_sync::delta_request(store, m).unwrap()).collect();
+    let deltas = p.sync_deltas(&reqs, 5).await.unwrap();
+    let modes = deltas.iter().map(|d| d.mode).collect();
+    for (m, d) in inbox.iter().zip(deltas) {
+        pm_sync::store_delta(store, m, d).unwrap();
+    }
+    let _ = account;
+    modes
+}
+
+async fn delta_scenario(p: ImapProvider, settings: ImapSettings, expect: pm_sync::SyncMode) {
+    use pm_sync::SyncMode;
+    let account = Account {
+        id: AccountId::new("acc"),
+        provider: ProviderKind::Imap,
+        email: settings.username.clone(),
+        display_name: None,
+        color: 0,
+        imap: Some(settings),
+    };
+    for i in 1..=8 {
+        p.append("INBOX", &sample(i, None), false).await.unwrap();
+    }
+    let mut store = Store::open_in_memory().unwrap();
+    store.upsert_account(&account).unwrap();
+    // First sync: the newest 5 (window), from scratch.
+    assert_eq!(run_delta(&p, &mut store, &account).await, [SyncMode::Full]);
+    let inbox = store.mailbox_by_role(&account.id, MailboxRole::Inbox).unwrap().unwrap();
+    let cov = store.coverage(&inbox.id).unwrap();
+    assert_eq!((cov.stored, cov.server, cov.complete), (5, Some(8), false));
+    let subjects = |store: &Store| {
+        let mut v: Vec<_> =
+            store.list(&ListFilter::AllInboxes, 50).unwrap().into_iter().map(|i| (i.meta.subject, i.meta.flags.seen)).collect();
+        v.sort();
+        v
+    };
+    // Another client: a new message, reads Sample 6, expunges Sample 7.
+    p.append("INBOX", &sample(9, None), false).await.unwrap();
+    let mut other = p.session().await.unwrap();
+    other.select("INBOX").await.unwrap();
+    let st = other.store("6", "+FLAGS.SILENT (\\Seen)").await.unwrap();
+    let _: Vec<_> = futures::TryStreamExt::try_collect(st).await.unwrap();
+    let st = other.store("7", "+FLAGS.SILENT (\\Deleted)").await.unwrap();
+    let _: Vec<_> = futures::TryStreamExt::try_collect(st).await.unwrap();
+    let st = other.expunge().await.unwrap();
+    let _: Vec<_> = futures::TryStreamExt::try_collect(st).await.unwrap();
+    let _ = other.logout().await;
+    // Incremental: only what changed.
+    assert_eq!(run_delta(&p, &mut store, &account).await, [expect]);
+    let got = subjects(&store);
+    let want: Vec<(String, bool)> =
+        [(4, false), (5, false), (6, true), (8, false), (9, false)].iter().map(|(i, s)| (format!("Sample {i}"), *s)).collect();
+    assert_eq!(got, want);
+    // Nothing changed: still incremental, no work.
+    assert_eq!(run_delta(&p, &mut store, &account).await, [expect]);
+    assert_eq!(subjects(&store), want);
+    // Backfill: older messages, 2 at a time, until done.
+    let inbox = store.mailbox_by_role(&account.id, MailboxRole::Inbox).unwrap().unwrap();
+    loop {
+        let below = store.lowest_uid(&inbox.id).unwrap();
+        let d = p.backfill(&inbox, below, 2).await.unwrap();
+        let done = d.backfill_done == Some(true);
+        pm_sync::store_delta(&mut store, &inbox, d).unwrap();
+        if done {
+            break;
+        }
+    }
+    let cov = store.coverage(&inbox.id).unwrap();
+    assert_eq!((cov.stored, cov.server, cov.complete), (8, Some(8), true));
+    // A delta after backfill still sees the whole stored range.
+    assert_eq!(run_delta(&p, &mut store, &account).await, [expect]);
+    assert_eq!(store.list(&ListFilter::AllInboxes, 50).unwrap().len(), 8);
+}
+
+#[tokio::test]
+#[ignore = "needs a local GreenMail (scripts/test-mail-server.sh start)"]
+async fn uid_delta_and_backfill_without_condstore() {
+    let user = unique_user("app-password-1").await;
+    let p = ImapProvider::new(AccountId::new("acc"), settings(&user), "app-password-1".into());
+    delta_scenario(p, settings(&user), pm_sync::SyncMode::Uid).await;
+}
+
+#[tokio::test]
+#[ignore = "needs the local Dovecot (scripts/test-mail-server.sh start)"]
+async fn qresync_delta_and_backfill_on_dovecot() {
+    let user = format!("q{}@fernhill.example", pm_crypto::random_token(6).unwrap().to_ascii_lowercase().replace(['-', '_'], "x"));
+    let p = ImapProvider::new(AccountId::new("acc"), dovecot(&user), "app-password-1".into());
+    delta_scenario(p, dovecot(&user), pm_sync::SyncMode::Qresync).await;
+}
+
+#[tokio::test]
+#[ignore = "needs the local Dovecot (scripts/test-mail-server.sh start)"]
+async fn condstore_delta_on_dovecot_without_qresync() {
+    let user = format!("c{}@fernhill.example", pm_crypto::random_token(6).unwrap().to_ascii_lowercase().replace(['-', '_'], "x"));
+    let p = ImapProvider::new(AccountId::new("acc"), dovecot(&user), "app-password-1".into())
+        .without(pm_sync::imap::Caps { qresync: true, ..Default::default() });
+    delta_scenario(p, dovecot(&user), pm_sync::SyncMode::Condstore).await;
+}

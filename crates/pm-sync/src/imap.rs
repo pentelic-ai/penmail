@@ -305,59 +305,64 @@ impl Provider for ImapProvider {
         let mut s = self.session().await?;
         let batch = timed("FETCH", async {
             let info = s.examine(&mailbox.remote_name).await.map_err(imap_err)?;
-            let uid_validity = info.uid_validity.unwrap_or(0);
             let mut batch = FetchBatch { uid_validity: info.uid_validity, uid_next: info.uid_next, ..FetchBatch::default() };
             if info.exists == 0 || limit == 0 {
                 return Ok(batch);
             }
             let first = info.exists.saturating_sub(limit.saturating_sub(1)).max(1);
-            let range = format!("{first}:*");
-            let fetches: Vec<Fetch> = s
-                .fetch(&range, "(UID FLAGS RFC822.SIZE INTERNALDATE BODY.PEEK[HEADER])")
-                .await
-                .map_err(imap_err)?
-                .try_collect()
-                .await
-                .map_err(imap_err)?;
-            for f in &fetches {
-                let Some(uid) = f.uid else { continue };
-                batch.present_uids.push(uid);
-                let Some(head) = f.header() else { continue };
-                batch.messages.push(parse::imap_meta(
-                    &self.account,
-                    &mailbox.id,
-                    uid_validity,
-                    uid,
-                    head,
-                    None,
-                    flags_of(f),
-                    f.size.unwrap_or(0),
-                    f.internal_date().map(|d| d.timestamp()),
-                ));
-            }
-            // Whole sources of the small ones: snippets, an instant reader and body search,
-            // without partial fetches (which some servers format incorrectly).
-            let small: Vec<String> =
-                batch.messages.iter().filter(|m| m.size > 0 && m.size <= PREFETCH_MAX).map(|m| m.uid.to_string()).collect();
-            if !small.is_empty() {
-                let bodies: Vec<Fetch> =
-                    s.uid_fetch(small.join(","), "(UID BODY.PEEK[])").await.map_err(imap_err)?.try_collect().await.map_err(imap_err)?;
-                for f in &bodies {
-                    let (Some(uid), Some(raw)) = (f.uid, f.body()) else {
-                        continue;
-                    };
-                    if let Some(m) = batch.messages.iter_mut().find(|m| m.uid == uid) {
-                        let text = parse::body(raw).text;
-                        m.snippet = pm_core::snippet_of(&text, parse::SNIPPET);
-                        batch.bodies.push((m.id.clone(), raw.to_vec(), text));
-                    }
-                }
-            }
+            let h = self.headers(&mut s, mailbox, info.uid_validity.unwrap_or(0), &format!("{first}:*"), false).await?;
+            batch.present_uids = h.uids;
+            batch.messages = h.messages;
+            batch.bodies = h.bodies;
             Ok(batch)
         })
         .await?;
         let _ = s.logout().await;
         Ok(batch)
+    }
+
+    async fn sync_deltas(&self, reqs: &[crate::DeltaRequest], window: u32) -> Result<Vec<crate::Delta>> {
+        let mut s = self.session().await?;
+        let caps = self.caps(&mut s).await.unwrap_or_default();
+        if caps.qresync {
+            timed("ENABLE", async { s.run_command_and_check_ok("ENABLE QRESYNC").await.map_err(imap_err) }).await?;
+        }
+        let mut out = Vec::with_capacity(reqs.len());
+        for r in reqs {
+            out.push(timed("sync", self.delta(&mut s, caps, r, window)).await?);
+        }
+        let _ = s.logout().await;
+        Ok(out)
+    }
+
+    async fn backfill(&self, mailbox: &Mailbox, below: Option<u32>, batch: u32) -> Result<crate::Delta> {
+        let mut s = self.session().await?;
+        let d = timed("backfill", async {
+            let info = s.examine(&mailbox.remote_name).await.map_err(imap_err)?;
+            let uidv = info.uid_validity.unwrap_or(0);
+            let mut d = crate::Delta { server_total: Some(info.exists), ..crate::Delta::default() };
+            let Some(below) = below.filter(|b| *b > 1) else {
+                d.backfill_done = Some(true);
+                return Ok(d);
+            };
+            let mut older: Vec<u32> =
+                s.uid_search(format!("UID 1:{}", below - 1)).await.map_err(imap_err)?.into_iter().filter(|u| *u < below).collect();
+            older.sort_unstable();
+            if older.len() <= batch as usize {
+                d.backfill_done = Some(true);
+            }
+            let take: Vec<String> = older.iter().rev().take(batch as usize).map(u32::to_string).collect();
+            if !take.is_empty() {
+                let h = self.headers(&mut s, mailbox, uidv, &take.join(","), true).await?;
+                d.messages = h.messages;
+                d.bodies = h.bodies;
+            }
+            d.backfill_done.get_or_insert(false);
+            Ok(d)
+        })
+        .await?;
+        let _ = s.logout().await;
+        Ok(d)
     }
 
     async fn fetch_raw(&self, msg: &MessageMeta) -> Result<Vec<u8>> {
@@ -413,6 +418,185 @@ impl Provider for ImapProvider {
         }
         let _ = s.logout().await;
         out
+    }
+}
+
+/// Headers fetched for a UID or sequence set.
+struct Headers {
+    messages: Vec<MessageMeta>,
+    bodies: Vec<(pm_core::MessageId, Vec<u8>, String)>,
+    uids: Vec<u32>,
+}
+
+impl ImapProvider {
+    /// Headers, flags and sizes for `set` (sequence numbers, or UIDs when `by_uid`), plus whole
+    /// sources of the small ones: snippets, an instant reader and body search without partial
+    /// fetches (which some servers format incorrectly).
+    async fn headers(&self, s: &mut ImapSession, mailbox: &Mailbox, uid_validity: u32, set: &str, by_uid: bool) -> Result<Headers> {
+        const Q: &str = "(UID FLAGS RFC822.SIZE INTERNALDATE BODY.PEEK[HEADER])";
+        let fetches: Vec<Fetch> = if by_uid {
+            s.uid_fetch(set, Q).await.map_err(imap_err)?.try_collect().await.map_err(imap_err)?
+        } else {
+            s.fetch(set, Q).await.map_err(imap_err)?.try_collect().await.map_err(imap_err)?
+        };
+        let mut h = Headers { messages: Vec::new(), bodies: Vec::new(), uids: Vec::new() };
+        for f in &fetches {
+            let Some(uid) = f.uid else { continue };
+            h.uids.push(uid);
+            let Some(head) = f.header() else { continue };
+            h.messages.push(parse::imap_meta(
+                &self.account,
+                &mailbox.id,
+                uid_validity,
+                uid,
+                head,
+                None,
+                flags_of(f),
+                f.size.unwrap_or(0),
+                f.internal_date().map(|d| d.timestamp()),
+            ));
+        }
+        let small: Vec<String> = h.messages.iter().filter(|m| m.size > 0 && m.size <= PREFETCH_MAX).map(|m| m.uid.to_string()).collect();
+        if !small.is_empty() {
+            let bodies: Vec<Fetch> =
+                s.uid_fetch(small.join(","), "(UID BODY.PEEK[])").await.map_err(imap_err)?.try_collect().await.map_err(imap_err)?;
+            for f in &bodies {
+                let (Some(uid), Some(raw)) = (f.uid, f.body()) else { continue };
+                if let Some(m) = h.messages.iter_mut().find(|m| m.uid == uid) {
+                    let text = parse::body(raw).text;
+                    m.snippet = pm_core::snippet_of(&text, parse::SNIPPET);
+                    h.bodies.push((m.id.clone(), raw.to_vec(), text));
+                }
+            }
+        }
+        Ok(h)
+    }
+
+    /// One mailbox's delta in an open session:
+    /// - no stored state, or a new UIDVALIDITY: the newest `window` from scratch;
+    /// - QRESYNC: `UID FETCH … (CHANGEDSINCE m VANISHED)` gives changed flags and expunged UIDs;
+    /// - CONDSTORE: `CHANGEDSINCE` for flags, a UID search of the stored window for expunges;
+    /// - neither: a UID search and a FLAGS fetch of the stored window.
+    ///
+    /// New messages are the UIDs at or above the stored UIDNEXT, in every mode.
+    async fn delta(&self, s: &mut ImapSession, caps: Caps, r: &crate::DeltaRequest, window: u32) -> Result<crate::Delta> {
+        use crate::{Delta, SyncMode};
+        let condstore = caps.condstore || caps.qresync;
+        let info = if condstore {
+            s.select_condstore(&r.mailbox.remote_name).await.map_err(imap_err)?
+        } else {
+            s.examine(&r.mailbox.remote_name).await.map_err(imap_err)?
+        };
+        let uidv = info.uid_validity.unwrap_or(0);
+        let mut d = Delta {
+            uid_validity: info.uid_validity,
+            uid_next: info.uid_next,
+            highest_modseq: info.highest_modseq,
+            server_total: Some(info.exists),
+            ..Delta::default()
+        };
+        let (Some(old_v), Some(old_next)) = (r.state.uid_validity, r.state.uid_next) else {
+            return self.full(s, r, window, uidv, info.exists, d).await;
+        };
+        if Some(old_v) != info.uid_validity {
+            return self.full(s, r, window, uidv, info.exists, d).await;
+        }
+        // New messages.
+        if info.uid_next.is_none_or(|n| n > old_next) {
+            let new: Vec<u32> =
+                s.uid_search(format!("UID {old_next}:*")).await.map_err(imap_err)?.into_iter().filter(|u| *u >= old_next).collect();
+            if !new.is_empty() {
+                let set: Vec<String> = new.iter().map(u32::to_string).collect();
+                let h = self.headers(s, &r.mailbox, uidv, &set.join(","), true).await?;
+                d.messages = h.messages;
+                d.bodies = h.bodies;
+            }
+        }
+        let Some(lowest) = r.lowest_uid else {
+            d.mode = SyncMode::Uid;
+            return Ok(d);
+        };
+        let range = format!("{lowest}:{}", old_next.saturating_sub(1).max(lowest));
+        match (caps.qresync, condstore, r.state.highest_modseq, info.highest_modseq) {
+            (_, true, Some(old_m), Some(new_m)) if old_m == new_m => {
+                d.mode = if caps.qresync { SyncMode::Qresync } else { SyncMode::Condstore };
+            }
+            (true, _, Some(old_m), Some(_)) => {
+                d.mode = SyncMode::Qresync;
+                while s.unsolicited_responses.try_recv().is_ok() {}
+                let changed: Vec<Fetch> = s
+                    .uid_fetch(&range, format!("(UID FLAGS) (CHANGEDSINCE {old_m} VANISHED)"))
+                    .await
+                    .map_err(imap_err)?
+                    .try_collect()
+                    .await
+                    .map_err(imap_err)?;
+                d.flags = changed.iter().filter_map(|f| Some((f.uid?, flags_of(f)))).collect();
+                while let Ok(u) = s.unsolicited_responses.try_recv() {
+                    if let async_imap::types::UnsolicitedResponse::Other(rd) = u
+                        && let async_imap::imap_proto::Response::Vanished { uids, .. } = rd.parsed()
+                    {
+                        d.vanished.extend(uids.iter().flat_map(|r| r.clone()));
+                    }
+                }
+            }
+            (false, true, Some(old_m), Some(_)) => {
+                d.mode = SyncMode::Condstore;
+                let changed: Vec<Fetch> = s
+                    .uid_fetch(&range, format!("(UID FLAGS) (CHANGEDSINCE {old_m})"))
+                    .await
+                    .map_err(imap_err)?
+                    .try_collect()
+                    .await
+                    .map_err(imap_err)?;
+                d.flags = changed.iter().filter_map(|f| Some((f.uid?, flags_of(f)))).collect();
+                d.present = Some(self.present(s, &range, &d).await?);
+            }
+            _ => {
+                d.mode = SyncMode::Uid;
+                let all: Vec<Fetch> = s.uid_fetch(&range, "(UID FLAGS)").await.map_err(imap_err)?.try_collect().await.map_err(imap_err)?;
+                d.flags = all.iter().filter_map(|f| Some((f.uid?, flags_of(f)))).collect();
+                let mut present: Vec<u32> = d.flags.iter().map(|(u, _)| *u).filter(|u| *u >= lowest).collect();
+                present.extend(d.messages.iter().map(|m| m.uid));
+                d.present = Some(present);
+            }
+        }
+        if condstore && d.mode != SyncMode::Uid && d.highest_modseq.is_none() {
+            d.highest_modseq = r.state.highest_modseq;
+        }
+        Ok(d)
+    }
+
+    /// Every UID at or above the bottom of `range`, plus the new ones.
+    async fn present(&self, s: &mut ImapSession, range: &str, d: &crate::Delta) -> Result<Vec<u32>> {
+        let lowest: u32 = range.split(':').next().and_then(|v| v.parse().ok()).unwrap_or(1);
+        let mut v: Vec<u32> = s.uid_search(format!("UID {range}")).await.map_err(imap_err)?.into_iter().filter(|u| *u >= lowest).collect();
+        v.extend(d.messages.iter().map(|m| m.uid));
+        Ok(v)
+    }
+
+    async fn full(
+        &self,
+        s: &mut ImapSession,
+        r: &crate::DeltaRequest,
+        window: u32,
+        uidv: u32,
+        exists: u32,
+        mut d: crate::Delta,
+    ) -> Result<crate::Delta> {
+        d.mode = crate::SyncMode::Full;
+        if exists == 0 || window == 0 {
+            d.present = Some(Vec::new());
+            d.backfill_done = Some(true);
+            return Ok(d);
+        }
+        let first = exists.saturating_sub(window.saturating_sub(1)).max(1);
+        let h = self.headers(s, &r.mailbox, uidv, &format!("{first}:*"), false).await?;
+        d.present = Some(h.uids);
+        d.messages = h.messages;
+        d.bodies = h.bodies;
+        d.backfill_done = Some(first == 1);
+        Ok(d)
     }
 }
 

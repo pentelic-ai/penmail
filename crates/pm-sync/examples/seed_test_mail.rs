@@ -6,7 +6,8 @@
 //! cargo run -p pm-sync --example seed_test_mail -- support@fernhill.example app-password-1
 //! ```
 //!
-//! The user must exist; GreenMail's REST API creates it:
+//! `PENMAIL_TEST_IMAP_PORT=3144` seeds the local Dovecot instead (any user, password
+//! `app-password-1`). On GreenMail the user must exist; GreenMail's REST API creates it:
 //! `curl -X POST localhost:8080/api/user -H 'content-type: application/json' -d '{"email":"…","login":"…","password":"…"}'`.
 #![allow(clippy::unwrap_used)]
 
@@ -31,7 +32,11 @@ async fn main() {
     let pass = args.next().unwrap_or_else(|| "app-password-1".into());
     let host = std::env::var("PENMAIL_TEST_IMAP_HOST").unwrap_or_else(|_| "127.0.0.1".into());
     let settings = ImapSettings {
-        imap: Endpoint::new(host.clone(), 3143, Security::Plain),
+        imap: Endpoint::new(
+            host.clone(),
+            std::env::var("PENMAIL_TEST_IMAP_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(3143),
+            Security::Plain,
+        ),
         smtp: Endpoint::new(host, 3025, Security::Plain),
         username: user.clone(),
     };

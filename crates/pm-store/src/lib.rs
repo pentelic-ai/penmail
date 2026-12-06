@@ -79,6 +79,10 @@ impl StoreKey {
         Ok(k)
     }
 
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        self.0.as_bytes()
+    }
+
     fn sqlcipher_pragma(&self) -> String {
         let hex: String = self.0.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
         format!("PRAGMA key = \"x'{hex}'\";")
@@ -91,6 +95,31 @@ pub struct SyncState {
     pub uid_validity: Option<u32>,
     pub uid_next: Option<u32>,
     pub highest_modseq: Option<u64>,
+}
+
+/// How much of a mailbox is stored locally.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Coverage {
+    /// Messages stored.
+    pub stored: u32,
+    /// Messages the server has (EXISTS), when known.
+    pub server: Option<u32>,
+    /// Backfill reached the oldest message.
+    pub complete: bool,
+}
+
+impl Coverage {
+    /// Adds another mailbox's coverage.
+    pub fn add(self, o: Coverage) -> Coverage {
+        Coverage {
+            stored: self.stored + o.stored,
+            server: match (self.server, o.server) {
+                (Some(a), Some(b)) => Some(a + b),
+                (a, b) => a.or(b),
+            },
+            complete: self.complete && o.complete,
+        }
+    }
 }
 
 /// One row of the unified message list.
@@ -350,6 +379,111 @@ impl Store {
             params![mailbox.as_str(), s.uid_validity, s.uid_next, s.highest_modseq.map(|v| v as i64)],
         )?;
         Ok(())
+    }
+
+    /// Records what the server reported for coverage: its message count and whether backfill
+    /// has reached the oldest message.
+    pub fn set_server_total(&self, mailbox: &MailboxId, total: u32) -> Result<()> {
+        self.conn.execute("UPDATE mailboxes SET server_total = ?2 WHERE id = ?1", params![mailbox.as_str(), total])?;
+        Ok(())
+    }
+
+    pub fn set_backfill_done(&self, mailbox: &MailboxId, done: bool) -> Result<()> {
+        self.conn.execute("UPDATE mailboxes SET backfill_done = ?2 WHERE id = ?1", params![mailbox.as_str(), done])?;
+        Ok(())
+    }
+
+    /// A provider's delta token for a mailbox (Graph deltaLink).
+    pub fn sync_token(&self, mailbox: &MailboxId) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT sync_token FROM mailboxes WHERE id = ?1", [mailbox.as_str()], |r| r.get(0)).optional()?.flatten())
+    }
+
+    pub fn set_sync_token(&self, mailbox: &MailboxId, token: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE mailboxes SET sync_token = ?2, synced_at = strftime('%s','now') WHERE id = ?1",
+            params![mailbox.as_str(), token],
+        )?;
+        Ok(())
+    }
+
+    /// Coverage of one mailbox.
+    pub fn coverage(&self, mailbox: &MailboxId) -> Result<Coverage> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM messages WHERE mailbox_id = ?1), server_total, backfill_done FROM mailboxes WHERE id = ?1",
+                [mailbox.as_str()],
+                |r| Ok(Coverage { stored: r.get(0)?, server: r.get(1)?, complete: r.get(2)? }),
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    /// Coverage of every mailbox with `role` (inboxes, say) across accounts.
+    pub fn coverage_by_role(&self, role: MailboxRole) -> Result<Coverage> {
+        let mut st = self.conn.prepare("SELECT id FROM mailboxes WHERE role = ?1")?;
+        let ids: Vec<String> = st.query_map([role.as_str()], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        let mut c = Coverage { complete: true, ..Coverage::default() };
+        for id in ids {
+            c = c.add(self.coverage(&MailboxId::new(id))?);
+        }
+        Ok(c)
+    }
+
+    /// The lowest stored UID of a mailbox (where backfill continues from).
+    pub fn lowest_uid(&self, mailbox: &MailboxId) -> Result<Option<u32>> {
+        Ok(self.conn.query_row("SELECT MIN(uid) FROM messages WHERE mailbox_id = ?1 AND uid > 0", [mailbox.as_str()], |r| r.get(0))?)
+    }
+
+    /// Applies flag changes reported by the server, by UID. A flag with a pending local op
+    /// keeps its local value (as in [`Store::upsert_messages`]).
+    pub fn update_flags(&mut self, mailbox: &MailboxId, changes: &[(u32, Flags)]) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let mut n = 0;
+        for (uid, server) in changes {
+            let row: Option<(String, i64)> = tx
+                .query_row("SELECT id, flags FROM messages WHERE mailbox_id = ?1 AND uid = ?2", params![mailbox.as_str(), uid], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()?;
+            let Some((id, local)) = row else { continue };
+            let local = Flags::from_bits(local);
+            let mut f = *server;
+            let mut st = tx.prepare_cached("SELECT DISTINCT kind FROM ops WHERE message_id = ?1 AND state IN ('pending', 'running')")?;
+            let kinds: Vec<String> = st.query_map([&id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            for k in kinds {
+                match k.as_str() {
+                    "seen" => f.seen = local.seen,
+                    "flagged" => f.flagged = local.flagged,
+                    _ => {}
+                }
+            }
+            if f != local {
+                n += tx.execute("UPDATE messages SET flags = ?2 WHERE id = ?1", params![id, f.bits()])?;
+            }
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// Deletes one stored message (with its cached body).
+    pub fn delete_message(&self, id: &MessageId) -> Result<usize> {
+        let path: Option<String> =
+            self.conn.query_row("SELECT body_path FROM messages WHERE id = ?1", [id.as_str()], |r| r.get(0)).optional()?.flatten();
+        let n = self.conn.execute("DELETE FROM messages WHERE id = ?1", [id.as_str()])?;
+        if let (Some(dir), Some(p)) = (&self.bodies, path) {
+            let _ = std::fs::remove_file(dir.join(p));
+        }
+        Ok(n)
+    }
+
+    /// Drops messages the server expunged (QRESYNC VANISHED, or missing from a UID search).
+    pub fn remove_uids(&self, mailbox: &MailboxId, uids: &[u32]) -> Result<usize> {
+        let mut n = 0;
+        for uid in uids {
+            n += self.conn.execute("DELETE FROM messages WHERE mailbox_id = ?1 AND uid = ?2", params![mailbox.as_str(), uid])?;
+        }
+        Ok(n)
     }
 
     /// Recounts a mailbox's unread and total from stored messages.
