@@ -11,6 +11,8 @@ pub const OFFLINE_GRACE_SECS: i64 = 30 * 86_400;
 pub mod keys {
     pub const ME: &str = "account.me";
     pub const LAST_PING_DAY: &str = "account.last_ping_day";
+    /// "Approve new devices from this Mac" (Settings → Devices). On unless set to "false".
+    pub const APPROVE_DEVICES: &str = "pref.approve_devices";
 }
 
 /// `/me` as last seen, and when.

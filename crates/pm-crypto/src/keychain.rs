@@ -81,6 +81,38 @@ impl SecretStore for Memory {
     }
 }
 
+/// A store that prefixes every service name, so two Penmail profiles on one Mac keep separate
+/// secrets (staging test runs that play two devices).
+#[derive(Debug, Clone)]
+pub struct Prefixed {
+    inner: Shared,
+    prefix: String,
+}
+
+impl Prefixed {
+    pub fn new(inner: Shared, prefix: impl Into<String>) -> Self {
+        Self { inner, prefix: prefix.into() }
+    }
+
+    fn svc(&self, service: &str) -> String {
+        format!("{}.{service}", self.prefix)
+    }
+}
+
+impl SecretStore for Prefixed {
+    fn set(&self, service: &str, account: &str, secret: &[u8], scope: Scope) -> Result<()> {
+        self.inner.set(&self.svc(service), account, secret, scope)
+    }
+
+    fn get(&self, service: &str, account: &str, scope: Scope) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        self.inner.get(&self.svc(service), account, scope)
+    }
+
+    fn delete(&self, service: &str, account: &str, scope: Scope) -> Result<()> {
+        self.inner.delete(&self.svc(service), account, scope)
+    }
+}
+
 /// The system store: the real Keychain on macOS, unavailable elsewhere.
 pub fn system() -> Shared {
     if std::env::var("PENMAIL_KEYCHAIN").is_ok_and(|v| v == "memory") {
@@ -220,6 +252,18 @@ mod tests {
         m.delete("svc", "acct", Scope::Device).expect("delete");
         m.delete("svc", "acct", Scope::Device).expect("delete twice");
         assert!(m.get("svc", "acct", Scope::Device).expect("get").is_none());
+    }
+
+    #[test]
+    fn prefixed_stores_are_separate() {
+        let m: Shared = Arc::new(Memory::new());
+        let a = Prefixed::new(m.clone(), "a");
+        let b = Prefixed::new(m.clone(), "b");
+        a.set("svc", "acct", b"one", Scope::Device).expect("set");
+        assert!(b.get("svc", "acct", Scope::Device).expect("get").is_none());
+        assert!(m.get("a.svc", "acct", Scope::Device).expect("get").is_some());
+        a.delete("svc", "acct", Scope::Device).expect("delete");
+        assert!(m.get("a.svc", "acct", Scope::Device).expect("get").is_none());
     }
 
     /// Touches the real login keychain; run by hand: `cargo test -p pm-crypto -- --ignored`.

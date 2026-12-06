@@ -1,0 +1,387 @@
+//! The store ↔ vault glue: what this Mac syncs, as `pm_vault` snapshots, and how changes from
+//! other Macs land back in the store. Pure functions over a [`Store`], so they're tested without
+//! the network.
+//!
+//! Record ids are stable across Macs (a mailbox is `provider:address`, never the random local
+//! account id), so the same mailbox added on two Macs is one record. Credentials are never in
+//! here: a mailbox that arrives from another Mac shows up without a password and asks for one.
+
+use std::collections::BTreeMap;
+
+use pm_core::{Account, AccountId, Identity, ImapSettings, ProviderKind};
+use pm_store::Store;
+use pm_vault::{Doc, Snapshot, collections as C};
+use serde_json::{Map, Value, json};
+
+/// Keys in the store's key/value table.
+pub mod keys {
+    /// This Mac's `pm_vault::Local` (document, server version, dirty flag).
+    pub const LOCAL: &str = "vault.local";
+    /// The HLC node id for this Mac (random, made once).
+    pub const NODE: &str = "vault.node";
+    /// Settings that sync live under this prefix (`setting.<name>`).
+    pub const SETTING: &str = "setting.";
+}
+
+fn account_key(a: &Account) -> String {
+    format!("{}:{}", a.provider.as_str(), a.email.to_lowercase())
+}
+
+fn obj(v: Value) -> Map<String, Value> {
+    match v {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    }
+}
+
+/// What this Mac holds now, per collection.
+pub fn snapshot(store: &Store) -> pm_store::Result<BTreeMap<&'static str, Snapshot>> {
+    let accounts = store.accounts()?;
+    let key_of: BTreeMap<AccountId, String> = accounts.iter().map(|a| (a.id.clone(), account_key(a))).collect();
+    let mut out = BTreeMap::new();
+
+    let mut boxes = Snapshot::new();
+    let mut ids = Snapshot::new();
+    for (pos, a) in accounts.iter().enumerate() {
+        boxes.insert(
+            account_key(a),
+            obj(json!({
+                "provider": a.provider.as_str(),
+                "email": a.email,
+                "name": a.display_name,
+                "color": a.color,
+                "imap": a.imap,
+                "aliases": a.aliases,
+                "position": pos,
+            })),
+        );
+        for i in store.identities(&a.id)? {
+            ids.insert(
+                format!("{}/{}", account_key(a), i.email.to_lowercase()),
+                obj(json!({ "account": account_key(a), "email": i.email, "name": i.name, "signature": i.signature, "default": i.is_default })),
+            );
+        }
+    }
+    out.insert(C::MAILBOXES, boxes);
+    out.insert(C::IDENTITIES, ids);
+
+    let mut snoozes = Snapshot::new();
+    for (key, account, until) in store.snoozes()? {
+        if let Some(ak) = key_of.get(&account) {
+            snoozes.insert(format!("{ak}/{key}"), obj(json!({ "account": ak, "key": key, "until": until })));
+        }
+    }
+    out.insert(C::SNOOZES, snoozes);
+
+    let mut rules = Snapshot::new();
+    for (pos, (id, body)) in store.rules()?.into_iter().enumerate() {
+        let mut m = obj(serde_json::from_str(&body).unwrap_or(Value::Null));
+        m.insert("position".into(), json!(pos));
+        rules.insert(id, m);
+    }
+    out.insert(C::RULES, rules);
+
+    let mut settings = Map::new();
+    for (k, v) in store.kv_prefix(keys::SETTING)? {
+        settings.insert(k[keys::SETTING.len()..].to_owned(), serde_json::from_str(&v).unwrap_or(Value::String(v)));
+    }
+    let mut s = Snapshot::new();
+    if !settings.is_empty() {
+        s.insert("app".into(), settings);
+    }
+    out.insert(C::SETTINGS, s);
+    Ok(out)
+}
+
+/// Records what changed on this Mac. Returns whether the document changed.
+pub fn record_local(store: &Store, doc: &mut Doc, clock: &mut pm_vault::Clock, wall_ms: u64) -> pm_store::Result<bool> {
+    let mut changed = false;
+    for (name, snap) in snapshot(store)? {
+        changed |= doc.apply_snapshot(name, &snap, clock, wall_ms);
+    }
+    Ok(changed)
+}
+
+/// What applying a merge did, for the status line.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Applied {
+    pub mailboxes_added: Vec<String>,
+    pub changes: usize,
+}
+
+fn s(m: &Map<String, Value>, k: &str) -> Option<String> {
+    m.get(k).and_then(Value::as_str).map(str::to_owned)
+}
+
+/// Writes into the store what changed in the document since `before` (the doc as it was when
+/// this Mac's state was last recorded). Records this Mac changed meanwhile were recorded into
+/// `before` first, so only other Macs' edits arrive here.
+pub fn apply_remote(store: &Store, before: &Doc, after: &Doc, now: i64) -> pm_store::Result<Applied> {
+    let mut applied = Applied::default();
+    let locals = store.accounts()?;
+    let mut by_key: BTreeMap<String, Account> = locals.iter().map(|a| (account_key(a), a.clone())).collect();
+
+    // Mailboxes first: identities and snoozes hang off them.
+    let (changed, removed) = Doc::diff(&before.live(C::MAILBOXES), &after.live(C::MAILBOXES));
+    for (key, m) in &changed {
+        let provider = s(m, "provider").and_then(|p| ProviderKind::parse(&p)).unwrap_or(ProviderKind::Imap);
+        let Some(email) = s(m, "email") else { continue };
+        let existing = by_key.get(key).cloned();
+        let account = Account {
+            id: existing
+                .as_ref()
+                .map(|a| a.id.clone())
+                .unwrap_or_else(|| AccountId::new(pm_crypto::random_token(9).unwrap_or_else(|_| key.clone()))),
+            provider,
+            email: email.clone(),
+            display_name: s(m, "name"),
+            color: m.get("color").and_then(Value::as_u64).unwrap_or(0) as u8,
+            imap: m.get("imap").cloned().and_then(|v| serde_json::from_value::<ImapSettings>(v).ok()),
+            aliases: m.get("aliases").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default(),
+        };
+        if existing.is_none() {
+            applied.mailboxes_added.push(email);
+        }
+        store.upsert_account(&account)?;
+        by_key.insert(key.clone(), account);
+        applied.changes += 1;
+    }
+    for key in &removed {
+        if let Some(a) = by_key.remove(key) {
+            store.delete_account(&a.id)?;
+            applied.changes += 1;
+        }
+    }
+
+    let (changed, removed) = Doc::diff(&before.live(C::IDENTITIES), &after.live(C::IDENTITIES));
+    for m in changed.values() {
+        let (Some(ak), Some(email)) = (s(m, "account"), s(m, "email")) else { continue };
+        let Some(a) = by_key.get(&ak) else { continue };
+        store.upsert_identity(&Identity {
+            id: 0,
+            account: a.id.clone(),
+            email,
+            name: s(m, "name"),
+            signature: s(m, "signature"),
+            is_default: m.get("default").and_then(Value::as_bool).unwrap_or(false),
+        })?;
+        applied.changes += 1;
+    }
+    for id in &removed {
+        let Some((ak, email)) = id.split_once('/') else { continue };
+        if let Some(a) = by_key.get(ak) {
+            store.delete_identity(&a.id, email)?;
+            applied.changes += 1;
+        }
+    }
+
+    let (changed, removed) = Doc::diff(&before.live(C::SNOOZES), &after.live(C::SNOOZES));
+    for m in changed.values() {
+        let (Some(ak), Some(key), Some(until)) = (s(m, "account"), s(m, "key"), m.get("until").and_then(Value::as_i64)) else { continue };
+        if let Some(a) = by_key.get(&ak) {
+            store.put_snooze(&key, &a.id, until, now)?;
+            applied.changes += 1;
+        }
+    }
+    for id in &removed {
+        let Some((ak, key)) = id.split_once('/') else { continue };
+        if let Some(a) = by_key.get(ak) {
+            store.delete_snooze_key(key, &a.id)?;
+            applied.changes += 1;
+        }
+    }
+
+    let (changed, removed) = Doc::diff(&before.live(C::RULES), &after.live(C::RULES));
+    for (id, m) in &changed {
+        let mut body = m.clone();
+        let pos = body.remove("position").and_then(|v| v.as_i64()).unwrap_or(0);
+        store.put_rule(id, &Value::Object(body).to_string(), pos, now)?;
+        applied.changes += 1;
+    }
+    for id in &removed {
+        store.delete_rule(id)?;
+        applied.changes += 1;
+    }
+
+    let before_s = before.live(C::SETTINGS).remove("app").unwrap_or_default();
+    let after_s = after.live(C::SETTINGS).remove("app").unwrap_or_default();
+    for (k, v) in &after_s {
+        if before_s.get(k) != Some(v) {
+            store.set_kv(&format!("{}{k}", keys::SETTING), &v.to_string())?;
+            applied.changes += 1;
+        }
+    }
+    for k in before_s.keys().filter(|k| !after_s.contains_key(*k)) {
+        store.delete_kv(&format!("{}{k}", keys::SETTING))?;
+        applied.changes += 1;
+    }
+    Ok(applied)
+}
+
+/// The HLC node id for this Mac, made once.
+pub fn node(store: &Store) -> String {
+    if let Ok(Some(n)) = store.kv(keys::NODE) {
+        return n;
+    }
+    let n = pm_crypto::random_token(6).unwrap_or_else(|_| "mac".into());
+    let _ = store.set_kv(keys::NODE, &n);
+    n
+}
+
+pub fn load_local(store: &Store) -> pm_vault::Local {
+    store.kv_json(keys::LOCAL).ok().flatten().unwrap_or_default()
+}
+
+pub fn save_local(store: &Store, local: &pm_vault::Local) -> pm_store::Result<()> {
+    store.set_kv_json(keys::LOCAL, local)
+}
+
+/// A synced setting (`setting.<name>`), as JSON.
+#[cfg_attr(not(test), allow(dead_code))] // Settings → Privacy and the rules screen read these.
+pub fn setting(store: &Store, name: &str) -> Option<Value> {
+    store.kv(&format!("{}{name}", keys::SETTING)).ok().flatten().and_then(|v| serde_json::from_str(&v).ok())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn set_setting(store: &Store, name: &str, v: &Value) -> pm_store::Result<()> {
+    store.set_kv(&format!("{}{name}", keys::SETTING), &v.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use pm_core::{Endpoint, MailboxRole, Security};
+    use pm_vault::Clock;
+
+    use super::*;
+
+    fn account(id: &str, email: &str) -> Account {
+        Account {
+            id: AccountId::new(id),
+            provider: ProviderKind::Imap,
+            email: email.into(),
+            display_name: Some("Fernhill support".into()),
+            color: 3,
+            imap: Some(ImapSettings {
+                imap: Endpoint::new("imap.fernhill.example", 993, Security::Tls),
+                smtp: Endpoint::new("smtp.fernhill.example", 465, Security::Tls),
+                username: email.into(),
+            }),
+            aliases: vec![],
+        }
+    }
+
+    fn mac_a() -> Store {
+        let s = Store::open_in_memory().unwrap();
+        let a = account("local-a", "support@fernhill.example");
+        s.upsert_account(&a).unwrap();
+        s.upsert_identity(&Identity {
+            id: 0,
+            account: a.id.clone(),
+            email: "support@fernhill.example".into(),
+            name: Some("Fernhill support".into()),
+            signature: Some("— Fernhill".into()),
+            is_default: true,
+        })
+        .unwrap();
+        s.upsert_mailbox(&pm_core::Mailbox {
+            id: pm_core::MailboxId::for_remote(&a.id, "INBOX"),
+            account: a.id.clone(),
+            remote_name: "INBOX".into(),
+            name: "Inbox".into(),
+            role: MailboxRole::Inbox,
+            uid_validity: None,
+            unread: 0,
+            total: 0,
+        })
+        .unwrap();
+        s.put_snooze("m1@lakeside.example", &a.id, 5000, 1).unwrap();
+        s.put_rule("r1", r#"{"name":"Receipts","enabled":true}"#, 0, 1).unwrap();
+        set_setting(&s, "density", &json!("compact")).unwrap();
+        s.set_kv("pref.crash_reports", "true").unwrap();
+        s
+    }
+
+    #[test]
+    fn a_second_mac_gets_the_whole_setup_without_credentials() {
+        let a = mac_a();
+        let mut doc = Doc::new();
+        assert!(record_local(&a, &mut doc, &mut Clock::new("a"), 1000).unwrap());
+        // Nothing in the document is a credential or mail content.
+        let text = serde_json::to_string(&doc).unwrap();
+        assert!(!text.contains("password") && !text.contains("local-a"));
+        assert!(!text.contains("crash_reports"), "device preferences stay on the device");
+
+        let b = Store::open_in_memory().unwrap();
+        let applied = apply_remote(&b, &Doc::new(), &doc, 2).unwrap();
+        assert_eq!(applied.mailboxes_added, ["support@fernhill.example"]);
+        let acct = &b.accounts().unwrap()[0];
+        assert_ne!(acct.id.as_str(), "local-a", "a fresh local id on each Mac");
+        assert_eq!((acct.display_name.as_deref(), acct.color), (Some("Fernhill support"), 3));
+        assert_eq!(acct.imap.as_ref().unwrap().imap.host, "imap.fernhill.example");
+        assert_eq!(b.identities(&acct.id).unwrap()[0].signature.as_deref(), Some("— Fernhill"));
+        assert_eq!(b.snoozes().unwrap(), vec![("m1@lakeside.example".into(), acct.id.clone(), 5000)]);
+        assert_eq!(b.rules().unwrap()[0].0, "r1");
+        assert_eq!(setting(&b, "density"), Some(json!("compact")));
+        assert_eq!(b.kv("pref.crash_reports").unwrap(), None);
+
+        // B's own snapshot of what it received is the same document: nothing to push back.
+        let mut doc_b = doc.clone();
+        assert!(!record_local(&b, &mut doc_b, &mut Clock::new("b"), 3000).unwrap());
+    }
+
+    #[test]
+    fn the_same_mailbox_added_on_two_macs_is_one_record() {
+        let a = mac_a();
+        let b = Store::open_in_memory().unwrap();
+        b.upsert_account(&account("local-b", "Support@Fernhill.example")).unwrap();
+        let (mut da, mut db) = (Doc::new(), Doc::new());
+        record_local(&a, &mut da, &mut Clock::new("a"), 1000).unwrap();
+        record_local(&b, &mut db, &mut Clock::new("b"), 2000).unwrap();
+        let before = db.clone();
+        db.merge(&da);
+        assert_eq!(db.live(C::MAILBOXES).len(), 1);
+        let applied = apply_remote(&b, &before, &db, 3).unwrap();
+        assert!(applied.mailboxes_added.is_empty());
+        assert_eq!(b.accounts().unwrap().len(), 1);
+        assert_eq!(b.accounts().unwrap()[0].id.as_str(), "local-b");
+    }
+
+    #[test]
+    fn deletes_and_edits_from_another_mac_land_and_local_edits_survive() {
+        let a = mac_a();
+        let b = Store::open_in_memory().unwrap();
+        let (mut ca, mut cb) = (Clock::new("a"), Clock::new("b"));
+        let mut da = Doc::new();
+        record_local(&a, &mut da, &mut ca, 1000).unwrap();
+        apply_remote(&b, &Doc::new(), &da, 1).unwrap();
+        let mut db = da.clone();
+
+        // A wakes the snooze and edits the signature; B renames a rule at the same time.
+        let acct_a = a.accounts().unwrap()[0].id.clone();
+        a.delete_snooze_key("m1@lakeside.example", &acct_a).unwrap();
+        let mut id = a.identities(&acct_a).unwrap().remove(0);
+        id.signature = Some("— Alex at Fernhill".into());
+        a.upsert_identity(&id).unwrap();
+        record_local(&a, &mut da, &mut ca, 2000).unwrap();
+        b.put_rule("r1", r#"{"name":"Receipts → Archive","enabled":true}"#, 0, 2).unwrap();
+        record_local(&b, &mut db, &mut cb, 2100).unwrap();
+
+        let before = db.clone();
+        db.merge(&da);
+        apply_remote(&b, &before, &db, 3).unwrap();
+        let acct_b = b.accounts().unwrap()[0].id.clone();
+        assert!(b.snoozes().unwrap().is_empty());
+        assert_eq!(b.identities(&acct_b).unwrap()[0].signature.as_deref(), Some("— Alex at Fernhill"));
+        assert!(b.rules().unwrap()[0].1.contains("Receipts → Archive"), "B's own edit is kept");
+
+        // And A removing the mailbox removes it on B.
+        a.delete_account(&acct_a).unwrap();
+        record_local(&a, &mut da, &mut ca, 3000).unwrap();
+        let before = db.clone();
+        db.merge(&da);
+        apply_remote(&b, &before, &db, 4).unwrap();
+        assert!(b.accounts().unwrap().is_empty());
+    }
+}

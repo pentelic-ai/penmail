@@ -9,15 +9,18 @@
 
 mod account;
 mod compose;
+mod encryption;
 mod icons;
 mod palette;
 mod sample;
 mod snooze;
 mod state;
+mod sync;
 mod theme;
 mod ui;
 #[cfg(target_os = "macos")]
 mod updater;
+mod vault;
 mod worker;
 
 use rune::{App, AppSpec, Tx};
@@ -165,6 +168,25 @@ fn scenes() -> &'static [Scene] {
             sample::inbox(s);
             s.confirm_sign_out = true;
         }),
+        ("encryption-setup", |s| {
+            sample::inbox(s);
+            s.sample_me();
+            let k = pm_crypto::RecoveryKey::parse("K7QFM-2X9PM-4D8RT-VW3HN-6CJBE-YA5GS").unwrap_or_else(|_| unreachable!());
+            s.vault = encryption::Vault::Setup(encryption::Setup::new(k, false));
+        }),
+        ("encryption-unlock", |s| {
+            sample::inbox(s);
+            s.sample_me();
+            let mut u = encryption::Unlock::new(false);
+            u.key = rune::TextEdit::new("K7QFM-2X9PM-4D8RT-");
+            u.pairing = encryption::Pairing::Code { code: "482917".into(), from: "Alex's MacBook Pro".into() };
+            s.vault = encryption::Vault::Unlock(Box::new(u));
+        }),
+        ("approve-device", |s| {
+            sample::inbox(s);
+            s.approval =
+                Some(encryption::Approval { id: "p1".into(), device: "Studio Mac mini".into(), code: Some("482917".into()), busy: false });
+        }),
         ("empty", |s| {
             s.sample = true;
             s.phase = Phase::Inbox;
@@ -187,7 +209,7 @@ fn on_key(s: &mut AppState, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if s.phase == Phase::Welcome && ev.key == rune::Key::Enter && !ev.mods.cmd {
         return false;
     }
-    if s.limit.is_some() || s.confirm_sign_out {
+    if s.limit.is_some() || s.confirm_sign_out || s.vault.needs_screen() || s.approval.is_some() {
         return false;
     }
     if s.phase != Phase::Inbox || s.sheet.is_some() || s.compose.is_some() || s.palette.is_some() {
@@ -324,7 +346,14 @@ fn poll_reader(s: &mut AppState) -> bool {
     {
         // Show the selected message's HTML in the webview once per selection; hide the webview
         // under sheets and when there's no HTML to show.
-        let want = if s.phase == Phase::Inbox && s.sheet.is_none() && s.compose.is_none() && s.limit.is_none() && !s.confirm_sign_out {
+        let want = if s.phase == Phase::Inbox
+            && s.sheet.is_none()
+            && s.compose.is_none()
+            && s.limit.is_none()
+            && !s.confirm_sign_out
+            && !s.vault.needs_screen()
+            && s.approval.is_none()
+        {
             s.body.html.as_ref().and(s.body.id.clone())
         } else {
             None

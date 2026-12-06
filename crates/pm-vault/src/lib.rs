@@ -191,6 +191,15 @@ impl Doc {
     }
 
     /// The latest timestamp in the document, for [`Clock::observe`].
+    /// What changed between two states of a collection: records added or changed (with their
+    /// fields now) and ids removed. The app applies exactly this after a merge, so edits made on
+    /// this Mac while a sync was in flight are never overwritten.
+    pub fn diff(before: &Snapshot, after: &Snapshot) -> (Snapshot, Vec<String>) {
+        let changed = after.iter().filter(|(id, rec)| before.get(*id) != Some(*rec)).map(|(k, v)| (k.clone(), v.clone())).collect();
+        let removed = before.keys().filter(|id| !after.contains_key(*id)).cloned().collect();
+        (changed, removed)
+    }
+
     pub fn max_hlc(&self) -> Option<&Hlc> {
         self.collections.values().flat_map(|c| c.values()).flat_map(|r| r.values()).map(|f| &f.at).max()
     }
@@ -260,7 +269,7 @@ pub trait Server {
 }
 
 /// This device's side of the vault, kept in the local store between launches.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Local {
     pub doc: Doc,
     /// The server version `doc` was last in step with (0: never synced).
