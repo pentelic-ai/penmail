@@ -184,7 +184,11 @@ pub fn sync_panel(s: &AppState, i: &Ink) -> El {
             .child(label("Initial sync in progress", i.accent))
     };
 
-    let body = col()
+    let has_syncing_gmail = states
+        .iter()
+        .any(|(n, st)| s.accounts[*n].provider == pm_core::ProviderKind::Gmail && matches!(st, Sync::Syncing { .. } | Sync::Queued));
+
+    let mut body = col()
         .w_full()
         .max_w(580.0)
         .child(eyebrow)
@@ -195,10 +199,17 @@ pub fn sync_panel(s: &AppState, i: &Ink) -> El {
                 .color(i.muted)
                 .wrap()
                 .mt(10.0),
-        )
-        .child(overall)
-        .child(queue)
-        .child(foot);
+        );
+    if has_syncing_gmail {
+        body = body.child(
+            text("Gmail limits how fast mail can be fetched, so a large inbox can take a few minutes to finish catching up.")
+                .font(sans(size::SM, 400.0).lh(19.0))
+                .color(i.muted)
+                .wrap()
+                .mt(8.0),
+        );
+    }
+    let body = body.child(overall).child(queue).child(foot);
     col()
         .key("sync-panel")
         .role("status")

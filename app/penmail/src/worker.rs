@@ -4161,9 +4161,9 @@ async fn build_delta_requests(
     loop_state: &AccountLoopState,
     env: &AccountLoopEnv,
 ) -> pm_sync::Result<Vec<pm_sync::DeltaRequest>> {
-    // Fast path for token providers (Graph, Resend): when every target already has an in-memory
-    // delta token, build requests without opening SQLCipher on disk.
-    let token_provider = matches!(account.provider, ProviderKind::Graph | ProviderKind::Resend);
+    // Fast path for token providers (Graph, Resend, Gmail): when every target already has an
+    // in-memory delta token, build requests without opening SQLCipher on disk.
+    let token_provider = matches!(account.provider, ProviderKind::Graph | ProviderKind::Resend | ProviderKind::Gmail);
     if token_provider && targets.iter().all(|m| loop_state.mem_tokens.contains_key(&m.id)) {
         return Ok(targets
             .iter()
