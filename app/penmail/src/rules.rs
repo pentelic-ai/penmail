@@ -477,6 +477,7 @@ pub fn apply_existing() {
         .flatten();
         if let Some((scanned, matched, op_ids)) = result {
             if !op_ids.is_empty() {
+                c2.notify_write();
                 crate::worker::kick_ops();
             }
             let msg = if matched == 0 {
@@ -489,7 +490,7 @@ pub fn apply_existing() {
                 )
             };
             c2.handle.update(move |s, _| {
-                s.reload_from_store();
+                s.request_snapshot(crate::store_service::Scope::ALL);
                 if let Some(st) = &mut s.settings {
                     st.loaded.apply_rules = crate::settings::ApplyRulesState {
                         running: false,
@@ -532,10 +533,11 @@ pub fn undo_applied(ops: Vec<i64>) {
         .await
         .unwrap_or(0);
         if count > 0 {
+            c2.notify_write();
             crate::worker::kick_ops();
         }
         c2.handle.update(move |s, _| {
-            s.reload_from_store();
+            s.request_snapshot(crate::store_service::Scope::ALL);
             if let Some(st) = &mut s.settings {
                 st.loaded.apply_rules = crate::settings::ApplyRulesState::default();
             }

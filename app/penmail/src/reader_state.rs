@@ -462,6 +462,8 @@ pub struct ReaderState {
     pub reanchor_on_html_height: bool,
     /// Marked true by `reader-scroll`'s `on_scroll_offset` on direct/momentum user scroll since open.
     pub user_scrolled: Arc<AtomicBool>,
+    /// Cached List-Unsubscribe header info parsed off-thread for the currently loaded message.
+    pub cached_unsubscribe: Option<(MessageId, crate::unsubscribe::UnsubscribeInfo)>,
 }
 
 impl ReaderState {
@@ -501,6 +503,7 @@ impl ReaderState {
         self.pending_scroll = None;
         self.reanchor_on_html_height = false;
         self.user_scrolled = Arc::new(AtomicBool::new(false));
+        self.cached_unsubscribe = None;
     }
 
     pub fn remote_images_allowed_for(&self, msg_id: &MessageId, from_email: &str) -> bool {
@@ -748,75 +751,58 @@ pub fn render_body_for_reader(
 
 impl crate::state::AppState {
     /// Populates `self.body` and `self.reader` for `item` from `store` and optional raw RFC 5322 bytes.
+    /// Used by synchronous unit tests and sample fixtures; live UI reads run via [`PreparedReaderBody`].
     pub fn sync_reader_for_store(&mut self, store: &pm_store::Store, item: &pm_store::ListItem, raw: Option<&[u8]>) {
-        self.reader.reset_for_message();
-        self.reader.remote_image_allowlist = store.remote_image_allowlist().unwrap_or_default().into_iter().collect();
-
-        let raw_earlier: Vec<_> = store
-            .thread(&item.meta.thread)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|m| m.id != item.meta.id && m.date <= item.meta.date)
-            .collect();
-        let own_emails: Vec<String> = self
-            .accounts
-            .iter()
-            .flat_map(|a| std::iter::once(a.email.clone()).chain(a.aliases.iter().cloned()))
-            .chain(std::iter::once(item.account_email.clone()))
-            .collect();
+        let own_emails: Vec<String> =
+            self.accounts.iter().flat_map(|a| std::iter::once(a.email.clone()).chain(a.aliases.iter().cloned())).collect();
         let now_ts = self.now_secs();
         let offset = if self.clock_now.is_some() || self.sample { time::UtcOffset::UTC } else { crate::snooze::local_offset() };
-        let partitioned = partition_earlier_messages(raw_earlier, &own_emails, now_ts, offset);
-        let earlier = partitioned.visible;
-        self.reader.collapse_gap = partitioned.gap;
+        let prepared = crate::store_service::PreparedReaderBody::load(
+            store,
+            item,
+            Some(raw.map(|b| b.to_vec())),
+            &own_emails,
+            now_ts,
+            offset,
+            &self.reader.remote_images_loaded,
+            false,
+        );
+        self.apply_prepared_reader_body(prepared, false);
+    }
 
-        let mut attachments = store.attachments(&item.meta.id).unwrap_or_default();
-        let mut auth = store.auth_results(&item.meta.id).ok().flatten();
-        let mut mime_parts = Vec::new();
-        if let Some(bytes) = raw {
-            mime_parts = pm_sync::parse::attachments(&item.meta.id, bytes);
-            if attachments.is_empty() && !mime_parts.is_empty() {
-                attachments = mime_parts.iter().map(|(a, _)| a.clone()).collect();
-            }
-            if auth.is_none() {
-                auth = pm_sync::parse::parse(bytes).auth_results;
-            }
-            self.reader.invite = pm_sync::parse::calendar_invite(bytes);
+    /// Applies an off-thread [`PreparedReaderBody`] onto `AppState` with zero SQL on the UI thread.
+    pub fn apply_prepared_reader_body(&mut self, prepared: crate::store_service::PreparedReaderBody, update_system_state: bool) {
+        self.reader.reset_for_message();
+        self.reader.remote_image_allowlist = prepared.remote_image_allowlist;
+        self.reader.collapse_gap = prepared.collapse_gap;
+        self.reader.invite = prepared.invite;
+        for (att, bytes) in prepared.attachment_bytes {
+            self.cache_attachment_bytes(&prepared.item.meta.id, &att, bytes);
         }
-
-        // Materialize cached attachment bytes for Quick Look, Share, and Finder drag-out.
-        for att in &attachments {
-            let cached = store
-                .attachment_bytes(&item.meta.id, &att.id)
-                .ok()
-                .flatten()
-                .or_else(|| mime_parts.iter().find(|(a, _)| a.id == att.id || a.filename == att.filename).map(|(_, b)| b.clone()));
-            if let Some(bytes) = cached {
-                self.cache_attachment_bytes(&item.meta.id, att, bytes);
-            }
+        self.reader.attachments = prepared.attachments;
+        self.reader.auth = prepared.auth;
+        self.reader.blocked_trackers = prepared.blocked_trackers;
+        self.reader.blocked_image_info = prepared.blocked_image_info;
+        self.reader.cached_unsubscribe = prepared.unsubscribe.map(|u| (prepared.item.meta.id.clone(), u));
+        self.body = prepared.body;
+        if !prepared.raw_present
+            && let Some(account) = self.account(&prepared.item.meta.account).cloned()
+        {
+            crate::worker::load_body(account, prepared.item.meta.clone());
         }
-        self.reader.attachments = attachments;
-        self.reader.auth = auth.as_deref().map(AuthResults::parse).filter(|a| !a.is_empty());
-
-        let from_email = item.meta.from.as_ref().map(|f| f.email.as_str()).unwrap_or("");
-        let allow_remote = self.reader.remote_images_allowed_for(&item.meta.id, from_email);
-
-        match raw {
-            Some(bytes) => {
-                let (mut body, trackers, blocked_info) = render_body_for_reader(&item.meta.id, bytes, allow_remote, &mime_parts);
-                body.earlier = earlier;
-                self.body = body;
-                self.reader.blocked_trackers = trackers;
-                self.reader.blocked_image_info = blocked_info;
-            }
-            None => {
-                self.body = crate::state::Body { id: Some(item.meta.id.clone()), earlier, ..crate::state::Body::default() };
-                if let Some(account) = self.account(&item.meta.account).cloned() {
-                    crate::worker::load_body(account, item.meta.clone());
-                }
+        if update_system_state {
+            self.inbox.merged_timeline = prepared.merged_timeline;
+            self.inbox.merged_reply_account = Some(prepared.item.meta.account.clone());
+            if prepared.raw_present {
+                self.sys.finish_body_load();
+                self.sys.bounce = prepared.bounce;
+                self.request_ai_summary_for_selected();
+            } else {
+                self.sys.begin_body_load();
+                self.sys.bounce = None;
             }
         }
-        self.apply_ai_summary_collapse_default(item);
+        self.apply_ai_summary_collapse_default(&prepared.item);
         self.schedule_land_on_open();
     }
 
@@ -967,16 +953,6 @@ impl crate::state::AppState {
         if self.reader.expanded_bodies.contains_key(id) {
             return;
         }
-        if !self.sample
-            && let Some(store) = crate::worker::ctx().and_then(|c| crate::worker::open_store(&c))
-            && let Ok(Some(raw)) = store.body(id)
-        {
-            let parsed = pm_sync::parse::body(&raw);
-            if !parsed.text.trim().is_empty() {
-                self.reader.expanded_bodies.insert(id.clone(), parsed.text);
-                return;
-            }
-        }
         let fallback = self
             .body
             .earlier
@@ -986,6 +962,11 @@ impl crate::state::AppState {
             .map(|m| m.snippet.clone())
             .unwrap_or_default();
         self.reader.expanded_bodies.insert(id.clone(), fallback);
+        if !self.sample
+            && let Some(svc) = self.store_service()
+        {
+            svc.request_earlier_body(id.clone());
+        }
     }
 
     /// Expands or collapses the middle collapsed gap (`"2 earlier messages collapsed"`).
@@ -1070,15 +1051,8 @@ impl crate::state::AppState {
             }
             return;
         }
-        let Some(store) = crate::worker::ctx().and_then(|c| crate::worker::open_store(&c)) else { return };
-        if let Ok(Some(raw)) = store.body(&item.meta.id) {
-            let mime_parts = pm_sync::parse::attachments(&item.meta.id, &raw);
-            let earlier = self.body.earlier.clone();
-            let (mut body, trackers, blocked_info) = render_body_for_reader(&item.meta.id, &raw, true, &mime_parts);
-            body.earlier = earlier;
-            self.body = body;
-            self.reader.blocked_trackers = trackers;
-            self.reader.blocked_image_info = blocked_info;
+        if let Some(svc) = self.store_service() {
+            svc.request_rerender_html(item.meta.id.clone(), true);
         }
     }
 
@@ -1135,7 +1109,7 @@ impl crate::state::AppState {
         crate::macos::quicklook::close();
     }
 
-    /// Triggers background fetch of an attachment's bytes when not yet cached locally.
+    /// Triggers background lookup/fetch of an attachment's bytes when not yet cached in memory.
     pub fn ensure_attachment_cached(&mut self, att: &Attachment) {
         if self.sample {
             return;
@@ -1144,16 +1118,14 @@ impl crate::state::AppState {
         if self.reader.cached_att_bytes.contains_key(&key) || self.reader.loading_attachments.contains(&att.id) {
             return;
         }
-        if let Some(store) = crate::worker::ctx().and_then(|c| crate::worker::open_store(&c))
-            && let Ok(Some(bytes)) = store.attachment_bytes(&att.message, &att.id)
-        {
-            self.cache_attachment_bytes(&att.message, att, bytes);
-            return;
-        }
         let Some(item) = self.selected_item().cloned() else { return };
         let Some(account) = self.account(&item.meta.account).cloned() else { return };
         self.reader.loading_attachments.insert(att.id.clone());
-        crate::worker::fetch_attachment(account, item.meta, att.clone());
+        if let Some(svc) = self.store_service() {
+            svc.request_attachment_or_fetch(account, item.meta, att.clone());
+        } else {
+            crate::worker::fetch_attachment(account, item.meta, att.clone());
+        }
     }
 
     /// Called by the worker once an attachment's bytes are fetched and sealed in the store.

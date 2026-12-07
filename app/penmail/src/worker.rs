@@ -458,6 +458,9 @@ impl SyncUiSink for ProdUiSink {
         fresh_inbox: Vec<pm_core::MessageMeta>,
         ruled: usize,
     ) {
+        if changed || ruled > 0 || reason == state::SyncReason::Initial {
+            self.ctx.notify_write();
+        }
         if ruled > 0 {
             kick_ops();
         }
@@ -512,7 +515,8 @@ impl SyncUiSink for ProdUiSink {
     }
 
     fn backfill_reloaded(&self) {
-        self.ctx.handle.update(|s, _| s.reload_from_store());
+        self.ctx.notify_write();
+        self.ctx.handle.update(|s, _| s.request_snapshot(crate::store_service::Scope::LIST_AND_COUNTS));
     }
 
     fn backfill_finished(&self, id: &AccountId, reason: state::SyncReason) {
@@ -623,6 +627,8 @@ pub struct Ctx {
     pub http: reqwest::Client,
     pub data_dir: PathBuf,
     pub store_key: Mutex<Option<StoreKey>>,
+    /// Dedicated off-main-thread store reader + serialized UI write queue.
+    pub store_service: Option<Arc<crate::store_service::StoreService>>,
     /// Wakes the outbox when a draft is queued.
     pub outbox: tokio::sync::Notify,
     /// Wakes the op runner when a mail action is recorded.
@@ -670,6 +676,14 @@ pub struct Ctx {
 }
 
 impl Ctx {
+    /// Signals that a write occurred on a worker connection so the next counts-scoped snapshot
+    /// refreshes counts (subject to the 1 s rate limit).
+    pub fn notify_write(&self) {
+        if let Some(svc) = &self.store_service {
+            svc.notify_write();
+        }
+    }
+
     /// True when the OS reachability monitor reports a satisfied route (or a sync just succeeded).
     pub fn is_os_online(&self) -> bool {
         self.os_online.load(Ordering::Acquire)
@@ -753,6 +767,7 @@ pub fn save_shared_collapsed(map: BTreeMap<AccountId, bool>) {
     c.rt.spawn_blocking(move || {
         if let Some(store) = open_store(&c2) {
             let _ = store.set_kv_json(crate::shared::keys::COLLAPSED_GROUPS, &raw);
+            c2.notify_write();
         }
     });
 }
@@ -764,6 +779,7 @@ pub fn dismiss_shared_banner(parent: AccountId) {
     c.rt.spawn_blocking(move || {
         if let Some(store) = open_store(&c2) {
             let _ = store.set_kv(&crate::shared::keys::banner_dismissed(&parent), "true");
+            c2.notify_write();
         }
     });
 }
@@ -797,6 +813,16 @@ pub fn ctx() -> Option<Arc<Ctx>> {
     CTX.get().cloned()
 }
 
+pub fn store_service() -> Option<Arc<crate::store_service::StoreService>> {
+    CTX.get().and_then(|c| c.store_service.clone())
+}
+
+pub fn notify_store_write() {
+    if let Some(c) = CTX.get() {
+        c.notify_write();
+    }
+}
+
 pub fn handle() -> Option<AppHandle<AppState>> {
     CTX.get().map(|c| c.handle.clone())
 }
@@ -810,9 +836,14 @@ pub fn data_dir(flavor: Flavor) -> PathBuf {
     home.join("Library/Application Support").join(flavor.bundle_id())
 }
 
-/// Starts the worker. Headless runs (snapshots, scripts) never start it: they must not touch
-/// the network or the person's Keychain.
+/// Starts the worker off the main thread so neither Keychain (`StoreKey`), TLS/Security setup
+/// (`reqwest`), nor SQLite ever run on the UI thread. Headless runs (snapshots, scripts) never
+/// start it: they must not touch the network or the person's Keychain.
 pub fn start(handle: AppHandle<AppState>) {
+    let _ = std::thread::Builder::new().name("penmail-boot".into()).spawn(move || start_background(handle));
+}
+
+fn start_background(handle: AppHandle<AppState>) {
     let flavor = Flavor::current();
     let mut secrets = keychain::system();
     // Staging only: `PENMAIL_PROFILE=b` keeps a second profile's secrets apart, so one Mac can
@@ -831,14 +862,26 @@ pub fn start(handle: AppHandle<AppState>) {
     let http = reqwest::Client::builder().timeout(Duration::from_secs(60)).build().unwrap_or_else(|_| reqwest::Client::new());
     let os_online = Arc::new(AtomicBool::new(true));
     let activity = ActivityHub::new(Arc::new(SystemPowerProbe), os_online.clone(), true);
+    let dir = data_dir(flavor);
+    // Load and cache the store key ONCE at startup off the main thread (eliminates Security
+    // "should not be called on the main thread" runtime warnings and repeated Keychain lookups).
+    let cached_key = StoreKey::load_or_create(secrets.as_ref(), "default").ok();
+    if cfg!(debug_assertions)
+        && let (Some(path), Some(key)) = (std::env::var_os("PENMAIL_STORE_KEY_OUT"), cached_key.as_ref())
+    {
+        let _ = std::fs::write(path, key.as_bytes());
+    }
+    let sink = crate::store_service::UiSink::from_handle(handle.clone());
+    let store_service = cached_key.clone().and_then(|k| crate::store_service::StoreService::start(dir.clone(), k, sink));
     let ctx = Arc::new(Ctx {
         rt,
         handle,
         cloud,
         secrets,
         http,
-        data_dir: data_dir(flavor),
-        store_key: Mutex::new(None),
+        data_dir: dir,
+        store_key: Mutex::new(cached_key),
+        store_service,
         outbox: tokio::sync::Notify::new(),
         ops: tokio::sync::Notify::new(),
         snoozes: tokio::sync::Notify::new(),
@@ -957,10 +1000,12 @@ async fn snooze_clock(ctx: Arc<Ctx>) {
         .await
         .unwrap_or_default();
         if woke > 0 {
+            ctx.notify_write();
             ctx.handle.update(move |s, _| s.snoozes_woke(woke));
             crate::sync::kick();
         }
         if woke_fu > 0 {
+            ctx.notify_write();
             ctx.handle.update(move |s, _| s.follow_ups_woke(woke_fu));
         }
         let wait = match next {
@@ -1115,6 +1160,7 @@ async fn op_runner(ctx: Arc<Ctx>) {
             outcomes.extend(recorded);
         }
         if !outcomes.is_empty() {
+            ctx.notify_write();
             ctx.handle.update(move |s, _| s.ops_finished(outcomes));
         }
         let c = ctx.clone();
@@ -1127,8 +1173,11 @@ async fn op_runner(ctx: Arc<Ctx>) {
     }
 }
 
-/// Opens the store on the calling thread (each thread gets its own connection).
+/// Opens the store on a background worker thread (never the UI thread).
+/// Uses the store key cached once at startup off the main thread.
 pub fn open_store(ctx: &Ctx) -> Option<Store> {
+    #[cfg(all(debug_assertions, target_os = "macos"))]
+    debug_assert!(objc2::MainThreadMarker::new().is_none(), "open_store must never run on the main thread");
     let key = {
         let mut k = ctx.store_key.lock().ok()?;
         if k.is_none() {
@@ -1172,22 +1221,29 @@ fn dev_imap() -> Option<NewImap> {
 async fn launch(ctx: Arc<Ctx>) {
     if offline_dev() {
         let store_ctx = ctx.clone();
-        let accounts = tokio::task::spawn_blocking(move || {
-            let Some(s) = open_store(&store_ctx) else { return Vec::new() };
-            s.accounts()
-                .unwrap_or_default()
+        let (accounts, shared_parents, shared_collapsed) = tokio::task::spawn_blocking(move || {
+            let Some(s) = open_store(&store_ctx) else { return (Vec::new(), BTreeMap::new(), BTreeMap::new()) };
+            let raw_accounts = s.accounts().unwrap_or_default();
+            let (parents, collapsed) = load_shared_meta(&s, &raw_accounts);
+            let accounts: Vec<(Account, state::SyncReason)> = raw_accounts
                 .into_iter()
                 .map(|a| {
                     let reason = if account_has_synced(&s, &a.id) { state::SyncReason::Background } else { state::SyncReason::Initial };
                     (a, reason)
                 })
-                .collect::<Vec<_>>()
+                .collect();
+            (accounts, parents, collapsed)
         })
         .await
         .unwrap_or_default();
-        ctx.handle.update(|s, _| {
+        let ui_accounts: Vec<Account> = accounts.iter().map(|(a, _)| a.clone()).collect();
+        ctx.handle.update(move |s, _| {
+            s.accounts = ui_accounts;
+            s.bump_list_version();
+            s.shared.parents = shared_parents;
+            s.shared.sidebar_collapsed = shared_collapsed;
             s.phase = Phase::Inbox;
-            s.reload_from_store();
+            s.request_snapshot(crate::store_service::Scope::ALL);
         });
         if accounts.is_empty()
             && let Some(new) = dev_imap()
@@ -1303,8 +1359,9 @@ async fn launch(ctx: Arc<Ctx>) {
     }
     // Local data first: the inbox shows from the store before any network.
     let store_ctx = ctx.clone();
-    let (accounts, shared_parents, shared_collapsed) = tokio::task::spawn_blocking(move || {
-        let Some(s) = open_store(&store_ctx) else { return (Vec::new(), BTreeMap::new(), BTreeMap::new()) };
+    let (accounts, shared_parents, shared_collapsed, saved_onboarding) = tokio::task::spawn_blocking(move || {
+        let Some(s) = open_store(&store_ctx) else { return (Vec::new(), BTreeMap::new(), BTreeMap::new(), None) };
+        let saved = crate::onboarding::Saved::read(&s);
         let raw_accounts = s.accounts().unwrap_or_default();
         let (parents, collapsed) = load_shared_meta(&s, &raw_accounts);
         let accounts: Vec<(Account, state::SyncReason)> = raw_accounts
@@ -1314,7 +1371,7 @@ async fn launch(ctx: Arc<Ctx>) {
                 (a, reason)
             })
             .collect();
-        (accounts, parents, collapsed)
+        (accounts, parents, collapsed, Some(saved))
     })
     .await
     .unwrap_or_default();
@@ -1343,12 +1400,17 @@ async fn launch(ctx: Arc<Ctx>) {
             Err(_) => false,
         };
         if signed_in {
+            let ui_accounts: Vec<Account> = accounts.iter().map(|(a, _)| a.clone()).collect();
             ctx.handle.update(move |s, _| {
+                s.accounts = ui_accounts;
+                s.bump_list_version();
                 s.shared.parents = shared_parents;
                 s.shared.sidebar_collapsed = shared_collapsed;
                 s.phase = Phase::Inbox;
-                s.reload_from_store();
-                crate::onboarding::resume(s);
+                if let Some(saved) = &saved_onboarding {
+                    crate::onboarding::apply(s, saved);
+                }
+                s.request_snapshot(crate::store_service::Scope::ALL);
                 s.maybe_start_briefing();
             });
             for (a, reason) in accounts {
@@ -1599,6 +1661,15 @@ pub fn finish_sign_in(seq: u64, attempt: SignIn, url: String) {
                 let fetched_me = me.is_some();
                 c.rt.spawn(async move { daily(c2, fetched_me).await });
                 c.sign_in_oauth.clear_if(seq);
+                let c_ob = c.clone();
+                let (ui_accounts, shared_parents, shared_collapsed, saved_onboarding) = tokio::task::spawn_blocking(move || {
+                    let Some(s) = open_store(&c_ob) else { return (Vec::new(), BTreeMap::new(), BTreeMap::new(), None) };
+                    let accts = s.accounts().unwrap_or_default();
+                    let (parents, collapsed) = load_shared_meta(&s, &accts);
+                    (accts, parents, collapsed, Some(crate::onboarding::Saved::read(&s)))
+                })
+                .await
+                .unwrap_or_default();
                 let now = crate::compose::now();
                 c.handle.update(move |s, _| {
                     if s.sign_in_seq != seq {
@@ -1615,9 +1686,15 @@ pub fn finish_sign_in(seq: u64, attempt: SignIn, url: String) {
                     s.sign_in_started_at = None;
                     s.sign_in_focus_returned_at = None;
                     s.sign_in_abandoned = false;
+                    s.accounts = ui_accounts;
+                    s.bump_list_version();
+                    s.shared.parents = shared_parents;
+                    s.shared.sidebar_collapsed = shared_collapsed;
                     s.phase = Phase::Inbox;
-                    s.reload_from_store();
-                    crate::onboarding::resume(s);
+                    if let Some(saved) = &saved_onboarding {
+                        crate::onboarding::apply(s, saved);
+                    }
+                    s.request_snapshot(crate::store_service::Scope::ALL);
                 });
             }
             Err(pm_cloud::Error::DeviceLimit { limit }) => {
@@ -2062,6 +2139,7 @@ pub fn remove_account(id: AccountId, revoke_google: bool) {
         let Some(deleted) = deleted else { return };
         match deleted {
             Ok(()) => {
+                c.notify_write();
                 crate::sync::kick();
                 let notice = match revoke_outcome {
                     Some(true) => format!("Removed {email} and revoked Google access"),
@@ -2073,14 +2151,14 @@ pub fn remove_account(id: AccountId, revoke_google: bool) {
                     None => format!("Removed {email}"),
                 };
                 c.handle.update(move |s, _| {
-                    s.reload_from_store();
+                    s.request_snapshot(crate::store_service::Scope::ALL);
                     s.notice = Some((notice, false));
                 });
                 settings_opened(crate::settings::Section::Accounts);
             }
             Err(e) => {
                 c.handle.update(move |s, _| {
-                    s.reload_from_store();
+                    s.request_snapshot(crate::store_service::Scope::ALL);
                     s.notice = Some((format!("Couldn't remove {email}: {e}"), true));
                 });
             }
@@ -2096,6 +2174,7 @@ pub fn reorder_accounts(ids: Vec<AccountId>) {
         if let Some(mut s) = open_store(&c)
             && s.reorder_accounts(&ids).is_ok()
         {
+            c.notify_write();
             crate::sync::kick();
         }
     });
@@ -2109,8 +2188,9 @@ pub fn update_account(account: Account) {
         if let Some(s) = open_store(&c)
             && s.upsert_account(&account).is_ok()
         {
+            c.notify_write();
             crate::sync::kick();
-            c.handle.update(|s, _| s.reload_from_store());
+            c.handle.update(|s, _| s.request_snapshot(crate::store_service::Scope::ALL));
         }
     });
 }
@@ -2123,6 +2203,12 @@ pub fn upsert_identity(identity: pm_core::Identity) {
         if let Some(s) = open_store(&c)
             && s.upsert_identity(&identity).is_ok()
         {
+            c.notify_write();
+            let acct_id = identity.account.clone();
+            let ids = s.identities(&acct_id).unwrap_or_default();
+            c.handle.update(move |s, _| {
+                s.account_identities.insert(acct_id, ids);
+            });
             crate::sync::kick();
             settings_opened(crate::settings::Section::AccountDetail);
         }
@@ -2137,6 +2223,12 @@ pub fn delete_identity(account: AccountId, email: String) {
         if let Some(s) = open_store(&c)
             && s.delete_identity(&account, &email).is_ok()
         {
+            c.notify_write();
+            let ids = s.identities(&account).unwrap_or_default();
+            let acct_id = account.clone();
+            c.handle.update(move |s, _| {
+                s.account_identities.insert(acct_id, ids);
+            });
             crate::sync::kick();
             settings_opened(crate::settings::Section::AccountDetail);
         }
@@ -2297,6 +2389,7 @@ pub fn save_follow_up(f: pm_store::FollowUp) {
     ctx.rt.spawn_blocking(move || {
         if let Some(s) = open_store(&c) {
             let _ = s.put_follow_up(&f);
+            c.notify_write();
         }
         c.snoozes.notify_one();
     });
@@ -2309,6 +2402,7 @@ pub fn delete_follow_up(id: String) {
     ctx.rt.spawn_blocking(move || {
         if let Some(s) = open_store(&c) {
             let _ = s.delete_follow_up(&id);
+            c.notify_write();
         }
     });
 }
@@ -2320,6 +2414,7 @@ pub fn reschedule_follow_up(id: String, remind_at: i64) {
     ctx.rt.spawn_blocking(move || {
         if let Some(s) = open_store(&c) {
             let _ = s.reschedule_follow_up(&id, remind_at);
+            c.notify_write();
         }
         c.snoozes.notify_one();
     });
@@ -2332,6 +2427,7 @@ pub fn save_folder_order(account: AccountId, order: Vec<pm_core::MailboxId>) {
     ctx.rt.spawn_blocking(move || {
         if let Some(s) = open_store(&c) {
             let _ = s.set_folder_order(&account, &order);
+            c.notify_write();
         }
     });
 }
@@ -2355,6 +2451,7 @@ pub fn save_template(tpl: pm_core::Template) {
     ctx.rt.spawn_blocking(move || {
         if let Some(s) = open_store(&c) {
             let _ = s.put_template(&tpl);
+            c.notify_write();
             crate::sync::kick();
         }
     });
@@ -2367,6 +2464,7 @@ pub fn delete_template(id: String) {
     ctx.rt.spawn_blocking(move || {
         if let Some(s) = open_store(&c) {
             let _ = s.delete_template(&id);
+            c.notify_write();
             crate::sync::kick();
         }
     });
@@ -2751,14 +2849,15 @@ pub fn add_imap_account(new: NewImap) {
         .unwrap_or_else(|e| Err(e.to_string()));
         match saved {
             Ok(account) => {
-                let id = account.id.clone();
+                c.notify_write();
+                let ui_account = account.clone();
                 let key = crate::rules::mailbox_key(&account);
                 let choice = new.choice;
                 c.handle.update(move |s, tx| {
                     if let Some(ch) = choice {
                         s.prefs.account_prefs_mut(&key).provider_choice = Some(ch);
                     }
-                    mailbox_added(s, tx, &id);
+                    mailbox_added(s, tx, ui_account);
                 });
                 crate::sync::kick();
                 spawn_account(&c, account, state::SyncReason::Initial);
@@ -2837,11 +2936,12 @@ pub fn add_resend_account(new: NewResend) {
         .await;
         match res {
             Ok(account) => {
-                let id = account.id.clone();
+                c.notify_write();
+                let ui_account = account.clone();
                 let key = crate::rules::mailbox_key(&account);
                 c.handle.update(move |s, tx| {
                     s.prefs.account_prefs_mut(&key).provider_choice = Some(crate::state::ProviderChoice::Resend);
-                    mailbox_added(s, tx, &id);
+                    mailbox_added(s, tx, ui_account);
                 });
                 crate::sync::kick();
                 spawn_account(&c, account, state::SyncReason::Initial);
@@ -3338,6 +3438,7 @@ fn run_browser_oauth(provider: OAuthProvider, seq: u64, slot: OAuthSlotKind, mod
         };
         match outcome {
             OAuthOutcome::Done((account, shared_meta)) => {
+                c.notify_write();
                 let id = account.id.clone();
                 if is_reauth {
                     c.handle.update(move |s, _| {
@@ -3367,6 +3468,7 @@ fn run_browser_oauth(provider: OAuthProvider, seq: u64, slot: OAuthSlotKind, mod
                     }
                     crate::rules::refresh(false, false);
                 } else {
+                    let ui_account = account.clone();
                     let key = crate::rules::mailbox_key(&account);
                     c.handle.update(move |s, tx| {
                         if !s.add.is_active_oauth(seq) {
@@ -3376,7 +3478,7 @@ fn run_browser_oauth(provider: OAuthProvider, seq: u64, slot: OAuthSlotKind, mod
                             s.shared.parents.insert(id.clone(), meta);
                         }
                         s.prefs.account_prefs_mut(&key).provider_choice = Some(provider_choice);
-                        mailbox_added(s, tx, &id);
+                        mailbox_added(s, tx, ui_account);
                     });
                     crate::sync::kick();
                     spawn_account(&c, account, state::SyncReason::Initial);
@@ -3530,16 +3632,23 @@ impl Ctx {
 }
 
 /// A mailbox was saved: close the form and show it (onboarding moves on to the accounts step).
-fn mailbox_added(s: &mut AppState, tx: &mut rune::Tx, id: &AccountId) {
+fn mailbox_added(s: &mut AppState, tx: &mut rune::Tx, account: Account) {
+    let id = account.id.clone();
+    if let Some(slot) = s.accounts.iter_mut().find(|a| a.id == id) {
+        *slot = account;
+    } else {
+        s.accounts.push(account);
+    }
+    s.bump_list_version();
     s.add = state::AddAccount::default();
     s.sheet = None;
-    s.reload_from_store();
-    s.start_sync(id, state::SyncReason::Initial);
+    s.request_snapshot(crate::store_service::Scope::ALL);
+    s.start_sync(&id, state::SyncReason::Initial);
     // `prov-*`: the new mailbox's row plays the connected moment.
     s.fx.connected = Some((id.clone(), s.fx.seq + 1));
     s.fx.next();
     tx.animated();
-    crate::onboarding::added(s, Some(id));
+    crate::onboarding::added(s, Some(&id));
 }
 
 /// Whether `account_id` has already completed at least one sync pass on this Mac.
@@ -4144,7 +4253,6 @@ async fn refresh_folders(
     })
     .await
     .map_err(|e| pm_sync::Error::Other(e.to_string()))??;
-
     loop_state.cached_mailboxes = wanted;
     for (id, tok) in persisted {
         if let Some(ref t) = tok {
@@ -4577,6 +4685,7 @@ pub fn save_draft(d: pm_core::Draft) {
     ctx.rt.spawn_blocking(move || {
         if let Some(store) = open_store(&c) {
             let _ = store.save_draft(&d);
+            c.notify_write();
         }
     });
 }
@@ -4588,6 +4697,7 @@ pub fn discard_draft(id: String) {
     ctx.rt.spawn_blocking(move || {
         if let Some(store) = open_store(&c) {
             let _ = store.delete_draft(&id);
+            c.notify_write();
         }
     });
 }
@@ -4608,6 +4718,7 @@ pub fn queue_send(d: pm_core::Draft, send_at: i64) {
         .flatten()
         .is_some();
         if ok {
+            c.notify_write();
             c.outbox.notify_one();
         }
     });
@@ -4637,6 +4748,7 @@ pub fn schedule_send(d: pm_core::Draft, at: i64) {
             Some(pair) => pair,
             None => return,
         };
+        c.notify_write();
         c.outbox.notify_one();
         let holds = provider(&c, &account).is_ok_and(|p| p.schedules());
         if !holds || at - crate::compose::now() <= i64::from(undo_secs) {
@@ -4678,6 +4790,7 @@ async fn hand_over(ctx: &Arc<Ctx>, d: pm_core::Draft, at: i64) {
                 if let Some(mut s) = open_store(&c) {
                     let _ = s.record_contacts_sent(&acct, &recipients, now);
                     let _ = s.delete_draft(&id);
+                    c.notify_write();
                 }
             })
             .await;
@@ -4694,6 +4807,7 @@ async fn hand_over(ctx: &Arc<Ctx>, d: pm_core::Draft, at: i64) {
                     let mut acct = store.account(&aid).ok()?;
                     acct.send_mode = SendMode::None;
                     let _ = store.upsert_account(&acct);
+                    c2.notify_write();
                     let parent = acct.parent.as_ref().and_then(|pid| store.account(pid).ok())?;
                     Some((acct, parent))
                 })
@@ -4714,13 +4828,14 @@ async fn hand_over(ctx: &Arc<Ctx>, d: pm_core::Draft, at: i64) {
                         });
                     }
                     s.send_finished(&draft_id, crate::compose::Outcome::Failed { from, error: msg });
-                    s.reload_from_store();
+                    s.request_snapshot(crate::store_service::Scope::ALL);
                 });
                 return;
             }
             let msg = e.to_string();
             let m2 = msg.clone();
             let _ = tokio::task::spawn_blocking(move || open_store(&c).map(|s| s.fail_draft(&id, &m2))).await;
+            ctx.notify_write();
             let from = d.from.email.clone();
             ctx.handle.update(move |s, _| s.send_finished(&d.id, crate::compose::Outcome::Failed { from, error: msg }));
         }
@@ -4736,7 +4851,12 @@ pub fn undo_send(id: String) {
         let c2 = c.clone();
         let back = tokio::task::spawn_blocking(move || {
             let store = open_store(&c2)?;
-            if store.unqueue_draft(&id).ok()? { store.draft(&id).ok().flatten() } else { None }
+            if store.unqueue_draft(&id).ok()? {
+                c2.notify_write();
+                store.draft(&id).ok().flatten()
+            } else {
+                None
+            }
         })
         .await
         .ok()
@@ -4800,6 +4920,7 @@ async fn send_now(ctx: &Arc<Ctx>, d: pm_core::Draft) {
                 if let Some(mut s) = open_store(&c) {
                     let _ = s.record_contacts_sent(&acct, &recipients, now);
                     let _ = s.delete_draft(&id);
+                    c.notify_write();
                 }
             })
             .await;
@@ -4830,11 +4951,12 @@ async fn send_now(ctx: &Arc<Ctx>, d: pm_core::Draft) {
                         let _ = tokio::task::spawn_blocking(move || {
                             if let Some(store) = open_store(&c3) {
                                 let _ = store.upsert_account(&u2);
+                                c3.notify_write();
                             }
                         })
                         .await;
                         crate::sync::kick();
-                        c_learn.handle.update(move |s, _| s.reload_from_store());
+                        c_learn.handle.update(move |s, _| s.request_snapshot(crate::store_service::Scope::ALL));
                     }
                 });
             }
@@ -4852,10 +4974,11 @@ async fn send_now(ctx: &Arc<Ctx>, d: pm_core::Draft) {
                         let draft_id = d.id.clone();
                         let _ = tokio::task::spawn_blocking(move || open_store(&c).map(|s| s.defer_draft(&id, retry_at, Some("offline"))))
                             .await;
+                        ctx.notify_write();
                         ctx.handle.update(move |s, _| {
                             s.clear_sending_progress(&draft_id);
                             s.sys.offline_toast = Some("Reply queued · sends when you reconnect".into());
-                            s.reload_from_store();
+                            s.request_snapshot(crate::store_service::Scope::LIST_AND_COUNTS);
                         });
                     } else {
                         // Mac is online: transient server failure; retry with 15 s / 30 s / 60 s backoff.
@@ -4866,9 +4989,10 @@ async fn send_now(ctx: &Arc<Ctx>, d: pm_core::Draft) {
                         let reason = crate::system::TRANSIENT_SEND_RETRY_MSG;
                         let _ =
                             tokio::task::spawn_blocking(move || open_store(&c).map(|s| s.defer_draft(&id, retry_at, Some(reason)))).await;
+                        ctx.notify_write();
                         ctx.handle.update(move |s, _| {
                             s.record_transient_send_retry(&draft_id, retry_at);
-                            s.reload_from_store();
+                            s.request_snapshot(crate::store_service::Scope::LIST_AND_COUNTS);
                         });
                     }
                 }
@@ -4877,6 +5001,7 @@ async fn send_now(ctx: &Arc<Ctx>, d: pm_core::Draft) {
                     let msg = e.to_string();
                     let m2 = msg.clone();
                     let _ = tokio::task::spawn_blocking(move || open_store(&c).map(|s| s.defer_draft(&id, retry_at, Some(&m2)))).await;
+                    ctx.notify_write();
                     let c2 = ctx.clone();
                     let aid = d.account.clone();
                     let account =
@@ -4885,7 +5010,7 @@ async fn send_now(ctx: &Arc<Ctx>, d: pm_core::Draft) {
                         if let Some(a) = account.as_ref() {
                             s.record_sync_error(a, &e);
                         }
-                        s.reload_from_store();
+                        s.request_snapshot(crate::store_service::Scope::LIST_AND_COUNTS);
                     });
                 }
                 pm_sync::ErrorKind::SendDenied { mailbox } => {
@@ -4900,6 +5025,7 @@ async fn send_now(ctx: &Arc<Ctx>, d: pm_core::Draft) {
                         let mut acct = store.account(&aid).ok()?;
                         acct.send_mode = SendMode::None;
                         let _ = store.upsert_account(&acct);
+                        c2.notify_write();
                         let parent = acct.parent.as_ref().and_then(|pid| store.account(pid).ok())?;
                         Some((acct, parent))
                     })
@@ -4921,7 +5047,7 @@ async fn send_now(ctx: &Arc<Ctx>, d: pm_core::Draft) {
                             });
                         }
                         s.send_finished(&draft_id, crate::compose::Outcome::Failed { from, error: msg });
-                        s.reload_from_store();
+                        s.request_snapshot(crate::store_service::Scope::ALL);
                     });
                 }
                 _ => {
@@ -4929,6 +5055,7 @@ async fn send_now(ctx: &Arc<Ctx>, d: pm_core::Draft) {
                     let msg = e.to_string();
                     let m2 = msg.clone();
                     let _ = tokio::task::spawn_blocking(move || open_store(&c).map(|s| s.fail_draft(&id, &m2))).await;
+                    ctx.notify_write();
                     let c2 = ctx.clone();
                     let aid = d.account.clone();
                     let account =
@@ -4969,6 +5096,7 @@ async fn flush_on_reconnect(ctx: &Arc<Ctx>) {
         if let Some(store) = open_store(&c) {
             let _ = store.requeue_deferred_drafts(now);
             let _ = store.requeue_pending_ops(now);
+            c.notify_write();
         }
     })
     .await;
@@ -5078,7 +5206,13 @@ pub fn reauth_imap(account: Account, password: String) {
             let c2 = c.clone();
             let aid = account.id.clone();
             let now = crate::compose::now();
-            let _ = tokio::task::spawn_blocking(move || open_store(&c2).map(|s| s.requeue_account_drafts(&aid, now))).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(s) = open_store(&c2) {
+                    let _ = s.requeue_account_drafts(&aid, now);
+                    c2.notify_write();
+                }
+            })
+            .await;
             Ok(())
         }
         .await;
@@ -5108,7 +5242,13 @@ pub fn reauth_resend(account: Account, key: String) {
             let c2 = c.clone();
             let aid = account.id.clone();
             let now = crate::compose::now();
-            let _ = tokio::task::spawn_blocking(move || open_store(&c2).map(|s| s.requeue_account_drafts(&aid, now))).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(s) = open_store(&c2) {
+                    let _ = s.requeue_account_drafts(&aid, now);
+                    c2.notify_write();
+                }
+            })
+            .await;
             Ok(())
         }
         .await;
@@ -5153,7 +5293,13 @@ pub fn retry_outbox_now(account: AccountId) {
     ctx.rt.spawn(async move {
         let c2 = c.clone();
         let now = crate::compose::now();
-        let _ = tokio::task::spawn_blocking(move || open_store(&c2).map(|s| s.requeue_account_drafts(&account, now))).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(s) = open_store(&c2) {
+                let _ = s.requeue_account_drafts(&account, now);
+                c2.notify_write();
+            }
+        })
+        .await;
         c.outbox.notify_one();
     });
 }
@@ -5166,6 +5312,7 @@ pub fn unqueue_for_edit(id: String) {
     ctx.rt.spawn_blocking(move || {
         if let Some(store) = open_store(&c) {
             let _ = store.unqueue_draft(&id);
+            c.notify_write();
         }
     });
 }
@@ -5226,6 +5373,7 @@ pub fn allow_remote_images(domain: String) {
         if let Some(store) = open_store(&c)
             && store.allow_remote_images_for(&domain).is_ok()
         {
+            c.notify_write();
             crate::sync::kick();
         }
     });
@@ -5251,6 +5399,7 @@ pub fn save_saved_search(saved: crate::search::SavedSearch) {
     ctx.rt.spawn_blocking(move || {
         if let Some(s) = open_store(&c) {
             let _ = crate::search::put_saved(&s, &saved);
+            c.notify_write();
         }
     });
     crate::sync::kick();
@@ -5373,7 +5522,8 @@ pub fn run_bulk_action(target: BulkTarget, action: pm_core::MailAction, verb: St
                     s.fx.next();
                     s.toast(&what);
                     s.notice = Some((format!("{what} · ⌘Z to undo"), false));
-                    s.reload_from_store();
+                    notify_store_write();
+                    s.request_snapshot(crate::store_service::Scope::ALL);
                     kick_ops();
                 }
                 Ok(Err(e)) => s.notice = Some((format!("Couldn't apply batch action: {e}"), true)),
@@ -5417,7 +5567,8 @@ pub fn run_bulk_snooze(target: BulkTarget, until: i64, now: i64, offset: time::U
                     s.fx.next();
                     s.toast(&what);
                     s.notice = Some((format!("{what} until {when} · ⌘Z to undo"), false));
-                    s.reload_from_store();
+                    notify_store_write();
+                    s.request_snapshot(crate::store_service::Scope::ALL);
                     kick_snoozes();
                     crate::sync::kick();
                 }
@@ -5547,6 +5698,7 @@ pub fn allow_shared(seq: u64, parent: Account, open_sheet_on_grant: bool) {
                     if let Some(tid) = &t2 {
                         let _ = store.set_kv(&crate::shared::keys::graph_tenant(&pid), tid);
                     }
+                    c2.notify_write();
                 }
             })
             .await;
@@ -5902,11 +6054,22 @@ pub fn add_shared_mailboxes(parent_id: AccountId, items: Vec<(String, Option<Str
             spawn_account(&c, acct.clone(), state::SyncReason::Initial);
         }
         if !added_accounts.is_empty() {
+            c.notify_write();
             crate::sync::kick();
         }
         let added_count = added_accounts.len();
         let pid_ui = parent.id.clone();
         c.handle.update(move |s, _| {
+            for acct in added_accounts {
+                if let Some(slot) = s.accounts.iter_mut().find(|a| a.id == acct.id) {
+                    *slot = acct;
+                } else {
+                    s.accounts.push(acct);
+                }
+            }
+            if added_count > 0 {
+                s.bump_list_version();
+            }
             for (key, email) in &added_keys {
                 let mut prefs = crate::settings::AccountPrefs::for_account(true);
                 prefs.provider_choice = Some(crate::state::ProviderChoice::Microsoft);
@@ -5919,7 +6082,7 @@ pub fn add_shared_mailboxes(parent_id: AccountId, items: Vec<(String, Option<Str
                 save_all_prefs(s.prefs.clone(), s.keymap.clone());
             }
             s.shared.sheet = None;
-            s.reload_from_store();
+            s.request_snapshot(crate::store_service::Scope::ALL);
             if overflow > 0
                 && let Some(lim) = limit
             {
@@ -5955,6 +6118,7 @@ pub fn retry_send_from_parent(draft_id: String, parent_id: AccountId) {
             draft.state = pm_core::DraftState::Draft;
             store.save_draft(&draft).ok()?;
             store.queue_draft(&draft.id, crate::compose::now()).ok()?;
+            c2.notify_write();
             Some(())
         })
         .await
@@ -5963,7 +6127,7 @@ pub fn retry_send_from_parent(draft_id: String, parent_id: AccountId) {
         .is_some();
         if ok {
             c.outbox.notify_one();
-            c.handle.update(|s, _| s.reload_from_store());
+            c.handle.update(|s, _| s.request_snapshot(crate::store_service::Scope::LIST_AND_COUNTS));
         }
     });
 }

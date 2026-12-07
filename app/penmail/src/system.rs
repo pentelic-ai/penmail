@@ -1122,7 +1122,7 @@ impl AppState {
         let n = self.fx.next();
         self.fx.connected = Some((id.clone(), n));
         self.notice = Some((format!("{label} reconnected · resuming sync"), false));
-        self.reload_from_store();
+        self.request_snapshot(crate::store_service::Scope::ALL);
     }
 
     pub fn reauth_failed(&mut self, msg: String) {

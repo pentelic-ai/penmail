@@ -576,31 +576,41 @@ async fn round(
         pm_vault::sync(&Cloud(&c.cloud), local, &mut clock, key, user, wrap).await.map_err(|e| e.to_string())?;
     }
     let (c2, after, l3) = (c.clone(), local.doc.clone(), local.clone());
-    let (applied, spawn_shared) = tokio::task::spawn_blocking(move || -> Option<(crate::vault::Applied, Vec<pm_core::Account>)> {
+    #[derive(Default)]
+    struct RemoteApply {
+        applied: crate::vault::Applied,
+        loaded_prefs: Option<(crate::settings::Prefs, crate::keys::Keymap)>,
+        spawn_shared: Vec<pm_core::Account>,
+    }
+    let RemoteApply { applied, loaded_prefs, spawn_shared } = tokio::task::spawn_blocking(move || -> Option<RemoteApply> {
         let s = open_store(&c2)?;
-        let a = crate::vault::apply_remote(&s, &before, &after, crate::compose::now()).ok()?;
+        let applied = crate::vault::apply_remote(&s, &before, &after, crate::compose::now()).ok()?;
         let _ = crate::vault::save_local(&s, &l3);
-        let mut to_spawn = Vec::new();
-        if !a.shared_added.is_empty() {
+        let loaded_prefs = (applied.changes > 0).then(|| crate::worker::load_prefs(&s));
+        let mut spawn_shared = Vec::new();
+        if !applied.shared_added.is_empty() {
             let all = s.accounts().unwrap_or_default();
-            for sid in &a.shared_added {
+            for sid in &applied.shared_added {
                 if let Some(child) = all.iter().find(|x| &x.id == sid)
                     && crate::worker::has_credentials(&c2, child, &all)
                 {
-                    to_spawn.push(child.clone());
+                    spawn_shared.push(child.clone());
                 }
             }
         }
-        Some((a, to_spawn))
+        Some(RemoteApply { applied, loaded_prefs, spawn_shared })
     })
     .await
     .ok()
     .flatten()
     .unwrap_or_default();
+    if applied.changes > 0 {
+        c.notify_write();
+    }
     for child in spawn_shared {
         crate::worker::spawn_account(c, child, crate::state::SyncReason::Initial);
     }
-    c.handle.update(move |s: &mut AppState, _| s.vault_synced(applied));
+    c.handle.update(move |s: &mut AppState, _| s.vault_synced(applied, loaded_prefs));
     Ok(())
 }
 

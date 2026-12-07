@@ -13,7 +13,7 @@
 
 use std::collections::HashSet;
 
-use pm_core::{Account, AccountId, MailboxRole, ProviderKind};
+use pm_core::{Account, AccountId, ProviderKind};
 use rune::{Key, KeyEvent, TextEdit, Tx};
 
 use crate::keys::{self, Command, Preset, Scope};
@@ -414,14 +414,14 @@ pub fn decide(saved: Option<&str>, mailboxes: usize) -> Option<Step> {
     }
 }
 
-/// After sign-in or at launch, once the inbox has loaded: starts or resumes onboarding.
-pub fn resume(s: &mut AppState) {
+/// Legacy UI entry point removed from live main-thread callers (worker now reads `Saved`
+/// off-thread and calls `apply`). Kept only for reference if needed in sample/test code.
+#[allow(dead_code)]
+pub fn resume_with_saved(s: &mut AppState, saved: &Saved) {
     if s.sample {
         return;
     }
-    let Some(store) = crate::worker::ctx().and_then(|c| crate::worker::open_store(&c)) else { return };
-    let saved = Saved::read(&store);
-    apply(s, &saved);
+    apply(s, saved);
 }
 
 pub fn apply(s: &mut AppState, saved: &Saved) {
@@ -830,42 +830,11 @@ pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-/// Reads sync progress and the snoozed preview from the store.
+/// Reads sync progress and the snoozed preview asynchronously off the main thread.
 fn refresh(s: &mut AppState) {
-    let Some(store) = crate::worker::ctx().and_then(|c| crate::worker::open_store(&c)) else { return };
-    s.onboarding.progress = s
-        .accounts
-        .iter()
-        .map(|a| {
-            let cov = store
-                .mailbox_by_role(&a.id, MailboxRole::Inbox)
-                .ok()
-                .flatten()
-                .and_then(|m| store.coverage(&m.id).ok())
-                .unwrap_or_default();
-            Progress { account: a.id.clone(), stored: cov.stored, server: cov.server, complete: cov.complete }
-        })
-        .collect();
-    s.onboarding.indexed = s.onboarding.progress.iter().map(|p| p.stored).sum();
-    if zero_visible(s) {
-        let now = s.now_secs();
-        let midnight = local_midnight(now, s.snooze_offset());
-        let archived_today = store.archived_today(midnight).ok().filter(|&n| n > 0);
-        let avg_reply_secs = store.median_reply_secs(now - 30 * 86_400).ok().flatten();
-        let snoozed = store.snoozes().map(|v| v.len()).unwrap_or(0);
-        let next = store
-            .list(&pm_store::ListFilter::Snoozed, 3)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|it| Upcoming {
-                from: it.meta.from.as_ref().map(|f| f.display().to_owned()).unwrap_or_default(),
-                subject: it.meta.subject.clone(),
-                color: it.account_color,
-                until: store.snoozed_until(&it.meta.id).ok().flatten().unwrap_or(0),
-            })
-            .collect();
-        s.onboarding.zero = Zero { archived_today, snoozed, next, avg_reply_secs };
-    }
+    let Some(svc) = s.store_service() else { return };
+    let account_ids: Vec<AccountId> = s.accounts.iter().map(|a| a.id.clone()).collect();
+    svc.request_onboarding_refresh(account_ids, zero_visible(s), s.now_secs(), s.snooze_offset());
 }
 
 /// Start of the local calendar day containing `now` (unix seconds) under `off`.

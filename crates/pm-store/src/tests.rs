@@ -1937,3 +1937,13 @@ fn shared_candidates() {
     assert_eq!(got[2].count, 1);
     assert_eq!(got[2].reason, CandidateReason::RoleAddress);
 }
+
+#[test]
+fn configure_service_connection_applies_cache_and_temp_store_pragmas() {
+    let s = Store::open_in_memory().unwrap();
+    s.configure_service_connection().unwrap();
+    let cache_size: i64 = s.conn.query_row("PRAGMA cache_size", [], |r| r.get(0)).unwrap();
+    let temp_store: i64 = s.conn.query_row("PRAGMA temp_store", [], |r| r.get(0)).unwrap();
+    assert_eq!(cache_size, -16000);
+    assert_eq!(temp_store, 2); // 2 == MEMORY
+}
