@@ -10,8 +10,7 @@ use crate::motion::{self, Enter};
 use crate::state::{AppState, LogMode, ProviderChoice, ResendAddress, Sheet};
 use crate::theme::{Ink, mono, sans, size};
 use crate::ui::parts::{
-    self, ProviderBadgeSize, Size, Tone, account_dot, button, button_loading, disabled, field, field_mono, kbd, label, provider_badge,
-    toggle,
+    self, ProviderBadgeSize, Size, Tone, account_dot, button, button_loading, field, field_mono, kbd, label, provider_badge, toggle,
 };
 
 fn badge(i: &Ink, p: ProviderChoice) -> El {
@@ -69,7 +68,7 @@ pub(crate) fn tile(s: &AppState, i: &Ink, n: usize, p: ProviderChoice) -> El {
             proceed(s);
         })
     } else {
-        t.disabled(true)
+        t.disabled(true).help("Gmail support is coming soon")
     }
 }
 
@@ -965,7 +964,11 @@ fn resend(s: &AppState, i: &Ink) -> El {
         "Connect Resend".to_owned()
     };
     let go = button(i, "connect", &connect_label, Some("↵"), Tone::Ink, Size::Md);
-    let go = if resend_ready(a) { go.on_press(submit_resend).default_button() } else { disabled(go) };
+    let go = if resend_ready(a) {
+        go.on_press(submit_resend).default_button()
+    } else {
+        crate::ui::tooltip::disabled(go, "Enter an API key and select a sending domain first")
+    };
 
     let mut header = row().w_full().justify_between().center_y().child(
         row()
@@ -1330,12 +1333,27 @@ pub(crate) fn form(s: &AppState, i: &Ink) -> El {
         button_loading(i, "test-connection", "Testing…", Tone::Ghost, Size::Md)
     } else {
         let b = button(i, "test-connection", "Test connection", None, Tone::Ghost, Size::Md);
-        if a.can_submit() && !a.discover.running { b.on_press(run_test_connection) } else { disabled(b) }
+        if a.can_submit() && !a.discover.running {
+            b.on_press(run_test_connection)
+        } else {
+            crate::ui::tooltip::disabled(
+                b,
+                if a.discover.running {
+                    "Connection test already in progress"
+                } else {
+                    "Enter your email, password, and server hosts first"
+                },
+            )
+        }
     };
 
     let connect_label = if a.busy { "Connecting…".to_owned() } else { format!("Connect {}", short_name(p)) };
     let connect = button(i, "connect", &connect_label, Some("↵"), Tone::Ink, Size::Md);
-    let connect = if a.can_submit() { connect.on_press(submit).default_button() } else { disabled(connect) };
+    let connect = if a.can_submit() {
+        connect.on_press(submit).default_button()
+    } else {
+        crate::ui::tooltip::disabled(connect, "Enter your email, password, and server hosts first")
+    };
 
     let pill_hue = s.accounts.iter().find(|acct| acct.email.eq_ignore_ascii_case(email)).map(|acct| acct.color).unwrap_or(6);
     let mut header = row().w_full().justify_between().center_y().child(

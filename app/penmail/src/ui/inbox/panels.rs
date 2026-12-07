@@ -265,14 +265,14 @@ pub(super) fn merged_route_bar(s: &AppState, i: &Ink, conv: &MergedConversation)
                 .child(text(format!("({})", ma.count)).font(mono(size::XS)).color(i.muted).shrink_by(0.0)),
         );
     }
-    r.child(el().grow(1.0).min_w(0.0)).child(
+    r.child(el().grow(1.0).min_w(0.0)).child(crate::ui::tooltip::auth_pass(
         row()
             .gap(5.0)
             .shrink_by(0.0)
             .center_y()
             .child(icon(&icons::CHECK, 13.0).color(i.success))
             .child(text("SPF · DKIM").font(mono(size::XS)).color(i.success)),
-    )
+    ))
 }
 
 /// Cross-account merged conversation timeline + mailbox-switch bar (`inbox-06`).

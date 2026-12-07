@@ -663,6 +663,10 @@ fn scenes() -> &'static [Scene] {
         ("compose-failed", system::scene_compose_failed),
         ("compose-offline", system::scene_compose_offline),
         ("account-unreachable", system::scene_account_unreachable),
+        ("tooltip-toolbar", |s| {
+            sample_inbox::inbox_unified(s);
+            s.inbox.forced_tooltip = Some("archive");
+        }),
     ]
 }
 

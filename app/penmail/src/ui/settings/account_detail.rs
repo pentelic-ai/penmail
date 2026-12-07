@@ -214,6 +214,8 @@ pub(super) fn account_detail(s: &AppState, i: &Ink) -> El {
             .child(text("Re-authentication required").font(mono(size::XS)).color(i.warning))
     } else if let Some(u) = s.sys.unreachable_for(&id) {
         row()
+            .key("detail-unreachable-status")
+            .help(u.tooltip(s.now_secs()))
             .gap(6.0)
             .center_y()
             .child(el().size(6.0, 6.0).radius(3.0).fill(i.warning))
@@ -346,6 +348,7 @@ pub(super) fn account_detail(s: &AppState, i: &Ink) -> El {
                 .key(format!("detail-hue-{h}"))
                 .role("button")
                 .label(HUE_NAMES[h as usize])
+                .help(format!("Account colour: {}", HUE_NAMES[h as usize]))
                 .focusable(true)
                 .size(24.0, 24.0)
                 .radius(12.0)
@@ -388,13 +391,14 @@ pub(super) fn account_detail(s: &AppState, i: &Ink) -> El {
             .child(text(dname.clone()).font(sans(size::SM, 400.0)).color(i.muted).grow(1.0).truncate())
             .child(row().w(72.0).child(chip(i, if *is_primary { "Primary" } else { "Alias" }, None, false, false)))
             .child(row().w(104.0).gap(8.0).justify_end().center_y().child(if *is_primary {
-                text("SPF · DKIM").font(mono(size::XS)).color(i.success)
+                crate::ui::tooltip::auth_pass(text("SPF · DKIM").font(mono(size::XS)).color(i.success))
             } else {
                 row().gap(6.0).center_y().child(text("Verified").font(mono(size::XS)).color(i.muted)).child(
                     row()
                         .key(format!("alias-del-{idx}"))
                         .role("button")
                         .label(format!("Remove alias {addr}"))
+                        .help(format!("Remove alias {addr}"))
                         .focusable(true)
                         .size(18.0, 18.0)
                         .center()

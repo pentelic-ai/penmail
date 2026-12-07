@@ -405,6 +405,8 @@ pub struct InboxExtra {
     pub sidebar_collapsed: bool,
     pub smart_views_collapsed: bool,
     pub rail_hover: Option<RailHover>,
+    /// Static scene hook: holds a single control's tooltip open for `--snap` captures.
+    pub forced_tooltip: Option<&'static str>,
     pub needs_reply_count: u32,
     pub snoozed_count: u32,
     pub starred_count: u32,

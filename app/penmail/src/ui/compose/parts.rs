@@ -10,6 +10,7 @@ use crate::motion::{self, Enter};
 use crate::state::AppState;
 use crate::theme::{Ink, LABEL, account_hue, mono, sans, size};
 use crate::ui::parts::{self, Size, Spin, Tone, account_dot, kbd};
+use crate::ui::tooltip;
 
 // Local Lucide icons used only inside Compose chrome (keeps shared `icons.rs` untouched).
 pub(super) static LIST: Icon = Icon {
@@ -59,9 +60,14 @@ pub(super) fn traffic_lights(i: &Ink, active: bool) -> El {
     row()
         .gap(8.0)
         .center_y()
-        .child(dot("#FF5F57").on_press(AppState::close_compose))
-        .child(dot("#FEBC2E").on_press(AppState::minimize_compose))
-        .child(dot("#28C840").on_press_tx(|s: &mut AppState, tx: &mut Tx| s.toggle_focus_mode(Some(tx))))
+        .child(dot("#FF5F57").label("Close draft").help("Close draft").on_press(AppState::close_compose))
+        .child(dot("#FEBC2E").label("Minimize draft").help("Minimize draft").on_press(AppState::minimize_compose))
+        .child(
+            dot("#28C840")
+                .label("Toggle focus mode")
+                .help("Toggle focus mode")
+                .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.toggle_focus_mode(Some(tx))),
+        )
 }
 
 /// `CmpFromPill`: 26 pt pill showing account dot, mono email, optional muted provider, chevron.
@@ -179,6 +185,7 @@ pub(super) fn recipient_chip(i: &Ink, field: RecipientField, idx: usize, chip: &
                 .key(format!("rec-rm-{}-{idx}", field.key()))
                 .role("button")
                 .label(format!("Remove {}", chip.address.email))
+                .help(format!("Remove {}", chip.address.email))
                 .focusable(true)
                 .size(16.0, 16.0)
                 .center()
@@ -366,23 +373,28 @@ fn recipient_input_key(s: &mut AppState, field: RecipientField, ev: &KeyEvent, t
 
 /// `CmpFormatBar`: 36 pt toolbar with Bold/Italic | Link/List | Code/Quote and right-side controls.
 pub(super) fn format_bar(i: &Ink, c: &Compose, flush: bool, focus_mode: bool) -> El {
-    let fbtn = |key: &'static str, lbl: &'static str, ic: &'static Icon, action: FormatAction, active: bool| {
-        row()
-            .key(key)
-            .role("button")
-            .label(lbl)
-            .focusable(true)
-            .size(26.0, 26.0)
-            .center()
-            .fill(if active { i.accent_soft } else { Color::TRANSPARENT })
-            .hover_fill(if active { i.accent_soft } else { i.hover })
-            .on_press(move |s: &mut AppState| {
-                if let Some(c) = s.compose.as_mut() {
-                    c.apply_format_action(action);
-                }
-            })
-            .child(icon(ic, 15.0).color(if active { i.accent } else { i.muted }))
-    };
+    let fbtn =
+        |key: &'static str, lbl: &'static str, shortcut: Option<&'static str>, ic: &'static Icon, action: FormatAction, active: bool| {
+            let btn = row()
+                .key(key)
+                .role("button")
+                .label(lbl)
+                .focusable(true)
+                .size(26.0, 26.0)
+                .center()
+                .fill(if active { i.accent_soft } else { Color::TRANSPARENT })
+                .hover_fill(if active { i.accent_soft } else { i.hover })
+                .on_press(move |s: &mut AppState| {
+                    if let Some(c) = s.compose.as_mut() {
+                        c.apply_format_action(action);
+                    }
+                })
+                .child(icon(ic, 15.0).color(if active { i.accent } else { i.muted }));
+            match shortcut {
+                Some(sc) => tooltip::keys(btn, lbl, [sc]),
+                None => btn.help(lbl),
+            }
+        };
     let sep = || el().w(1.0).h(14.0).mx(6.0).fill(i.border_strong.alpha(0.65));
 
     let mut right = row().gap(12.0).center_y();
@@ -392,67 +404,81 @@ pub(super) fn format_bar(i: &Ink, c: &Compose, flush: bool, focus_mode: bool) ->
             text(format!("{words} word{} · {mins} min read", if words == 1 { "" } else { "s" })).font(mono(size::XS)).color(i.muted),
         );
     } else if c.markdown {
-        let md_pill = row()
-            .key("compose-md-toggle")
-            .role("button")
-            .label("Turn off Markdown mode")
-            .focusable(true)
-            .h(22.0)
-            .px(8.0)
-            .gap(6.0)
-            .center_y()
-            .fill(i.accent_soft)
-            .border(1.0, i.accent)
-            .on_press(|s: &mut AppState| toggle_markdown(s))
-            .child(el().size(6.0, 6.0).radius(3.0).fill(i.accent))
-            .child(text("Markdown on · ⌘⇧M").font(mono(size::XS)).color(i.accent));
+        let md_pill = tooltip::keys(
+            row()
+                .key("compose-md-toggle")
+                .role("button")
+                .label("Turn off Markdown mode")
+                .focusable(true)
+                .h(22.0)
+                .px(8.0)
+                .gap(6.0)
+                .center_y()
+                .fill(i.accent_soft)
+                .border(1.0, i.accent)
+                .on_press(|s: &mut AppState| toggle_markdown(s))
+                .child(el().size(6.0, 6.0).radius(3.0).fill(i.accent))
+                .child(text("Markdown on · ⌘⇧M").font(mono(size::XS)).color(i.accent)),
+            "Turn off Markdown mode",
+            ["⌘⇧M"],
+        );
         let preview_toggle = row().gap(8.0).center_y().child(text("Live preview").font(mono(size::XS)).color(i.emphasis)).child(
-            parts::toggle(i, "compose-live-preview", "Live preview", c.live_preview).on_press(|s: &mut AppState| {
-                if let Some(c) = s.compose.as_mut() {
-                    c.live_preview = !c.live_preview;
-                    let sz = if c.markdown && c.live_preview { (960.0, 696.0) } else { (760.0, 640.0) };
-                    if let Some(h) = &s.compose_window {
-                        h.resize(sz);
+            parts::toggle(i, "compose-live-preview", "Live preview", c.live_preview).help("Show rendered Markdown side by side").on_press(
+                |s: &mut AppState| {
+                    if let Some(c) = s.compose.as_mut() {
+                        c.live_preview = !c.live_preview;
+                        let sz = if c.markdown && c.live_preview { (960.0, 696.0) } else { (760.0, 640.0) };
+                        if let Some(h) = &s.compose_window {
+                            h.resize(sz);
+                        }
                     }
-                }
-            }),
+                },
+            ),
         );
         right = right.child(md_pill).child(el().w(1.0).h(14.0).fill(i.border)).child(preview_toggle);
     } else {
-        let md_btn = row()
-            .key("compose-md-toggle")
-            .role("button")
-            .label("Markdown mode")
-            .focusable(true)
-            .gap(6.0)
-            .center_y()
-            .on_press(|s: &mut AppState| toggle_markdown(s))
-            .child(text("Markdown").font(mono(size::XS)).color(i.icon))
-            .child(kbd(i, "⌘⇧M"));
+        let md_btn = tooltip::keys(
+            row()
+                .key("compose-md-toggle")
+                .role("button")
+                .label("Markdown mode")
+                .focusable(true)
+                .gap(6.0)
+                .center_y()
+                .on_press(|s: &mut AppState| toggle_markdown(s))
+                .child(text("Markdown").font(mono(size::XS)).color(i.icon))
+                .child(kbd(i, "⌘⇧M")),
+            "Turn on Markdown mode",
+            ["⌘⇧M"],
+        );
         let tpl_open = c.templates.open;
-        let tpl_btn = row()
-            .key("compose-templates-btn")
-            .role("button")
-            .label("Insert template")
-            .focusable(true)
-            .gap(6.0)
-            .center_y()
-            .on_press(|s: &mut AppState| {
-                let open = s.compose.as_ref().is_some_and(|c| c.templates.open);
-                if open {
-                    if let Some(c) = s.compose.as_mut() {
-                        c.templates.open = false;
+        let tpl_btn = tooltip::keys(
+            row()
+                .key("compose-templates-btn")
+                .role("button")
+                .label("Insert template")
+                .focusable(true)
+                .gap(6.0)
+                .center_y()
+                .on_press(|s: &mut AppState| {
+                    let open = s.compose.as_ref().is_some_and(|c| c.templates.open);
+                    if open {
+                        if let Some(c) = s.compose.as_mut() {
+                            c.templates.open = false;
+                        }
+                    } else {
+                        s.open_templates(None);
                     }
+                })
+                .child(kbd(i, ";"))
+                .child(text(if tpl_open { "templates open" } else { "templates" }).font(mono(size::XS)).color(if tpl_open {
+                    i.accent
                 } else {
-                    s.open_templates(None);
-                }
-            })
-            .child(kbd(i, ";"))
-            .child(text(if tpl_open { "templates open" } else { "templates" }).font(mono(size::XS)).color(if tpl_open {
-                i.accent
-            } else {
-                i.icon
-            }));
+                    i.icon
+                })),
+            "Insert template",
+            [";"],
+        );
         right = right.child(md_btn).child(el().w(1.0).h(12.0).fill(i.border)).child(tpl_btn);
     }
 
@@ -466,14 +492,14 @@ pub(super) fn format_bar(i: &Ink, c: &Compose, flush: bool, focus_mode: bool) ->
         .center_y()
         .fill(if flush { Color::TRANSPARENT } else { i.subtle })
         .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
-        .child(fbtn("fmt-bold", "Bold", &icons::BOLD, FormatAction::Bold, false))
-        .child(fbtn("fmt-italic", "Italic", &icons::ITALIC, FormatAction::Italic, false))
+        .child(fbtn("fmt-bold", "Bold", Some("⌘B"), &icons::BOLD, FormatAction::Bold, false))
+        .child(fbtn("fmt-italic", "Italic", Some("⌘I"), &icons::ITALIC, FormatAction::Italic, false))
         .child(sep())
-        .child(fbtn("fmt-link", "Link", &icons::LINK_2, FormatAction::Link, false))
-        .child(fbtn("fmt-list", "List", &LIST, FormatAction::List, false))
+        .child(fbtn("fmt-link", "Insert link", Some("⌘K"), &icons::LINK_2, FormatAction::Link, false))
+        .child(fbtn("fmt-list", "Bulleted list", None, &LIST, FormatAction::List, false))
         .child(sep())
-        .child(fbtn("fmt-code", "Code", &icons::CODE, FormatAction::Code, c.markdown))
-        .child(fbtn("fmt-quote", "Quote", &icons::QUOTE, FormatAction::Quote, false))
+        .child(fbtn("fmt-code", "Code", None, &icons::CODE, FormatAction::Code, c.markdown))
+        .child(fbtn("fmt-quote", "Quote", None, &icons::QUOTE, FormatAction::Quote, false))
         .child(el().grow(1.0))
         .child(right)
 }
@@ -554,6 +580,7 @@ pub(super) fn attachment_chip(i: &Ink, idx: usize, name: &str, size_bytes: u64, 
                 .key(format!("att-rm-{idx}"))
                 .role("button")
                 .label(format!("Remove {name}"))
+                .help(format!("Remove {name}"))
                 .focusable(true)
                 .size(16.0, 16.0)
                 .center()
@@ -697,26 +724,32 @@ pub(super) fn bottom_bar(s: &AppState, i: &Ink, c: &Compose, focus_mode: bool) -
         let mut r = row()
             .gap(4.0)
             .center_y()
-            .child(
+            .child(tooltip::keys(
                 parts::icon_button(i, "compose-attach", "Attach files", &icons::PAPERCLIP)
                     .on_press_tx(|_: &mut AppState, tx: &mut Tx| open_attach_dialog(tx)),
-            )
-            .child(parts::icon_button_active(i, "compose-schedule-icon", "Schedule send", &icons::CLOCK, c.later_open).on_press(
-                |s: &mut AppState| {
-                    let now = s.now_secs();
-                    let off = s.snooze_offset();
-                    let contacts = s.contacts.clone();
-                    if let Some(c) = s.compose.as_mut() {
-                        c.later_open = !c.later_open;
-                        if c.later_open {
-                            c.from_open = false;
-                            c.autocomplete = None;
-                            c.templates.open = false;
-                            c.sig_open = false;
-                            c.refresh_schedule(now, off, &contacts);
+                "Attach files",
+                ["⌘⇧A"],
+            ))
+            .child(tooltip::keys(
+                parts::icon_button_active(i, "compose-schedule-icon", "Schedule send", &icons::CLOCK, c.later_open).on_press(
+                    |s: &mut AppState| {
+                        let now = s.now_secs();
+                        let off = s.snooze_offset();
+                        let contacts = s.contacts.clone();
+                        if let Some(c) = s.compose.as_mut() {
+                            c.later_open = !c.later_open;
+                            if c.later_open {
+                                c.from_open = false;
+                                c.autocomplete = None;
+                                c.templates.open = false;
+                                c.sig_open = false;
+                                c.refresh_schedule(now, off, &contacts);
+                            }
                         }
-                    }
-                },
+                    },
+                ),
+                "Schedule send",
+                ["⌘⇧↵"],
             ))
             .child(el().w(1.0).h(16.0).mx(6.0).fill(i.border))
             .child(
@@ -724,6 +757,7 @@ pub(super) fn bottom_bar(s: &AppState, i: &Ink, c: &Compose, focus_mode: bool) -
                     .key("compose-sig")
                     .role("button")
                     .label("Signature options")
+                    .help("Choose signature")
                     .focusable(true)
                     .h(26.0)
                     .px(8.0)
@@ -775,37 +809,46 @@ pub(super) fn bottom_bar(s: &AppState, i: &Ink, c: &Compose, focus_mode: bool) -
             let can_send =
                 !c.to_addresses_string().is_empty() || !c.cc_addresses_string().is_empty() || !c.bcc_addresses_string().is_empty();
             let send_btn = parts::button(i, "compose-send", "Send", Some("⌘ ↵"), Tone::Ink, Size::Sm).on_press(AppState::send_compose);
-            let chev = row()
-                .key("compose-later")
-                .role("button")
-                .label("Send later")
-                .focusable(true)
-                .size(24.0, 26.0)
-                .center()
-                .fill(if c.later_open { i.accent } else { i.ink })
-                .hover_fill(if c.later_open { i.accent } else { i.emphasis })
-                .border_sides([0.0, 0.0, 0.0, 1.0], if c.later_open { i.accent } else { i.border_strong })
-                .press_scale(0.98)
-                .on_press(|s: &mut AppState| {
-                    let now = s.now_secs();
-                    let off = s.snooze_offset();
-                    let contacts = s.contacts.clone();
-                    if let Some(c) = s.compose.as_mut() {
-                        c.later_open = !c.later_open;
-                        if c.later_open {
-                            c.from_open = false;
-                            c.autocomplete = None;
-                            c.templates.open = false;
-                            c.sig_open = false;
-                            c.refresh_schedule(now, off, &contacts);
+            let send_btn = if can_send {
+                tooltip::keys(send_btn, "Send message", ["⌘↵"])
+            } else {
+                send_btn.help("Add at least one recipient to send")
+            };
+            let chev = tooltip::keys(
+                row()
+                    .key("compose-later")
+                    .role("button")
+                    .label("Send later")
+                    .focusable(true)
+                    .size(24.0, 26.0)
+                    .center()
+                    .fill(if c.later_open { i.accent } else { i.ink })
+                    .hover_fill(if c.later_open { i.accent } else { i.emphasis })
+                    .border_sides([0.0, 0.0, 0.0, 1.0], if c.later_open { i.accent } else { i.border_strong })
+                    .press_scale(0.98)
+                    .on_press(|s: &mut AppState| {
+                        let now = s.now_secs();
+                        let off = s.snooze_offset();
+                        let contacts = s.contacts.clone();
+                        if let Some(c) = s.compose.as_mut() {
+                            c.later_open = !c.later_open;
+                            if c.later_open {
+                                c.from_open = false;
+                                c.autocomplete = None;
+                                c.templates.open = false;
+                                c.sig_open = false;
+                                c.refresh_schedule(now, off, &contacts);
+                            }
                         }
-                    }
-                })
-                .child(icon(if c.later_open { &CHEVRON_UP } else { &icons::CHEVRON_DOWN }, 13.0).color(if c.later_open {
-                    i.on_accent
-                } else {
-                    i.on_ink
-                }));
+                    })
+                    .child(icon(if c.later_open { &CHEVRON_UP } else { &icons::CHEVRON_DOWN }, 13.0).color(if c.later_open {
+                        i.on_accent
+                    } else {
+                        i.on_ink
+                    })),
+                "Send options and schedule send",
+                ["⌘⇧↵"],
+            );
             let mut split = row().center_y().child(send_btn).child(chev);
             if !can_send && c.error.is_none() {
                 split = split.opacity(0.65);
@@ -890,6 +933,7 @@ pub(super) fn bottom_bar(s: &AppState, i: &Ink, c: &Compose, focus_mode: bool) -
                         .key("compose-clear-schedule")
                         .role("button")
                         .label("Clear scheduled time")
+                        .help("Clear scheduled time")
                         .focusable(true)
                         .size(16.0, 16.0)
                         .center()
@@ -906,6 +950,7 @@ pub(super) fn bottom_bar(s: &AppState, i: &Ink, c: &Compose, focus_mode: bool) -
                 .key("compose-later")
                 .role("button")
                 .label("Edit schedule")
+                .help("Edit scheduled send time")
                 .focusable(true)
                 .size(24.0, 26.0)
                 .center()

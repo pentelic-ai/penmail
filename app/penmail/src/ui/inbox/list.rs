@@ -11,10 +11,12 @@ use rune::{Color, El, GrowthSpec, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, 
 
 use crate::icons;
 use crate::inbox_view::{Density, GroupBy, SnoozeFilter, follow_up_pill, snooze_return_pill};
+use crate::keys::Command;
 use crate::motion::{self, Enter};
 use crate::state::{AppState, Folder};
 use crate::theme::{Ink, account_hue, mono, sans, size};
 use crate::ui::parts::{self, TagTone, account_dot, chip, kbd, label};
+use crate::ui::tooltip;
 
 use super::briefing;
 use super::row::{arriving_row, msg_row, now, row_height_for, total_row_height};
@@ -87,11 +89,27 @@ fn account_filter_row(s: &AppState, i: &Ink) -> El {
         let id = a.id.clone();
         let selected = filtering && s.inbox.account_filter.contains(&a.id);
         let dimmed = filtering && !selected;
+        let has_auth_issue = s.sys.auth_issue_for(&a.id).is_some();
+        let has_tls_issue = s.sys.tls_issue_for(&a.id).is_some();
+        let unreachable = s.sys.unreachable_for(&a.id);
+        let mut tip = if selected {
+            format!("Stop filtering by {} ({})", a.label(), a.email)
+        } else {
+            format!("Filter by {} ({})", a.label(), a.email)
+        };
+        if has_auth_issue {
+            tip.push_str(" · Sign-in required");
+        } else if has_tls_issue {
+            tip.push_str(" · Certificate warning");
+        } else if let Some(u) = unreachable {
+            tip.push_str(" · ");
+            tip.push_str(&u.tooltip(s.now_secs()));
+        }
         let mut dot_btn = row()
             .key(format!("filter-dot-{}", a.id))
             .role("button")
             .label(format!("Filter by {}", a.label()))
-            .help(a.label())
+            .help(tip)
             .focusable(true)
             .size(if filtering { 18.0 } else { 14.0 }, if filtering { 18.0 } else { 14.0 })
             .radius(9.0)
@@ -102,9 +120,7 @@ fn account_filter_row(s: &AppState, i: &Ink) -> El {
             .on_press(move |s: &mut AppState| s.toggle_account_filter(id.clone()))
             .child(account_dot(a.color, 8.0));
         // F (`states-04`) / X: a mailbox that needs sign-in, has a changed certificate, or can't connect wears a warning ring.
-        if !selected
-            && (s.sys.auth_issue_for(&a.id).is_some() || s.sys.tls_issue_for(&a.id).is_some() || s.sys.unreachable_for(&a.id).is_some())
-        {
+        if !selected && (has_auth_issue || has_tls_issue || unreachable.is_some()) {
             dot_btn = dot_btn.border(1.0, i.warning);
         }
         if dimmed {
@@ -259,6 +275,7 @@ fn bulk_mode_strip(s: &AppState, i: &Ink) -> El {
                 .key("bulk-master-check")
                 .role("checkbox")
                 .label("Toggle select all")
+                .help(if s.inbox.bulk_selected.is_empty() { "Select all visible conversations" } else { "Clear selection" })
                 .size(14.0, 14.0)
                 .radius(3.0)
                 .center()
@@ -346,7 +363,7 @@ fn bulk_floating_bar(s: &AppState, i: &Ink) -> El {
                         .truncate(),
                 )
                 .child(el().grow(1.0))
-                .child(
+                .child(tooltip::keys(
                     row()
                         .key("bulk-dock-clear")
                         .role("button")
@@ -356,9 +373,13 @@ fn bulk_floating_bar(s: &AppState, i: &Ink) -> El {
                         .on_press(|s: &mut AppState| s.inbox.clear_bulk())
                         .child(text("Clear").font(mono(size::XS)).color(i.muted))
                         .child(kbd(i, "Esc")),
-                ),
+                    "Clear selection",
+                    ["Esc"],
+                )),
         )
-        .child(
+        .child({
+            let arch_k = s.keymap.shortcut_string(Command::Archive);
+            let snz_k = s.keymap.shortcut_string(Command::Snooze);
             row()
                 .w_full()
                 .h(38.0)
@@ -366,13 +387,31 @@ fn bulk_floating_bar(s: &AppState, i: &Ink) -> El {
                 .gap(2.0)
                 .center_y()
                 .justify_between()
-                .child(dock_btn("bulk-archive", "Archive", Some("E"), true).on_press(AppState::archive))
-                .child(dock_btn("bulk-snooze", "Snooze", Some("H"), false).on_press(AppState::open_snooze))
+                .child(tooltip::cmd(
+                    dock_btn("bulk-archive", "Archive", Some(&arch_k), true).on_press(AppState::archive),
+                    &s.keymap,
+                    Command::Archive,
+                ))
+                .child(tooltip::cmd(
+                    dock_btn("bulk-snooze", "Snooze", Some(&snz_k), false).on_press(AppState::open_snooze),
+                    &s.keymap,
+                    Command::Snooze,
+                ))
                 .child(el().w(1.0).h(16.0).fill(i.border))
-                .child(dock_btn("bulk-move", "Move", None, false).on_press(AppState::open_move))
-                .child(dock_btn("bulk-label", "Label", None, false).on_press(AppState::open_move))
-                .child(dock_btn("bulk-mark-read", "Mark read", None, false).on_press(AppState::toggle_read)),
-        )
+                .child(tooltip::cmd(dock_btn("bulk-move", "Move", None, false).on_press(AppState::open_move), &s.keymap, Command::Move))
+                .child(tooltip::cmd_label(
+                    dock_btn("bulk-label", "Label", None, false).on_press(AppState::open_move),
+                    &s.keymap,
+                    "Label or move",
+                    Command::Move,
+                ))
+                .child(tooltip::cmd_label(
+                    dock_btn("bulk-mark-read", "Mark read", None, false).on_press(AppState::toggle_read),
+                    &s.keymap,
+                    "Mark read or unread",
+                    Command::ToggleRead,
+                ))
+        })
 }
 
 /// Header for Needs reply (`inbox-02-compact-needs-reply.html`): compact rhythm, By account /
@@ -948,49 +987,71 @@ pub(super) fn list(s: &AppState, i: &Ink) -> El {
                 row()
                     .mt(10.0)
                     .gap(6.0)
-                    .child(chip(i, "All", None, false, all_selected).key("chip-all").on_press(|s: &mut AppState| {
-                        s.unread_only = false;
-                        s.attachments_only = false;
-                        s.inbox.needs_reply_only = false;
-                        s.inbox.merged_only = false;
-                    }))
-                    .child(chip(i, "Merged", Some(n_merged), true, s.inbox.merged_only).key("chip-merged").on_press(|s: &mut AppState| {
-                        s.inbox.merged_only = !s.inbox.merged_only;
-                    }))
-                    .child(crate::ui::parts::chip_rolling(i, "chip-unread", "Unread", n_unread, s.fx.unread_rose, s.unread_only).on_press(
+                    .child(chip(i, "All", None, false, all_selected).key("chip-all").help("Show all conversations").on_press(
                         |s: &mut AppState| {
-                            s.unread_only = !s.unread_only;
-                        },
-                    ))
-                    .child(chip(i, "Needs reply", Some(n_nr), false, s.inbox.needs_reply_only).key("chip-needs-reply").on_press(
-                        |s: &mut AppState| {
-                            s.inbox.needs_reply_only = !s.inbox.needs_reply_only;
-                        },
-                    ))
-            } else {
-                row()
-                    .mt(if briefing_visible { 8.0 } else { 10.0 })
-                    .gap(6.0)
-                    .child(chip(i, "All", None, false, all_selected).key("chip-all").on_press(|s: &mut AppState| {
-                        s.unread_only = false;
-                        s.attachments_only = false;
-                        s.inbox.needs_reply_only = false;
-                    }))
-                    .child(crate::ui::parts::chip_rolling(i, "chip-unread", "Unread", n_unread, s.fx.unread_rose, s.unread_only).on_press(
-                        |s: &mut AppState| {
-                            s.unread_only = !s.unread_only;
+                            s.unread_only = false;
+                            s.attachments_only = false;
+                            s.inbox.needs_reply_only = false;
+                            s.inbox.merged_only = false;
                         },
                     ))
                     .child(
-                        chip(i, "Needs reply", (n_nr > 0).then_some(n_nr), true, s.inbox.needs_reply_only)
+                        chip(i, "Merged", Some(n_merged), true, s.inbox.merged_only)
+                            .key("chip-merged")
+                            .help("Show cross-mailbox merged conversations")
+                            .on_press(|s: &mut AppState| {
+                                s.inbox.merged_only = !s.inbox.merged_only;
+                            }),
+                    )
+                    .child(
+                        crate::ui::parts::chip_rolling(i, "chip-unread", "Unread", n_unread, s.fx.unread_rose, s.unread_only)
+                            .help("Show only unread conversations")
+                            .on_press(|s: &mut AppState| {
+                                s.unread_only = !s.unread_only;
+                            }),
+                    )
+                    .child(
+                        chip(i, "Needs reply", Some(n_nr), false, s.inbox.needs_reply_only)
                             .key("chip-needs-reply")
+                            .help("Show threads waiting on your reply")
                             .on_press(|s: &mut AppState| {
                                 s.inbox.needs_reply_only = !s.inbox.needs_reply_only;
                             }),
                     )
-                    .child(chip(i, "Attachments", None, false, s.attachments_only).key("chip-attach").on_press(|s: &mut AppState| {
-                        s.attachments_only = !s.attachments_only;
-                    }))
+            } else {
+                row()
+                    .mt(if briefing_visible { 8.0 } else { 10.0 })
+                    .gap(6.0)
+                    .child(chip(i, "All", None, false, all_selected).key("chip-all").help("Show all messages in this view").on_press(
+                        |s: &mut AppState| {
+                            s.unread_only = false;
+                            s.attachments_only = false;
+                            s.inbox.needs_reply_only = false;
+                        },
+                    ))
+                    .child(
+                        crate::ui::parts::chip_rolling(i, "chip-unread", "Unread", n_unread, s.fx.unread_rose, s.unread_only)
+                            .help("Show only unread messages")
+                            .on_press(|s: &mut AppState| {
+                                s.unread_only = !s.unread_only;
+                            }),
+                    )
+                    .child(
+                        chip(i, "Needs reply", (n_nr > 0).then_some(n_nr), true, s.inbox.needs_reply_only)
+                            .key("chip-needs-reply")
+                            .help("Show threads waiting on your reply")
+                            .on_press(|s: &mut AppState| {
+                                s.inbox.needs_reply_only = !s.inbox.needs_reply_only;
+                            }),
+                    )
+                    .child(
+                        chip(i, "Attachments", None, false, s.attachments_only)
+                            .key("chip-attach")
+                            .help("Show messages with attachments")
+                            .on_press(|s: &mut AppState| {
+                                s.attachments_only = !s.attachments_only;
+                            }),
+                    )
             };
 
             let mut hdr_inner = col()

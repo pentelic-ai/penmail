@@ -48,6 +48,7 @@ pub fn standalone_window_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         cx.reduced_motion(true);
     }
     let i = Ink::for_dark(s.effective_dark(cx.system_dark()));
+    cx.help_look(crate::ui::tooltip::look(&i, false));
     let Some(c) = s.compose.as_ref() else {
         return col().w_full().h_full().fill(i.bg);
     };
@@ -297,7 +298,7 @@ pub fn toast(s: &AppState, i: &Ink) -> Option<El> {
                     .gap(16.0)
                     .center_y()
                     .child(text(format!("Sent as {}", p.from)).font(sans(size::SM, 400.0)).color(i.emphasis).grow(1.0))
-                    .child(
+                    .child(crate::ui::tooltip::cmd_label(
                         row()
                             .key("undo-send")
                             .role("button")
@@ -308,7 +309,10 @@ pub fn toast(s: &AppState, i: &Ink) -> Option<El> {
                                 s.undo_send();
                             })
                             .child(text("Undo send").font(sans(size::SM, 500.0)).color(i.accent)),
-                    )
+                        &s.keymap,
+                        "Undo send",
+                        crate::keys::Command::Undo,
+                    ))
                     // `ring-drain`: the arc round the count drains with the undo window; the count
                     // rolls each second.
                     .child(
@@ -353,6 +357,7 @@ pub fn toast(s: &AppState, i: &Ink) -> Option<El> {
                     .key("dismiss-toast")
                     .role("button")
                     .label("Dismiss")
+                    .help("Dismiss")
                     .focusable(true)
                     .size(24.0, 24.0)
                     .center()
@@ -383,6 +388,7 @@ pub fn toast(s: &AppState, i: &Ink) -> Option<El> {
                     .key("dismiss-toast")
                     .role("button")
                     .label("Dismiss")
+                    .help("Dismiss")
                     .focusable(true)
                     .size(24.0, 24.0)
                     .center()

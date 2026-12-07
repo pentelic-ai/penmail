@@ -11,6 +11,7 @@ use pm_store::query;
 use rune::{Color, El, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, row, text, text_input};
 
 use crate::icons;
+use crate::keys::Command;
 use crate::motion::{self, Enter};
 use crate::search::{SearchFacet, thousands_u64};
 use crate::state::AppState;
@@ -18,6 +19,7 @@ use crate::theme::{Ink, account_hue, mono, sans, size};
 use crate::ui::cmd_parts::{self, cmd_facet_row, cmd_query_chip, highlighted_text, kbd_cap, query_syntax_text, term_highlight_ranges};
 use crate::ui::inbox::{now as inbox_now, short_time};
 use crate::ui::parts::{self, ProviderBadgeSize, Size, Tone, account_dot, avatar, button, chip, icon_button, kbd, label, provider_badge};
+use crate::ui::tooltip;
 
 /// Keys inside the search bar across Suggest, Results and No-Results.
 pub fn search_input_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -135,11 +137,10 @@ fn suggest_screen(s: &AppState, i: &Ink) -> El {
         .fill(i.bg)
         .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
         .window_drag()
-        .child(row().w(240.0).h_full().center_y().justify_end().pr(8.0).child(icon_button(
-            i,
-            "toggle-sidebar",
-            "Toggle sidebar",
-            &icons::SIDEBAR,
+        .child(row().w(240.0).h_full().center_y().justify_end().pr(8.0).child(tooltip::cmd(
+            icon_button(i, "toggle-sidebar", "Toggle sidebar", &icons::SIDEBAR),
+            &s.keymap,
+            Command::ToggleSidebar,
         )))
         .child(
             row()
@@ -154,7 +155,11 @@ fn suggest_screen(s: &AppState, i: &Ink) -> El {
                 .child(label("Search", i.emphasis))
                 .child(label(format!("· All {n_acc} mailbox{}", if n_acc == 1 { "" } else { "es" }), i.muted))
                 .child(el().grow(1.0))
-                .child(icon_button(i, "search-close", "Close search", &icons::CLOSE).on_press(AppState::close_search)),
+                .child(tooltip::cmd(
+                    icon_button(i, "search-close", "Close search", &icons::CLOSE).on_press(AppState::close_search),
+                    &s.keymap,
+                    Command::CloseSearch,
+                )),
         );
 
     let input = text_input(&s.search, sans(size::BASE, 400.0))
@@ -193,7 +198,7 @@ fn suggest_screen(s: &AppState, i: &Ink) -> El {
                 .child(input)
                 .child(kbd(i, "esc")),
         )
-        .child(parts::disabled(button(i, "save-search", "Save search", Some("⌘S"), Tone::Ghost, Size::Sm)));
+        .child(tooltip::disabled(button(i, "save-search", "Save search", Some("⌘S"), Tone::Ghost, Size::Sm), "Type a search query first"));
 
     // Left column: Recent searches + Saved searches + Scope to mailbox (588px).
     let mut recent_box = col().w_full().pb(8.0).border_sides([0.0, 0.0, 1.0, 0.0], i.border).child(
@@ -658,11 +663,28 @@ fn results_screen(s: &AppState, i: &Ink) -> El {
                 .center_y()
                 .border_sides([0.0, 0.0, 0.0, 1.0], i.border)
                 .child(label(format!("Preview · Match {match_num} of {total}"), i.muted).grow(1.0))
-                .child(icon_button(i, "search-archive", "Archive", &icons::ARCHIVE).on_press(AppState::archive))
-                .child(icon_button(i, "search-snooze", "Snooze", &icons::CLOCK).on_press(AppState::open_snooze))
-                .child(parts::icon_button_active(i, "search-star", "Star", &icons::STAR, star_on).on_press(AppState::toggle_star))
+                .child(tooltip::cmd(
+                    icon_button(i, "search-archive", "Archive", &icons::ARCHIVE).on_press(AppState::archive),
+                    &s.keymap,
+                    Command::Archive,
+                ))
+                .child(tooltip::cmd(
+                    icon_button(i, "search-snooze", "Snooze", &icons::CLOCK).on_press(AppState::open_snooze),
+                    &s.keymap,
+                    Command::Snooze,
+                ))
+                .child(tooltip::cmd_label(
+                    parts::icon_button_active(i, "search-star", "Star", &icons::STAR, star_on).on_press(AppState::toggle_star),
+                    &s.keymap,
+                    if star_on { "Unstar" } else { "Star" },
+                    Command::ToggleStar,
+                ))
                 .child(el().w(1.0).h(16.0).mx(6.0).fill(i.border))
-                .child(icon_button(i, "search-close", "Close search", &icons::CLOSE).on_press(AppState::close_search)),
+                .child(tooltip::cmd(
+                    icon_button(i, "search-close", "Close search", &icons::CLOSE).on_press(AppState::close_search),
+                    &s.keymap,
+                    Command::CloseSearch,
+                )),
         );
 
     // Search query bar with removable operator chips + live concealed input + timing + Save search.
@@ -1089,14 +1111,14 @@ fn preview_pane(s: &AppState, i: &Ink, terms: &[String], chip_count: usize, now:
                 .child(text(it.account_email.clone()).font(mono(size::SM)).color(i.emphasis).truncate())
                 .child(text(format!("· {prov}")).font(sans(size::SM, 400.0)).color(i.text).truncate()),
         )
-        .child(
+        .child(tooltip::auth_pass(
             row()
                 .gap(6.0)
                 .shrink_by(0.0)
                 .center_y()
                 .child(icon(&icons::CHECK, 14.0).color(i.success))
                 .child(text("SPF · DKIM pass").font(mono(size::XS)).color(i.success)),
-        );
+        ));
 
     let from_ranges = term_highlight_ranges(from.display(), terms);
     let to_ranges = term_highlight_ranges(&to_addr, terms);

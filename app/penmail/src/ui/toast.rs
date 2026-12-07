@@ -37,20 +37,24 @@ pub fn toast(s: &AppState, i: &Ink) -> Option<El> {
         );
     }
     let left = (t.until - s.now_secs()).clamp(0, motion::TOAST_SECS);
-    let undo = row()
-        .key("toast-undo")
-        .role("button")
-        .label("Undo")
-        .focusable(true)
-        .h(24.0)
-        .px(6.0)
-        .center_y()
-        .hover_fill(i.hover)
-        .press_scale(0.96)
-        .on_press(|s: &mut AppState| {
-            s.undo_last();
-        })
-        .child(text("Undo ⌘Z").font(sans(size::SM, 500.0)).color(i.accent));
+    let undo = crate::ui::tooltip::cmd(
+        row()
+            .key("toast-undo")
+            .role("button")
+            .label("Undo")
+            .focusable(true)
+            .h(24.0)
+            .px(6.0)
+            .center_y()
+            .hover_fill(i.hover)
+            .press_scale(0.96)
+            .on_press(|s: &mut AppState| {
+                s.undo_last();
+            })
+            .child(text("Undo ⌘Z").font(sans(size::SM, 500.0)).color(i.accent)),
+        &s.keymap,
+        crate::keys::Command::Undo,
+    );
     let count = row()
         .size(20.0, 20.0)
         .center()

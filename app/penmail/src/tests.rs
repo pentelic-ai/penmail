@@ -5151,3 +5151,347 @@ fn plan_refresh_states_have_zero_layout_violations_at_1100_and_1440() {
         }
     }
 }
+
+#[test]
+fn icon_only_buttons_always_have_tooltips() {
+    let mut missing = Vec::new();
+    let mut audited = std::collections::HashSet::new();
+    for &(name, setup) in crate::scenes() {
+        audited.insert(name);
+        let mut s = AppState::new();
+        setup(&mut s);
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
+        rt.on_key = Some(crate::on_key);
+        rt.poll = Some(crate::poll);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let els = rt.elements();
+        let mut has_text = vec![false; els.len()];
+        for (idx, e) in els.iter().enumerate() {
+            if e.text.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+                let mut cur = Some(idx);
+                while let Some(i) = cur {
+                    has_text[i] = true;
+                    cur = els[i].parent;
+                }
+            }
+        }
+        for (idx, e) in els.iter().enumerate() {
+            if e.role != "button" || e.exiting || e.inert || e.rect[2] <= 0.0 || e.rect[3] <= 0.0 {
+                continue;
+            }
+            if has_text[idx] {
+                continue;
+            }
+            let tip = e.help.as_deref().map(str::trim).unwrap_or("");
+            if tip.is_empty() {
+                missing.push(format!("{name}: key={:?} label={:?} path={}", e.key, e.label, e.path));
+            }
+        }
+    }
+    // Also audit the detached menu bar popover window and standalone compose window.
+    {
+        let mut s = AppState::new();
+        crate::sample::inbox(&mut s);
+        let mut rt = Runtime::new(s, crate::ui::menubar::window_view, (320.0, 420.0), Env { system_dark: true, scale: 2.0 });
+        rt.frame(1.0 / 60.0);
+        let els = rt.elements();
+        let mut has_text = vec![false; els.len()];
+        for (idx, e) in els.iter().enumerate() {
+            if e.text.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+                let mut cur = Some(idx);
+                while let Some(i) = cur {
+                    has_text[i] = true;
+                    cur = els[i].parent;
+                }
+            }
+        }
+        for (idx, e) in els.iter().enumerate() {
+            if e.role != "button" || e.exiting || e.inert || e.rect[2] <= 0.0 || e.rect[3] <= 0.0 || has_text[idx] {
+                continue;
+            }
+            if e.help.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                missing.push(format!("menubar-window: key={:?} label={:?}", e.key, e.label));
+            }
+        }
+    }
+    {
+        let mut s = AppState::new();
+        crate::sample::inbox(&mut s);
+        s.open_new_message();
+        let mut rt = Runtime::new(s, crate::ui::compose::standalone_window_view, (760.0, 640.0), Env { system_dark: true, scale: 2.0 });
+        rt.frame(1.0 / 60.0);
+        let els = rt.elements();
+        let mut has_text = vec![false; els.len()];
+        for (idx, e) in els.iter().enumerate() {
+            if e.text.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+                let mut cur = Some(idx);
+                while let Some(i) = cur {
+                    has_text[i] = true;
+                    cur = els[i].parent;
+                }
+            }
+        }
+        for (idx, e) in els.iter().enumerate() {
+            if e.role != "button" || e.exiting || e.inert || e.rect[2] <= 0.0 || e.rect[3] <= 0.0 || has_text[idx] {
+                continue;
+            }
+            if e.help.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                missing.push(format!("compose-standalone: key={:?} label={:?}", e.key, e.label));
+            }
+        }
+    }
+    for required in ["reading-long-thread-real", "account-unreachable", "settings-account-refreshing", "tooltip-toolbar"] {
+        assert!(audited.contains(required), "expected scene {required:?} to be audited by icon_only_buttons_always_have_tooltips");
+    }
+    assert!(missing.is_empty(), "icon-only buttons without tooltips:\n{}", missing.join("\n"));
+}
+
+#[test]
+fn tooltips_include_active_preset_shortcut_and_update_on_preset_change() {
+    let mut app_rt = rt(crate::sample_inbox::inbox_unified);
+    let help_of = |r: &Runtime<AppState>, key: &str| -> String {
+        r.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .and_then(|e| e.help)
+            .unwrap_or_else(|| panic!("missing help on {key:?}"))
+    };
+
+    // Penmail default preset: Archive E, Snooze H, Reply all A, Delete #, Sidebar ⌘\, Reading mode ⌘⇧R.
+    assert!(
+        help_of(&app_rt, "archive").contains("Archive") && help_of(&app_rt, "archive").contains('E'),
+        "archive: {}",
+        help_of(&app_rt, "archive")
+    );
+    assert!(
+        help_of(&app_rt, "snooze").contains("Snooze") && help_of(&app_rt, "snooze").contains('H'),
+        "snooze: {}",
+        help_of(&app_rt, "snooze")
+    );
+    assert!(
+        help_of(&app_rt, "reply-all").contains("Reply all") && help_of(&app_rt, "reply-all").contains('A'),
+        "reply-all: {}",
+        help_of(&app_rt, "reply-all")
+    );
+    assert!(
+        help_of(&app_rt, "trash").contains("Delete") && help_of(&app_rt, "trash").contains('#'),
+        "trash: {}",
+        help_of(&app_rt, "trash")
+    );
+    assert!(help_of(&app_rt, "toggle-sidebar").contains("⌘\\"), "sidebar: {}", help_of(&app_rt, "toggle-sidebar"));
+    assert!(help_of(&app_rt, "reading-mode").contains("⌘⇧R"), "reading-mode: {}", help_of(&app_rt, "reading-mode"));
+
+    // Switch to Gmail preset: Snooze changes from H to B across toolbar tooltips, palette, and shortcuts sheet.
+    app_rt.update(|s, _| s.set_keymap_preset(crate::keys::Preset::Gmail));
+    app_rt.frame(1.0 / 60.0);
+    let gmail_snooze = help_of(&app_rt, "snooze");
+    assert!(gmail_snooze.contains("Snooze") && gmail_snooze.contains('B'), "gmail snooze: {gmail_snooze}");
+    assert!(!gmail_snooze.ends_with(" H"), "gmail snooze should no longer show H: {gmail_snooze}");
+
+    let pal_cmds = crate::palette::commands(&app_rt.state);
+    let pal_snooze = pal_cmds.iter().find(|it| it.title == crate::keys::Command::Snooze.label()).expect("Snooze in palette");
+    assert_eq!(pal_snooze.keys, "B");
+    let pal_archive = pal_cmds.iter().find(|it| it.title == crate::keys::Command::Archive.label()).expect("Archive in palette");
+    assert_eq!(pal_archive.keys, "E");
+    let pal_delete = pal_cmds.iter().find(|it| it.title == crate::keys::Command::Delete.label()).expect("Delete in palette");
+    assert_eq!(pal_delete.keys, "#");
+
+    // Custom rebind updates tooltips live too.
+    app_rt.update(|s, _| s.keymap.rebind(crate::keys::Command::Archive, crate::keys::Binding::plain('y')));
+    app_rt.frame(1.0 / 60.0);
+    let rebound_archive = help_of(&app_rt, "archive");
+    assert!(rebound_archive.contains("Archive") && rebound_archive.contains('Y'), "rebound archive: {rebound_archive}");
+}
+
+#[test]
+fn tooltip_hover_delay_skip_delay_placement_and_dismissal() {
+    let mut app_rt = rt(crate::sample_inbox::inbox_unified);
+    let center = |r: &Runtime<AppState>, key: &str| -> (f32, f32, [f32; 4]) {
+        let rect = r.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing {key}")).rect;
+        (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5, rect)
+    };
+
+    // 1. Hovering Archive waits ~500 ms before showing, then anchors below the toolbar inside window bounds.
+    let (ax, ay, ar) = center(&app_rt, "archive");
+    app_rt.pointer_move(ax, ay);
+    app_rt.frame(0.0);
+    app_rt.frame(0.20);
+    assert!(app_rt.help_tooltip().is_none(), "tooltip must wait ~500 ms on first hover");
+    app_rt.frame(0.35);
+    let (tip_txt, tip_rect) = app_rt.help_tooltip().expect("Archive tooltip open after 500 ms");
+    assert!(tip_txt.contains("Archive") && tip_txt.contains('E'), "tip: {tip_txt}");
+    assert!(tip_rect[1] >= ar[1] + ar[3], "toolbar tooltip placed below button: tip={tip_rect:?} btn={ar:?}");
+    assert!(tip_rect[0] >= 0.0 && tip_rect[0] + tip_rect[2] <= 1440.0, "tooltip clamped inside window width: {tip_rect:?}");
+
+    // 2. Moving to neighbouring Snooze opens immediately (warm skip-delay).
+    let (sx, sy, _) = center(&app_rt, "snooze");
+    app_rt.pointer_move(sx, sy);
+    app_rt.frame(0.01);
+    let (snz_txt, _) = app_rt.help_tooltip().expect("neighbour tooltip opens instantly while warm");
+    assert!(snz_txt.contains("Snooze") && snz_txt.contains('H'), "snooze tip: {snz_txt}");
+
+    // 3. Leaving toolbar for >1 s resets the warm skip-delay.
+    app_rt.pointer_move(720.0, 450.0);
+    app_rt.frame(0.05);
+    assert!(app_rt.help_tooltip().is_none());
+    app_rt.frame(1.10);
+    let (tx, ty, _) = center(&app_rt, "trash");
+    app_rt.pointer_move(tx, ty);
+    app_rt.frame(0.05);
+    assert!(app_rt.help_tooltip().is_none(), "skip-delay resets after 1 s off toolbar");
+    app_rt.frame(0.50);
+    let (del_txt, _) = app_rt.help_tooltip().expect("Delete tooltip opens after 500 ms cool wait");
+    assert!(del_txt.contains("Delete") && del_txt.contains('#'), "delete tip: {del_txt}");
+
+    // 4. Keyboard input hides the open tooltip.
+    app_rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    app_rt.frame(0.01);
+    assert!(app_rt.help_tooltip().is_none(), "keyboard input dismisses tooltip");
+}
+
+#[test]
+fn route_bar_auth_and_disabled_controls_have_plain_tooltips() {
+    let help_of = |r: &Runtime<AppState>, key: &str| -> Option<String> {
+        r.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).and_then(|e| e.help)
+    };
+    // SPF/DMARC failure explains the risk in plain language.
+    let mut app_rt = rt(|s| {
+        crate::sample_inbox::inbox_unified(s);
+        s.reader.auth = Some(pm_core::AuthResults::from_verdicts(Some("fail"), Some("pass"), Some("fail")));
+    });
+    let auth_help = help_of(&app_rt, "auth-badge").expect("auth-badge tooltip");
+    assert!(auth_help.contains("The sender's domain couldn't be verified. Be careful with links."), "auth fail tooltip: {auth_help}");
+    assert!(auth_help.contains("SPF fail") && auth_help.contains("DMARC fail"), "auth breakdown: {auth_help}");
+
+    // Empty folder disables reader toolbar buttons with "Select a message first".
+    app_rt.update(|s, _| {
+        s.items.clear();
+        s.selected = None;
+        s.inbox.bulk_selected.clear();
+        s.folder = crate::state::Folder::Role(pm_core::MailboxRole::Drafts);
+    });
+    app_rt.frame(1.0 / 60.0);
+    assert_eq!(help_of(&app_rt, "archive").as_deref(), Some("Select a message first"));
+    assert_eq!(help_of(&app_rt, "reply").as_deref(), Some("Select a message first"));
+
+    // Disabled Gmail provider card explains why it is disabled.
+    let rt_add = rt(|s| {
+        crate::sample::inbox(s);
+        s.open_add_account();
+    });
+    let gmail_help =
+        rt_add.elements().into_iter().find(|e| e.label.as_deref().is_some_and(|l| l.starts_with("Gmail"))).and_then(|e| e.help);
+    assert_eq!(gmail_help.as_deref(), Some("Gmail support is coming soon"));
+}
+
+#[test]
+fn tooltips_cover_r_thread_keys_x_unreachable_and_v_refresh() {
+    let help_of = |r: &Runtime<AppState>, key: &str| -> String {
+        r.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .and_then(|e| e.help)
+            .unwrap_or_else(|| panic!("missing help on {key:?}"))
+    };
+
+    // 1. R: thread navigation and expand/collapse keys (n, p, o, ;) have live tooltips in reader,
+    // toolbar, overflow menu, palette, and shortcuts sheet.
+    let mut r_rt = rt(crate::sample::reading_long_thread_real);
+    let first_id = r_rt.state.body.earlier.first().expect("earlier message").id.clone();
+    let first_key = crate::reader_state::earlier_row_key(&first_id);
+    let earlier_tip = help_of(&r_rt, &first_key);
+    assert!(
+        earlier_tip.contains("Expand message") && earlier_tip.contains('O') && earlier_tip.contains('N') && earlier_tip.contains('P'),
+        "collapsed earlier row tooltip: {earlier_tip}"
+    );
+    let gap_tip = help_of(&r_rt, "collapse-gap");
+    assert!(gap_tip.contains("Expand") && gap_tip.contains('O') && gap_tip.contains(';'), "collapse-gap tooltip: {gap_tip}");
+    let open_tip = help_of(&r_rt, "reader-open-head");
+    assert!(open_tip.contains('P') && open_tip.contains('N') && open_tip.contains(';'), "reader-open-head tooltip: {open_tip}");
+    let ctx_tip = help_of(&r_rt, "tb-ctx-label");
+    assert!(ctx_tip.contains(';') && ctx_tip.contains('N') && ctx_tip.contains('P'), "tb-ctx-label tooltip: {ctx_tip}");
+
+    // Expanding the earlier row flips its tooltip to Collapse, and custom rebinds update live.
+    r_rt.update(|s, _| {
+        s.toggle_earlier_message(&first_id);
+        s.reader.overflow_open = true;
+    });
+    r_rt.frame(1.0 / 60.0);
+    let expanded_tip = help_of(&r_rt, &first_key);
+    assert!(expanded_tip.contains("Collapse message") && expanded_tip.contains('O'), "expanded earlier row tooltip: {expanded_tip}");
+    let ov_tip = help_of(&r_rt, "ov-expand-thread");
+    assert!(ov_tip.contains(crate::keys::Command::ToggleExpandThread.label()) && ov_tip.contains(';'), "overflow expand tooltip: {ov_tip}");
+    r_rt.update(|s, _| {
+        s.keymap.rebind(crate::keys::Command::ToggleThreadMessage, crate::keys::Binding::plain('i'));
+        s.keymap.rebind(crate::keys::Command::ToggleExpandThread, crate::keys::Binding::plain('\''));
+    });
+    r_rt.frame(1.0 / 60.0);
+    assert!(help_of(&r_rt, &first_key).contains('I'), "rebound ToggleThreadMessage in earlier row: {}", help_of(&r_rt, &first_key));
+    assert!(help_of(&r_rt, "collapse-gap").contains('\''), "rebound ToggleExpandThread in gap: {}", help_of(&r_rt, "collapse-gap"));
+    let pal = crate::palette::commands(&r_rt.state);
+    let pal_exp = pal.iter().find(|it| it.cmd == crate::palette::Cmd::ToggleExpandThread).expect("ToggleExpandThread in palette");
+    assert_eq!(pal_exp.title, crate::keys::Command::ToggleExpandThread.label());
+    assert_eq!(pal_exp.keys, "'");
+
+    // Shortcuts sheet density binding matches keys.rs verbatim (Shift+V).
+    let km_default = crate::keys::Keymap::default();
+    let density_row = crate::ui::shortcuts::SECTIONS
+        .iter()
+        .flat_map(|(_, rows)| rows.iter())
+        .find(|(title, _)| *title == crate::keys::Command::ToggleDensity.label())
+        .expect("ToggleDensity row in shortcuts");
+    assert_eq!(density_row.1, km_default.shortcut_string(crate::keys::Command::ToggleDensity));
+
+    // 2. X: unreachable account rows carry unreachable tooltips across expanded sidebar,
+    // collapsed rail (with preset-aware shortcut), list filter dots, banner, and Settings.
+    let mut x_rt = rt(crate::system::scene_account_unreachable);
+    let unreach_id = x_rt.state.sys.account_unreachable.keys().next().expect("unreachable account").clone();
+    let sb_key = format!("f-acct-{unreach_id}");
+    let sb_el = x_rt.elements().into_iter().find(|e| e.key.as_deref() == Some(sb_key.as_str())).expect("unreachable sidebar row");
+    assert!(sb_el.label.as_deref().is_some_and(|l| l.contains("can't connect")), "sidebar label: {:?}", sb_el.label);
+    let sb_tip = sb_el.help.as_deref().unwrap_or("");
+    assert!(sb_tip.contains("Can't reach") && sb_tip.contains("retrying"), "sidebar unreachable tooltip: {sb_tip}");
+
+    let dot_tip = help_of(&x_rt, &format!("filter-dot-{unreach_id}"));
+    assert!(dot_tip.contains("Can't reach"), "filter dot unreachable tooltip: {dot_tip}");
+    assert!(help_of(&x_rt, "unreachable-retry").contains("Retry connecting to"));
+    assert_eq!(help_of(&x_rt, "unreachable-dismiss"), "Dismiss");
+
+    // Collapsed rail keeps unreachable tooltip text and uses the keymap's JumpAccount shortcut.
+    let unreach_idx = x_rt.state.accounts.iter().position(|a| a.id == unreach_id).expect("account index");
+    x_rt.update(|s, _| {
+        s.inbox.sidebar_collapsed = true;
+        s.keymap.rebind(crate::keys::Command::JumpAccount((unreach_idx + 1) as u8), crate::keys::Binding::cmd_shift('9'));
+    });
+    x_rt.frame(1.0 / 60.0);
+    let (rx, ry) = x_rt.find(&sb_key).expect("collapsed rail unreachable item");
+    x_rt.pointer_move(rx, ry);
+    x_rt.frame(1.0 / 60.0);
+    let rh = x_rt.state.inbox.rail_hover.as_ref().expect("rail hover active");
+    assert!(rh.provider.as_deref().is_some_and(|p| p.contains("Can't reach")), "rail hover unreachable text: {:?}", rh.provider);
+    assert_eq!(rh.shortcut.as_deref(), Some("⌘⇧9"), "rail hover uses active JumpAccount keybinding");
+
+    // Settings -> Account Detail also carries the unreachable tooltip.
+    x_rt.update(|s, _| {
+        s.open_settings(crate::settings::Section::AccountDetail);
+        if let Some(st) = &mut s.settings {
+            st.detail_account = Some(unreach_id.clone());
+        }
+    });
+    x_rt.frame(1.0 / 60.0);
+    assert!(help_of(&x_rt, "detail-unreachable-status").contains("Can't reach"));
+
+    // 3. V: Refresh button has tooltips idle and while refreshing, and palette keeps Refresh command.
+    let v_idle = rt(|s| crate::sample::settings(s, crate::settings::Section::Account));
+    assert_eq!(help_of(&v_idle, "account-plan-refresh"), "Check your plan now");
+    let v_plan = rt(|s| crate::sample::settings(s, crate::settings::Section::Plan));
+    assert_eq!(help_of(&v_plan, "plan-page-refresh"), "Check your plan now");
+    let v_spin = rt(|s| {
+        crate::sample::settings(s, crate::settings::Section::Account);
+        s.plan_refresh.set_refreshing_for_scene();
+    });
+    assert_eq!(help_of(&v_spin, "account-plan-refresh"), "Checking your plan…");
+    let v_pal = crate::palette::commands(&v_idle.state);
+    assert!(v_pal.iter().any(|it| it.title == "Refresh account & plan" && it.cmd == crate::palette::Cmd::RefreshPlan));
+}

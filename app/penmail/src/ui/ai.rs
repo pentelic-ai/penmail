@@ -9,16 +9,20 @@ use rune::{El, col, el, icon, row, text};
 
 use crate::ai::ThreadSummaryState;
 use crate::icons;
+use crate::keys::Command;
 use crate::motion::{self, Enter};
 use crate::state::AppState;
 use crate::theme::{Ink, mono, sans, size};
 use crate::ui::parts::{self, icon_button_active, kbd, label};
+use crate::ui::tooltip;
 
 /// Toolbar icon button to toggle the on-device summary card (`reading-07`). Hidden when unavailable.
 pub fn toolbar_button(s: &AppState, i: &Ink) -> Option<El> {
     if !s.ai.active() {
         return None;
     }
+    let has_msg = !s.inbox.bulk_selected.is_empty() || s.selected_item().is_some();
+    let tip_lbl = if s.ai.summary_open { "Hide on-device summary" } else { Command::ToggleSummary.label() };
     let mut btn = icon_button_active(i, "toggle-summary", "Toggle on-device summary", &icons::ALIGN_LEFT, s.ai.summary_open).on_press(
         |s: &mut AppState| {
             s.toggle_ai_summary();
@@ -27,6 +31,11 @@ pub fn toolbar_button(s: &AppState, i: &Ink) -> Option<El> {
     if s.ai.summary_open {
         btn = btn.border(1.0, i.accent);
     }
+    let btn = if has_msg {
+        tooltip::cmd_label(btn, &s.keymap, tip_lbl, Command::ToggleSummary)
+    } else {
+        tooltip::disabled(btn, "Select a message first")
+    };
     Some(btn)
 }
 
@@ -46,6 +55,7 @@ pub fn summary_card(s: &AppState, i: &Ink) -> Option<El> {
         .key("ai-summary-toggle")
         .role("button")
         .label(if collapsed { "Expand thread summary" } else { "Collapse thread summary" })
+        .help(if collapsed { "Expand on-device summary" } else { "Collapse on-device summary" })
         .focusable(true)
         .w_full()
         .py(7.0)

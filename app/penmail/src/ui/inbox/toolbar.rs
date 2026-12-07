@@ -7,11 +7,13 @@ use rune::{El, el, icon, row};
 
 use crate::icons;
 use crate::inbox_view::{Density, snooze_return_pill};
+use crate::keys::Command;
 use crate::motion;
 use crate::state::{AppState, Folder};
 use crate::theme::{Ink, mono, sans, size};
 use crate::ui::parts::{icon_button, icon_button_active, kbd, label};
 use crate::ui::search::{no_results_toolbar_right, search_input_key};
+use crate::ui::tooltip;
 
 use super::row::now;
 use super::{LIST_W, RAIL_W, SIDEBAR_W};
@@ -139,7 +141,7 @@ pub(super) fn toolbar(s: &AppState, i: &Ink) -> El {
         .child(icon(&icons::SEARCH, 14.0).color(if s.searching() { i.accent } else { i.icon }))
         .child(field);
     if no_results {
-        search = search.child(
+        search = search.child(tooltip::keys(
             row()
                 .key("search-clear")
                 .role("button")
@@ -150,31 +152,56 @@ pub(super) fn toolbar(s: &AppState, i: &Ink) -> El {
                 .hover_fill(i.hover)
                 .on_press(AppState::close_search)
                 .child(icon(&icons::CLOSE, 12.0).color(i.muted)),
-        );
+            "Clear search",
+            ["Esc"],
+        ));
     } else {
-        search = search.child(if s.searching() { kbd(i, "esc") } else { kbd(i, "/") });
+        let search_cap = s.keymap.shortcut_string(Command::FocusSearch);
+        search = search.child(if s.searching() { kbd(i, "esc") } else { kbd(i, &search_cap) });
     }
 
     let collapsed = s.inbox.sidebar_collapsed;
-    let toggle_btn = icon_button_active(
-        i,
-        "toggle-sidebar",
-        if collapsed { "Expand sidebar" } else { "Toggle sidebar" },
-        if collapsed { &icons::SIDEBAR_OPEN } else { &icons::SIDEBAR },
-        collapsed,
-    )
-    .help(if collapsed { "Expand sidebar (⌘\\)" } else { "Collapse sidebar (⌘\\)" })
-    .on_press(AppState::toggle_sidebar);
+    let toggle_btn = tooltip::cmd_label(
+        icon_button_active(
+            i,
+            "toggle-sidebar",
+            if collapsed { "Expand sidebar" } else { "Toggle sidebar" },
+            if collapsed { &icons::SIDEBAR_OPEN } else { &icons::SIDEBAR },
+            collapsed,
+        )
+        .on_press(AppState::toggle_sidebar),
+        &s.keymap,
+        if collapsed { "Expand sidebar" } else { "Collapse sidebar" },
+        Command::ToggleSidebar,
+    );
 
     let list_action_btn = if s.inbox.bulk_mode || !s.inbox.bulk_selected.is_empty() {
-        icon_button_active(i, "toggle-bulk", "Exit bulk select", &icons::CHECK_SQUARE, true).on_press(AppState::toggle_bulk_mode)
+        tooltip::cmd_label(
+            icon_button_active(i, "toggle-bulk", "Exit bulk select", &icons::CHECK_SQUARE, true).on_press(AppState::toggle_bulk_mode),
+            &s.keymap,
+            "Exit bulk select",
+            Command::ToggleSelect,
+        )
     } else if s.inbox.merged_mode && s.folder == Folder::AllInboxes {
-        icon_button_active(i, "toggle-merge", "Merged conversations", &icons::GIT_MERGE, true).on_press(AppState::toggle_merged_mode)
+        tooltip::cmd_label(
+            icon_button_active(i, "toggle-merge", "Merged conversations", &icons::GIT_MERGE, true).on_press(AppState::toggle_merged_mode),
+            &s.keymap,
+            Command::ToggleMerged.label(),
+            Command::ToggleMerged,
+        )
     } else if s.folder == Folder::NeedsReply || s.inbox.density == Density::Compact {
-        icon_button_active(i, "toggle-density", "Toggle compact density", &icons::LIST_DENSE, s.inbox.density == Density::Compact)
-            .on_press(AppState::toggle_density)
+        tooltip::cmd(
+            icon_button_active(i, "toggle-density", "Toggle compact density", &icons::LIST_DENSE, s.inbox.density == Density::Compact)
+                .on_press(AppState::toggle_density),
+            &s.keymap,
+            Command::ToggleDensity,
+        )
     } else {
-        icon_button(i, "compose", "New message", &icons::PEN).on_press_tx(AppState::open_new_message_tx)
+        tooltip::cmd(
+            icon_button(i, "compose", "New message", &icons::PEN).on_press_tx(AppState::open_new_message_tx),
+            &s.keymap,
+            Command::Compose,
+        )
     };
 
     let left_and_list = if collapsed {
@@ -223,6 +250,12 @@ pub(super) fn toolbar(s: &AppState, i: &Ink) -> El {
     };
 
     let bulk_on = !s.inbox.bulk_selected.is_empty();
+    let mut ctx_lbl = label(thread_label, i.muted).key("tb-ctx-label").grow(1.0).truncate();
+    if !sync_mode && !zero_mode && !bulk_on && s.selected_item().is_some_and(|it| it.thread_count > 1) {
+        ctx_lbl = tooltip::cmd(ctx_lbl, &s.keymap, Command::ToggleExpandThread);
+        ctx_lbl = tooltip::cmd_row(ctx_lbl, &s.keymap, Command::NextThreadMessage);
+        ctx_lbl = tooltip::cmd_row(ctx_lbl, &s.keymap, Command::PrevThreadMessage);
+    }
     let mut right_bar = row()
         .key("tb-reader")
         .grow(1.0)
@@ -237,7 +270,7 @@ pub(super) fn toolbar(s: &AppState, i: &Ink) -> El {
             (sync_mode && !s.onboarding.backfill_paused)
                 .then(|| crate::ui::parts::spinner("tb-sync-spin", crate::ui::parts::Spin::Sm, i.muted)),
         )
-        .child(label(thread_label, i.muted).key("tb-ctx-label").grow(1.0).truncate());
+        .child(ctx_lbl);
     if sync_mode {
         right_bar = right_bar.child(
             icon_button_active(i, "reader-overflow", "More actions", &icons::ELLIPSIS, s.reader.overflow_open)
@@ -245,45 +278,72 @@ pub(super) fn toolbar(s: &AppState, i: &Ink) -> El {
         );
     } else if zero_mode {
         right_bar = right_bar
-            .child(icon_button(i, "sync-all", "Sync all", &icons::REFRESH).on_press(|s: &mut AppState| {
-                if !s.sample {
-                    crate::worker::sync_all_accounts();
-                }
-            }))
+            .child(tooltip::cmd(
+                icon_button(i, "sync-all", "Sync all", &icons::REFRESH).on_press(|s: &mut AppState| {
+                    if !s.sample {
+                        crate::worker::sync_all_accounts();
+                    }
+                }),
+                &s.keymap,
+                Command::SyncAll,
+            ))
             .child(el().w(1.0).h(16.0).mx(6.0).fill(i.border))
             .child(
                 icon_button_active(i, "reader-overflow", "More actions", &icons::ELLIPSIS, s.reader.overflow_open)
                     .on_press(|s: &mut AppState| s.reader.overflow_open = !s.reader.overflow_open),
             );
     } else {
+        let has_msg = bulk_on || s.selected_item().is_some();
+        let act = |btn: El, cmd: Command| -> El {
+            if has_msg { tooltip::cmd(btn, &s.keymap, cmd) } else { tooltip::disabled(btn, "Select a message first") }
+        };
+        let act_label = |btn: El, lbl: &str, cmd: Command| -> El {
+            if has_msg { tooltip::cmd_label(btn, &s.keymap, lbl, cmd) } else { tooltip::disabled(btn, "Select a message first") }
+        };
         if !bulk_on {
             right_bar = right_bar
-                .child(
+                .child(act(
                     icon_button(i, "reply", "Reply", &icons::REPLY).on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::Reply)),
-                )
-                .child(
+                    Command::Reply,
+                ))
+                .child(act(
                     icon_button(i, "reply-all", "Reply all", &icons::REPLY_ALL)
                         .on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::ReplyAll)),
-                )
-                .child(
+                    Command::ReplyAll,
+                ))
+                .child(act(
                     icon_button(i, "forward", "Forward", &icons::FORWARD)
                         .on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::Forward)),
-                )
+                    Command::Forward,
+                ))
                 .child(el().key("tb-div").w(1.0).h(16.0).mx(6.0).fill(i.border));
         }
+        let mut archive_btn = act(icon_button(i, "archive", "Archive", &icons::ARCHIVE).on_press(AppState::archive), Command::Archive);
+        if s.inbox.forced_tooltip == Some("archive") {
+            archive_btn = archive_btn.fill(i.hover).help_open(true);
+        }
+        let is_unread = s.selected_item().is_some_and(|it| !it.meta.flags.seen);
+        let unread_tip = if is_unread { "Mark read" } else { "Mark unread" };
+        let reading_tip = if s.reader.reading_mode.is_some() { "Exit reading mode" } else { Command::ToggleReadingMode.label() };
         right_bar = right_bar
-            .child(icon_button(i, "archive", "Archive", &icons::ARCHIVE).on_press(AppState::archive))
-            .child(snooze_button(s, i, snooze_active))
-            .child(star_button(s, i))
-            .child(icon_button(i, "unread", "Mark unread", &icons::MAIL).on_press(AppState::toggle_read))
-            .child(icon_button(i, "move", "Move to", &icons::FOLDER).on_press(AppState::open_move))
-            .child(icon_button(i, "trash", "Delete", &icons::TRASH).on_press(AppState::delete))
+            .child(archive_btn)
+            .child(snooze_button(s, i, snooze_active, has_msg))
+            .child(star_button(s, i, has_msg))
+            .child(act_label(
+                icon_button(i, "unread", "Mark unread", &icons::MAIL).on_press(AppState::toggle_read),
+                unread_tip,
+                Command::ToggleRead,
+            ))
+            .child(act(icon_button(i, "move", "Move to", &icons::FOLDER).on_press(AppState::open_move), Command::Move))
+            .child(act(icon_button(i, "trash", "Delete", &icons::TRASH).on_press(AppState::delete), Command::Delete))
             .children(crate::ui::ai::toolbar_button(s, i))
             .child(el().w(1.0).h(16.0).mx(6.0).fill(i.border))
-            .child(
+            .child(act_label(
                 icon_button_active(i, "reading-mode", "Reading mode", &icons::BOOK_OPEN, s.reader.reading_mode.is_some())
                     .on_press(AppState::toggle_reading_mode),
-            )
+                reading_tip,
+                Command::ToggleReadingMode,
+            ))
             .child(
                 icon_button_active(i, "reader-overflow", "More message actions", &icons::ELLIPSIS, s.reader.overflow_open)
                     .on_press(|s: &mut AppState| s.reader.overflow_open = !s.reader.overflow_open),
@@ -301,12 +361,13 @@ pub(super) fn toolbar(s: &AppState, i: &Ink) -> El {
         .child(if no_results { no_results_toolbar_right(s, i) } else { right_bar })
 }
 
-fn star_button(s: &AppState, i: &Ink) -> El {
+fn star_button(s: &AppState, i: &Ink, has_msg: bool) -> El {
     let on = s.selected_item().is_some_and(|it| it.meta.flags.flagged);
-    row()
+    let lbl = if on { "Unstar" } else { "Star" };
+    let b = row()
         .key("star")
         .role("button")
-        .label(if on { "Unstar" } else { "Star" })
+        .label(lbl)
         .focusable(true)
         .size(28.0, 28.0)
         .center()
@@ -314,7 +375,8 @@ fn star_button(s: &AppState, i: &Ink) -> El {
         .on_press(AppState::toggle_star)
         .press_scale(0.94)
         .press_motion(motion::out(motion::FAST), motion::out(motion::FAST))
-        .child(star_glyph(s, i, on))
+        .child(star_glyph(s, i, on));
+    if has_msg { tooltip::cmd_label(b, &s.keymap, lbl, Command::ToggleStar) } else { tooltip::disabled(b, "Select a message first") }
 }
 
 /// The toolbar star: pops with its rays when starred (`star-pop`), settles flat when unstarred.
@@ -328,8 +390,9 @@ fn star_glyph(s: &AppState, i: &Ink, on: bool) -> El {
 }
 
 /// The toolbar clock: pops 1.12× with a ring as a snoozed row arrives (`snz-clock`, `snz-ring`).
-fn snooze_button(s: &AppState, i: &Ink, active: bool) -> El {
+fn snooze_button(s: &AppState, i: &Ink, active: bool, has_msg: bool) -> El {
     let b = icon_button_active(i, "snooze", "Snooze", &icons::CLOCK, active).on_press(AppState::open_snooze);
+    let b = if has_msg { tooltip::cmd(b, &s.keymap, Command::Snooze) } else { tooltip::disabled(b, "Select a message first") };
     let n = s.fx.snooze;
     if n == 0 {
         return b;

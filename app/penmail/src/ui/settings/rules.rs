@@ -7,7 +7,7 @@ use crate::settings::{RuleFilter, THEN, WHEN};
 use crate::state::AppState;
 use crate::theme::{Ink, LABEL, account_hue, mono, sans, size};
 use crate::ui::limit_sheet::meter;
-use crate::ui::parts::{ProgressSize, Size, Tone, button, chip, chip_warn, disabled, progress, toggle};
+use crate::ui::parts::{ProgressSize, Size, Tone, button, chip, chip_warn, progress, toggle};
 
 use super::{page_header, sec_head};
 
@@ -469,7 +469,7 @@ fn rule_form(s: &AppState, i: &Ink, f: &crate::settings::RuleForm) -> El {
                     st.form = None;
                 }
             }))
-            .child(if refs.is_empty() { disabled(save) } else { save }),
+            .child(if refs.is_empty() { crate::ui::tooltip::disabled(save, "Choose a condition and action first") } else { save }),
     )
 }
 

@@ -29,7 +29,7 @@ pub(super) fn plan_refresh_button(s: &AppState, i: &Ink, key_prefix: &str) -> El
         .key(format!("{key_prefix}-refresh"))
         .role("button")
         .label("Refresh")
-        .help("Check your plan now")
+        .help(if spinning { "Checking your plan…" } else { "Check your plan now" })
         .focusable(!spinning)
         .disabled(spinning)
         .h(18.0)

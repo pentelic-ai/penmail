@@ -5,59 +5,61 @@
 use rune::{Color, El, Key, KeyEvent, TextEdit, Tx, col, el, icon, row, text, text_input};
 
 use crate::icons;
-use crate::keys::Preset;
+use crate::keys::{Command, Keymap, Preset};
 use crate::motion;
 use crate::state::AppState;
 use crate::theme::{Ink, mono, sans, size};
 use crate::ui::cmd_parts::{fuzzy_match_ranges, highlighted_text, kbd_shortcut};
 use crate::ui::parts::{self, icon_button, kbd, label};
+use crate::ui::tooltip;
 
 /// One row on the `?` shortcuts sheet. Keycap tokens are space-separated; `"to"` renders as a
 /// muted separator between two keycaps (`⌘1 to ⌘8`).
 pub type ShortcutEntry = (&'static str, &'static str);
 
-/// All 5 shortcut groups matching `command-05-shortcuts.html` (37 shortcuts) plus package A's Starred, Follow-ups and merged-threads keys.
+/// All 5 shortcut groups matching `command-05-shortcuts.html` (37 shortcuts) plus package A's
+/// Starred, Follow-ups and merged-threads keys. Command names come straight from `keys.rs`.
 pub const SECTIONS: [(&str, &[ShortcutEntry]); 5] = [
     (
         "Navigation",
         &[
-            ("Next conversation", "J"),
-            ("Previous conversation", "K"),
-            ("Next message in thread", "N"),
-            ("Previous message in thread", "P"),
+            (Command::NextMessage.label(), "J"),
+            (Command::PrevMessage.label(), "K"),
+            (Command::NextThreadMessage.label(), "N"),
+            (Command::PrevThreadMessage.label(), "P"),
             ("Open conversation", "↵"),
             ("Back to list", "U"),
-            ("Go to All Inboxes", "G I"),
-            ("Go to Needs reply", "G N"),
-            ("Go to Snoozed", "G S"),
-            ("Go to Starred", "G L"),
-            ("Go to Follow-ups", "G F"),
-            ("Toggle merged threads", "G M"),
-            ("Command palette", "⌘K"),
-            ("Search all mailboxes", "/"),
+            (Command::GoInbox.label(), "G I"),
+            (Command::GoNeedsReply.label(), "G N"),
+            (Command::GoSnoozed.label(), "G S"),
+            (Command::GoStarred.label(), "G L"),
+            (Command::GoFollowUps.label(), "G F"),
+            (Command::ToggleMerged.label(), "G M"),
+            (Command::OpenPalette.label(), "⌘K"),
+            (Command::FocusSearch.label(), "/"),
         ],
     ),
     (
         "Triage",
         &[
-            ("Archive conversation", "E"),
-            ("Snooze until…", "H"),
-            ("Star or unstar", "S"),
-            ("Mark unread", "⇧U"),
-            ("Move to trash", "#"),
-            ("Unsubscribe sender", "⇧X"),
-            ("Select conversation", "X"),
-            ("Start keyboard triage", "⇧T"),
-            ("Undo last action", "Z"),
+            (Command::Archive.label(), "E"),
+            (Command::Snooze.label(), "H"),
+            (Command::ToggleStar.label(), "S"),
+            (Command::ToggleRead.label(), "U"),
+            (Command::Delete.label(), "#"),
+            (Command::Unsubscribe.label(), "⇧X"),
+            (Command::ToggleSelect.label(), "X"),
+            (Command::StartTriage.label(), "⇧T"),
+            (Command::Undo.label(), "Z"),
         ],
     ),
     (
         "Compose",
         &[
-            ("New message", "C"),
-            ("Reply (matched From)", "R"),
-            ("Reply all", "A"),
-            ("Forward conversation", "F"),
+            (Command::Compose.label(), "C"),
+            (Command::Reply.label(), "R"),
+            (Command::ReplyAll.label(), "A"),
+            (Command::Forward.label(), "F"),
             ("Send message", "⌘↵"),
             ("Schedule send…", "⌘⇧↵"),
             ("Attach file", "⌘⇧A"),
@@ -69,21 +71,21 @@ pub const SECTIONS: [(&str, &[ShortcutEntry]); 5] = [
         "Accounts",
         &[
             ("Jump to account 1 through 8", "⌘1 to ⌘8"),
-            ("Open account quick-jump HUD", "⌘0"),
-            ("Return to Unified All Inboxes", "⌘⇧0"),
+            (Command::OpenAccountHud.label(), "⌘0"),
+            (Command::JumpAllInboxes.label(), "⌘⇧0"),
             ("Cycle reply From address", "⌘⇧F"),
-            ("Sync all 8 accounts now", "⌘R"),
+            (Command::SyncAll.label(), "⌘R"),
         ],
     ),
     (
         "View",
         &[
-            ("Toggle sidebar", "⌘\\"),
-            ("Toggle Newsreader reading mode", "⌘⇧R"),
-            ("Switch comfortable / compact rows", "⌘⇧D"),
-            ("Switch light / dark appearance", "⌘⇧L"),
-            ("Expand collapsed message", "O"),
-            ("Expand or collapse all in thread", ";"),
+            (Command::ToggleSidebar.label(), "⌘\\"),
+            (Command::ToggleReadingMode.label(), "⌘⇧R"),
+            (Command::ToggleDensity.label(), "⇧V"),
+            (Command::ToggleTheme.label(), "⌘⇧L"),
+            (Command::ToggleThreadMessage.label(), "O"),
+            (Command::ToggleExpandThread.label(), ";"),
         ],
     ),
 ];
@@ -92,14 +94,16 @@ pub fn count() -> usize {
     SECTIONS.iter().map(|(_, r)| r.len()).sum()
 }
 
-/// Adapts preset-dependent keycaps (`Snooze until…`, `Go to Snoozed`) to the active keymap.
-fn keys_for_preset(preset: Preset, title: &str, default_keys: &'static str) -> &'static str {
-    match (preset, title) {
-        (Preset::Gmail, "Snooze until…") => "B",
-        (Preset::Gmail, "Go to Snoozed") => "G B",
-        (Preset::Superhuman, "Go to Snoozed") => "G H",
-        _ => default_keys,
+/// Resolves live shortcut keycaps from the active [`Keymap`] (preset plus user overrides),
+/// falling back to the static default string for compose-local and range rows.
+fn live_keys(km: &Keymap, title: &str, default_keys: &'static str) -> String {
+    if let Some(cmd) = Command::ALL.into_iter().find(|c| c.label() == title) {
+        let sc = km.shortcut_string(cmd);
+        if !sc.is_empty() {
+            return sc;
+        }
     }
+    default_keys.to_owned()
 }
 
 fn filter_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -158,7 +162,7 @@ fn shortcut_row(i: &Ink, what: &str, keys: &str, query: &str, bottom_sep: bool) 
     r
 }
 
-fn column(i: &Ink, title: &str, rows: &[(&str, &str)], query: &str, with_row_seps: bool) -> El {
+fn column(i: &Ink, title: &str, rows: &[(&str, String)], query: &str, with_row_seps: bool) -> El {
     let mut c = col().grow(1.0).w(0.0).min_w(0.0).pt(12.0).pr(14.0).pb(12.0).pl(12.0).child(
         row()
             .w_full()
@@ -183,12 +187,12 @@ fn column(i: &Ink, title: &str, rows: &[(&str, &str)], query: &str, with_row_sep
 pub fn sheet(s: &AppState, i: &Ink) -> [El; 2] {
     let q = s.shortcuts_filter.text.trim();
     let ql = q.to_ascii_lowercase();
-    let preset = s.onboarding.preset;
+    let preset = s.keymap.preset();
     let gmail_on = preset == Preset::Gmail;
 
-    let filter_section = |rows: &[ShortcutEntry]| -> Vec<(&'static str, &'static str)> {
+    let filter_section = |rows: &[ShortcutEntry]| -> Vec<(&'static str, String)> {
         rows.iter()
-            .map(|(what, k)| (*what, keys_for_preset(preset, what, k)))
+            .map(|(what, k)| (*what, live_keys(&s.keymap, what, k)))
             .filter(|(what, k)| ql.is_empty() || what.to_ascii_lowercase().contains(&ql) || k.to_ascii_lowercase().contains(&ql))
             .collect()
     };
@@ -231,6 +235,7 @@ pub fn sheet(s: &AppState, i: &Ink) -> [El; 2] {
                 .key("shortcuts-filter-clear")
                 .role("button")
                 .label("Clear filter")
+                .help("Clear filter")
                 .focusable(true)
                 .size(18.0, 18.0)
                 .center()
@@ -275,7 +280,11 @@ pub fn sheet(s: &AppState, i: &Ink) -> [El; 2] {
                         .child(parts::toggle(i, "shortcuts-gmail-toggle", "Gmail-style keys", gmail_on).on_press(toggle_gmail_keymap)),
                 )
                 .child(el().w(1.0).h(18.0).fill(i.border))
-                .child(icon_button(i, "shortcuts-close", "Close", &icons::CLOSE).on_press(|s: &mut AppState| s.shortcuts = false)),
+                .child(tooltip::keys(
+                    icon_button(i, "shortcuts-close", "Close", &icons::CLOSE).on_press(|s: &mut AppState| s.shortcuts = false),
+                    "Close shortcuts",
+                    ["Esc"],
+                )),
         );
 
     let top_band = row()

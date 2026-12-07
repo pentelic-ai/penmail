@@ -269,7 +269,7 @@ pub fn cmd_query_chip(i: &Ink, key: String, prefix: &str, value: &str, breadcrum
     }
     r = r.child(text(value).font(mono(size::XS)).color(i.ink));
     if removable {
-        r = r.child(icon(&icons::CLOSE, 12.0).color(i.muted).ml(6.0));
+        r = r.help(format!("Remove filter {prefix}{value}")).child(icon(&icons::CLOSE, 12.0).color(i.muted).ml(6.0));
     } else if breadcrumb {
         r = r.child(icon(&icons::CHEVRON_RIGHT, 12.0).color(i.accent).ml(6.0));
     }

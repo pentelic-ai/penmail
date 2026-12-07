@@ -7,7 +7,7 @@ use crate::encryption::{Pairing, Vault};
 use crate::icons;
 use crate::state::AppState;
 use crate::theme::{Ink, mono, sans, size};
-use crate::ui::parts::{Size, Tone, button, disabled, label, status_plain, window};
+use crate::ui::parts::{Size, Tone, button, label, status_plain, window};
 
 fn signed_in_as(s: &AppState) -> String {
     let email = s.me.as_ref().map(|m| m.user.email.clone()).unwrap_or_else(|| "me@alexrivera.example".into());
@@ -206,7 +206,14 @@ pub fn setup(s: &AppState, i: &Ink) -> El {
                 .gap(16.0)
                 .center_y()
                 .child(text(if st.saved { "" } else { "Tick the box to continue" }).font(mono(size::XS)).color(i.icon))
-                .child(if st.saved && !st.busy { cont } else { disabled(cont) }),
+                .child(if st.saved && !st.busy {
+                    cont
+                } else {
+                    crate::ui::tooltip::disabled(
+                        cont,
+                        if st.busy { "Setting up vault…" } else { "Confirm you saved your recovery key first" },
+                    )
+                }),
         );
     let mut content = col()
         .w_full()
@@ -386,7 +393,14 @@ pub fn unlock(s: &AppState, i: &Ink) -> El {
                 .center_y()
                 .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
                 .child(text("Checked on this Mac only").font(mono(size::XS)).color(i.muted))
-                .child(if typed == 6 && !u.busy { unlock_btn } else { disabled(unlock_btn) }),
+                .child(if typed == 6 && !u.busy {
+                    unlock_btn
+                } else {
+                    crate::ui::tooltip::disabled(
+                        unlock_btn,
+                        if u.busy { "Unlocking vault…" } else { "Enter all 6 groups of your recovery key first" },
+                    )
+                }),
         );
     let or = col()
         .w(56.0)
@@ -543,7 +557,11 @@ pub fn approval_sheet(s: &AppState, i: &Ink) -> [El; 2] {
                 .fill(i.bg)
                 .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
                 .child(button(i, "deny-device", "Deny", None, Tone::Ghost, Size::Md).on_press(answer(false)))
-                .child(if a.code.is_some() && !a.busy { approve } else { disabled(approve) }),
+                .child(if a.code.is_some() && !a.busy {
+                    approve
+                } else {
+                    crate::ui::tooltip::disabled(approve, if a.busy { "Approving device…" } else { "Waiting for a device approval code" })
+                }),
         );
     crate::motion::overlay(
         "approve-layer",

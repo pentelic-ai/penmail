@@ -217,14 +217,14 @@ pub fn view(s: &AppState, i: &Ink) -> El {
                     .child(text(cur.account_email.clone()).font(mono(size::XS)).color(i.ink).truncate())
                     .child(text(format!("· {provider}")).font(mono(size::XS)).color(i.muted).truncate()),
             )
-            .child(
+            .child(crate::ui::tooltip::auth_pass(
                 row()
                     .gap(5.0)
                     .shrink_by(0.0)
                     .center_y()
                     .child(icon(&icons::CHECK, 14.0).color(i.success))
                     .child(text("SPF · DKIM pass").font(mono(size::XS)).color(i.success)),
-            );
+            ));
 
         let mut chips = row().px(28.0).mb(10.0).gap(8.0).center_y();
         let is_support = cur.account_email.starts_with("support@");
