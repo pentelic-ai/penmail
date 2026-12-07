@@ -1,7 +1,7 @@
 //! The app's state: which screen shows, what the inbox lists, and the forms.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use pm_cloud::{Me, SignIn};
@@ -10,6 +10,24 @@ use pm_store::{ListFilter, ListItem};
 use rune::TextEdit;
 
 use crate::compose::{Compose, FromChoice, Outcome, Pending};
+
+/// Grace period (seconds) after the Penmail window regains focus before showing the
+/// browser sign-in abandonment prompt.
+pub const OAUTH_FOCUS_GRACE_SECS: f64 = 2.0;
+/// Fallback delay (seconds) before showing the abandonment prompt if focus never bounced.
+pub const OAUTH_ABANDON_FALLBACK_SECS: f64 = 45.0;
+/// Muted status note shown after a browser sign-in attempt times out.
+pub const OAUTH_TIMED_OUT_NOTE: &str = "Sign-in timed out. Try again.";
+/// Friendly status note shown when the user cancels in Microsoft's browser page.
+pub const OAUTH_CANCELLED_NOTE: &str = "You cancelled in Microsoft.";
+
+static NEXT_OAUTH_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Allocates a process-wide monotonic id for a browser sign-in attempt so stale callbacks
+/// or results from a cancelled attempt never match a newer attempt across form resets.
+pub fn next_oauth_seq() -> u64 {
+    NEXT_OAUTH_SEQ.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Which full-window screen shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,8 +257,20 @@ pub struct AddAccount {
     pub advanced: bool,
     pub busy: bool,
     pub error: Option<String>,
+    /// Calm non-error note on the form (e.g. sign-in timeout or user cancelled in Microsoft).
+    pub note: Option<String>,
     /// The Microsoft sign-in URL while the browser is open (to copy if it didn't open).
     pub oauth_url: Option<String>,
+    /// Monotonic id of the active Microsoft browser sign-in attempt (0 when idle).
+    pub oauth_seq: u64,
+    /// True once the loopback received a redirect and Penmail is exchanging tokens.
+    pub oauth_received: bool,
+    /// UI clock when the active browser sign-in attempt started.
+    pub oauth_started_at: Option<f64>,
+    /// UI clock when the Penmail window regained focus while still waiting on the browser.
+    pub oauth_focus_returned_at: Option<f64>,
+    /// True once the grace period elapsed after returning to Penmail with no redirect.
+    pub oauth_abandoned: bool,
     /// Resend: more receiving addresses on the domain, comma-separated (legacy/reconnect seed).
     pub aliases: TextEdit,
     pub discover: ImapDiscoverState,
@@ -265,7 +295,13 @@ impl Default for AddAccount {
             advanced: false,
             busy: false,
             error: None,
+            note: None,
             oauth_url: None,
+            oauth_seq: 0,
+            oauth_received: false,
+            oauth_started_at: None,
+            oauth_focus_returned_at: None,
+            oauth_abandoned: false,
             aliases: TextEdit::new(""),
             discover: ImapDiscoverState::default(),
             resend: ResendSetupState::default(),
@@ -277,6 +313,90 @@ impl AddAccount {
     pub fn fail(&mut self, msg: String) {
         self.busy = false;
         self.error = Some(msg);
+        self.note = None;
+    }
+
+    /// Whether `seq` still matches the active Microsoft browser sign-in attempt.
+    pub fn is_active_oauth(&self, seq: u64) -> bool {
+        seq != 0 && self.busy && self.choice == ProviderChoice::Microsoft && self.oauth_seq == seq
+    }
+
+    /// Starts a new Microsoft browser sign-in attempt and returns its unique sequence id.
+    pub fn begin_oauth(&mut self, clock: Option<f64>) -> u64 {
+        let seq = next_oauth_seq();
+        self.busy = true;
+        self.error = None;
+        self.note = None;
+        self.oauth_url = None;
+        self.oauth_seq = seq;
+        self.oauth_received = false;
+        self.oauth_started_at = clock;
+        self.oauth_focus_returned_at = None;
+        self.oauth_abandoned = false;
+        seq
+    }
+
+    /// Resets the Microsoft browser sign-in state to idle and invalidates the active seq.
+    pub fn cancel_oauth(&mut self) {
+        self.busy = false;
+        self.error = None;
+        self.note = None;
+        self.oauth_url = None;
+        self.oauth_seq = 0;
+        self.oauth_received = false;
+        self.oauth_started_at = None;
+        self.oauth_focus_returned_at = None;
+        self.oauth_abandoned = false;
+    }
+
+    /// Records the authorize URL for `seq`, ignoring stale attempts.
+    pub fn apply_oauth_url(&mut self, seq: u64, url: String) -> bool {
+        if !self.is_active_oauth(seq) {
+            return false;
+        }
+        self.oauth_url = Some(url);
+        true
+    }
+
+    /// Records that the loopback received a redirect for `seq` so abandonment prompts stop.
+    pub fn mark_oauth_received(&mut self, seq: u64) -> bool {
+        if !self.is_active_oauth(seq) {
+            return false;
+        }
+        self.oauth_received = true;
+        self.oauth_abandoned = false;
+        self.oauth_focus_returned_at = None;
+        true
+    }
+
+    /// Resets to idle with a calm timeout note if `seq` is still current.
+    pub fn finish_oauth_timeout(&mut self, seq: u64) -> bool {
+        if !self.is_active_oauth(seq) {
+            return false;
+        }
+        self.cancel_oauth();
+        self.note = Some(OAUTH_TIMED_OUT_NOTE.into());
+        true
+    }
+
+    /// Resets to idle with a friendly cancellation note if `seq` is still current.
+    pub fn finish_oauth_browser_cancelled(&mut self, seq: u64) -> bool {
+        if !self.is_active_oauth(seq) {
+            return false;
+        }
+        self.cancel_oauth();
+        self.note = Some(OAUTH_CANCELLED_NOTE.into());
+        true
+    }
+
+    /// Resets to idle with an error if `seq` is still current.
+    pub fn fail_oauth(&mut self, seq: u64, msg: String) -> bool {
+        if !self.is_active_oauth(seq) {
+            return false;
+        }
+        self.cancel_oauth();
+        self.error = Some(msg);
+        true
     }
 
     /// The servers the form will use: the provider's, the person's, or a guess from the address.
@@ -408,8 +528,13 @@ pub struct AppState {
     pub phase: Phase,
     pub me: Option<Me>,
     pub sign_in: Option<SignIn>,
+    pub sign_in_seq: u64,
     pub sign_in_url: String,
     pub sign_in_error: Option<String>,
+    pub sign_in_received: bool,
+    pub sign_in_started_at: Option<f64>,
+    pub sign_in_focus_returned_at: Option<f64>,
+    pub sign_in_abandoned: bool,
     pub copied: bool,
     pub sheet: Option<Sheet>,
     pub add: AddAccount,
@@ -540,8 +665,13 @@ impl AppState {
             phase: Phase::Loading,
             me: None,
             sign_in: None,
+            sign_in_seq: 0,
             sign_in_url: String::new(),
             sign_in_error: None,
+            sign_in_received: false,
+            sign_in_started_at: None,
+            sign_in_focus_returned_at: None,
+            sign_in_abandoned: false,
             copied: false,
             sheet: None,
             add: AddAccount::default(),
@@ -780,6 +910,7 @@ impl AppState {
     }
 
     pub fn open_add_account(&mut self) {
+        crate::worker::cancel_add_microsoft();
         self.add = AddAccount::default();
         self.sheet = Some(Sheet::AddAccount);
     }

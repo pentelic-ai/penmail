@@ -7,7 +7,7 @@ cargo build -p penmail
 BIN="${CARGO_TARGET_DIR:-target}/debug/penmail"
 mkdir -p docs/shots/light
 SCENES=(
-  welcome waiting inbox add add-imap add-microsoft add-resend compose reply reply-from forward
+  welcome waiting inbox add add-imap add-microsoft add-microsoft-waiting add-microsoft-abandoned add-resend compose reply reply-from forward
   undo send-failed move archived backfill search palette palette-filtered snooze shortcuts
   limit-mailboxes limit-devices offline sign-out encryption-setup encryption-unlock approve-device
   settings-account settings-devices settings-plan settings-rules settings-privacy settings-notifications rules-new

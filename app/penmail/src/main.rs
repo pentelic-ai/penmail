@@ -99,6 +99,31 @@ fn scenes() -> &'static [Scene] {
             s.add.form = true;
             s.add.email = rune::TextEdit::new("alex@contoso.example");
         }),
+        ("add-microsoft-waiting", |s| {
+            sample::inbox(s);
+            s.open_add_account();
+            s.add.choice = state::ProviderChoice::Microsoft;
+            s.add.form = true;
+            s.add.email = rune::TextEdit::new("alex@contoso.example");
+            let seq = s.add.begin_oauth(None);
+            s.add.apply_oauth_url(
+                seq,
+                "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=9e2676ab-23b1-4a89-a324-cacd2295ec93&response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A53682&login_hint=alex%40contoso.example".into(),
+            );
+        }),
+        ("add-microsoft-abandoned", |s| {
+            sample::inbox(s);
+            s.open_add_account();
+            s.add.choice = state::ProviderChoice::Microsoft;
+            s.add.form = true;
+            s.add.email = rune::TextEdit::new("alex@contoso.example");
+            let seq = s.add.begin_oauth(None);
+            s.add.apply_oauth_url(
+                seq,
+                "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=9e2676ab-23b1-4a89-a324-cacd2295ec93&response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A53682&login_hint=alex%40contoso.example".into(),
+            );
+            s.add.oauth_abandoned = true;
+        }),
         ("add-resend", |s| {
             sample::inbox(s);
             s.open_add_account();
@@ -712,7 +737,14 @@ fn on_open_url(s: &mut AppState, url: &str, _: &mut Tx) {
     if !url.starts_with(&format!("{scheme}://auth/callback")) {
         return;
     }
-    worker::finish_sign_in(attempt, url.to_owned());
+    let seq = s.sign_in_seq;
+    if seq == 0 {
+        return;
+    }
+    s.sign_in_received = true;
+    s.sign_in_abandoned = false;
+    s.sign_in_focus_returned_at = None;
+    worker::finish_sign_in(seq, attempt, url.to_owned());
 }
 
 fn on_key(s: &mut AppState, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {

@@ -20,7 +20,8 @@ pub(super) fn view(s: &AppState, i: &Ink) -> (El, El) {
             ProviderChoice::Proton => "Bridge password stored in macOS Keychain · Local Proton Bridge (127.0.0.1)",
             _ => "App password stored in macOS Keychain · Direct IMAP/SMTP",
         };
-        return (add_account::form(s, i), parts::status_plain(i, status, "↵ connect · esc back"));
+        let hint = if s.add.choice == ProviderChoice::Microsoft && s.add.busy { "esc cancel" } else { "↵ connect · esc back" };
+        return (add_account::form(s, i), parts::status_plain(i, status, hint));
     }
     if !onboarding::to_reconnect(s).is_empty() && !s.onboarding.picker {
         return (reconnect(s, i), parts::status_plain(i, "Credentials never sync · Each mailbox is approved once per Mac", "esc back"));

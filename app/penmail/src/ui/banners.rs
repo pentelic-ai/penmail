@@ -565,11 +565,13 @@ pub fn disk_full_card(i: &Ink, d: &DiskStatus, board: bool, compact: bool) -> El
 
 fn reauth_key(s: &mut AppState, ev: &KeyEvent, _: &mut Tx) -> bool {
     if ev.key == Key::Escape {
-        s.close_reauth();
+        s.reauth_escape();
         return true;
     }
     if ev.key == Key::Enter {
-        s.submit_reauth();
+        if !s.sys.reauth.as_ref().is_some_and(|r| r.busy) {
+            s.submit_reauth();
+        }
         return true;
     }
     false
@@ -633,25 +635,114 @@ pub fn reauth_sheet(s: &AppState, i: &Ink) -> [El; 2] {
                 .child(label("Direct PKCE flow", i.muted))
                 .child(text(format!("Account hint: {}", acct.email)).font(mono(size::XS)).color(i.emphasis))
                 .child(text("Token storage: macOS Keychain · this Mac only").font(mono(size::XS)).color(i.muted));
-            if let Some(url) = &flow.oauth_url {
-                let u = url.clone();
+            if flow.busy {
+                let mut status_box = col().w_full().mt(4.0).pt(8.0).border_sides([1.0, 0.0, 0.0, 0.0], i.border).child(
+                    row().gap(8.0).center_y().child(crate::ui::parts::spinner("reauth-busy", crate::ui::parts::Spin::Sm, i.accent)).child(
+                        text(if flow.oauth_received {
+                            "finishing sign-in with Microsoft"
+                        } else {
+                            "waiting for Microsoft in your browser"
+                        })
+                        .font(mono(size::XS))
+                        .color(i.accent),
+                    ),
+                );
+                if !flow.oauth_received && flow.oauth_abandoned {
+                    status_box = status_box.child(
+                        row()
+                            .key("reauth-abandoned")
+                            .mt(10.0)
+                            .w_full()
+                            .py(10.0)
+                            .px(12.0)
+                            .gap(10.0)
+                            .fill(i.subtle)
+                            .border(1.0, i.border)
+                            .enter(motion::rise(4.0), motion::PANE)
+                            .child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(2.0).fill(i.accent))
+                            .child(
+                                col()
+                                    .grow(1.0)
+                                    .gap(8.0)
+                                    .child(
+                                        text("Still signing in? If you closed the browser, cancel or open Microsoft again.")
+                                            .font(sans(size::SM, 400.0).lh(18.0))
+                                            .color(i.text)
+                                            .wrap(),
+                                    )
+                                    .child(
+                                        row()
+                                            .gap(8.0)
+                                            .center_y()
+                                            .child(
+                                                button(i, "reauth-abandoned-cancel", "Cancel", None, Tone::Quiet, Size::Sm)
+                                                    .ml(-12.0)
+                                                    .on_press(AppState::cancel_reauth_microsoft),
+                                            )
+                                            .child(
+                                                button(i, "reauth-abandoned-open-again", "Open again", None, Tone::Ghost, Size::Sm)
+                                                    .on_press_tx(AppState::restart_reauth_microsoft),
+                                            ),
+                                    ),
+                            ),
+                    );
+                }
+                info = info.child(status_box);
+                let open_again = row()
+                    .key("reauth-open-again")
+                    .role("button")
+                    .label("Open Microsoft again")
+                    .focusable(true)
+                    .gap(5.0)
+                    .center_y()
+                    .px(4.0)
+                    .py(2.0)
+                    .hover_fill(i.subtle)
+                    .focus_ring(2.0, 2.0, i.accent)
+                    .on_press_tx(AppState::restart_reauth_microsoft)
+                    .child(text("Open Microsoft again").font(sans(size::SM, 500.0)).color(i.accent))
+                    .child(icon(&icons::EXTERNAL, 13.0).color(i.accent));
+                let mut action_bar = row()
+                    .w_full()
+                    .mt(6.0)
+                    .pt(10.0)
+                    .gap(8.0)
+                    .center_y()
+                    .justify_between()
+                    .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
+                    .child(
+                        row()
+                            .gap(4.0)
+                            .center_y()
+                            .child(text("Didn't finish?").font(sans(size::SM, 400.0)).color(i.muted))
+                            .child(open_again),
+                    );
+                if flow.oauth_url.is_some() {
+                    action_bar = action_bar.child(
+                        crate::ui::parts::copy_button(i, "reauth-copy-url", "Copy the sign-in link", s.copied, None, Size::Sm).on_press_tx(
+                            |s: &mut AppState, tx: &mut Tx| {
+                                if let Some(url) = s.sys.reauth.as_ref().and_then(|r| r.oauth_url.clone()) {
+                                    tx.copy(url);
+                                    s.copied = true;
+                                    s.fx.copied_at = Some(tx.clock());
+                                }
+                            },
+                        ),
+                    );
+                }
+                info = info.child(action_bar);
+            } else if let Some(note) = &flow.note {
                 info = info.child(
                     row()
-                        .key("reauth-copy-url")
-                        .role("button")
-                        .label("Copy sign-in link")
-                        .focusable(true)
-                        .mt(6.0)
+                        .key("reauth-note")
+                        .w_full()
+                        .mt(4.0)
                         .pt(8.0)
                         .gap(8.0)
                         .center_y()
                         .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
-                        .hover_fill(i.subtle)
-                        .on_press_tx(move |_: &mut AppState, tx: &mut Tx| {
-                            tx.copy(u.clone());
-                        })
-                        .child(icon(&icons::EXTERNAL, 14.0).color(i.icon))
-                        .child(text("Browser didn't open? Copy the sign-in link").font(mono(size::XS)).color(i.accent)),
+                        .child(el().size(6.0, 6.0).radius(3.0).fill(i.muted))
+                        .child(text(note.clone()).font(mono(size::XS)).color(i.muted).wrap().grow(1.0)),
                 );
             }
             body = body.child(info);
@@ -707,29 +798,32 @@ pub fn reauth_sheet(s: &AppState, i: &Ink) -> [El; 2] {
         );
     }
 
-    let submit_btn = if flow.busy {
+    let submit_btn = if flow.busy && acct.provider == ProviderKind::Graph {
+        button(i, "reauth-cancel-oauth", "Cancel", Some("esc"), Tone::Ghost, Size::Md).on_press(AppState::cancel_reauth_microsoft)
+    } else if flow.busy {
         button_loading(i, "reauth-submit", cta_busy, Tone::Ink, Size::Md)
     } else {
         button(i, "reauth-submit", cta_idle, Some("↵"), Tone::Ink, Size::Md).on_press(AppState::submit_reauth).default_button()
     };
+    let cancel_label = if flow.busy && acct.provider == ProviderKind::Graph { "Close" } else { "Cancel" };
     let cancel_btn = row()
         .key("reauth-cancel")
         .role("button")
-        .label("Cancel")
+        .label(cancel_label)
         .focusable(true)
         .h(32.0)
         .pr(12.0)
         .center_y()
         .hover_fill(i.hover)
         .on_press(AppState::close_reauth)
-        .child(text("Cancel").font(sans(size::SM, 500.0)).color(i.text));
+        .child(text(cancel_label).font(sans(size::SM, 500.0)).color(i.text));
     let footer = row().w_full().mt(6.0).justify_between().center_y().child(cancel_btn).child(submit_btn);
 
     let panel = col()
         .key("reauth-sheet")
         .role("dialog")
         .label(heading.clone())
-        .modal(false, AppState::close_reauth)
+        .modal(false, AppState::reauth_escape)
         .on_key_preview(reauth_key)
         .w(540.0)
         .padding(24.0)

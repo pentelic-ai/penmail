@@ -138,10 +138,38 @@ fn run_test_connection(s: &mut AppState) {
     crate::worker::test_imap_connection(settings, password, seq);
 }
 
-/// Debounced live autodiscovery (IMAP) and domain loading (Resend) while the form is open.
+/// Debounced live autodiscovery (IMAP), domain loading (Resend), and browser sign-in
+/// abandonment timers (Microsoft) while the form is open.
 pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     let open = s.add.form && (s.sheet == Some(Sheet::AddAccount) || s.onboarding.flow == Some(crate::onboarding::Step::Providers));
-    if s.sample || !open || s.add.busy {
+    if !open {
+        return false;
+    }
+    if s.add.choice == ProviderChoice::Microsoft && s.add.busy {
+        if !s.add.oauth_received && !s.add.oauth_abandoned {
+            if let Some(ret) = s.add.oauth_focus_returned_at {
+                let elapsed = now - ret;
+                if elapsed >= crate::state::OAUTH_FOCUS_GRACE_SECS {
+                    s.add.oauth_abandoned = true;
+                    s.add.oauth_focus_returned_at = None;
+                    return true;
+                }
+                let rem = (crate::state::OAUTH_FOCUS_GRACE_SECS - elapsed).max(0.05);
+                tx.wake_after_key(rune::WakeKey::new(44), std::time::Duration::from_secs_f64(rem));
+            } else if !s.sample {
+                let started = *s.add.oauth_started_at.get_or_insert(now);
+                let elapsed = now - started;
+                if elapsed >= crate::state::OAUTH_ABANDON_FALLBACK_SECS {
+                    s.add.oauth_abandoned = true;
+                    return true;
+                }
+                let rem = (crate::state::OAUTH_ABANDON_FALLBACK_SECS - elapsed).max(0.1);
+                tx.wake_after_key(rune::WakeKey::new(44), std::time::Duration::from_secs_f64(rem));
+            }
+        }
+        return false;
+    }
+    if s.sample || s.add.busy {
         return false;
     }
     match s.add.choice {
@@ -323,36 +351,117 @@ pub(crate) fn short_name(p: ProviderChoice) -> &'static str {
     }
 }
 
-fn start_microsoft(s: &mut AppState) {
+/// Starts or restarts a Microsoft browser sign-in attempt, cancelling any prior attempt.
+pub(crate) fn start_microsoft_attempt(s: &mut AppState, clock: Option<f64>) {
+    crate::worker::cancel_add_microsoft();
+    let seq = s.add.begin_oauth(clock);
+    s.copied = false;
+    let hint = s.add.email.text.trim().to_owned();
+    let hint = (!hint.is_empty()).then_some(hint);
+    if crate::worker::ctx().is_some() && !s.sample {
+        crate::worker::add_microsoft_account(seq, hint);
+    } else if let Ok(attempt) = pm_sync::graph::oauth::Attempt::new("http://localhost:53682", hint.as_deref()) {
+        s.add.apply_oauth_url(seq, attempt.url);
+    }
+}
+
+fn start_microsoft(s: &mut AppState, tx: &mut Tx) {
     if s.add.busy {
         return;
     }
-    s.add.busy = true;
-    s.add.error = None;
-    let hint = s.add.email.text.trim().to_owned();
-    crate::worker::add_microsoft_account((!hint.is_empty()).then_some(hint));
+    start_microsoft_attempt(s, Some(tx.clock()));
 }
 
-/// Microsoft: one button that signs in in the browser; nothing to type.
+fn restart_microsoft(s: &mut AppState, tx: &mut Tx) {
+    start_microsoft_attempt(s, Some(tx.clock()));
+}
+
+/// Cancels an active Microsoft browser sign-in attempt, frees the loopback listener, and returns
+/// the form to its idle state.
+pub(crate) fn cancel_microsoft(s: &mut AppState) {
+    crate::worker::cancel_add_microsoft();
+    s.copied = false;
+    s.add.cancel_oauth();
+}
+
+fn back_from_microsoft(s: &mut AppState) {
+    if s.add.busy {
+        cancel_microsoft(s);
+    }
+    s.add.form = false;
+    s.add.error = None;
+    s.add.note = None;
+}
+
+/// Microsoft: browser PKCE sign-in with optional email prefill, cancel/restart, and abandonment prompt.
 fn microsoft(s: &AppState, i: &Ink) -> El {
     let a = &s.add;
-    let state_line = match (&a.error, a.busy) {
-        (Some(e), _) => row()
+    let state_line = match (&a.error, a.busy, &a.note) {
+        (Some(e), _, _) => row()
             .gap(8.0)
             .center_y()
             .child(el().size(6.0, 6.0).radius(3.0).fill(i.danger))
             .child(text(e.clone()).font(mono(size::XS)).color(i.danger).wrap().grow(1.0)),
-        (None, true) => row()
+        (None, true, _) => {
+            row().gap(8.0).center_y().child(crate::ui::parts::spinner("add-busy", crate::ui::parts::Spin::Sm, i.accent)).child(
+                text(if a.oauth_received { "finishing sign-in with Microsoft" } else { "waiting for Microsoft in your browser" })
+                    .font(mono(size::XS))
+                    .color(i.accent),
+            )
+        }
+        (None, false, Some(n)) => row()
+            .key("oauth-note")
             .gap(8.0)
             .center_y()
-            .child(crate::ui::parts::spinner("add-busy", crate::ui::parts::Spin::Sm, i.accent))
-            .child(text("waiting for Microsoft in your browser").font(mono(size::XS)).color(i.accent)),
-        (None, false) => row()
+            .child(el().size(6.0, 6.0).radius(3.0).fill(i.muted))
+            .child(text(n.clone()).font(mono(size::XS)).color(i.muted).wrap().grow(1.0)),
+        (None, false, None) => row()
             .gap(8.0)
             .center_y()
             .child(el().size(6.0, 6.0).radius(3.0).fill(i.icon))
             .child(text("nothing sent yet").font(mono(size::XS)).color(i.muted)),
     };
+    let mut status_section = col().w_full().mt(8.0).pt(10.0).border_sides([1.0, 0.0, 0.0, 0.0], i.border).child(state_line);
+    if a.busy && !a.oauth_received && a.oauth_abandoned {
+        status_section = status_section.child(
+            row()
+                .key("oauth-abandoned")
+                .mt(12.0)
+                .w_full()
+                .py(12.0)
+                .px(14.0)
+                .gap(12.0)
+                .fill(i.subtle)
+                .border(1.0, i.border)
+                .enter(motion::rise(4.0), motion::PANE)
+                .child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(2.0).fill(i.accent))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .gap(10.0)
+                        .child(
+                            text("Still signing in? If you closed the browser, cancel or open Microsoft again.")
+                                .font(sans(size::SM, 400.0).lh(18.0))
+                                .color(i.text)
+                                .wrap(),
+                        )
+                        .child(
+                            row()
+                                .gap(8.0)
+                                .center_y()
+                                .child(
+                                    button(i, "abandoned-cancel", "Cancel", None, Tone::Quiet, Size::Sm)
+                                        .ml(-12.0)
+                                        .on_press(cancel_microsoft),
+                                )
+                                .child(
+                                    button(i, "abandoned-open-again", "Open again", None, Tone::Ghost, Size::Sm)
+                                        .on_press_tx(restart_microsoft),
+                                ),
+                        ),
+                ),
+        );
+    }
     let line = |l: &str, v: &str| {
         row()
             .w_full()
@@ -396,34 +505,46 @@ fn microsoft(s: &AppState, i: &Ink) -> El {
                 .child(line("Access", "Mail, send, mailbox settings, your profile"))
                 .child(line("Token", "macOS Keychain · this Mac only"))
                 .child(line("New mail", "checked every 60 s while Penmail is open"))
-                .child(row().w_full().mt(8.0).pt(10.0).border_sides([1.0, 0.0, 0.0, 0.0], i.border).child(state_line)),
+                .child(status_section),
         );
-    if let (true, Some(u)) = (a.busy, &a.oauth_url) {
-        let url = u.clone();
-        card = card.child(
-            row()
-                .key("copy-oauth")
-                .role("button")
-                .label("Copy the sign-in link")
-                .focusable(true)
-                .w_full()
-                .h(42.0)
-                .px(24.0)
-                .gap(8.0)
-                .center_y()
-                .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
-                .hover_fill(i.subtle)
-                .on_press_tx(move |_: &mut AppState, tx: &mut rune::Tx| {
-                    tx.copy(url.clone());
-                })
-                .child(icon(&icons::EXTERNAL, 14.0).color(i.icon))
-                .child(text("Browser didn't open? Copy the sign-in link").font(mono(size::XS)).color(i.emphasis)),
-        );
+    if a.busy {
+        let open_again = row()
+            .key("open-microsoft-again")
+            .role("button")
+            .label("Open Microsoft again")
+            .focusable(true)
+            .gap(5.0)
+            .center_y()
+            .px(4.0)
+            .py(2.0)
+            .hover_fill(i.subtle)
+            .focus_ring(2.0, 2.0, i.accent)
+            .on_press_tx(restart_microsoft)
+            .child(text("Open Microsoft again").font(sans(size::SM, 500.0)).color(i.accent))
+            .child(icon(&icons::EXTERNAL, 13.0).color(i.accent));
+        let mut bar =
+            row().w_full().py(12.0).px(24.0).gap(12.0).center_y().justify_between().border_sides([1.0, 0.0, 0.0, 0.0], i.border).child(
+                row().gap(4.0).center_y().child(text("Didn't finish?").font(sans(size::SM, 400.0)).color(i.muted)).child(open_again),
+            );
+        if a.oauth_url.is_some() {
+            bar = bar.child(parts::copy_button(i, "copy-oauth", "Copy the sign-in link", s.copied, None, Size::Sm).on_press_tx(
+                |s: &mut AppState, tx: &mut Tx| {
+                    if let Some(url) = s.add.oauth_url.clone() {
+                        tx.copy(url);
+                        s.copied = true;
+                        s.fx.copied_at = Some(tx.clock());
+                    }
+                },
+            ));
+        }
+        card = card.child(bar);
     }
-    let go_label = if a.busy { "Waiting for Microsoft…" } else { "Sign in with Microsoft" };
-    let go = button(i, "connect", go_label, Some("↵"), Tone::Ink, Size::Md);
-    let go = if a.busy { disabled(go) } else { go.on_press(start_microsoft).default_button() };
-    col()
+    let go = if a.busy {
+        button(i, "cancel-oauth", "Cancel", Some("esc"), Tone::Ghost, Size::Md).on_press(cancel_microsoft)
+    } else {
+        button(i, "connect", "Sign in with Microsoft", Some("↵"), Tone::Ink, Size::Md).on_press_tx(start_microsoft).default_button()
+    };
+    let mut view = col()
         .w_full()
         .max_w(600.0)
         .child(row().gap(12.0).center_y().child(badge(i, ProviderChoice::Microsoft).size(32.0, 32.0)).child(label("Microsoft 365 / Outlook · Microsoft Graph", i.muted)))
@@ -442,14 +563,13 @@ fn microsoft(s: &AppState, i: &Ink) -> El {
                 .w_full()
                 .justify_between()
                 .center_y()
-                .child(button(i, "back", "Back", None, Tone::Quiet, Size::Md).on_press(|s: &mut AppState| {
-                    if !s.add.busy {
-                        s.add.form = false;
-                        s.add.error = None;
-                    }
-                }))
+                .child(button(i, "back", "Back", None, Tone::Quiet, Size::Md).ml(-16.0).on_press(back_from_microsoft))
                 .child(go),
-        )
+        );
+    if a.busy {
+        view = view.on_escape(|s: &mut AppState, _: &mut Tx| cancel_microsoft(s));
+    }
+    view
 }
 
 fn resend_selected_addresses(a: &crate::state::AddAccount) -> Vec<String> {
@@ -1298,8 +1418,12 @@ pub fn sheet(s: &AppState, i: &Ink) -> El {
         .label("Add a mailbox")
         .modal(false, |s: &mut AppState| {
             if s.add.form {
-                if !s.add.busy {
+                if s.add.choice == ProviderChoice::Microsoft && s.add.busy {
+                    cancel_microsoft(s);
+                } else if !s.add.busy {
                     s.add.form = false;
+                    s.add.error = None;
+                    s.add.note = None;
                 }
             } else {
                 close(s);
@@ -1323,7 +1447,13 @@ pub fn sheet(s: &AppState, i: &Ink) -> El {
             } else {
                 "Direct connections only · Mail never touches Pentelic servers"
             },
-            if s.add.form { "↵ connect · esc back" } else { "1-8 select · ↵ continue · esc cancel" },
+            if s.add.form && s.add.choice == ProviderChoice::Microsoft && s.add.busy {
+                "esc cancel"
+            } else if s.add.form {
+                "↵ connect · esc back"
+            } else {
+                "1-8 select · ↵ continue · esc cancel"
+            },
         ));
     // A full-window sheet: it rises in over the inbox (`panein`).
     el().key("add-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(crate::motion::pane_in(panel))

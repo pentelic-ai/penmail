@@ -36,6 +36,36 @@ pub struct ReauthFlow {
     pub oauth_url: Option<String>,
     pub busy: bool,
     pub error: Option<String>,
+    /// Calm non-error note (e.g. sign-in timeout or user cancelled in Microsoft).
+    pub note: Option<String>,
+    /// Monotonic id of the active Microsoft browser sign-in attempt (0 when idle).
+    pub oauth_seq: u64,
+    /// True once the loopback received a redirect and Penmail is exchanging tokens.
+    pub oauth_received: bool,
+    /// UI clock when the active browser sign-in attempt started.
+    pub oauth_started_at: Option<f64>,
+    /// UI clock when the Penmail window regained focus while waiting on the browser.
+    pub oauth_focus_returned_at: Option<f64>,
+    /// True once the grace period elapsed after returning to Penmail with no redirect.
+    pub oauth_abandoned: bool,
+}
+
+impl ReauthFlow {
+    pub fn is_active_oauth(&self, seq: u64) -> bool {
+        seq != 0 && self.account.provider == ProviderKind::Graph && self.busy && self.oauth_seq == seq
+    }
+
+    pub fn reset_oauth_idle(&mut self) {
+        self.busy = false;
+        self.oauth_seq = 0;
+        self.oauth_url = None;
+        self.error = None;
+        self.note = None;
+        self.oauth_received = false;
+        self.oauth_started_at = None;
+        self.oauth_focus_returned_at = None;
+        self.oauth_abandoned = false;
+    }
 }
 
 /// Active HTTP 429 rate-limit pause (`states-05` #04).
@@ -504,14 +534,85 @@ impl AppState {
     /// Opens the provider-specific reconnect sheet for `id`.
     pub fn open_reauth(&mut self, id: &AccountId) {
         let Some(account) = self.account(id).cloned() else { return };
-        self.sys.reauth = Some(ReauthFlow { account, secret: TextEdit::new(""), oauth_url: None, busy: false, error: None });
+        crate::worker::cancel_reauth_microsoft();
+        self.sys.reauth = Some(ReauthFlow {
+            account,
+            secret: TextEdit::new(""),
+            oauth_url: None,
+            busy: false,
+            error: None,
+            note: None,
+            oauth_seq: 0,
+            oauth_received: false,
+            oauth_started_at: None,
+            oauth_focus_returned_at: None,
+            oauth_abandoned: false,
+        });
     }
 
     pub fn close_reauth(&mut self) {
-        if self.sys.reauth.as_ref().is_some_and(|r| r.busy) {
+        if let Some(r) = &self.sys.reauth {
+            if r.busy && r.account.provider != ProviderKind::Graph {
+                return;
+            }
+            if r.account.provider == ProviderKind::Graph {
+                crate::worker::cancel_reauth_microsoft();
+            }
+        }
+        self.copied = false;
+        self.sys.reauth = None;
+    }
+
+    /// Escape on the reauth sheet: cancels a waiting Microsoft browser attempt back to idle;
+    /// when idle, closes the sheet.
+    pub fn reauth_escape(&mut self) {
+        if self.sys.reauth.as_ref().is_some_and(|r| r.busy && r.account.provider == ProviderKind::Graph) {
+            self.cancel_reauth_microsoft();
+        } else {
+            self.close_reauth();
+        }
+    }
+
+    /// Cancels an active Microsoft re-authentication attempt and returns the sheet to idle.
+    pub fn cancel_reauth_microsoft(&mut self) {
+        crate::worker::cancel_reauth_microsoft();
+        self.copied = false;
+        if let Some(r) = self.sys.reauth.as_mut() {
+            r.reset_oauth_idle();
+        }
+    }
+
+    /// Starts or restarts the Microsoft Graph PKCE re-authentication attempt.
+    pub fn start_reauth_microsoft(&mut self, clock: Option<f64>) {
+        let Some(flow) = self.sys.reauth.as_mut() else { return };
+        if flow.account.provider != ProviderKind::Graph {
             return;
         }
-        self.sys.reauth = None;
+        crate::worker::cancel_reauth_microsoft();
+        let account = flow.account.clone();
+        let seq = crate::state::next_oauth_seq();
+        flow.busy = true;
+        flow.oauth_seq = seq;
+        flow.oauth_url = None;
+        flow.error = None;
+        flow.note = None;
+        flow.oauth_received = false;
+        flow.oauth_started_at = clock;
+        flow.oauth_focus_returned_at = None;
+        flow.oauth_abandoned = false;
+        self.copied = false;
+        if crate::worker::ctx().is_some() {
+            crate::worker::reauth_microsoft(seq, account);
+        } else if let Ok(attempt) = pm_sync::graph::oauth::Attempt::new("http://localhost:53682", Some(&account.email))
+            && let Some(r) = self.sys.reauth.as_mut()
+        {
+            r.oauth_url = Some(attempt.url);
+        }
+    }
+
+    /// Restarts the Microsoft re-authentication attempt from UI with a clock timestamp.
+    pub fn restart_reauth_microsoft(&mut self, tx: &mut Tx) {
+        self.start_reauth_microsoft(Some(tx.clock()));
     }
 
     /// Submits the active reconnect flow (Graph PKCE, IMAP password, or Resend API key).
@@ -537,22 +638,85 @@ impl AppState {
             }
             _ => {}
         }
-        flow.busy = true;
         flow.error = None;
+        flow.note = None;
         if self.sample {
             let id = account.id.clone();
             self.reauth_succeeded(&id);
             return;
         }
+        if account.provider == ProviderKind::Graph {
+            self.start_reauth_microsoft(None);
+            return;
+        }
+        flow.busy = true;
         match account.provider {
-            ProviderKind::Graph => crate::worker::reauth_microsoft(account),
             ProviderKind::Imap => crate::worker::reauth_imap(account, secret),
             ProviderKind::Resend => crate::worker::reauth_resend(account, secret),
-            ProviderKind::Gmail => {}
+            ProviderKind::Graph | ProviderKind::Gmail => {}
         }
     }
 
+    pub fn apply_reauth_oauth_url(&mut self, seq: u64, url: String) -> bool {
+        let Some(r) = self.sys.reauth.as_mut() else { return false };
+        if !r.is_active_oauth(seq) {
+            return false;
+        }
+        r.oauth_url = Some(url);
+        true
+    }
+
+    pub fn mark_reauth_oauth_received(&mut self, seq: u64) -> bool {
+        let Some(r) = self.sys.reauth.as_mut() else { return false };
+        if !r.is_active_oauth(seq) {
+            return false;
+        }
+        r.oauth_received = true;
+        r.oauth_abandoned = false;
+        r.oauth_focus_returned_at = None;
+        true
+    }
+
+    pub fn finish_reauth_timeout(&mut self, seq: u64) -> bool {
+        let Some(r) = self.sys.reauth.as_mut() else { return false };
+        if !r.is_active_oauth(seq) {
+            return false;
+        }
+        r.reset_oauth_idle();
+        r.note = Some(crate::state::OAUTH_TIMED_OUT_NOTE.into());
+        true
+    }
+
+    pub fn finish_reauth_browser_cancelled(&mut self, seq: u64) -> bool {
+        let Some(r) = self.sys.reauth.as_mut() else { return false };
+        if !r.is_active_oauth(seq) {
+            return false;
+        }
+        r.reset_oauth_idle();
+        r.note = Some(crate::state::OAUTH_CANCELLED_NOTE.into());
+        true
+    }
+
+    pub fn reauth_succeeded_for_seq(&mut self, seq: u64, id: &AccountId) -> bool {
+        if !self.sys.reauth.as_ref().is_some_and(|r| r.is_active_oauth(seq)) {
+            return false;
+        }
+        self.reauth_succeeded(id);
+        true
+    }
+
+    pub fn reauth_failed_for_seq(&mut self, seq: u64, msg: String) -> bool {
+        let Some(r) = self.sys.reauth.as_mut() else { return false };
+        if !r.is_active_oauth(seq) {
+            return false;
+        }
+        r.reset_oauth_idle();
+        r.error = Some(msg);
+        true
+    }
+
     pub fn reauth_succeeded(&mut self, id: &AccountId) {
+        crate::worker::cancel_reauth_microsoft();
         let label = self.account(id).map(|a| a.label().to_owned()).unwrap_or_else(|| "Account".into());
         self.sys.reauth = None;
         self.clear_account_errors(id);
@@ -572,6 +736,7 @@ impl AppState {
         if let Some(r) = self.sys.reauth.as_mut() {
             r.busy = false;
             r.error = Some(msg);
+            r.note = None;
         }
     }
 
@@ -785,6 +950,66 @@ impl AppState {
             if !self.sys.rate_limits.is_empty() {
                 tx.wake_after_key(rune::WakeKey::new(7), std::time::Duration::from_millis(500));
                 changed = true;
+            }
+        }
+
+        // Microsoft re-auth browser abandonment check (2 s focus-return grace, 45 s fallback).
+        if let Some(r) = self.sys.reauth.as_mut()
+            && r.account.provider == ProviderKind::Graph
+            && r.busy
+            && !r.oauth_received
+            && !r.oauth_abandoned
+        {
+            if let Some(ret) = r.oauth_focus_returned_at {
+                let elapsed = now_clock - ret;
+                if elapsed >= crate::state::OAUTH_FOCUS_GRACE_SECS {
+                    r.oauth_abandoned = true;
+                    r.oauth_focus_returned_at = None;
+                    changed = true;
+                } else {
+                    let rem = (crate::state::OAUTH_FOCUS_GRACE_SECS - elapsed).max(0.05);
+                    tx.wake_after_key(rune::WakeKey::new(45), std::time::Duration::from_secs_f64(rem));
+                }
+            } else if !self.sample {
+                let started = *r.oauth_started_at.get_or_insert(now_clock);
+                let elapsed = now_clock - started;
+                if elapsed >= crate::state::OAUTH_ABANDON_FALLBACK_SECS {
+                    r.oauth_abandoned = true;
+                    changed = true;
+                } else {
+                    let rem = (crate::state::OAUTH_ABANDON_FALLBACK_SECS - elapsed).max(0.1);
+                    tx.wake_after_key(rune::WakeKey::new(45), std::time::Duration::from_secs_f64(rem));
+                }
+            }
+        }
+
+        // Pentelic account browser sign-in abandonment check (2 s focus-return grace, 45 s fallback).
+        if self.phase == crate::state::Phase::Waiting
+            && self.sign_in.is_some()
+            && !self.sign_in_received
+            && self.sign_in_error.is_none()
+            && !self.sign_in_abandoned
+        {
+            if let Some(ret) = self.sign_in_focus_returned_at {
+                let elapsed = now_clock - ret;
+                if elapsed >= crate::state::OAUTH_FOCUS_GRACE_SECS {
+                    self.sign_in_abandoned = true;
+                    self.sign_in_focus_returned_at = None;
+                    changed = true;
+                } else {
+                    let rem = (crate::state::OAUTH_FOCUS_GRACE_SECS - elapsed).max(0.05);
+                    tx.wake_after_key(rune::WakeKey::new(46), std::time::Duration::from_secs_f64(rem));
+                }
+            } else if !self.sample {
+                let started = *self.sign_in_started_at.get_or_insert(now_clock);
+                let elapsed = now_clock - started;
+                if elapsed >= crate::state::OAUTH_ABANDON_FALLBACK_SECS {
+                    self.sign_in_abandoned = true;
+                    changed = true;
+                } else {
+                    let rem = (crate::state::OAUTH_ABANDON_FALLBACK_SECS - elapsed).max(0.1);
+                    tx.wake_after_key(rune::WakeKey::new(46), std::time::Duration::from_secs_f64(rem));
+                }
             }
         }
 

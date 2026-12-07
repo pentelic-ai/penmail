@@ -19,6 +19,53 @@ use crate::state::{self, AppState, Phase};
 /// How many of the newest messages per mailbox a sync fetches.
 pub const SYNC_LIMIT: u32 = 200;
 
+/// Cancellation handle for one active browser sign-in task (loopback wait or token exchange).
+struct OAuthTask {
+    seq: u64,
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    abort: tokio::task::AbortHandle,
+}
+
+impl OAuthTask {
+    fn stop(mut self) {
+        if let Some(tx) = self.cancel.take() {
+            let _ = tx.send(());
+        }
+        self.abort.abort();
+    }
+}
+
+#[derive(Default)]
+struct OAuthSlot(Mutex<Option<OAuthTask>>);
+
+impl OAuthSlot {
+    fn replace(&self, seq: u64, cancel: Option<tokio::sync::oneshot::Sender<()>>, abort: tokio::task::AbortHandle) {
+        let prev = self.0.lock().ok().and_then(|mut g| g.replace(OAuthTask { seq, cancel, abort }));
+        if let Some(old) = prev {
+            old.stop();
+        }
+    }
+
+    fn cancel(&self) {
+        let prev = self.0.lock().ok().and_then(|mut g| g.take());
+        if let Some(old) = prev {
+            old.stop();
+        }
+    }
+
+    fn is_current(&self, seq: u64) -> bool {
+        self.0.lock().ok().is_some_and(|g| g.as_ref().is_some_and(|t| t.seq == seq))
+    }
+
+    fn clear_if(&self, seq: u64) {
+        if let Ok(mut g) = self.0.lock()
+            && g.as_ref().is_some_and(|t| t.seq == seq)
+        {
+            *g = None;
+        }
+    }
+}
+
 /// The worker's shared context.
 pub struct Ctx {
     pub rt: tokio::runtime::Runtime,
@@ -43,6 +90,12 @@ pub struct Ctx {
     pub backfill_paused: AtomicBool,
     /// Wakes paused backfill workers when resumed.
     pub backfill_resume: tokio::sync::Notify,
+    /// Active Microsoft add-account browser OAuth attempt.
+    add_microsoft_oauth: OAuthSlot,
+    /// Active Microsoft re-authentication browser OAuth attempt.
+    reauth_microsoft_oauth: OAuthSlot,
+    /// Active Pentelic account sign-in callback exchange task.
+    sign_in_oauth: OAuthSlot,
 }
 
 static CTX: OnceLock<Arc<Ctx>> = OnceLock::new();
@@ -97,6 +150,9 @@ pub fn start(handle: AppHandle<AppState>) {
         account_tasks: Mutex::new(HashMap::new()),
         backfill_paused: AtomicBool::new(false),
         backfill_resume: tokio::sync::Notify::new(),
+        add_microsoft_oauth: OAuthSlot::default(),
+        reauth_microsoft_oauth: OAuthSlot::default(),
+        sign_in_oauth: OAuthSlot::default(),
     });
     if CTX.set(ctx.clone()).is_err() {
         return;
@@ -558,29 +614,73 @@ fn signed_out_elsewhere(s: &mut AppState) {
     s.sign_in_error = Some("This Mac was signed out of your Pentelic account. Sign in again to keep your setup in sync.".into());
 }
 
+/// Cancels any active Pentelic browser sign-in exchange.
+pub fn cancel_sign_in() {
+    if let Some(ctx) = ctx() {
+        ctx.sign_in_oauth.cancel();
+    }
+}
+
+/// Cancels any active Microsoft add-account browser OAuth attempt and frees its loopback port.
+pub fn cancel_add_microsoft() {
+    if let Some(ctx) = ctx() {
+        ctx.add_microsoft_oauth.cancel();
+    }
+}
+
+/// Cancels any active Microsoft re-authentication browser OAuth attempt and frees its loopback port.
+pub fn cancel_reauth_microsoft() {
+    if let Some(ctx) = ctx() {
+        ctx.reauth_microsoft_oauth.cancel();
+    }
+}
+
 /// Opens the sign-in page and remembers the attempt; the callback arrives through
 /// `App::on_open_url` and lands in [`finish_sign_in`].
 pub fn begin_sign_in(device_name: String) -> Option<SignIn> {
     SignIn::start(Flavor::current(), device_name).ok()
 }
 
-/// Exchanges the callback's code, then loads `/me`.
-pub fn finish_sign_in(attempt: SignIn, url: String) {
+/// Exchanges the callback's code, then loads `/me`. Stale or cancelled `seq` results are ignored.
+pub fn finish_sign_in(seq: u64, attempt: SignIn, url: String) {
     let Some(ctx) = ctx() else { return };
+    ctx.sign_in_oauth.cancel();
     let c = ctx.clone();
-    ctx.rt.spawn(async move {
+    let jh = ctx.rt.spawn(async move {
         let cb = match attempt.accept_callback(&url) {
             Ok(cb) => cb,
+            Err(pm_cloud::Error::Denied(_)) => {
+                c.sign_in_oauth.clear_if(seq);
+                c.handle.update(move |s, _| {
+                    if s.sign_in_seq == seq {
+                        s.sign_in_received = false;
+                        s.sign_in_error = Some("You cancelled sign-in in your browser.".into());
+                    }
+                });
+                return;
+            }
             Err(e) => {
                 let msg = e.to_string();
-                c.handle.update(move |s, _| s.sign_in_error = Some(msg));
+                c.sign_in_oauth.clear_if(seq);
+                c.handle.update(move |s, _| {
+                    if s.sign_in_seq == seq {
+                        s.sign_in_received = false;
+                        s.sign_in_error = Some(msg);
+                    }
+                });
                 return;
             }
         };
         let res = c.cloud.exchange(&attempt, &cb, &device_info()).await;
+        if !c.sign_in_oauth.is_current(seq) {
+            return;
+        }
         match res {
             Ok(()) => {
                 let me = c.cloud.me().await.ok();
+                if !c.sign_in_oauth.is_current(seq) {
+                    return;
+                }
                 if let Some(me) = &me {
                     remember_me(&c, me).await;
                     let (c2, user) = (c.clone(), me.user.id.clone());
@@ -588,30 +688,57 @@ pub fn finish_sign_in(attempt: SignIn, url: String) {
                 }
                 let c2 = c.clone();
                 c.rt.spawn(async move { daily(c2).await });
+                c.sign_in_oauth.clear_if(seq);
                 c.handle.update(move |s, _| {
+                    if s.sign_in_seq != seq {
+                        return;
+                    }
                     if let Some(me) = me {
                         s.set_me(me);
                     }
                     s.sign_in = None;
+                    s.sign_in_seq = 0;
+                    s.sign_in_url.clear();
                     s.sign_in_error = None;
+                    s.sign_in_received = false;
+                    s.sign_in_started_at = None;
+                    s.sign_in_focus_returned_at = None;
+                    s.sign_in_abandoned = false;
                     s.phase = Phase::Inbox;
                     s.reload_from_store();
                     crate::onboarding::resume(s);
                 });
             }
             Err(pm_cloud::Error::DeviceLimit { limit }) => {
+                c.sign_in_oauth.clear_if(seq);
                 c.handle.update(move |s, _| {
+                    if s.sign_in_seq != seq {
+                        return;
+                    }
                     s.sign_in = None;
+                    s.sign_in_seq = 0;
+                    s.sign_in_url.clear();
+                    s.sign_in_received = false;
+                    s.sign_in_started_at = None;
+                    s.sign_in_focus_returned_at = None;
+                    s.sign_in_abandoned = false;
                     s.phase = Phase::Welcome;
                     s.limit = Some(crate::account::Limit::Devices { limit });
                 });
             }
             Err(e) => {
                 let msg = e.to_string();
-                c.handle.update(move |s, _| s.sign_in_error = Some(msg));
+                c.sign_in_oauth.clear_if(seq);
+                c.handle.update(move |s, _| {
+                    if s.sign_in_seq == seq {
+                        s.sign_in_received = false;
+                        s.sign_in_error = Some(msg);
+                    }
+                });
             }
         }
     });
+    ctx.sign_in_oauth.replace(seq, None, jh.abort_handle());
 }
 
 /// Opens Polar checkout for Penmail Plus in the browser (signed in), else the pricing page.
@@ -1758,46 +1885,99 @@ pub fn add_resend_account(new: NewResend) {
     });
 }
 
+/// Outcome of a cancellable Microsoft browser sign-in attempt.
+enum MicrosoftOAuthOutcome<T> {
+    Done(T),
+    CancelledLocally,
+    CancelledInBrowser,
+    TimedOut,
+    Failed(String),
+}
+
 /// Signs in to Microsoft in the browser (loopback redirect, PKCE), checks the mailbox, then saves
-/// the account with its refresh token in the Keychain and starts syncing it.
-pub fn add_microsoft_account(login_hint: Option<String>) {
+/// the account with its refresh token in the Keychain and starts syncing it. Cancels any prior
+/// attempt and ignores results if `seq` is superseded or cancelled.
+pub fn add_microsoft_account(seq: u64, login_hint: Option<String>) {
     let Some(ctx) = ctx() else { return };
+    ctx.add_microsoft_oauth.cancel();
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
     let c = ctx.clone();
-    ctx.rt.spawn(async move {
-        let fail = |c: &Arc<Ctx>, msg: String| c.handle.update(move |s, _| s.add.fail(msg));
-        let res: Result<Account, String> = async {
-            use pm_sync::graph::oauth;
-            let lb = oauth::Loopback::bind().await.map_err(|e| e.to_string())?;
-            let attempt = oauth::Attempt::new(&lb.redirect_uri, login_hint.as_deref()).map_err(|e| e.to_string())?;
+    let jh = ctx.rt.spawn(async move {
+        use pm_sync::graph::oauth::{self, RedirectOutcome, WaitOutcome};
+
+        let outcome: MicrosoftOAuthOutcome<Account> = async {
+            let lb = match oauth::Loopback::bind().await {
+                Ok(lb) => lb,
+                Err(e) => return MicrosoftOAuthOutcome::Failed(e.to_string()),
+            };
+            let attempt = match oauth::Attempt::new(&lb.redirect_uri, login_hint.as_deref()) {
+                Ok(a) => a,
+                Err(e) => return MicrosoftOAuthOutcome::Failed(e.to_string()),
+            };
             let url = attempt.url.clone();
             c.handle.update(move |s, tx| {
-                s.add.oauth_url = Some(url.clone());
-                crate::ui::parts::open(tx, &url);
+                if s.add.apply_oauth_url(seq, url.clone()) {
+                    crate::ui::parts::open(tx, &url);
+                }
             });
-            let query = lb.wait(Duration::from_secs(600)).await.map_err(|e| e.to_string())?;
-            let code = attempt.accept(&query).map_err(|e| e.to_string())?;
+            let query = match lb
+                .wait_cancellable(oauth::OAUTH_TIMEOUT, async move {
+                    let _ = cancel_rx.await;
+                })
+                .await
+            {
+                Ok(WaitOutcome::Redirect(q)) => q,
+                Ok(WaitOutcome::Cancelled) => return MicrosoftOAuthOutcome::CancelledLocally,
+                Err(pm_sync::Error::Timeout(_)) => return MicrosoftOAuthOutcome::TimedOut,
+                Err(e) => return MicrosoftOAuthOutcome::Failed(e.to_string()),
+            };
+            if !c.add_microsoft_oauth.is_current(seq) {
+                return MicrosoftOAuthOutcome::CancelledLocally;
+            }
+            c.handle.update(move |s, _| {
+                s.add.mark_oauth_received(seq);
+            });
+            let code = match attempt.accept_redirect(&query) {
+                Ok(RedirectOutcome::Code(code)) => code,
+                Ok(RedirectOutcome::Cancelled(_)) => return MicrosoftOAuthOutcome::CancelledInBrowser,
+                Err(e) => return MicrosoftOAuthOutcome::Failed(e.to_string()),
+            };
             let http = reqwest::Client::new();
-            let tokens = oauth::exchange(&http, &oauth::token_url(), &attempt, &code).await.map_err(|e| e.to_string())?;
-            let refresh = tokens.refresh.ok_or("Microsoft didn't return a refresh token")?;
+            let tokens = match oauth::exchange(&http, &oauth::token_url(), &attempt, &code).await {
+                Ok(t) => t,
+                Err(e) => return MicrosoftOAuthOutcome::Failed(e.to_string()),
+            };
+            let Some(refresh) = tokens.refresh else {
+                return MicrosoftOAuthOutcome::Failed("Microsoft didn't return a refresh token".into());
+            };
             // Who signed in.
-            let me: serde_json::Value = http
+            let me_res = http
                 .get(format!("{}/me?$select=displayName,mail,userPrincipalName", pm_sync::graph::GRAPH))
                 .bearer_auth(tokens.access.as_str())
                 .send()
-                .await
-                .map_err(|e| e.to_string())?
-                .json()
-                .await
-                .map_err(|e| e.to_string())?;
-            let email =
-                me["mail"].as_str().or(me["userPrincipalName"].as_str()).ok_or("Microsoft didn't say which mailbox this is")?.to_owned();
+                .await;
+            let me: serde_json::Value = match me_res {
+                Ok(r) => match r.json().await {
+                    Ok(v) => v,
+                    Err(e) => return MicrosoftOAuthOutcome::Failed(e.to_string()),
+                },
+                Err(e) => return MicrosoftOAuthOutcome::Failed(e.to_string()),
+            };
+            let Some(email) = me["mail"].as_str().or(me["userPrincipalName"].as_str()).map(str::to_owned) else {
+                return MicrosoftOAuthOutcome::Failed("Microsoft didn't say which mailbox this is".into());
+            };
             let name = me["displayName"].as_str().map(str::to_owned);
             let existing = c.existing(ProviderKind::Graph, &email).await;
-            if existing.is_none() {
-                c.mailbox_allowed(&email).await?;
+            if existing.is_none()
+                && let Err(msg) = c.mailbox_allowed(&email).await
+            {
+                return MicrosoftOAuthOutcome::Failed(msg);
+            }
+            if !c.add_microsoft_oauth.is_current(seq) {
+                return MicrosoftOAuthOutcome::CancelledLocally;
             }
             let c2 = c.clone();
-            tokio::task::spawn_blocking(move || -> Result<Account, String> {
+            match tokio::task::spawn_blocking(move || -> Result<Account, String> {
                 let store = open_store(&c2).ok_or("couldn't open the local store")?;
                 let account = Account {
                     id: match &existing {
@@ -1830,23 +2010,52 @@ pub fn add_microsoft_account(login_hint: Option<String>) {
                 Ok(account)
             })
             .await
-            .map_err(|e| e.to_string())?
+            {
+                Ok(Ok(account)) => MicrosoftOAuthOutcome::Done(account),
+                Ok(Err(msg)) => MicrosoftOAuthOutcome::Failed(msg),
+                Err(e) => MicrosoftOAuthOutcome::Failed(e.to_string()),
+            }
         }
         .await;
-        match res {
-            Ok(account) => {
+
+        let current = c.add_microsoft_oauth.is_current(seq);
+        c.add_microsoft_oauth.clear_if(seq);
+        if !current {
+            return;
+        }
+        match outcome {
+            MicrosoftOAuthOutcome::Done(account) => {
                 let id = account.id.clone();
                 let key = crate::rules::mailbox_key(&account);
                 c.handle.update(move |s, tx| {
+                    if !s.add.is_active_oauth(seq) {
+                        return;
+                    }
                     s.prefs.account_prefs_mut(&key).provider_choice = Some(crate::state::ProviderChoice::Microsoft);
                     mailbox_added(s, tx, &id);
                 });
                 crate::sync::kick();
                 spawn_account(&c, account);
             }
-            Err(msg) => fail(&c, msg),
+            MicrosoftOAuthOutcome::CancelledLocally => {}
+            MicrosoftOAuthOutcome::CancelledInBrowser => {
+                c.handle.update(move |s, _| {
+                    s.add.finish_oauth_browser_cancelled(seq);
+                });
+            }
+            MicrosoftOAuthOutcome::TimedOut => {
+                c.handle.update(move |s, _| {
+                    s.add.finish_oauth_timeout(seq);
+                });
+            }
+            MicrosoftOAuthOutcome::Failed(msg) => {
+                c.handle.update(move |s, _| {
+                    s.add.fail_oauth(seq, msg);
+                });
+            }
         }
     });
+    ctx.add_microsoft_oauth.replace(seq, Some(cancel_tx), jh.abort_handle());
 }
 
 impl Ctx {
@@ -2504,44 +2713,107 @@ pub fn check_all_accounts() {
 }
 
 /// Microsoft Graph PKCE re-authentication for an existing account (prefills `login_hint`).
-pub fn reauth_microsoft(account: Account) {
+/// Cancellable via [`cancel_reauth_microsoft`]; stale `seq` results are ignored.
+pub fn reauth_microsoft(seq: u64, account: Account) {
     let Some(ctx) = ctx() else { return };
+    ctx.reauth_microsoft_oauth.cancel();
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
     let c = ctx.clone();
-    ctx.rt.spawn(async move {
-        let res: Result<(), String> = async {
-            use pm_sync::graph::oauth;
-            let lb = oauth::Loopback::bind().await.map_err(|e| e.to_string())?;
-            let attempt = oauth::Attempt::new(&lb.redirect_uri, Some(&account.email)).map_err(|e| e.to_string())?;
+    let jh = ctx.rt.spawn(async move {
+        use pm_sync::graph::oauth::{self, RedirectOutcome, WaitOutcome};
+
+        let outcome: MicrosoftOAuthOutcome<()> = async {
+            let lb = match oauth::Loopback::bind().await {
+                Ok(lb) => lb,
+                Err(e) => return MicrosoftOAuthOutcome::Failed(e.to_string()),
+            };
+            let attempt = match oauth::Attempt::new(&lb.redirect_uri, Some(&account.email)) {
+                Ok(a) => a,
+                Err(e) => return MicrosoftOAuthOutcome::Failed(e.to_string()),
+            };
             let url = attempt.url.clone();
             c.handle.update(move |s, tx| {
-                if let Some(r) = s.sys.reauth.as_mut() {
-                    r.oauth_url = Some(url.clone());
+                if s.apply_reauth_oauth_url(seq, url.clone()) {
+                    crate::ui::parts::open(tx, &url);
                 }
-                crate::ui::parts::open(tx, &url);
             });
-            let query = lb.wait(Duration::from_secs(600)).await.map_err(|e| e.to_string())?;
-            let code = attempt.accept(&query).map_err(|e| e.to_string())?;
+            let query = match lb
+                .wait_cancellable(oauth::OAUTH_TIMEOUT, async move {
+                    let _ = cancel_rx.await;
+                })
+                .await
+            {
+                Ok(WaitOutcome::Redirect(q)) => q,
+                Ok(WaitOutcome::Cancelled) => return MicrosoftOAuthOutcome::CancelledLocally,
+                Err(pm_sync::Error::Timeout(_)) => return MicrosoftOAuthOutcome::TimedOut,
+                Err(e) => return MicrosoftOAuthOutcome::Failed(e.to_string()),
+            };
+            if !c.reauth_microsoft_oauth.is_current(seq) {
+                return MicrosoftOAuthOutcome::CancelledLocally;
+            }
+            c.handle.update(move |s, _| {
+                s.mark_reauth_oauth_received(seq);
+            });
+            let code = match attempt.accept_redirect(&query) {
+                Ok(RedirectOutcome::Code(code)) => code,
+                Ok(RedirectOutcome::Cancelled(_)) => return MicrosoftOAuthOutcome::CancelledInBrowser,
+                Err(e) => return MicrosoftOAuthOutcome::Failed(e.to_string()),
+            };
             let http = reqwest::Client::new();
-            let tokens = oauth::exchange(&http, &oauth::token_url(), &attempt, &code).await.map_err(|e| e.to_string())?;
-            let refresh = tokens.refresh.ok_or("Microsoft didn't return a refresh token")?;
-            c.secrets.set(&account.credential_service(), &account.email, refresh.as_bytes(), Scope::Device).map_err(|e| e.to_string())?;
+            let tokens = match oauth::exchange(&http, &oauth::token_url(), &attempt, &code).await {
+                Ok(t) => t,
+                Err(e) => return MicrosoftOAuthOutcome::Failed(e.to_string()),
+            };
+            let Some(refresh) = tokens.refresh else {
+                return MicrosoftOAuthOutcome::Failed("Microsoft didn't return a refresh token".into());
+            };
+            if !c.reauth_microsoft_oauth.is_current(seq) {
+                return MicrosoftOAuthOutcome::CancelledLocally;
+            }
+            if let Err(e) = c.secrets.set(&account.credential_service(), &account.email, refresh.as_bytes(), Scope::Device) {
+                return MicrosoftOAuthOutcome::Failed(e.to_string());
+            }
             let c2 = c.clone();
             let aid = account.id.clone();
             let now = crate::compose::now();
             let _ = tokio::task::spawn_blocking(move || open_store(&c2).map(|s| s.requeue_account_drafts(&aid, now))).await;
-            Ok(())
+            MicrosoftOAuthOutcome::Done(())
         }
         .await;
-        match res {
-            Ok(()) => {
+
+        let current = c.reauth_microsoft_oauth.is_current(seq);
+        c.reauth_microsoft_oauth.clear_if(seq);
+        if !current {
+            return;
+        }
+        match outcome {
+            MicrosoftOAuthOutcome::Done(()) => {
                 let id = account.id.clone();
-                c.handle.update(move |s, _| s.reauth_succeeded(&id));
+                c.handle.update(move |s, _| {
+                    s.reauth_succeeded_for_seq(seq, &id);
+                });
                 c.outbox.notify_one();
                 spawn_account(&c, account);
             }
-            Err(msg) => c.handle.update(move |s, _| s.reauth_failed(msg)),
+            MicrosoftOAuthOutcome::CancelledLocally => {}
+            MicrosoftOAuthOutcome::CancelledInBrowser => {
+                c.handle.update(move |s, _| {
+                    s.finish_reauth_browser_cancelled(seq);
+                });
+            }
+            MicrosoftOAuthOutcome::TimedOut => {
+                c.handle.update(move |s, _| {
+                    s.finish_reauth_timeout(seq);
+                });
+            }
+            MicrosoftOAuthOutcome::Failed(msg) => {
+                c.handle.update(move |s, _| {
+                    s.reauth_failed_for_seq(seq, msg);
+                });
+            }
         }
     });
+    ctx.reauth_microsoft_oauth.replace(seq, Some(cancel_tx), jh.abort_handle());
 }
 
 /// IMAP app-password re-entry: verifies against the server before updating the Keychain, then

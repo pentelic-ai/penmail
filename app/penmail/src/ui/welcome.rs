@@ -13,12 +13,19 @@ const PRIVACY: &str = "https://pentelic.ai/privacy";
 const TERMS: &str = "https://pentelic.ai/terms";
 const SOURCE: &str = "https://github.com/pentelic-ai/penmail";
 
-/// Starts sign-in: makes the PKCE attempt, opens the browser, shows the waiting screen.
+/// Starts (or restarts) sign-in: cancels any prior pending wait, makes a fresh PKCE attempt,
+/// opens the browser, and shows the waiting screen.
 pub fn start_sign_in(s: &mut AppState, tx: &mut Tx) {
+    crate::worker::cancel_sign_in();
     let Some(attempt) = crate::worker::begin_sign_in(crate::state::device_name()) else { return };
+    s.sign_in_seq = crate::state::next_oauth_seq();
     s.sign_in_url = attempt.url();
     s.sign_in = Some(attempt);
     s.sign_in_error = None;
+    s.sign_in_received = false;
+    s.sign_in_started_at = Some(tx.clock());
+    s.sign_in_focus_returned_at = None;
+    s.sign_in_abandoned = false;
     s.copied = false;
     s.phase = Phase::Waiting;
     if !rune::is_headless() {
@@ -174,6 +181,12 @@ pub fn waiting(s: &AppState, i: &Ink) -> El {
             .color(i.danger)
             .wrap()
             .align(rune::Align::Center),
+        None if s.sign_in_abandoned => text("Still signing in? If you closed the browser, cancel or open the browser again.")
+            .key("sign-in-abandoned")
+            .font(sans(size::SM, 400.0))
+            .color(i.emphasis)
+            .wrap()
+            .align(rune::Align::Center),
         None => {
             text("Browser didn't open? Copy the link and paste it into any browser on this Mac.").font(sans(size::SM, 400.0)).color(i.muted)
         }
@@ -201,11 +214,7 @@ pub fn waiting(s: &AppState, i: &Ink) -> El {
                 .gap(12.0)
                 .center_y()
                 .child(button(i, "cancel", "Cancel", Some("esc"), Tone::Quiet, Size::Md).on_press(cancel))
-                .child(button(i, "open-again", "Open browser again", None, Tone::Ghost, Size::Md).on_press_tx(
-                    |s: &mut AppState, tx: &mut Tx| {
-                        parts::open(tx, &s.sign_in_url);
-                    },
-                )),
+                .child(button(i, "open-again", "Open browser again", None, Tone::Ghost, Size::Md).on_press_tx(start_sign_in)),
         );
     let main =
         col().w_full().items_center().justify_center().px(48.0).pb(24.0).child(content).on_escape(|s: &mut AppState, _: &mut Tx| cancel(s));
@@ -219,7 +228,15 @@ pub fn waiting(s: &AppState, i: &Ink) -> El {
 }
 
 pub fn cancel(s: &mut AppState) {
+    crate::worker::cancel_sign_in();
     s.sign_in = None;
+    s.sign_in_seq = 0;
+    s.sign_in_url.clear();
     s.sign_in_error = None;
+    s.sign_in_received = false;
+    s.sign_in_started_at = None;
+    s.sign_in_focus_returned_at = None;
+    s.sign_in_abandoned = false;
+    s.copied = false;
     s.phase = Phase::Welcome;
 }
