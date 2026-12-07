@@ -8,6 +8,7 @@ use pm_core::{Attachment, AuthTone, CalendarInvite, MessageId, MessageMeta, Rsvp
 use rune::{El, ScrollPos, ScrollSource, ScrollSpec, Tx, col, el, icon, row, text};
 
 use crate::icons;
+use crate::keys::Command;
 use crate::motion::{self, Enter};
 use crate::reader_state::{
     CodeLine, ForwardedExcerpt, HtmlCanvasPreview, InlineImagePreview, InlineSchematic, InlineSpan, LinkCard, PlainBlock, SummarySlot,
@@ -17,6 +18,7 @@ use crate::state::AppState;
 use crate::theme::{Ink, account_hue, mono, paper_ink, sans, size};
 use crate::ui::parts::{self, ProviderBadgeSize, Size, Tone, account_dot, avatar, button, kbd, label, provider_badge};
 use crate::ui::quick_look::file_icon;
+use crate::ui::tooltip;
 
 use super::row::{now, short_time};
 
@@ -51,6 +53,9 @@ fn earlier_row(s: &AppState, i: &Ink, m: &MessageMeta, now: i64) -> El {
         if focused {
             r = r.child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(2.0).fill(i.accent));
         }
+        let r = tooltip::cmd_label(r, &s.keymap, format!("Expand message from {from}"), Command::ToggleThreadMessage);
+        let r = tooltip::cmd_row(r, &s.keymap, Command::NextThreadMessage);
+        let r = tooltip::cmd_row(r, &s.keymap, Command::PrevThreadMessage);
         let sender_el = if unread {
             row()
                 .w(104.0)
@@ -87,6 +92,9 @@ fn earlier_row(s: &AppState, i: &Ink, m: &MessageMeta, now: i64) -> El {
     if focused {
         header = header.child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(2.0).fill(i.accent));
     }
+    let header = tooltip::cmd_label(header, &s.keymap, format!("Collapse message from {from}"), Command::ToggleThreadMessage);
+    let header = tooltip::cmd_row(header, &s.keymap, Command::NextThreadMessage);
+    let header = tooltip::cmd_row(header, &s.keymap, Command::PrevThreadMessage);
     col()
         .key(format!("earlier-open-{}", m.id.as_str().replace('/', "-")))
         .w_full()
@@ -222,22 +230,29 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
 
     // Route bar (`ReadRouteBar`): provider badge, "Landed in <addr> · <provider>", SPF/DKIM/DMARC badge.
     // F (`states-03`): offline, the route's right side says how fresh the cached copy is.
-    let auth_badge: El = match s.reader.auth.as_ref().and_then(pm_core::AuthResults::badge).filter(|_| s.sys.network_online) {
-        Some((label_text, AuthTone::Pass)) => row()
-            .key("auth-badge")
-            .gap(6.0)
-            .center_y()
-            .child(icon(&icons::CHECK, 14.0).color(i.success))
-            .child(text(label_text).font(mono(size::XS)).color(i.success)),
-        Some((label_text, AuthTone::Warn)) => row()
-            .key("auth-badge")
-            .gap(6.0)
-            .center_y()
-            .child(icon(&icons::ALERT_TRIANGLE, 14.0).color(i.warning))
-            .child(text(label_text).font(mono(size::XS)).color(i.warning)),
-        Some((label_text, AuthTone::Neutral)) => {
-            row().key("auth-badge").gap(6.0).center_y().child(text(label_text).font(mono(size::XS)).color(i.muted))
-        }
+    let auth_badge: El = match s.reader.auth.as_ref().filter(|_| s.sys.network_online).and_then(|a| a.badge().map(|b| (a, b))) {
+        Some((auth, (label_text, AuthTone::Pass))) => tooltip::auth_badge(
+            row()
+                .key("auth-badge")
+                .gap(6.0)
+                .center_y()
+                .child(icon(&icons::CHECK, 14.0).color(i.success))
+                .child(text(label_text).font(mono(size::XS)).color(i.success)),
+            auth,
+        ),
+        Some((auth, (label_text, AuthTone::Warn))) => tooltip::auth_badge(
+            row()
+                .key("auth-badge")
+                .gap(6.0)
+                .center_y()
+                .child(icon(&icons::ALERT_TRIANGLE, 14.0).color(i.warning))
+                .child(text(label_text).font(mono(size::XS)).color(i.warning)),
+            auth,
+        ),
+        Some((auth, (label_text, AuthTone::Neutral))) => tooltip::auth_badge(
+            row().key("auth-badge").gap(6.0).center_y().child(text(label_text).font(mono(size::XS)).color(i.muted)),
+            auth,
+        ),
         // F (`states-03`): offline, the route says how fresh the cached copy is.
         None if !s.sys.network_online => text(s.cached_sync_label()).font(mono(size::XS)).color(i.muted).truncate(),
         None => text(format!("replies as {}", it.account_email)).font(mono(size::XS)).color(i.muted).truncate(),
@@ -298,7 +313,7 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
             .child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(2.0).fill(i.warning))
             .child(icon(&icons::IMAGE_OFF, 14.0).color(i.warning))
             .child(text("Remote images blocked").font(sans(size::XS, 400.0)).color(i.emphasis).grow(1.0).min_w(0.0).truncate())
-            .child(
+            .child(tooltip::cmd_label(
                 row()
                     .key("load-images")
                     .role("button")
@@ -313,13 +328,17 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
                     .border(1.0, i.border_strong)
                     .on_press(AppState::load_remote_images_once)
                     .child(text("Load images").font(sans(size::XS, 500.0)).color(i.ink)),
-            );
+                &s.keymap,
+                "Load remote images for this message",
+                Command::LoadRemoteImages,
+            ));
         if let Some(dom) = domain {
             bar = bar.child(text("·").font(mono(size::XS)).color(i.icon)).child(
                 row()
                     .key("always-load-images")
                     .role("button")
                     .label(format!("Always load remote images for {dom}"))
+                    .help(format!("Always load remote images from {dom}"))
                     .focusable(true)
                     .h(22.0)
                     .px(6.0)
@@ -404,6 +423,13 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
                     gap_row = gap_row
                         .child(el().grow(1.0).h(1.0).fill(i.border))
                         .child(text(gap.dates.clone()).font(mono(size::XS)).color(i.muted));
+                    let gap_row = tooltip::cmd_label(
+                        gap_row,
+                        &s.keymap,
+                        format!("Expand {} collapsed {noun}", gap.count),
+                        Command::ToggleThreadMessage,
+                    );
+                    let gap_row = tooltip::cmd_row(gap_row, &s.keymap, Command::ToggleExpandThread);
                     earlier = earlier.child(gap_row);
                 }
                 earlier = earlier.child(earlier_row(s, i, e, now));
@@ -427,6 +453,11 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
 
     let open_focused = s.reader.focused_thread_item == Some(ThreadNavTarget::OpenMessage);
     let mut head = row().key("reader-open-head").w_full().mt(if has_earlier { 0.0 } else { 8.0 }).pt(12.0).pb(10.0).gap(12.0).items_start();
+    if has_earlier {
+        head = tooltip::cmd(head, &s.keymap, Command::PrevThreadMessage);
+        head = tooltip::cmd_row(head, &s.keymap, Command::NextThreadMessage);
+        head = tooltip::cmd_row(head, &s.keymap, Command::ToggleExpandThread);
+    }
     if open_focused {
         head = head.child(el().pin(Some(10.0), Some(10.0), None, Some(-8.0)).w(2.0).fill(i.accent));
     }
@@ -757,10 +788,19 @@ fn docked_reply_slot(s: &AppState, i: &Ink, hue: u8, account_email: &str) -> Opt
                                     .child(account_dot(hue, 6.0))
                                     .child(text(format!("Forward as {account_email}")).font(mono(size::XS)).color(i.muted).truncate()),
                             )
-                            .child(
-                                button(i, "docked-forward-btn", "Forward", Some("F"), Tone::Ghost, Size::Sm)
-                                    .on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::Forward)),
-                            ),
+                            .child(tooltip::cmd(
+                                button(
+                                    i,
+                                    "docked-forward-btn",
+                                    "Forward",
+                                    Some(&s.keymap.shortcut_string(Command::Forward)),
+                                    Tone::Ghost,
+                                    Size::Sm,
+                                )
+                                .on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::Forward)),
+                                &s.keymap,
+                                Command::Forward,
+                            )),
                     ),
             );
         return Some(strip);
@@ -796,9 +836,13 @@ fn docked_reply_slot(s: &AppState, i: &Ink, hue: u8, account_email: &str) -> Opt
                 .child(text(format!("{account_email}…")).font(mono(size::XS)).color(i.emphasis).truncate()),
         );
 
+    let fwd_k = s.keymap.shortcut_string(Command::Forward);
+    let arch_k = s.keymap.shortcut_string(Command::Archive);
+    let reply_k = s.keymap.shortcut_string(Command::Reply);
+    let reply_all_k = s.keymap.shortcut_string(Command::ReplyAll);
     if is_receipt_prompt {
         trigger = trigger
-            .child(
+            .child(tooltip::cmd(
                 row()
                     .key("docked-hint-forward")
                     .role("button")
@@ -807,10 +851,12 @@ fn docked_reply_slot(s: &AppState, i: &Ink, hue: u8, account_email: &str) -> Opt
                     .gap(6.0)
                     .center_y()
                     .on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::Forward))
-                    .child(kbd(i, "F"))
+                    .child(kbd(i, &fwd_k))
                     .child(text("Forward").font(sans(size::XS, 400.0)).color(i.muted)),
-            )
-            .child(
+                &s.keymap,
+                Command::Forward,
+            ))
+            .child(tooltip::cmd(
                 row()
                     .key("docked-hint-archive")
                     .role("button")
@@ -820,12 +866,14 @@ fn docked_reply_slot(s: &AppState, i: &Ink, hue: u8, account_email: &str) -> Opt
                     .gap(6.0)
                     .center_y()
                     .on_press(AppState::archive)
-                    .child(kbd(i, "E"))
+                    .child(kbd(i, &arch_k))
                     .child(text("Archive").font(sans(size::XS, 400.0)).color(i.muted)),
-            );
+                &s.keymap,
+                Command::Archive,
+            ));
     } else {
         trigger = trigger
-            .child(
+            .child(tooltip::cmd(
                 row()
                     .key("docked-hint-reply")
                     .role("button")
@@ -834,10 +882,12 @@ fn docked_reply_slot(s: &AppState, i: &Ink, hue: u8, account_email: &str) -> Opt
                     .gap(6.0)
                     .center_y()
                     .on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::Reply))
-                    .child(kbd(i, "R"))
+                    .child(kbd(i, &reply_k))
                     .child(text("Reply").font(sans(size::XS, 400.0)).color(i.muted)),
-            )
-            .child(
+                &s.keymap,
+                Command::Reply,
+            ))
+            .child(tooltip::cmd(
                 row()
                     .key("docked-hint-reply-all")
                     .role("button")
@@ -847,10 +897,12 @@ fn docked_reply_slot(s: &AppState, i: &Ink, hue: u8, account_email: &str) -> Opt
                     .gap(6.0)
                     .center_y()
                     .on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::ReplyAll))
-                    .child(kbd(i, "A"))
+                    .child(kbd(i, &reply_all_k))
                     .child(text("Reply all").font(sans(size::XS, 400.0)).color(i.muted)),
-            )
-            .child(
+                &s.keymap,
+                Command::ReplyAll,
+            ))
+            .child(tooltip::cmd(
                 row()
                     .key("docked-hint-forward")
                     .role("button")
@@ -860,9 +912,11 @@ fn docked_reply_slot(s: &AppState, i: &Ink, hue: u8, account_email: &str) -> Opt
                     .gap(6.0)
                     .center_y()
                     .on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::Forward))
-                    .child(kbd(i, "F"))
+                    .child(kbd(i, &fwd_k))
                     .child(text("Forward").font(sans(size::XS, 400.0)).color(i.muted)),
-            );
+                &s.keymap,
+                Command::Forward,
+            ));
     }
 
     Some(
@@ -1115,6 +1169,7 @@ fn html_canvas_preview(i: &Ink, preview: &HtmlCanvasPreview, show_blocked_banner
                 .gap(10.0)
                 .fill(p.subtle)
                 .border(1.0, p.border)
+                .help("Blocked to protect your privacy. Click Load images above to show.")
                 .child(
                     row()
                         .grow(1.0)
@@ -1388,6 +1443,7 @@ fn inline_image_grid(i: &Ink, msg_id: &MessageId, previews: &[InlineImagePreview
                 .key(format!("inline-img-{idx}"))
                 .role("button")
                 .label(format!("Preview {}", p.filename))
+                .help(format!("Quick Look {}", p.filename))
                 .focusable(true)
                 .grow(1.0)
                 .min_w(0.0)
@@ -1427,7 +1483,7 @@ fn attachments_view(s: &AppState, i: &Ink, msg_id: &MessageId) -> Option<El> {
         let drag_msg = msg_id.clone();
         let drag_att = att.id.clone();
         return Some(
-            row().w_full().mt(16.0).gap(8.0).child(
+            row().w_full().mt(16.0).gap(8.0).child(tooltip::cmd_label(
                 row()
                     .key("att-tile-0")
                     .role("button")
@@ -1445,7 +1501,10 @@ fn attachments_view(s: &AppState, i: &Ink, msg_id: &MessageId) -> Option<El> {
                     .child(icon(&icons::PAPERCLIP, 14.0).color(if active { i.accent } else { i.icon }))
                     .child(text(att.filename.clone()).font(sans(size::XS, 400.0)).color(if active { i.ink } else { i.emphasis }))
                     .child(text(pm_core::format_size(att.size)).font(mono(size::XS)).color(i.muted)),
-            ),
+                &s.keymap,
+                format!("Quick Look {}", att.filename),
+                Command::QuickLook,
+            )),
         );
     }
 
@@ -1457,6 +1516,7 @@ fn attachments_view(s: &AppState, i: &Ink, msg_id: &MessageId) -> Option<El> {
                     .key("att-download-all")
                     .role("button")
                     .label("Download all attachments")
+                    .help("Save all attachments to your Mac")
                     .focusable(true)
                     .px(4.0)
                     .h(20.0)
@@ -1492,6 +1552,7 @@ fn attachment_card(i: &Ink, msg_id: &MessageId, att: &Attachment, idx: usize, me
         .key(format!("att-tile-{idx}"))
         .role("button")
         .label(format!("Preview {}", att.filename))
+        .help(format!("Quick Look {}", att.filename))
         .focusable(true)
         .grow(1.0)
         .min_w(0.0)

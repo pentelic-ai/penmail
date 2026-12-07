@@ -5,6 +5,7 @@
 use pm_core::{DraftKind, MailboxRole, MessageId};
 use rune::{TextEdit, Tx};
 
+use crate::keys::Command;
 use crate::settings;
 use crate::state::{AppState, Folder};
 
@@ -171,24 +172,25 @@ impl Palette {
 /// Curated default palette rows when the input is empty (`command-01-palette.html`).
 pub fn default_rows(s: &AppState) -> Vec<Item> {
     let mut v = Vec::new();
+    let key_for = |c: Command| s.keymap.shortcut_string(c);
     if let Some(it) = s.selected_item() {
         let who = it.meta.from.as_ref().map(|f| f.display().to_owned()).unwrap_or_default();
         v.push(Item {
             group: "Suggested",
-            title: format!("Reply as {}", it.account_email),
+            title: format!("{} as {}", Command::Reply.label(), it.account_email),
             hint: format!("{who} · {}", it.meta.subject),
             meta: String::new(),
-            keys: "R".into(),
+            keys: key_for(Command::Reply),
             icon: RowIcon::Reply,
             has_submenu: false,
             cmd: Cmd::Answer(DraftKind::Reply),
         });
         v.push(Item {
             group: "Suggested",
-            title: "Snooze conversation…".into(),
+            title: Command::Snooze.label().into(),
             hint: "Pick a return time".into(),
             meta: String::new(),
-            keys: "H".into(),
+            keys: key_for(Command::Snooze),
             icon: RowIcon::Clock,
             has_submenu: true,
             cmd: Cmd::OpenSubmenu(SubmenuKind::Snooze),
@@ -197,10 +199,10 @@ pub fn default_rows(s: &AppState) -> Vec<Item> {
     let n_acc = s.accounts.len();
     v.push(Item {
         group: "Go to",
-        title: "All Inboxes".into(),
+        title: Command::GoInbox.label().into(),
         hint: format!("Unified view across {n_acc} mailbox{}", if n_acc == 1 { "" } else { "es" }),
         meta: if s.unread > 0 { s.unread.to_string() } else { String::new() },
-        keys: "G I".into(),
+        keys: key_for(Command::GoInbox),
         icon: RowIcon::Inbox,
         has_submenu: false,
         cmd: Cmd::Go(Folder::AllInboxes),
@@ -208,40 +210,40 @@ pub fn default_rows(s: &AppState) -> Vec<Item> {
     let nr = s.needs_reply_badge_count();
     v.push(Item {
         group: "Go to",
-        title: "Needs reply".into(),
+        title: Command::GoNeedsReply.label().into(),
         hint: "Threads waiting on you".into(),
         meta: if nr > 0 { nr.to_string() } else { String::new() },
-        keys: "G N".into(),
+        keys: key_for(Command::GoNeedsReply),
         icon: RowIcon::Reply,
         has_submenu: false,
         cmd: Cmd::GoNeedsReply,
     });
     v.push(Item {
         group: "Go to",
-        title: "Search all mailboxes".into(),
+        title: Command::FocusSearch.label().into(),
         hint: "Operators, facets and local index".into(),
         meta: String::new(),
-        keys: "/".into(),
+        keys: key_for(Command::FocusSearch),
         icon: RowIcon::Search,
         has_submenu: false,
         cmd: Cmd::Search(String::new()),
     });
     v.push(Item {
         group: "Actions",
-        title: "Compose new message".into(),
+        title: Command::Compose.label().into(),
         hint: "Start a draft from active mailbox".into(),
         meta: String::new(),
-        keys: "C".into(),
+        keys: key_for(Command::Compose),
         icon: RowIcon::Pen,
         has_submenu: false,
         cmd: Cmd::Compose,
     });
     v.push(Item {
         group: "Actions",
-        title: "Archive conversation".into(),
-        hint: "Remove thread from All Inboxes".into(),
+        title: Command::Archive.label().into(),
+        hint: "Remove conversation from Inbox".into(),
         meta: String::new(),
-        keys: "E".into(),
+        keys: key_for(Command::Archive),
         icon: RowIcon::Archive,
         has_submenu: false,
         cmd: Cmd::Archive,
@@ -249,10 +251,10 @@ pub fn default_rows(s: &AppState) -> Vec<Item> {
     let triage_left = s.items.len();
     v.push(Item {
         group: "Actions",
-        title: "Start keyboard triage".into(),
+        title: Command::StartTriage.label().into(),
         hint: format!("Inbox zero sprint · {triage_left} left"),
         meta: String::new(),
-        keys: "⇧T".into(),
+        keys: key_for(Command::StartTriage),
         icon: RowIcon::Zap,
         has_submenu: false,
         cmd: Cmd::StartTriage,
@@ -281,109 +283,120 @@ pub fn default_rows(s: &AppState) -> Vec<Item> {
 /// Every command the palette knows, for fuzzy filtering and the total command count in the footer.
 pub fn commands(s: &AppState) -> Vec<Item> {
     let mut v = Vec::new();
-    let mut add = |group, title: &str, hint: String, meta: String, keys: &str, icon, has_submenu, cmd| {
-        v.push(Item { group, title: title.to_owned(), hint, meta, keys: keys.to_owned(), icon, has_submenu, cmd });
+    let km = &s.keymap;
+    let key_for = |c: Command| km.shortcut_string(c);
+    let mut add = |group, title: &str, hint: String, meta: String, keys: String, icon, has_submenu, cmd| {
+        v.push(Item { group, title: title.to_owned(), hint, meta, keys, icon, has_submenu, cmd });
     };
     let snoozed_meta = if s.snoozed_items.is_empty() { String::new() } else { s.snoozed_items.len().to_string() };
     if let Some(it) = s.selected_item() {
         let who = it.meta.from.as_ref().map(|f| f.display().to_owned()).unwrap_or_default();
         add(
             "Commands",
-            &format!("Reply as {}", it.account_email),
+            &format!("{} as {}", Command::Reply.label(), it.account_email),
             format!("{who} · {}", it.meta.subject),
             String::new(),
-            "R",
+            key_for(Command::Reply),
             RowIcon::Reply,
             false,
             Cmd::Answer(DraftKind::Reply),
         );
         add(
             "Commands",
-            "Reply all",
+            Command::ReplyAll.label(),
             "Include every recipient on this thread".into(),
             String::new(),
-            "A",
+            key_for(Command::ReplyAll),
             RowIcon::ReplyAll,
             false,
             Cmd::Answer(DraftKind::ReplyAll),
         );
         add(
             "Commands",
-            "Forward conversation",
-            "Send this thread to someone else".into(),
+            Command::Forward.label(),
+            "Forward conversation to someone else".into(),
             String::new(),
-            "F",
+            key_for(Command::Forward),
             RowIcon::Forward,
             false,
             Cmd::Answer(DraftKind::Forward),
         );
         add(
             "Commands",
-            "Archive conversation",
-            "Remove thread from All Inboxes".into(),
+            Command::Archive.label(),
+            "Remove conversation from Inbox".into(),
             String::new(),
-            "E",
+            key_for(Command::Archive),
             RowIcon::Archive,
             false,
             Cmd::Archive,
         );
         add(
             "Commands",
-            "Snooze until…",
+            Command::Snooze.label(),
             "Pick a return time".into(),
             String::new(),
-            "H",
+            key_for(Command::Snooze),
             RowIcon::Clock,
             true,
             Cmd::OpenSubmenu(SubmenuKind::Snooze),
         );
         add(
             "Commands",
-            "Unsnooze conversation",
+            Command::Unsnooze.label(),
             "Return thread to All Inboxes".into(),
             String::new(),
-            "⇧H",
+            key_for(Command::Unsnooze),
             RowIcon::RotateCcw,
             false,
             Cmd::Unsnooze,
         );
         add(
             "Commands",
-            "Move to folder…",
+            Command::Move.label(),
             "File conversation into a mailbox folder".into(),
             String::new(),
-            "V",
+            key_for(Command::Move),
             RowIcon::Folder,
             true,
             Cmd::OpenSubmenu(SubmenuKind::Move),
         );
-        add("Commands", "Move to Trash", "Send thread to Trash".into(), String::new(), "#", RowIcon::Trash, false, Cmd::Delete);
         add(
             "Commands",
-            if it.meta.flags.flagged { "Unstar conversation" } else { "Star conversation" },
-            "Toggle star flag".into(),
+            Command::Delete.label(),
+            "Move thread to Trash".into(),
             String::new(),
-            "S",
+            key_for(Command::Delete),
+            RowIcon::Trash,
+            false,
+            Cmd::Delete,
+        );
+        add(
+            "Commands",
+            Command::ToggleStar.label(),
+            if it.meta.flags.flagged { "Unstar this conversation".into() } else { "Star this conversation".into() },
+            String::new(),
+            key_for(Command::ToggleStar),
             RowIcon::Star,
             false,
             Cmd::Star,
         );
         add(
             "Commands",
-            if it.meta.flags.seen { "Mark unread" } else { "Mark read" },
-            "Toggle read state".into(),
+            Command::ToggleRead.label(),
+            if it.meta.flags.seen { "Mark unread".into() } else { "Mark read".into() },
             String::new(),
-            "U",
+            key_for(Command::ToggleRead),
             RowIcon::Mail,
             false,
             Cmd::ToggleRead,
         );
         add(
             "Commands",
-            "Unsubscribe sender",
+            Command::Unsubscribe.label(),
             "RFC 8058 one-click List-Unsubscribe".into(),
             String::new(),
-            "⇧X",
+            key_for(Command::Unsubscribe),
             RowIcon::RotateCcw,
             false,
             Cmd::Unsubscribe,
@@ -391,10 +404,10 @@ pub fn commands(s: &AppState) -> Vec<Item> {
     }
     add(
         "Commands",
-        "Go to Snoozed",
+        Command::GoSnoozed.label(),
         "Open Snoozed folder".into(),
         snoozed_meta,
-        "G S",
+        key_for(Command::GoSnoozed),
         RowIcon::ArrowRight,
         false,
         Cmd::Go(Folder::Snoozed),
@@ -404,57 +417,57 @@ pub fn commands(s: &AppState) -> Vec<Item> {
         "Set default snooze presets",
         "Customize morning and evening slots".into(),
         String::new(),
-        "⌘,",
+        key_for(Command::OpenSettings),
         RowIcon::Gear,
         false,
         Cmd::SnoozeSettings,
     );
     add(
         "Commands",
-        "Compose new message",
-        "Start a draft from active mailbox".into(),
+        Command::Compose.label(),
+        "Compose a draft from active mailbox".into(),
         String::new(),
-        "C",
+        key_for(Command::Compose),
         RowIcon::Pen,
         false,
         Cmd::Compose,
     );
     add(
         "Commands",
-        "Start keyboard triage",
+        Command::StartTriage.label(),
         format!("Inbox zero sprint · {} left", s.items.len()),
         String::new(),
-        "⇧T",
+        key_for(Command::StartTriage),
         RowIcon::Zap,
         false,
         Cmd::StartTriage,
     );
     add(
         "Commands",
-        "Undo last action",
+        Command::Undo.label(),
         "Revert the most recent triage or send".into(),
         String::new(),
-        "Z",
+        key_for(Command::Undo),
         RowIcon::RotateCcw,
         false,
         Cmd::Undo,
     );
     add(
         "Commands",
-        "Switch account HUD",
+        Command::OpenAccountHud.label(),
         "Quick-jump across connected accounts".into(),
         String::new(),
-        "⌘0",
+        key_for(Command::OpenAccountHud),
         RowIcon::Layers,
         false,
         Cmd::AccountHud,
     );
     add(
         "Commands",
-        "All Inboxes",
+        Command::GoInbox.label(),
         format!("Unified view across {} mailboxes", s.accounts.len()),
         if s.unread > 0 { s.unread.to_string() } else { String::new() },
-        "G I",
+        key_for(Command::GoInbox),
         RowIcon::Inbox,
         false,
         Cmd::Go(Folder::AllInboxes),
@@ -462,10 +475,10 @@ pub fn commands(s: &AppState) -> Vec<Item> {
     let nr = s.needs_reply_badge_count();
     add(
         "Commands",
-        "Needs reply",
+        Command::GoNeedsReply.label(),
         "Threads waiting on you".into(),
         if nr > 0 { nr.to_string() } else { String::new() },
-        "G N",
+        key_for(Command::GoNeedsReply),
         RowIcon::Reply,
         false,
         Cmd::GoNeedsReply,
@@ -473,10 +486,10 @@ pub fn commands(s: &AppState) -> Vec<Item> {
     if !s.sys.network_online || s.sys.outbox_count() > 0 {
         add(
             "Commands",
-            "Go to Outbox",
+            Command::GoOutbox.label(),
             "Queued, failed and scheduled sends".into(),
             format!("{} queued", s.sys.outbox_count()),
-            "G O",
+            key_for(Command::GoOutbox),
             RowIcon::ArrowRight,
             false,
             Cmd::Go(Folder::Outbox),
@@ -484,40 +497,40 @@ pub fn commands(s: &AppState) -> Vec<Item> {
     }
     add(
         "Commands",
-        "Go to Sent",
+        Command::GoSent.label(),
         "View sent messages".into(),
         String::new(),
-        "G T",
+        key_for(Command::GoSent),
         RowIcon::ArrowRight,
         false,
         Cmd::Go(Folder::Role(MailboxRole::Sent)),
     );
     add(
         "Commands",
-        "Go to Drafts",
+        Command::GoDrafts.label(),
         "View saved drafts".into(),
         String::new(),
-        "G D",
+        key_for(Command::GoDrafts),
         RowIcon::ArrowRight,
         false,
         Cmd::Go(Folder::Role(MailboxRole::Drafts)),
     );
     add(
         "Commands",
-        "Go to Archive",
+        Command::GoArchive.label(),
         "View archived conversations".into(),
         String::new(),
-        "G A",
+        key_for(Command::GoArchive),
         RowIcon::Archive,
         false,
         Cmd::Go(Folder::Role(MailboxRole::Archive)),
     );
     add(
         "Commands",
-        "Search all mailboxes",
+        Command::FocusSearch.label(),
         "Operators, facets and local index".into(),
         String::new(),
-        "/",
+        key_for(Command::FocusSearch),
         RowIcon::Search,
         false,
         Cmd::Search(String::new()),
@@ -527,7 +540,7 @@ pub fn commands(s: &AppState) -> Vec<Item> {
         "Filter unread messages",
         "Show only unread conversations".into(),
         String::new(),
-        "",
+        String::new(),
         RowIcon::Filter,
         false,
         Cmd::ToggleUnreadFilter,
@@ -537,7 +550,7 @@ pub fn commands(s: &AppState) -> Vec<Item> {
         "Filter messages with attachments",
         "Show conversations with files".into(),
         String::new(),
-        "",
+        String::new(),
         RowIcon::Filter,
         false,
         Cmd::ToggleAttachmentsFilter,
@@ -547,20 +560,20 @@ pub fn commands(s: &AppState) -> Vec<Item> {
         "Clear inbox filters",
         "Reset Unread and Attachments chips".into(),
         String::new(),
-        "",
+        String::new(),
         RowIcon::Filter,
         false,
         Cmd::ClearFilters,
     );
     for (idx, a) in s.accounts.iter().enumerate() {
         let unread = s.account_unread(&a.id);
-        let key_str = if idx < 8 { format!("⌘{}", idx + 1) } else { String::new() };
+        let key_str = if idx < 8 { key_for(Command::JumpAccount((idx + 1) as u8)) } else { String::new() };
         add(
             "Accounts",
             a.label(),
             a.email.clone(),
             if unread > 0 { format!("{unread} unread") } else { String::new() },
-            &key_str,
+            key_str,
             RowIcon::AccountDot(a.color),
             false,
             Cmd::JumpAccount(idx + 1),
@@ -568,20 +581,20 @@ pub fn commands(s: &AppState) -> Vec<Item> {
     }
     add(
         "Penmail",
-        "Add mailbox",
+        Command::AddMailbox.label(),
         "Connect iCloud, Fastmail, IMAP, Microsoft or Resend".into(),
         String::new(),
-        "⌘⇧N",
+        key_for(Command::AddMailbox),
         RowIcon::Plus,
         false,
         Cmd::AddMailbox,
     );
     add(
         "Penmail",
-        "Check all accounts",
+        Command::SyncAll.label(),
         format!("Sync {} accounts now", s.accounts.len()),
         String::new(),
-        "⌘R",
+        key_for(Command::SyncAll),
         RowIcon::RotateCcw,
         false,
         Cmd::SyncAll,
@@ -591,27 +604,27 @@ pub fn commands(s: &AppState) -> Vec<Item> {
         "Refresh account & plan",
         "Check your Pentelic plan and limits now".into(),
         String::new(),
-        "",
+        String::new(),
         RowIcon::RotateCcw,
         false,
         Cmd::RefreshPlan,
     );
     add(
         "Penmail",
-        "Keyboard shortcuts",
+        Command::ToggleShortcuts.label(),
         "Browse and filter every shortcut".into(),
         String::new(),
-        "?",
+        key_for(Command::ToggleShortcuts),
         RowIcon::Keyboard,
         false,
         Cmd::Shortcuts,
     );
     add(
         "Penmail",
-        "Settings: Account",
+        Command::OpenSettings.label(),
         "Manage Pentelic account and encryption".into(),
         String::new(),
-        "⌘,",
+        key_for(Command::OpenSettings),
         RowIcon::Gear,
         false,
         Cmd::OpenSettings(settings::Section::Account),
@@ -621,7 +634,7 @@ pub fn commands(s: &AppState) -> Vec<Item> {
         "Settings: Devices",
         "View signed-in Macs and approvals".into(),
         String::new(),
-        "",
+        String::new(),
         RowIcon::Gear,
         false,
         Cmd::OpenSettings(settings::Section::Devices),
@@ -631,7 +644,7 @@ pub fn commands(s: &AppState) -> Vec<Item> {
         "Settings: Rules",
         "Configure server and cross-account rules".into(),
         String::new(),
-        "",
+        String::new(),
         RowIcon::Gear,
         false,
         Cmd::OpenSettings(settings::Section::Rules),
@@ -641,7 +654,7 @@ pub fn commands(s: &AppState) -> Vec<Item> {
         "Settings: Privacy",
         "Crash reports and local-first privacy".into(),
         String::new(),
-        "",
+        String::new(),
         RowIcon::Gear,
         false,
         Cmd::OpenSettings(settings::Section::Privacy),
@@ -651,27 +664,27 @@ pub fn commands(s: &AppState) -> Vec<Item> {
         "Settings: Plan & billing",
         "Free tier and Penmail Plus".into(),
         String::new(),
-        "",
+        String::new(),
         RowIcon::Gear,
         false,
         Cmd::OpenSettings(settings::Section::Plan),
     );
     add(
         "Commands",
-        "Go to Starred",
+        Command::GoStarred.label(),
         "Flagged messages across mailboxes".into(),
         String::new(),
-        "G L",
+        key_for(Command::GoStarred),
         RowIcon::Star,
         false,
         Cmd::Go(Folder::Starred),
     );
     add(
         "Commands",
-        "Go to Follow-ups",
+        Command::GoFollowUps.label(),
         "Pending no-reply reminders".into(),
         String::new(),
-        "G F",
+        key_for(Command::GoFollowUps),
         RowIcon::Clock,
         false,
         Cmd::Go(Folder::SmartView(pm_store::SmartView::FollowUps)),
@@ -686,7 +699,7 @@ pub fn commands(s: &AppState) -> Vec<Item> {
             title,
             "Cross-account smart view".into(),
             String::new(),
-            "",
+            String::new(),
             RowIcon::Layers,
             false,
             Cmd::Go(Folder::SmartView(sv)),
@@ -694,20 +707,24 @@ pub fn commands(s: &AppState) -> Vec<Item> {
     }
     add(
         "View",
-        if s.inbox.sidebar_collapsed { "Expand sidebar" } else { "Collapse sidebar" },
-        "Switch between full sidebar and 56 pt icon rail".into(),
+        Command::ToggleSidebar.label(),
+        if s.inbox.sidebar_collapsed { "Expand full 240 pt sidebar".into() } else { "Collapse sidebar to 56 pt icon rail".into() },
         String::new(),
-        "⌘\\",
+        key_for(Command::ToggleSidebar),
         RowIcon::Layers,
         false,
         Cmd::ToggleSidebar,
     );
     add(
         "View",
-        if s.inbox.density == crate::inbox_view::Density::Compact { "Standard list density" } else { "Compact list density" },
-        "Toggle single-line compact rows".into(),
+        Command::ToggleDensity.label(),
+        if s.inbox.density == crate::inbox_view::Density::Compact {
+            "Switch to standard message rows".into()
+        } else {
+            "Switch to single-line compact rows".into()
+        },
         String::new(),
-        "V",
+        key_for(Command::ToggleDensity),
         RowIcon::Filter,
         false,
         Cmd::ToggleDensity,
@@ -717,37 +734,37 @@ pub fn commands(s: &AppState) -> Vec<Item> {
         if s.inbox.show_preview { "Hide message previews" } else { "Show message previews" },
         "Show or hide 2-line snippets in the list".into(),
         String::new(),
-        "",
+        String::new(),
         RowIcon::Filter,
         false,
         Cmd::TogglePreview,
     );
     add(
         "View",
-        if s.inbox.merged_mode { "Show separate messages" } else { "Merge cross-mailbox conversations" },
+        Command::ToggleMerged.label(),
         "Combine related threads across accounts".into(),
         String::new(),
-        "G M",
+        key_for(Command::ToggleMerged),
         RowIcon::Layers,
         false,
         Cmd::ToggleMerged,
     );
     add(
         "View",
-        "Bulk select conversations",
+        Command::ToggleSelect.label(),
         "Multi-select rows for batch actions".into(),
         String::new(),
-        "X",
+        key_for(Command::ToggleSelect),
         RowIcon::Mail,
         false,
         Cmd::ToggleBulk,
     );
     add(
         "Penmail",
-        if s.is_dark() { "Switch to light theme" } else { "Switch to dark theme" },
-        "Dark / Light appearance".into(),
+        Command::ToggleTheme.label(),
+        if s.is_dark() { "Switch to light theme".into() } else { "Switch to dark theme".into() },
         String::new(),
-        "⌘⇧L",
+        key_for(Command::ToggleTheme),
         RowIcon::Gear,
         false,
         Cmd::ToggleTheme,
@@ -755,10 +772,10 @@ pub fn commands(s: &AppState) -> Vec<Item> {
     if s.ai.active() {
         add(
             "View",
-            if s.ai.summary_open { "Hide on-device summary" } else { "Show on-device summary" },
+            Command::ToggleSummary.label(),
             "Generated on this Mac".into(),
             String::new(),
-            "⇧S",
+            key_for(Command::ToggleSummary),
             RowIcon::Layers,
             false,
             Cmd::ToggleSummary,
@@ -767,10 +784,10 @@ pub fn commands(s: &AppState) -> Vec<Item> {
     let briefing_on = s.inbox.show_briefing && !s.inbox.briefing_dismissed;
     add(
         "View",
-        if briefing_on { "Dismiss morning briefing" } else { "Show morning briefing" },
-        "Today's counts across mailboxes".into(),
+        Command::DismissBriefing.label(),
+        if briefing_on { "Hide today's counts card".into() } else { "Show today's counts card".into() },
         String::new(),
-        "D",
+        key_for(Command::DismissBriefing),
         RowIcon::Inbox,
         false,
         Cmd::ToggleBriefing,
@@ -778,40 +795,40 @@ pub fn commands(s: &AppState) -> Vec<Item> {
     if s.selected_item().is_some() {
         add(
             "Navigation",
-            "Next message in thread",
+            Command::NextThreadMessage.label(),
             "Jump to the next message within the open thread".into(),
             String::new(),
-            "N",
+            key_for(Command::NextThreadMessage),
             RowIcon::ArrowRight,
             false,
             Cmd::NextThreadMessage,
         );
         add(
             "Navigation",
-            "Previous message in thread",
+            Command::PrevThreadMessage.label(),
             "Jump to the previous message within the open thread".into(),
             String::new(),
-            "P",
+            key_for(Command::PrevThreadMessage),
             RowIcon::ArrowRight,
             false,
             Cmd::PrevThreadMessage,
         );
         add(
             "View",
-            "Expand or collapse focused message",
+            Command::ToggleThreadMessage.label(),
             "Toggle the focused collapsed row in this thread".into(),
             String::new(),
-            "O",
+            key_for(Command::ToggleThreadMessage),
             RowIcon::Layers,
             false,
             Cmd::ToggleThreadMessage,
         );
         add(
             "View",
-            "Expand or collapse all messages in thread",
+            Command::ToggleExpandThread.label(),
             "Toggle every earlier message and collapse gap".into(),
             String::new(),
-            ";",
+            key_for(Command::ToggleExpandThread),
             RowIcon::Layers,
             false,
             Cmd::ToggleExpandThread,

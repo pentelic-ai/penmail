@@ -8,10 +8,12 @@ use rune::{Align, Color, El, ScrollSpec, Side, Transition, col, el, icon, row, t
 
 use crate::icons;
 use crate::inbox_view::{RailHover, TreeNode, build_account_tree};
+use crate::keys::Command;
 use crate::motion::{self, Enter};
 use crate::state::{AppState, Folder};
 use crate::theme::{Ink, LABEL, account_hue, mono, sans, size};
 use crate::ui::parts::{self, ProgressSize, TagTone, account_dot, avatar, icon_button, kbd, label};
+use crate::ui::tooltip;
 
 use super::{RAIL_W, SIDEBAR_W};
 
@@ -69,17 +71,21 @@ fn section_accounts(s: &AppState, i: &Ink) -> El {
     } else {
         i.icon
     };
-    let add_btn = row()
-        .key("add-account")
-        .role("button")
-        .label("Add mailbox")
-        .help("Add mailbox")
-        .focusable(true)
-        .size(16.0, 16.0)
-        .center()
-        .hover_fill(i.hover)
-        .on_press(AppState::open_add_account)
-        .child(icon(&icons::PLUS, 11.0).color(i.icon.alpha(0.55)));
+    let add_btn = tooltip::cmd(
+        row()
+            .key("add-account")
+            .role("button")
+            .label("Add mailbox")
+            .focusable(true)
+            .size(16.0, 16.0)
+            .center()
+            .hover_fill(i.hover)
+            .on_press(AppState::open_add_account)
+            .child(icon(&icons::PLUS, 11.0).color(i.icon.alpha(0.55))),
+        &s.keymap,
+        Command::AddMailbox,
+    )
+    .help_side(Side::Right);
     let right = if initial_sync {
         row().gap(4.0).center_y().child(label(count_text, count_color))
     } else {
@@ -219,10 +225,13 @@ fn account_row(s: &AppState, i: &Ink, a: &Account, tree_mode: bool) -> El {
     if tree_mode {
         let acct_id = a.id.clone();
         let chev_id = a.id.clone();
+        let chev_lbl = if expanded { "Collapse folders" } else { "Expand folders" };
         let chev = row()
             .key(format!("chev-{}", a.id))
             .role("button")
-            .label(if expanded { "Collapse folders" } else { "Expand folders" })
+            .label(chev_lbl)
+            .help(chev_lbl)
+            .help_side(Side::Right)
             .size(16.0, 20.0)
             .center()
             .on_press(move |s: &mut AppState| s.toggle_expand_account(chev_id.clone()))
@@ -236,6 +245,7 @@ fn account_row(s: &AppState, i: &Ink, a: &Account, tree_mode: bool) -> El {
             .role("listitem")
             .label(row_label)
             .help(help_text)
+            .help_side(Side::Right)
             .focusable(true)
             .h(30.0)
             .mx(8.0)
@@ -284,6 +294,7 @@ fn account_row(s: &AppState, i: &Ink, a: &Account, tree_mode: bool) -> El {
         .role("listitem")
         .label(row_label)
         .help(help_text)
+        .help_side(Side::Right)
         .focusable(true)
         .focus_selected(active)
         .h(30.0)
@@ -602,15 +613,10 @@ fn collapsed_rail(s: &AppState, i: &Ink) -> El {
         } else {
             Color::TRANSPARENT
         };
-        let help_text = match &hover_info.provider {
-            Some(p) => format!("{} · {p}", hover_info.label),
-            None => hover_info.label.clone(),
-        };
         let mut r = row()
             .key(key)
             .role("listitem")
             .label(hover_info.label.clone())
-            .help(help_text)
             .focusable(true)
             .focus_selected(active)
             .size(36.0, h)
@@ -618,7 +624,10 @@ fn collapsed_rail(s: &AppState, i: &Ink) -> El {
             .fill(fill)
             .hover_fill(if active { i.accent_soft } else { i.hover })
             .border_sides([0.0, 0.0, 0.0, 2.0], if active { i.accent } else { Color::TRANSPARENT })
-            .on_press(move |s: &mut AppState| s.set_folder(folder.clone()))
+            .on_press(move |s: &mut AppState| {
+                s.inbox.rail_hover = None;
+                s.set_folder(folder.clone());
+            })
             .on_hover_change(move |s: &mut AppState, inside, _| {
                 if inside {
                     s.inbox.rail_hover = Some(h_info.clone());
@@ -633,22 +642,30 @@ fn collapsed_rail(s: &AppState, i: &Ink) -> El {
         r
     };
 
-    let new_btn = row()
-        .key("new-message")
-        .role("button")
-        .label("New message")
-        .help("New message")
-        .focusable(true)
-        .size(36.0, 34.0)
-        .mb(10.0)
-        .center()
-        .fill(i.ink)
-        .press_scale(0.96)
-        .on_press_tx(AppState::open_new_message_tx)
-        .child(icon(&icons::PLUS, 16.0).color(i.on_ink));
+    let new_btn = tooltip::cmd(
+        row()
+            .key("new-message")
+            .role("button")
+            .label("New message")
+            .focusable(true)
+            .size(36.0, 34.0)
+            .mb(10.0)
+            .center()
+            .fill(i.ink)
+            .press_scale(0.96)
+            .on_press_tx(AppState::open_new_message_tx)
+            .child(icon(&icons::PLUS, 16.0).color(i.on_ink)),
+        &s.keymap,
+        Command::Compose,
+    )
+    .help_side(Side::Right);
 
     let ic_for = |glyph: &'static rune::Icon, active: bool| icon(glyph, 16.0).color(if active { i.accent } else { i.icon });
 
+    let key_opt = |cmd: Command| {
+        let sc = s.keymap.shortcut_string(cmd);
+        (!sc.is_empty()).then_some(sc)
+    };
     let primary = col()
         .w_full()
         .items_center()
@@ -664,7 +681,7 @@ fn collapsed_rail(s: &AppState, i: &Ink) -> El {
                 provider: None,
                 unread: (s.unread > 0).then_some(s.unread),
                 dot_hue: None,
-                shortcut: Some("G I".into()),
+                shortcut: key_opt(Command::GoInbox),
                 y_hint: 94,
             },
             Folder::AllInboxes,
@@ -681,7 +698,7 @@ fn collapsed_rail(s: &AppState, i: &Ink) -> El {
                 provider: None,
                 unread: (s.inbox.needs_reply_count > 0).then_some(s.inbox.needs_reply_count),
                 dot_hue: None,
-                shortcut: Some("G N".into()),
+                shortcut: key_opt(Command::GoNeedsReply),
                 y_hint: 126,
             },
             Folder::NeedsReply,
@@ -698,7 +715,7 @@ fn collapsed_rail(s: &AppState, i: &Ink) -> El {
                 provider: None,
                 unread: (s.inbox.snoozed_count > 0).then_some(s.inbox.snoozed_count),
                 dot_hue: None,
-                shortcut: Some("G S".into()),
+                shortcut: key_opt(Command::GoSnoozed),
                 y_hint: 158,
             },
             Folder::Snoozed,
@@ -715,7 +732,7 @@ fn collapsed_rail(s: &AppState, i: &Ink) -> El {
                 provider: None,
                 unread: (s.inbox.starred_count > 0).then_some(s.inbox.starred_count),
                 dot_hue: None,
-                shortcut: None,
+                shortcut: key_opt(Command::GoStarred),
                 y_hint: 190,
             },
             Folder::Starred,
@@ -732,7 +749,7 @@ fn collapsed_rail(s: &AppState, i: &Ink) -> El {
                 provider: None,
                 unread: None,
                 dot_hue: None,
-                shortcut: Some("G T".into()),
+                shortcut: key_opt(Command::GoSent),
                 y_hint: 222,
             },
             Folder::Role(MailboxRole::Sent),
@@ -749,7 +766,7 @@ fn collapsed_rail(s: &AppState, i: &Ink) -> El {
                 provider: None,
                 unread: (s.inbox.drafts_count > 0).then_some(s.inbox.drafts_count),
                 dot_hue: None,
-                shortcut: Some("G D".into()),
+                shortcut: key_opt(Command::GoDrafts),
                 y_hint: 254,
             },
             Folder::Role(MailboxRole::Drafts),
@@ -760,7 +777,7 @@ fn collapsed_rail(s: &AppState, i: &Ink) -> El {
         let f = Folder::Account(a.id.clone());
         let unread = account_unread(s, a);
         let key = format!("f-acct-{}", a.id);
-        let shortcut = (idx < 8).then(|| format!("⌘{}", idx + 1));
+        let shortcut = (idx < 8).then(|| key_opt(Command::JumpAccount((idx + 1) as u8))).flatten();
         let unreachable = s.sys.unreachable_for(&a.id);
         let provider = unreachable.map(|u| u.tooltip(s.now_secs())).unwrap_or_else(|| s.provider_name(a).to_owned());
         let mut item = rail_item(
@@ -826,8 +843,13 @@ fn collapsed_rail(s: &AppState, i: &Ink) -> El {
         .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
         .child(avatar(i, &initials, 24.0))
         .child(
-            icon_button(i, "open-settings", "Settings", &icons::GEAR)
-                .on_press(|s: &mut AppState| s.open_settings(crate::settings::Section::Account)),
+            tooltip::cmd(
+                icon_button(i, "open-settings", "Settings", &icons::GEAR)
+                    .on_press(|s: &mut AppState| s.open_settings(crate::settings::Section::Account)),
+                &s.keymap,
+                Command::OpenSettings,
+            )
+            .help_side(Side::Right),
         );
 
     col()
@@ -868,7 +890,7 @@ pub(super) fn rail_tooltip(s: &AppState, i: &Ink) -> Option<El> {
         .px(10.0)
         .gap(8.0)
         .center_y()
-        .fill(i.hover)
+        .fill(i.surface)
         .border(1.0, i.border_strong)
         .shadow(16.0, 40.0, i.shadow)
         .anchored(&h.key, Side::Right, Align::Center, 10.0)
@@ -895,23 +917,29 @@ pub(super) fn sidebar(s: &AppState, i: &Ink) -> El {
     }
     let lead = |ic: &'static rune::Icon, active: bool| icon(ic, 16.0).color(if active { i.accent } else { i.icon });
     let is = |f: &Folder| &s.folder == f;
-    let new = row()
-        .key("new-message")
-        .role("button")
-        .label("New message")
-        .focusable(true)
-        .mx(8.0)
-        .mb(12.0)
-        .h(32.0)
-        .px(10.0)
-        .gap(8.0)
-        .center_y()
-        .fill(i.ink)
-        .press_scale(0.98)
-        .on_press_tx(AppState::open_new_message_tx)
-        .child(icon(&icons::PLUS, 16.0).color(i.on_ink))
-        .child(text("New message").font(sans(size::SM, 500.0)).color(i.on_ink).grow(1.0))
-        .child(text("C").font(mono(size::XS)).color(i.on_ink.alpha(0.6)));
+    let compose_cap = s.keymap.shortcut_string(Command::Compose);
+    let new = tooltip::cmd(
+        row()
+            .key("new-message")
+            .role("button")
+            .label("New message")
+            .focusable(true)
+            .mx(8.0)
+            .mb(12.0)
+            .h(32.0)
+            .px(10.0)
+            .gap(8.0)
+            .center_y()
+            .fill(i.ink)
+            .press_scale(0.98)
+            .on_press_tx(AppState::open_new_message_tx)
+            .child(icon(&icons::PLUS, 16.0).color(i.on_ink))
+            .child(text("New message").font(sans(size::SM, 500.0)).color(i.on_ink).grow(1.0))
+            .child(text(compose_cap).font(mono(size::XS)).color(i.on_ink.alpha(0.6))),
+        &s.keymap,
+        Command::Compose,
+    )
+    .help_side(Side::Right);
 
     let all_inboxes_count = (crate::onboarding::sync_panel_visible(s) && s.unread > 0).then_some(s.unread);
     let mut items = col()
@@ -1055,23 +1083,30 @@ pub(super) fn sidebar(s: &AppState, i: &Ink) -> El {
         .child(avatar(i, &initials, 24.0))
         .child(text(name).font(sans(size::SM, 400.0)).color(i.emphasis).grow(1.0).truncate())
         .child(
-            row()
-                .key("open-settings")
-                .role("button")
-                .label("Settings")
-                .focusable(true)
-                .size(20.0, 20.0)
-                .shrink_by(0.0)
-                .center()
-                .hover_fill(i.hover)
-                .child(icon(&icons::GEAR, 14.0).color(i.icon))
-                .on_press(|s: &mut AppState| s.open_settings(crate::settings::Section::Account)),
+            tooltip::cmd(
+                row()
+                    .key("open-settings")
+                    .role("button")
+                    .label("Settings")
+                    .focusable(true)
+                    .size(20.0, 20.0)
+                    .shrink_by(0.0)
+                    .center()
+                    .hover_fill(i.hover)
+                    .child(icon(&icons::GEAR, 14.0).color(i.icon))
+                    .on_press(|s: &mut AppState| s.open_settings(crate::settings::Section::Account)),
+                &s.keymap,
+                Command::OpenSettings,
+            )
+            .help_side(Side::Right),
         )
         .child(
             row()
                 .key("sign-out")
                 .role("button")
                 .label("Sign out")
+                .help("Sign out")
+                .help_side(Side::Right)
                 .focusable(true)
                 .size(18.0, 18.0)
                 .shrink_by(0.0)

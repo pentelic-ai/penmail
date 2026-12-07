@@ -6,10 +6,12 @@ use rune::{Color, El, KeyEvent, TextCase, Tx, col, el, icon, row, text, text_inp
 
 use crate::compose::{Compose, ComposeSurface, RecipientField, SendingInline, format_inline_to};
 use crate::icons;
+use crate::keys::Command;
 use crate::motion::{self, Enter};
 use crate::state::AppState;
 use crate::theme::{Ink, LABEL, mono, sans, size};
 use crate::ui::parts::{self, Size, Tone, account_dot, kbd};
+use crate::ui::tooltip;
 
 use super::parts::{
     MINUS, TYPE_ICO, acct_rule_color, attachment_chip, format_bar, from_pill, open_attach_dialog, recipient_row, signature_preview_lines,
@@ -39,7 +41,8 @@ fn resting_quick_reply(s: &AppState, i: &Ink) -> El {
         .map(|f| f.display().split_whitespace().next().unwrap_or(f.display()).to_owned())
         .unwrap_or_else(|| "sender".into());
     let pb = if s.docked_drafts.is_empty() { 18.0 } else { 56.0 };
-    col().key("inline-slot-resting").w_full().px(40.0).pb(pb).child(
+    let reply_k = s.keymap.shortcut_string(Command::Reply);
+    col().key("inline-slot-resting").w_full().px(40.0).pb(pb).child(tooltip::cmd_label(
         row()
             .key("inline-quick-reply")
             .role("button")
@@ -65,8 +68,11 @@ fn resting_quick_reply(s: &AppState, i: &Ink) -> El {
                     .child(text(format!("Reply to {first} as")).font(sans(size::SM, 400.0)).color(i.muted).truncate())
                     .child(text(it.account_email.clone()).font(mono(size::SM)).color(i.text).truncate()),
             )
-            .child(row().gap(6.0).center_y().child(kbd(i, "R")).child(text("reply").font(mono(size::XS)).color(i.icon))),
-    )
+            .child(row().gap(6.0).center_y().child(kbd(i, &reply_k)).child(text("reply").font(mono(size::XS)).color(i.icon))),
+        &s.keymap,
+        format!("Reply to {first}"),
+        Command::Reply,
+    ))
 }
 
 /// Expanded docked inline Reply / Reply all / Forward composer (`reading-02`, `reading-04`).
@@ -130,6 +136,7 @@ fn expanded_inline(s: &AppState, i: &Ink, c: &Compose) -> El {
                 .key("inline-popout")
                 .role("button")
                 .label("Open in separate window")
+                .help("Open in separate window")
                 .focusable(true)
                 .size(24.0, 24.0)
                 .center()
@@ -137,7 +144,7 @@ fn expanded_inline(s: &AppState, i: &Ink, c: &Compose) -> El {
                 .on_press_tx(AppState::pop_out_inline_compose)
                 .child(icon(&icons::EXTERNAL, 13.0).color(i.muted)),
         )
-        .child(
+        .child(tooltip::keys(
             row()
                 .key("inline-minimize")
                 .role("button")
@@ -148,7 +155,9 @@ fn expanded_inline(s: &AppState, i: &Ink, c: &Compose) -> El {
                 .hover_fill(i.hover)
                 .on_press(AppState::minimize_compose)
                 .child(icon(&MINUS, 13.0).color(i.muted)),
-        );
+            "Minimize draft",
+            ["Esc"],
+        ));
 
     let mut card = col()
         .key("inline-composer")
@@ -374,29 +383,37 @@ fn expanded_inline(s: &AppState, i: &Ink, c: &Compose) -> El {
         .flex_wrap()
         .fill(i.subtle)
         .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
-        .child(
+        .child(tooltip::keys(
             parts::icon_button(i, "compose-attach", "Attach files", &icons::PAPERCLIP)
                 .on_press_tx(|_: &mut AppState, tx: &mut Tx| open_attach_dialog(tx)),
-        )
-        .child(parts::icon_button_active(i, "compose-later", "Schedule send", &icons::CLOCK, c.later_open).on_press(|s: &mut AppState| {
-            let now = s.now_secs();
-            let off = s.snooze_offset();
-            let contacts = s.contacts.clone();
-            if let Some(c) = s.compose.as_mut() {
-                c.later_open = !c.later_open;
-                if c.later_open {
-                    c.from_open = false;
-                    c.refresh_schedule(now, off, &contacts);
-                }
-            }
-        }))
-        .child(parts::icon_button_active(i, "inline-fmt-toggle", "Formatting", &TYPE_ICO, c.show_format_bar).on_press(
-            |s: &mut AppState| {
+            "Attach files",
+            ["⌘⇧A"],
+        ))
+        .child(tooltip::keys(
+            parts::icon_button_active(i, "compose-later", "Schedule send", &icons::CLOCK, c.later_open).on_press(|s: &mut AppState| {
+                let now = s.now_secs();
+                let off = s.snooze_offset();
+                let contacts = s.contacts.clone();
                 if let Some(c) = s.compose.as_mut() {
-                    c.show_format_bar = !c.show_format_bar;
+                    c.later_open = !c.later_open;
+                    if c.later_open {
+                        c.from_open = false;
+                        c.refresh_schedule(now, off, &contacts);
+                    }
                 }
-            },
-        ));
+            }),
+            "Schedule send",
+            ["⌘⇧↵"],
+        ))
+        .child(
+            parts::icon_button_active(i, "inline-fmt-toggle", "Formatting", &TYPE_ICO, c.show_format_bar)
+                .help("Toggle formatting toolbar")
+                .on_press(|s: &mut AppState| {
+                    if let Some(c) = s.compose.as_mut() {
+                        c.show_format_bar = !c.show_format_bar;
+                    }
+                }),
+        );
 
     for (idx, a) in c.attachments.iter().enumerate() {
         footer = footer.child(attachment_chip(i, idx, &a.filename, a.size, true, true));

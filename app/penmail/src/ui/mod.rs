@@ -26,6 +26,7 @@ pub mod shortcuts;
 pub mod skeleton;
 pub mod snooze_sheet;
 pub mod toast;
+pub mod tooltip;
 pub mod triage;
 pub mod welcome;
 
@@ -89,6 +90,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let system_dark = cx.system_dark();
     s.record_system_dark(system_dark);
     let i = Ink::for_dark(s.effective_dark(system_dark));
+    cx.help_look(tooltip::look(&i, s.inbox.forced_tooltip.is_some()));
     if s.compose_spec_board {
         return col().key("root").w_full().h_full().fill(i.bg).child(compose::send_states_board(s, &i));
     }
@@ -247,30 +249,53 @@ fn reader_overflow_menu(s: &AppState, i: &crate::theme::Ink) -> El {
             .child(text(hint).font(crate::theme::mono(crate::theme::size::XS)).color(i.muted))
     };
 
-    menu = menu.child(item("ov-reading-mode", "Reading mode", &crate::icons::BOOK_OPEN, "⌘⇧R").on_press(|s: &mut AppState| {
-        s.reader.overflow_open = false;
-        s.toggle_reading_mode();
-    }));
-    if !s.body.earlier.is_empty() || s.reader.collapse_gap.is_some() {
-        menu = menu.child(item("ov-expand-thread", "Expand / collapse thread", &crate::icons::CHEVRON_DOWN, ";").on_press(
+    let reading_k = s.keymap.shortcut_string(crate::keys::Command::ToggleReadingMode);
+    menu = menu.child(tooltip::cmd(
+        item("ov-reading-mode", crate::keys::Command::ToggleReadingMode.label(), &crate::icons::BOOK_OPEN, &reading_k).on_press(
             |s: &mut AppState| {
                 s.reader.overflow_open = false;
-                s.toggle_expand_thread();
+                s.toggle_reading_mode();
             },
+        ),
+        &s.keymap,
+        crate::keys::Command::ToggleReadingMode,
+    ));
+    if !s.body.earlier.is_empty() || s.reader.collapse_gap.is_some() {
+        let expand_k = s.keymap.shortcut_string(crate::keys::Command::ToggleExpandThread);
+        menu = menu.child(tooltip::cmd(
+            item("ov-expand-thread", crate::keys::Command::ToggleExpandThread.label(), &crate::icons::CHEVRON_DOWN, &expand_k).on_press(
+                |s: &mut AppState| {
+                    s.reader.overflow_open = false;
+                    s.toggle_expand_thread();
+                },
+            ),
+            &s.keymap,
+            crate::keys::Command::ToggleExpandThread,
         ));
     }
     if !s.reader.file_attachments().is_empty() {
-        menu =
-            menu.child(item("ov-quick-look", "Quick Look attachments", &crate::icons::PAPERCLIP, "Space").on_press(|s: &mut AppState| {
+        let ql_k = s.keymap.shortcut_string(crate::keys::Command::QuickLook);
+        menu = menu.child(tooltip::cmd(
+            item("ov-quick-look", "Quick Look attachments", &crate::icons::PAPERCLIP, &ql_k).on_press(|s: &mut AppState| {
                 s.reader.overflow_open = false;
                 s.open_quick_look(0);
-            }));
+            }),
+            &s.keymap,
+            crate::keys::Command::QuickLook,
+        ));
     }
     if s.body.blocked_images > 0 && !s.remote_images_allowed() {
-        menu = menu.child(item("ov-load-images", "Load remote images", &crate::icons::IMAGE, "L").on_press(|s: &mut AppState| {
-            s.reader.overflow_open = false;
-            s.load_remote_images_once();
-        }));
+        let img_k = s.keymap.shortcut_string(crate::keys::Command::LoadRemoteImages);
+        menu = menu.child(tooltip::cmd(
+            item("ov-load-images", crate::keys::Command::LoadRemoteImages.label(), &crate::icons::IMAGE, &img_k).on_press(
+                |s: &mut AppState| {
+                    s.reader.overflow_open = false;
+                    s.load_remote_images_once();
+                },
+            ),
+            &s.keymap,
+            crate::keys::Command::LoadRemoteImages,
+        ));
     }
     el().key("reader-overflow-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(menu)
 }

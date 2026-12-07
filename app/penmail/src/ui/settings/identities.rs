@@ -202,6 +202,7 @@ fn builder_box(s: &AppState, i: &Ink) -> El {
                         .key(format!("rb-tok-rm-{idx}"))
                         .role("button")
                         .label("Remove token")
+                        .help("Remove token")
                         .focusable(true)
                         .size(14.0, 14.0)
                         .center()

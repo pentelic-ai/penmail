@@ -7,11 +7,13 @@
 use rune::{El, ScrollSpec, col, el, icon, row, text};
 
 use crate::icons;
+use crate::keys::Command;
 use crate::motion::{self, Enter};
 use crate::reader_state::ReadingSection;
 use crate::state::AppState;
 use crate::theme::{Ink, leading, mono, read, read_italic, sans, size};
 use crate::ui::parts::{ProviderBadgeSize, account_dot, avatar, icon_button, icon_button_active, kbd, label, provider_badge};
+use crate::ui::tooltip;
 
 /// 38 pt focus-mode titlebar with centered Reading Mode pill (`fm-badge`), A-/size/A+ stepper,
 /// and animated accent progress hairline (`progin`).
@@ -42,7 +44,7 @@ pub fn titlebar(s: &AppState, i: &Ink) -> El {
         .fill(i.subtle)
         .border(1.0, i.border)
         .center_y()
-        .child(
+        .child(tooltip::keys(
             row()
                 .key("reading-font-dec")
                 .role("button")
@@ -58,7 +60,9 @@ pub fn titlebar(s: &AppState, i: &Ink) -> El {
                     }
                 })
                 .child(text("A-").font(mono(size::XS)).color(i.muted)),
-        )
+            "Decrease text size",
+            ["-"],
+        ))
         .child(
             row()
                 .key("reading-font-size")
@@ -68,7 +72,7 @@ pub fn titlebar(s: &AppState, i: &Ink) -> El {
                 .border_sides([0.0, 1.0, 0.0, 1.0], i.border)
                 .child(text(format!("{}px", rm.font_size.round() as i32)).font(mono(size::XS)).color(i.emphasis)),
         )
-        .child(
+        .child(tooltip::keys(
             row()
                 .key("reading-font-inc")
                 .role("button")
@@ -84,7 +88,9 @@ pub fn titlebar(s: &AppState, i: &Ink) -> El {
                     }
                 })
                 .child(text("A+").font(mono(size::XS)).color(i.muted)),
-        );
+            "Increase text size",
+            ["+"],
+        ));
 
     let exit_pill = row()
         .key("reading-exit-pill")
@@ -104,16 +110,22 @@ pub fn titlebar(s: &AppState, i: &Ink) -> El {
         .child(text("·").font(mono(size::XS)).color(i.icon))
         .child(text("Esc to exit").font(mono(size::XS)).color(i.muted));
 
-    let star_btn = row()
-        .key("reading-star")
-        .role("button")
-        .label(if starred { "Unstar" } else { "Star" })
-        .focusable(true)
-        .size(28.0, 28.0)
-        .center()
-        .hover_fill(i.hover)
-        .on_press(AppState::toggle_star)
-        .child(icon(&icons::STAR, 16.0).color(if starred { i.warning } else { i.muted }));
+    let star_lbl = if starred { "Unstar" } else { "Star" };
+    let star_btn = tooltip::cmd_label(
+        row()
+            .key("reading-star")
+            .role("button")
+            .label(star_lbl)
+            .focusable(true)
+            .size(28.0, 28.0)
+            .center()
+            .hover_fill(i.hover)
+            .on_press(AppState::toggle_star)
+            .child(icon(&icons::STAR, 16.0).color(if starred { i.warning } else { i.muted })),
+        &s.keymap,
+        star_lbl,
+        Command::ToggleStar,
+    );
 
     // `progin` (`reading-05`): draws 0 -> scroll_pct over 500 ms on `--ease-out` on enter,
     // then springs to each new scroll position on `spring(HERO)`.
@@ -149,10 +161,12 @@ pub fn titlebar(s: &AppState, i: &Ink) -> El {
                 row()
                     .gap(6.0)
                     .center_y()
-                    .child(
+                    .child(tooltip::keys(
                         icon_button(i, "reading-show-sidebar", "Show sidebar and list", &icons::SIDEBAR)
                             .on_press(AppState::exit_reading_mode),
-                    )
+                        "Show sidebar and list",
+                        ["Esc"],
+                    ))
                     .child(text(s.folder_title()).font(mono(size::XS)).color(i.muted))
                     .child(text("/").font(mono(size::XS)).color(i.icon))
                     .child(text(sender_crumb).font(mono(size::XS)).color(i.text).truncate()),
@@ -167,21 +181,32 @@ pub fn titlebar(s: &AppState, i: &Ink) -> El {
                 .gap(2.0)
                 .center_y()
                 .child(size_ctrl)
-                .child(
+                .child(tooltip::cmd_label(
                     icon_button_active(i, "reading-mode-toggle", "Exit reading mode", &icons::BOOK_OPEN, true)
                         .border(1.0, i.accent.alpha(0.35))
                         .on_press(AppState::exit_reading_mode),
-                )
+                    &s.keymap,
+                    "Exit reading mode",
+                    Command::ToggleReadingMode,
+                ))
                 .child(el().w(1.0).h(16.0).mx(6.0).fill(i.border))
-                .child(icon_button(i, "reading-archive", "Archive", &icons::ARCHIVE).on_press(|s: &mut AppState| {
-                    s.exit_reading_mode();
-                    s.archive();
-                }))
+                .child(tooltip::cmd(
+                    icon_button(i, "reading-archive", "Archive", &icons::ARCHIVE).on_press(|s: &mut AppState| {
+                        s.exit_reading_mode();
+                        s.archive();
+                    }),
+                    &s.keymap,
+                    Command::Archive,
+                ))
                 .child(star_btn)
-                .child(icon_button(i, "reading-reply", "Reply", &icons::REPLY).on_press(|s: &mut AppState| {
-                    s.exit_reading_mode();
-                    s.open_answer(pm_core::DraftKind::Reply);
-                })),
+                .child(tooltip::cmd(
+                    icon_button(i, "reading-reply", "Reply", &icons::REPLY).on_press(|s: &mut AppState| {
+                        s.exit_reading_mode();
+                        s.open_answer(pm_core::DraftKind::Reply);
+                    }),
+                    &s.keymap,
+                    Command::Reply,
+                )),
         )
         .child(progress_bar)
 }

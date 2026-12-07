@@ -60,6 +60,7 @@ fn close_btn(i: &Ink, key: &str) -> El {
         .key(key)
         .role("button")
         .label("Dismiss")
+        .help("Dismiss")
         .focusable(true)
         .size(24.0, 24.0)
         .center()
@@ -274,6 +275,7 @@ pub fn account_unreachable_banner(s: &AppState, i: &Ink, account: &Account, info
             extra: Some(row().w_full().child(well)),
             actions: vec![
                 button(i, "unreachable-retry", "Retry", None, Tone::Ink, Size::Sm)
+                    .help(format!("Retry connecting to {}", info.host))
                     .on_press(move |s: &mut AppState| s.retry_unreachable_account(&aid_retry)),
             ],
             dismiss: Some(close_btn(i, "unreachable-dismiss").on_press(move |s: &mut AppState| s.dismiss_unreachable_banner(&aid_dismiss))),
@@ -889,14 +891,11 @@ pub fn reauth_sheet(s: &AppState, i: &Ink) -> [El; 2] {
         .fill(i.surface)
         .border(1.0, i.border_strong)
         .shadow(24.0, 64.0, i.shadow)
-        .child(
-            row()
-                .w_full()
-                .justify_between()
-                .center_y()
-                .child(label(eyebrow, i.muted))
-                .child(icon_button(i, "reauth-x", "Close", &icons::CLOSE).on_press(AppState::close_reauth)),
-        )
+        .child(row().w_full().justify_between().center_y().child(label(eyebrow, i.muted)).child(crate::ui::tooltip::keys(
+            icon_button(i, "reauth-x", "Close", &icons::CLOSE).on_press(AppState::close_reauth),
+            "Close",
+            ["Esc"],
+        )))
         .child(text(heading).font(mono(size::XL).tracking(-0.4)).color(i.ink).wrap())
         .child(text(subtitle).font(sans(size::SM, 400.0)).color(i.muted).wrap())
         .child(body)
@@ -935,7 +934,11 @@ pub fn cert_inspect_sheet(s: &AppState, i: &Ink) -> [El; 2] {
                 .justify_between()
                 .center_y()
                 .child(label("TLS Certificate · SHA-256 Pin", i.danger))
-                .child(icon_button(i, "cert-close", "Close", &icons::CLOSE).on_press(|s: &mut AppState| s.sys.cert_inspect = None)),
+                .child(crate::ui::tooltip::keys(
+                    icon_button(i, "cert-close", "Close", &icons::CLOSE).on_press(|s: &mut AppState| s.sys.cert_inspect = None),
+                    "Close",
+                    ["Esc"],
+                )),
         )
         .child(text(format!("Certificate for {}", t.host)).font(mono(size::XL).tracking(-0.4)).color(i.ink))
         .child(

@@ -209,6 +209,7 @@ fn fmt_btn(i: &Ink, key: &str, title: &str, ic: &'static rune::Icon, snippet: &'
         .key(key)
         .role("button")
         .label(title)
+        .help(title)
         .focusable(true)
         .size(24.0, 24.0)
         .center()

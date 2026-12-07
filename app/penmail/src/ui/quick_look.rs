@@ -11,6 +11,7 @@ use crate::reader_state::QuickLookPage;
 use crate::state::AppState;
 use crate::theme::{Ink, mono, paper_ink, sans, size};
 use crate::ui::parts::{icon_button, label};
+use crate::ui::tooltip;
 
 pub fn overlay(s: &AppState, i: &Ink) -> El {
     let Some(ql) = &s.reader.quick_look else {
@@ -67,18 +68,25 @@ pub fn overlay(s: &AppState, i: &Ink) -> El {
         .child(el().grow(1.0))
         .child(
             ql_btn("ql-download", "Download", &icons::DOWNLOAD, false)
+                .help("Save attachment to your Mac")
                 .on_press_tx(move |s: &mut AppState, tx: &mut Tx| s.save_attachment(active_idx, tx)),
         )
         .child(
             ql_btn("ql-share", "Share", &icons::SHARE, false)
+                .help("Share attachment via macOS Share Sheet")
                 .on_press_tx(move |s: &mut AppState, tx: &mut Tx| s.share_attachment(active_idx, "ql-share", tx)),
         )
         .child(
             ql_btn("ql-open-preview", "Open in Preview", &icons::EXTERNAL, true)
+                .help("Open attachment in macOS Preview")
                 .on_press(move |s: &mut AppState| s.open_attachment_in_preview(active_idx)),
         )
         .child(el().w(1.0).h(18.0).mx(2.0).fill(i.border))
-        .child(icon_button(i, "ql-close", "Close Quick Look", &icons::CLOSE).on_press(AppState::close_quick_look));
+        .child(tooltip::keys(
+            icon_button(i, "ql-close", "Close Quick Look", &icons::CLOSE).on_press(AppState::close_quick_look),
+            "Close Quick Look",
+            ["Esc"],
+        ));
 
     // Left page thumbnails rail (for PDFs).
     let p = paper_ink();
@@ -165,7 +173,7 @@ pub fn overlay(s: &AppState, i: &Ink) -> El {
         row()
             .gap(8.0)
             .center_y()
-            .child(
+            .child(tooltip::keys(
                 row()
                     .key("ql-zoom-out")
                     .role("button")
@@ -181,9 +189,11 @@ pub fn overlay(s: &AppState, i: &Ink) -> El {
                         }
                     })
                     .child(text("-").font(mono(size::XS)).color(i.muted)),
-            )
+                "Zoom out",
+                ["-"],
+            ))
             .child(text(format!("{}%", ql.zoom)).font(mono(size::XS)).color(i.emphasis))
-            .child(
+            .child(tooltip::keys(
                 row()
                     .key("ql-zoom-in")
                     .role("button")
@@ -199,7 +209,9 @@ pub fn overlay(s: &AppState, i: &Ink) -> El {
                         }
                     })
                     .child(text("+").font(mono(size::XS)).color(i.muted)),
-            ),
+                "Zoom in",
+                ["+"],
+            )),
     );
 
     let sheet = col()

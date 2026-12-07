@@ -108,7 +108,11 @@ fn reconnect(s: &AppState, i: &Ink) -> El {
         let id = a.id.clone();
         let choice = s.provider_choice(a);
         let go = button(i, &format!("reconnect-{n}"), onboarding::reconnect_label(a), None, Tone::Ghost, Size::Sm);
-        let go = if choice.available() { go.on_press(move |s: &mut AppState| onboarding::reconnect(s, &id)) } else { parts::disabled(go) };
+        let go = if choice.available() {
+            go.on_press(move |s: &mut AppState| onboarding::reconnect(s, &id))
+        } else {
+            crate::ui::tooltip::disabled(go, "Gmail support is coming soon")
+        };
         list = list.child(stagger(
             row()
                 .key(format!("reconnect-row-{n}"))

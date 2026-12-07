@@ -387,6 +387,7 @@ pub(super) fn schedule_popover(s: &AppState, i: &Ink, c: &Compose) -> El {
             .key(key)
             .role("button")
             .label(lbl)
+            .help(lbl)
             .focusable(true)
             .size(24.0, 24.0)
             .center()

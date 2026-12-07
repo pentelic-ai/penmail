@@ -937,6 +937,7 @@ pub fn view(s: &AppState, i: &Ink) -> El {
                 .key("settings-filter-clear")
                 .role("button")
                 .label("Clear filter")
+                .help("Clear filter")
                 .focusable(true)
                 .size(18.0, 18.0)
                 .center()

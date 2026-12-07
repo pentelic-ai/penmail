@@ -260,7 +260,7 @@ impl Command {
             Command::NextMessage => "Next message",
             Command::PrevMessage => "Previous message",
             Command::Archive => "Archive",
-            Command::Delete => "Move to Trash",
+            Command::Delete => "Delete",
             Command::ToggleStar => "Star or unstar",
             Command::ToggleRead => "Read or unread",
             Command::Move => "Move to folder",
@@ -790,6 +790,38 @@ impl Keymap {
 
     pub fn bindings_for(&self, command: Command) -> Vec<Binding> {
         self.entries.iter().filter(|e| e.command == command).map(|e| e.binding).collect()
+    }
+
+    /// Primary display binding for tooltips, shortcuts, and the command palette. When a command
+    /// has both a Command-chord and a single plain key (for example `⌘N` and `C`), prefers the
+    /// plain key so hints stay compact; a custom single binding is returned verbatim.
+    pub fn primary_binding(&self, command: Command) -> Option<Binding> {
+        let all = self.bindings_for(command);
+        all.iter().copied().find(|b| matches!(b, Binding::Single { key: KeyMatch::Plain { .. } })).or_else(|| all.into_iter().next())
+    }
+
+    /// Keycap tokens for tooltips and menus, honouring the active preset and custom overrides
+    /// (for example `["E"]`, `["⌘\\"]`, `["⌘⇧R"]`, `["⇧S"]`, `["G", "B"]`).
+    pub fn tooltip_caps(&self, command: Command) -> Vec<String> {
+        let Some(b) = self.primary_binding(command) else {
+            return Vec::new();
+        };
+        match b {
+            Binding::Single { key: KeyMatch::Plain { ch: ' ' } } => vec!["Space".into()],
+            Binding::Single { key: KeyMatch::Plain { ch } } if ch.is_ascii_uppercase() => vec![format!("⇧{ch}")],
+            Binding::Single { key: KeyMatch::Plain { ch } } => vec![ch.to_ascii_uppercase().to_string()],
+            Binding::Single { key: KeyMatch::Cmd { ch, shift: false } } => vec![format!("⌘{}", ch.to_ascii_uppercase())],
+            Binding::Single { key: KeyMatch::Cmd { ch, shift: true } } => vec![format!("⌘⇧{}", ch.to_ascii_uppercase())],
+            Binding::Single { key: KeyMatch::Escape } => vec!["Esc".into()],
+            Binding::Chord { first, second } => {
+                vec![first.to_ascii_uppercase().to_string(), second.to_ascii_uppercase().to_string()]
+            }
+        }
+    }
+
+    /// Space-separated shortcut label for the active preset (for example `"E"`, `"B"`, `"G B"`).
+    pub fn shortcut_string(&self, command: Command) -> String {
+        self.tooltip_caps(command).join(" ")
     }
 
     /// Preset default bindings for `command`.

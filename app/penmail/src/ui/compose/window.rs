@@ -14,6 +14,7 @@ use crate::motion::{self, Enter};
 use crate::state::AppState;
 use crate::theme::{Ink, LABEL, mono, sans, size};
 use crate::ui::parts::{self, Size, Spin, Tone, account_dot, kbd};
+use crate::ui::tooltip;
 
 use super::parts::{
     MAXIMIZE_2, MINIMIZE_2, MINUS, attachments_strip, bottom_bar, format_bar, from_pill, markdown_preview, recipient_row,
@@ -62,12 +63,22 @@ fn compose_body_shell(s: &AppState, i: &Ink, c: &Compose, native_chrome: bool) -
                 .justify_end()
                 .gap(2.0)
                 .center_y()
-                .child(
+                .child(tooltip::keys(
                     parts::icon_button(i, "compose-focus-btn", "Focus mode", &MAXIMIZE_2)
                         .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.toggle_focus_mode(Some(tx))),
-                )
-                .child(parts::icon_button(i, "compose-min-btn", "Minimize draft", &MINUS).on_press(AppState::minimize_compose))
-                .child(parts::icon_button(i, "compose-discard", "Discard draft", &icons::TRASH_2).on_press(AppState::discard_compose)),
+                    "Focus mode",
+                    ["⌘⇧F"],
+                ))
+                .child(tooltip::keys(
+                    parts::icon_button(i, "compose-min-btn", "Minimize draft", &MINUS).on_press(AppState::minimize_compose),
+                    "Minimize draft",
+                    ["Esc"],
+                ))
+                .child(tooltip::keys(
+                    parts::icon_button(i, "compose-discard", "Discard draft", &icons::TRASH_2).on_press(AppState::discard_compose),
+                    "Discard draft",
+                    ["⌘⌫"],
+                )),
         );
 
     // From row (with optional right-side hint, auto-switch indicator, or Resend SPF/DKIM status)
@@ -92,14 +103,14 @@ fn compose_body_shell(s: &AppState, i: &Ink, c: &Compose, native_chrome: bool) -
             .child(icon(&icons::RESEND, 13.0).color(i.emphasis))
             .child(text("Sending via Resend").font(mono(size::XS)).color(i.muted).truncate())
             .child(el().w(1.0).h(12.0).fill(i.border))
-            .child(
+            .child(tooltip::auth_pass(
                 row()
                     .gap(5.0)
                     .shrink_by(0.0)
                     .center_y()
                     .child(icon(&icons::CHECK, 13.0).color(i.success))
                     .child(text("SPF · DKIM pass").font(mono(size::XS)).color(i.success)),
-            )
+            ))
     } else if let Some(hint) = &c.from_hint {
         row()
             .shrink()
@@ -359,10 +370,12 @@ pub fn focus_titlebar(s: &AppState, i: &Ink, c: &Compose) -> El {
                         .child(text("to minimize").font(mono(size::XS)).color(i.muted)),
                 )
                 .child(el().w(1.0).h(14.0).fill(i.border))
-                .child(
+                .child(tooltip::keys(
                     parts::icon_button(i, "compose-focus-exit", "Exit focus mode", &MINIMIZE_2)
                         .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.toggle_focus_mode(Some(tx))),
-                ),
+                    "Exit focus mode",
+                    ["Esc"],
+                )),
         )
 }
 
@@ -606,6 +619,7 @@ pub fn docked_pills(s: &AppState, i: &Ink) -> El {
                         .key(format!("draft-pill-expand-{idx}"))
                         .role("button")
                         .label("Expand draft")
+                        .help("Restore draft")
                         .focusable(true)
                         .size(22.0, 22.0)
                         .center()
@@ -618,6 +632,7 @@ pub fn docked_pills(s: &AppState, i: &Ink) -> El {
                         .key(format!("draft-pill-close-{idx}"))
                         .role("button")
                         .label("Close draft")
+                        .help("Discard draft")
                         .focusable(true)
                         .size(22.0, 22.0)
                         .center()

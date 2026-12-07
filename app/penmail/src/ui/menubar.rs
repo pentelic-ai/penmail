@@ -17,6 +17,7 @@ pub fn window_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let system_dark = cx.system_dark();
     s.record_system_dark(system_dark);
     let i = Ink::for_dark(s.effective_dark(system_dark));
+    cx.help_look(crate::ui::tooltip::look(&i, false));
     let (hover_in, hover_out) = (motion::out(motion::FAST), motion::out(motion::ROW));
     col().key("menubar-window-root").w(POPOVER_W).fill(Color::TRANSPARENT).hover_motion_within(hover_in, hover_out).child(popover(s, &i))
 }
@@ -39,12 +40,16 @@ pub fn popover(s: &AppState, i: &Ink) -> El {
     let shown = filtered.iter().take(4);
     let remaining = filtered.len().saturating_sub(4);
 
-    let compose_btn = icon_button(i, "mb-compose", "New message", &icons::PEN).on_press(|s: &mut AppState| {
-        tray::hide_popover(s);
-        s.settings = None;
-        s.open_new_message();
-        tray::open_main_window();
-    });
+    let compose_btn = crate::ui::tooltip::cmd(
+        icon_button(i, "mb-compose", "New message", &icons::PEN).on_press(|s: &mut AppState| {
+            tray::hide_popover(s);
+            s.settings = None;
+            s.open_new_message();
+            tray::open_main_window();
+        }),
+        &s.keymap,
+        crate::keys::Command::Compose,
+    );
     let open_btn = icon_button(i, "mb-open-app", "Open Penmail", &icons::EXTERNAL).on_press(|s: &mut AppState| {
         tray::hide_popover(s);
         s.settings = None;
@@ -89,6 +94,7 @@ pub fn popover(s: &AppState, i: &Ink) -> El {
                 .key(format!("mb-dot-{}", acct_id.as_str()))
                 .role("button")
                 .label(format!("Filter by {email}"))
+                .help(if selected { format!("Stop filtering by {email}") } else { format!("Filter by {email}") })
                 .focusable(true)
                 .size(16.0, 16.0)
                 .center()

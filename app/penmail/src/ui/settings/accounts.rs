@@ -117,6 +117,7 @@ pub(super) fn accounts(s: &AppState, i: &Ink) -> El {
             .key(format!("acct-grip-{}", a.id))
             .role("button")
             .label(format!("Reorder {}", a.email))
+            .help("Drag to reorder mailbox")
             .w(16.0)
             .h(32.0)
             .center()
@@ -156,6 +157,7 @@ pub(super) fn accounts(s: &AppState, i: &Ink) -> El {
             .key(format!("acct-swatch-{}", a.id))
             .role("button")
             .label(format!("Change colour for {}", a.email))
+            .help(format!("Change colour for {}", a.email))
             .focusable(true)
             .size(22.0, 22.0)
             .radius(11.0)
@@ -187,19 +189,25 @@ pub(super) fn accounts(s: &AppState, i: &Ink) -> El {
                 .truncate(),
         );
 
+        let unreachable = s.sys.unreachable_for(&a.id);
         let (sdot, stext, scolor) = if warning {
             (i.warning, "Re-authentication required".to_owned(), i.warning)
+        } else if let Some(u) = unreachable {
+            (i.warning, format!("Can't reach {}", u.host), i.warning)
         } else if syncing {
             (i.accent, "Syncing…".to_owned(), i.accent)
         } else {
             (i.success, format!("Synced · {} messages", format_count(msgs)), i.muted)
         };
-        let status_col = row()
+        let mut status_col = row()
             .w(232.0)
             .gap(8.0)
             .center_y()
             .child(el().size(6.0, 6.0).radius(3.0).fill(sdot))
             .child(text(stext).font(mono(size::XS)).color(scolor).truncate());
+        if let Some(u) = unreachable {
+            status_col = status_col.help(u.tooltip(s.now_secs()));
+        }
 
         let detail_id = id.clone();
         let reconn_id = id.clone();
@@ -261,6 +269,7 @@ pub(super) fn accounts(s: &AppState, i: &Ink) -> El {
                         .key(format!("acct-pick-{}-{h}", a.id))
                         .role("button")
                         .label(HUE_NAMES[h as usize])
+                        .help(format!("Account colour: {}", HUE_NAMES[h as usize]))
                         .focusable(true)
                         .size(24.0, 24.0)
                         .radius(12.0)

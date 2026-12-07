@@ -236,6 +236,7 @@ fn delivery_section(s: &AppState, i: &Ink) -> El {
         .key("notify-sound-preview")
         .role("button")
         .label("Preview notification sound")
+        .help("Preview notification sound")
         .focusable(true)
         .size(26.0, 26.0)
         .center()
