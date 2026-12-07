@@ -1,13 +1,20 @@
 //! Package A inbox queries: Needs-reply heuristic, Starred, Smart views, cross-account merged
 //! conversations, snoozed/scheduled grouping, mailbox trees, batch ops, and follow-up reminders.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use pm_core::{AccountId, Address, MailAction, Mailbox, MailboxId, MessageId, MessageMeta, ThreadId};
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
 use crate::{ListFilter, ListItem, MSG_COLS, MSG_N, Result, Store, mailbox_row, message_row};
+
+pub(crate) const VIEW_DEPLOYS: i64 = 1;
+pub(crate) const VIEW_RECEIPTS: i64 = 2;
+pub(crate) const VIEW_CUSTOMERS: i64 = 4;
+pub(crate) const VIEW_NEEDS_REPLY_BASE: i64 = 8;
+pub(crate) const VIEW_FROM_OWN: i64 = 16;
 
 /// Built-in cross-account smart views shown in the sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -102,11 +109,43 @@ pub struct FollowUp {
 const FOLLOWUP_PREFIX: &str = "followup.";
 const FOLDER_ORDER_PREFIX: &str = "pref.folder_order.";
 
-/// Automated / bulk / notification sender heuristic (deterministic, not AI).
-pub fn is_automated_sender(from: Option<&Address>) -> bool {
-    let Some(from) = from else { return true };
-    let email = from.email.trim().to_ascii_lowercase();
-    let (local, _domain) = email.split_once('@').unwrap_or((email.as_str(), ""));
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    let first = n[0];
+    let end = h.len() - n.len();
+    let mut i = 0;
+    while i <= end {
+        if h[i].to_ascii_lowercase() == first && h[i..i + n.len()].eq_ignore_ascii_case(n) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn starts_with_ascii_ci(haystack: &str, prefix_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let p = prefix_lower.as_bytes();
+    h.len() >= p.len() && h[..p.len()].eq_ignore_ascii_case(p)
+}
+
+fn ends_with_ascii_ci(haystack: &str, suffix_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let s = suffix_lower.as_bytes();
+    h.len() >= s.len() && h[h.len() - s.len()..].eq_ignore_ascii_case(s)
+}
+
+pub(crate) fn is_automated_sender_parts(from_email: Option<&str>, from_name: Option<&str>) -> bool {
+    let Some(email) = from_email else { return true };
+    let email = email.trim();
+    let (local, _domain) = email.split_once('@').unwrap_or((email, ""));
     const AUTO_LOCALS: &[&str] = &[
         "noreply",
         "no-reply",
@@ -136,28 +175,151 @@ pub fn is_automated_sender(from: Option<&Address>) -> bool {
         "bot",
         "billing-noreply",
     ];
-    if AUTO_LOCALS.iter().any(|p| local == *p || local.starts_with(&format!("{p}+")) || local.starts_with(&format!("{p}-"))) {
+    let lb = local.as_bytes();
+    if AUTO_LOCALS.iter().any(|p| {
+        let pb = p.as_bytes();
+        lb.len() >= pb.len()
+            && lb[..pb.len()].eq_ignore_ascii_case(pb)
+            && (lb.len() == pb.len() || lb[pb.len()] == b'+' || lb[pb.len()] == b'-')
+    }) {
         return true;
     }
-    if local.ends_with("-bot") || local.ends_with(".bot") || local.contains("noreply") || local.contains("no-reply") {
+    if ends_with_ascii_ci(local, "-bot")
+        || ends_with_ascii_ci(local, ".bot")
+        || contains_ascii_ci(local, "noreply")
+        || contains_ascii_ci(local, "no-reply")
+    {
         return true;
     }
-    if email == "hello@resend.example" || email == "hello@resend.com" {
+    if email.eq_ignore_ascii_case("hello@resend.example") || email.eq_ignore_ascii_case("hello@resend.com") {
         return true;
     }
-    if let Some(name) = &from.name {
-        let lower = name.to_ascii_lowercase();
-        if lower.contains("bot")
-            || lower.contains("noreply")
-            || lower.contains("no-reply")
-            || lower.contains("notification")
-            || lower.contains("mailer-daemon")
-            || lower.contains("automated")
+    if let Some(name) = from_name
+        && (contains_ascii_ci(name, "bot")
+            || contains_ascii_ci(name, "noreply")
+            || contains_ascii_ci(name, "no-reply")
+            || contains_ascii_ci(name, "notification")
+            || contains_ascii_ci(name, "mailer-daemon")
+            || contains_ascii_ci(name, "automated"))
+    {
+        return true;
+    }
+    false
+}
+
+/// Automated / bulk / notification sender heuristic (deterministic, not AI).
+pub fn is_automated_sender(from: Option<&Address>) -> bool {
+    let Some(from) = from else { return true };
+    is_automated_sender_parts(Some(from.email.as_str()), from.name.as_deref())
+}
+
+#[derive(Deserialize)]
+struct EmailOnly<'a> {
+    #[serde(borrow)]
+    email: Cow<'a, str>,
+}
+
+pub(crate) fn json_addrs_has_own(to_json: &str, cc_json: &str, own_emails: &[String]) -> bool {
+    if own_emails.is_empty() {
+        return false;
+    }
+    let might_match = own_emails.iter().any(|o| contains_ascii_ci(to_json, o) || contains_ascii_ci(cc_json, o));
+    if !might_match {
+        return false;
+    }
+    for raw in [to_json, cc_json] {
+        if raw.is_empty() || raw == "[]" {
+            continue;
+        }
+        if let Ok(addrs) = serde_json::from_str::<Vec<EmailOnly<'_>>>(raw)
+            && addrs.iter().any(|a| own_emails.iter().any(|o| o.eq_ignore_ascii_case(a.email.trim())))
         {
             return true;
         }
     }
     false
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn classify_message_parts(
+    subject: &str,
+    snippet: &str,
+    from_name: Option<&str>,
+    from_email: Option<&str>,
+    to_or_cc_has_own: bool,
+    account_email: &str,
+    own_emails: &[String],
+) -> i64 {
+    let mut bits = 0_i64;
+    let fe_trimmed = from_email.map(str::trim).unwrap_or("");
+    let fname = from_name.unwrap_or("");
+    let from_is_own = !fe_trimmed.is_empty() && own_emails.iter().any(|o| o.eq_ignore_ascii_case(fe_trimmed));
+    let automated = is_automated_sender_parts(from_email, from_name);
+
+    let deploys = starts_with_ascii_ci(account_email, "alerts@")
+        || contains_ascii_ci(subject, "deploy")
+        || contains_ascii_ci(subject, "build")
+        || contains_ascii_ci(subject, "alert")
+        || contains_ascii_ci(subject, "ssl")
+        || contains_ascii_ci(subject, "certificate")
+        || contains_ascii_ci(snippet, "exit code")
+        || contains_ascii_ci(snippet, "next build")
+        || contains_ascii_ci(fname, "monitor")
+        || contains_ascii_ci(fname, "deploy")
+        || contains_ascii_ci(fname, "cloudflare");
+    if deploys {
+        bits |= VIEW_DEPLOYS;
+    }
+
+    let receipts = starts_with_ascii_ci(account_email, "billing@")
+        || contains_ascii_ci(subject, "invoice")
+        || contains_ascii_ci(subject, "receipt")
+        || contains_ascii_ci(subject, "payout")
+        || contains_ascii_ci(subject, "payment")
+        || contains_ascii_ci(subject, "retainer")
+        || contains_ascii_ci(subject, "w-9")
+        || contains_ascii_ci(fname, "stripe")
+        || contains_ascii_ci(fe_trimmed, "billing")
+        || contains_ascii_ci(fe_trimmed, "payout");
+    if receipts {
+        bits |= VIEW_RECEIPTS;
+    }
+
+    let customers = !automated
+        && !from_is_own
+        && !deploys
+        && (starts_with_ascii_ci(account_email, "support@")
+            || starts_with_ascii_ci(account_email, "hello@")
+            || contains_ascii_ci(subject, "export")
+            || contains_ascii_ci(subject, "portal")
+            || contains_ascii_ci(subject, "invoice")
+            || contains_ascii_ci(subject, "fix")
+            || contains_ascii_ci(subject, "sso")
+            || contains_ascii_ci(subject, "bates"));
+    if customers {
+        bits |= VIEW_CUSTOMERS;
+    }
+
+    if from_email.is_some() && !from_is_own && !automated && to_or_cc_has_own {
+        bits |= VIEW_NEEDS_REPLY_BASE;
+    }
+    if from_is_own {
+        bits |= VIEW_FROM_OWN;
+    }
+    bits
+}
+
+pub(crate) fn classify_message_meta(m: &MessageMeta, account_email: &str, own_emails: &[String]) -> i64 {
+    let to_or_cc_has_own = m.to.iter().chain(&m.cc).any(|rcpt| own_emails.iter().any(|o| o.eq_ignore_ascii_case(rcpt.email.trim())));
+    classify_message_parts(
+        &m.subject,
+        &m.snippet,
+        m.from.as_ref().and_then(|a| a.name.as_deref()),
+        m.from.as_ref().map(|a| a.email.as_str()),
+        to_or_cc_has_own,
+        account_email,
+        own_emails,
+    )
 }
 
 /// Deterministic Needs-reply heuristic (not AI):
@@ -171,8 +333,8 @@ pub fn is_needs_reply(msg: &MessageMeta, own_emails: &[String], has_later_own_re
         return false;
     }
     let Some(from) = msg.from.as_ref() else { return false };
-    let from_lc = from.email.trim().to_ascii_lowercase();
-    if own_emails.iter().any(|o| o.eq_ignore_ascii_case(&from_lc)) {
+    let fe = from.email.trim();
+    if own_emails.iter().any(|o| o.eq_ignore_ascii_case(fe)) {
         return false;
     }
     if is_automated_sender(Some(from)) {
@@ -184,56 +346,287 @@ pub fn is_needs_reply(msg: &MessageMeta, own_emails: &[String], has_later_own_re
 /// Deterministic smart-view membership for an inbox item (used in store queries and sample views).
 pub fn matches_smart_view(view: SmartView, item: &ListItem, own_emails: &[String]) -> bool {
     let m = &item.meta;
-    let subj = m.subject.to_ascii_lowercase();
-    let snip = m.snippet.to_ascii_lowercase();
-    let from_email = m.from.as_ref().map(|a| a.email.to_ascii_lowercase()).unwrap_or_default();
-    let from_name = m.from.as_ref().and_then(|a| a.name.as_deref()).unwrap_or("").to_ascii_lowercase();
-    let acct = item.account_email.to_ascii_lowercase();
+    let bits = classify_message_parts(
+        &m.subject,
+        &m.snippet,
+        m.from.as_ref().and_then(|a| a.name.as_deref()),
+        m.from.as_ref().map(|a| a.email.as_str()),
+        false,
+        &item.account_email,
+        own_emails,
+    );
     match view {
-        SmartView::DeploysAlerts => {
-            acct.starts_with("alerts@")
-                || subj.contains("deploy")
-                || subj.contains("build")
-                || subj.contains("alert")
-                || subj.contains("ssl")
-                || subj.contains("certificate")
-                || snip.contains("exit code")
-                || snip.contains("next build")
-                || from_name.contains("monitor")
-                || from_name.contains("deploy")
-                || from_name.contains("cloudflare")
-        }
-        SmartView::Receipts => {
-            acct.starts_with("billing@")
-                || subj.contains("invoice")
-                || subj.contains("receipt")
-                || subj.contains("payout")
-                || subj.contains("payment")
-                || subj.contains("retainer")
-                || subj.contains("w-9")
-                || from_name.contains("stripe")
-                || from_email.contains("billing")
-                || from_email.contains("payout")
-        }
-        SmartView::Customers => {
-            !is_automated_sender(m.from.as_ref())
-                && !own_emails.iter().any(|o| o.eq_ignore_ascii_case(&from_email))
-                && !matches_smart_view(SmartView::DeploysAlerts, item, own_emails)
-                && (acct.starts_with("support@")
-                    || acct.starts_with("hello@")
-                    || subj.contains("export")
-                    || subj.contains("portal")
-                    || subj.contains("invoice")
-                    || subj.contains("fix")
-                    || subj.contains("sso")
-                    || subj.contains("bates"))
-        }
+        SmartView::DeploysAlerts => (bits & VIEW_DEPLOYS) != 0,
+        SmartView::Receipts => (bits & VIEW_RECEIPTS) != 0,
+        SmartView::Customers => (bits & VIEW_CUSTOMERS) != 0,
         SmartView::FollowUps => false,
     }
 }
 
-fn normalize_msg_id(s: &str) -> String {
+pub(crate) fn normalize_msg_id(s: &str) -> String {
     s.trim().trim_matches(|c| c == '<' || c == '>').to_ascii_lowercase()
+}
+
+pub(crate) fn own_emails_conn(conn: &Connection) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |e: String| {
+        let lc = e.trim().to_ascii_lowercase();
+        if !lc.is_empty() && seen.insert(lc.clone()) {
+            out.push(lc);
+        }
+    };
+    {
+        let mut st = conn.prepare_cached("SELECT email FROM accounts")?;
+        for r in st.query_map([], |r| r.get::<_, String>(0))? {
+            push(r?);
+        }
+    }
+    {
+        let mut st = conn.prepare_cached("SELECT email FROM identities")?;
+        for r in st.query_map([], |r| r.get::<_, String>(0))? {
+            push(r?);
+        }
+    }
+    Ok(out)
+}
+
+/// Recomputes `needs_reply_threads` for the given `threads` using indexed lookups.
+pub(crate) fn refresh_needs_reply_threads_conn(conn: &Connection, threads: &[ThreadId]) -> Result<()> {
+    if threads.is_empty() {
+        return Ok(());
+    }
+    let inbox_ids: HashSet<String> = {
+        let mut st = conn.prepare_cached("SELECT id FROM mailboxes WHERE role = 'inbox'")?;
+        st.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<_>>()?
+    };
+    let has_snoozes: bool = conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM snoozes)")?.query_row([], |r| r.get(0))?;
+    let has_own_replies: bool = conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM own_replies)")?.query_row([], |r| r.get(0))?;
+
+    let mut q_thread = conn.prepare_cached(
+        "SELECT m.id, m.account_id, m.mailbox_id, m.message_id, m.date, m.flags, COALESCE(v.bits, 0)
+         FROM messages m
+         LEFT JOIN message_views v ON v.message_id = m.id
+         WHERE m.thread_id = ?1 AND (m.flags & 16) = 0 AND m.hidden_by IS NULL",
+    )?;
+    let mut q_snoozed = conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM snoozes WHERE account_id = ?1 AND key = ?2)")?;
+    let mut q_own_reply = conn.prepare_cached(
+        "SELECT EXISTS(
+             SELECT 1 FROM own_replies r
+             JOIN messages m ON m.id = r.message_id
+             WHERE r.norm_irt = ?1 AND (m.flags & 16) = 0 AND m.hidden_by IS NULL
+         )",
+    )?;
+    let mut st_upsert = conn.prepare_cached(
+        "INSERT INTO needs_reply_threads (thread_id, message_id, account_id, mailbox_id, date)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(thread_id) DO UPDATE SET
+             message_id = excluded.message_id,
+             account_id = excluded.account_id,
+             mailbox_id = excluded.mailbox_id,
+             date = excluded.date",
+    )?;
+    let mut st_delete = conn.prepare_cached("DELETE FROM needs_reply_threads WHERE thread_id = ?1")?;
+
+    struct ThreadTurnRow {
+        id: String,
+        account_id: String,
+        mailbox_id: String,
+        message_id: Option<String>,
+        date: i64,
+        flags: i64,
+        bits: i64,
+    }
+
+    let mut seen: HashSet<&str> = HashSet::with_capacity(threads.len());
+    for tid in threads {
+        let t = tid.as_str();
+        if t.is_empty() || !seen.insert(t) {
+            continue;
+        }
+        let rows: Vec<ThreadTurnRow> = q_thread
+            .query_map([t], |r| {
+                Ok(ThreadTurnRow {
+                    id: r.get(0)?,
+                    account_id: r.get(1)?,
+                    mailbox_id: r.get(2)?,
+                    message_id: r.get(3)?,
+                    date: r.get(4)?,
+                    flags: r.get(5)?,
+                    bits: r.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        if rows.is_empty() {
+            st_delete.execute([t])?;
+            continue;
+        }
+        let mut max_date = i64::MIN;
+        let mut max_own_date: Option<i64> = None;
+        for row in &rows {
+            if row.date > max_date {
+                max_date = row.date;
+            }
+            if (row.bits & VIEW_FROM_OWN) != 0 {
+                max_own_date = Some(max_own_date.map_or(row.date, |d| d.max(row.date)));
+            }
+        }
+        let mut winner: Option<(&str, &str, &str, i64)> = None;
+        if max_own_date.is_none_or(|d| d < max_date) {
+            for row in &rows {
+                if row.date != max_date {
+                    continue;
+                }
+                if !inbox_ids.contains(row.mailbox_id.as_str()) {
+                    continue;
+                }
+                if (row.flags & 12) != 0 || (row.bits & VIEW_NEEDS_REPLY_BASE) == 0 {
+                    continue;
+                }
+                if has_snoozes {
+                    let key = row.message_id.as_deref().unwrap_or(row.id.as_str());
+                    let snoozed: bool = q_snoozed.query_row(params![row.account_id, key], |r| r.get(0))?;
+                    if snoozed {
+                        continue;
+                    }
+                }
+                if has_own_replies && let Some(mid) = row.message_id.as_deref() {
+                    let norm = normalize_msg_id(mid);
+                    if !norm.is_empty() {
+                        let replied: bool = q_own_reply.query_row([norm.as_str()], |r| r.get(0))?;
+                        if replied {
+                            continue;
+                        }
+                    }
+                }
+                if winner.is_none_or(|(wid, _, _, _)| row.id.as_str() < wid) {
+                    winner = Some((row.id.as_str(), row.account_id.as_str(), row.mailbox_id.as_str(), row.date));
+                }
+            }
+        }
+        if let Some((mid, acct, mb, date)) = winner {
+            st_upsert.execute(params![t, mid, acct, mb, date])?;
+        } else {
+            st_delete.execute([t])?;
+        }
+    }
+    Ok(())
+}
+
+/// Finds threads referencing `irt` (for cross-thread own-reply invalidation).
+pub(crate) fn threads_for_header_id_conn(conn: &Connection, irt: &str) -> Result<Vec<ThreadId>> {
+    let trimmed = irt.trim();
+    let bare = trimmed.trim_matches(|c| c == '<' || c == '>');
+    let mut st = conn.prepare_cached("SELECT DISTINCT thread_id FROM messages WHERE message_id = ?1 OR message_id = ?2")?;
+    let rows = st.query_map(params![trimmed, bare], |r| Ok(ThreadId::new(r.get::<_, String>(0)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Rebuilds `needs_reply_threads` and `store_counts.needs_reply` from `messages`, `message_views`,
+/// `snoozes`, and `own_replies` in one SQL statement (used at migration v10 finish and rare
+/// account/identity email changes).
+pub(crate) fn rebuild_needs_reply_conn(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "DELETE FROM needs_reply_threads;
+         INSERT INTO needs_reply_threads (thread_id, message_id, account_id, mailbox_id, date)
+         WITH live AS (
+             SELECT
+                 m.id, m.thread_id, m.account_id, m.mailbox_id, m.message_id, m.date, m.flags,
+                 mb.role,
+                 COALESCE(v.bits, 0) AS bits
+             FROM messages m
+             JOIN mailboxes mb ON mb.id = m.mailbox_id
+             LEFT JOIN message_views v ON v.message_id = m.id
+             WHERE (m.flags & 16) = 0 AND m.hidden_by IS NULL
+         ),
+         thread_max AS (
+             SELECT
+                 thread_id,
+                 MAX(date) AS max_date,
+                 MAX(CASE WHEN (bits & 16) != 0 THEN date END) AS max_own_date
+             FROM live
+             GROUP BY thread_id
+         ),
+         winners AS (
+             SELECT
+                 l.thread_id, l.id, l.account_id, l.mailbox_id, l.date,
+                 ROW_NUMBER() OVER (PARTITION BY l.thread_id ORDER BY l.id ASC) AS rn
+             FROM live l
+             JOIN thread_max tm ON tm.thread_id = l.thread_id AND l.date = tm.max_date
+             WHERE l.role = 'inbox'
+               AND (l.flags & 12) = 0
+               AND (l.bits & 8) != 0
+               AND (tm.max_own_date IS NULL OR tm.max_own_date < l.date)
+               AND NOT EXISTS (
+                   SELECT 1 FROM snoozes z
+                   WHERE z.account_id = l.account_id AND z.key = COALESCE(l.message_id, l.id)
+               )
+               AND (l.message_id IS NULL OR NOT EXISTS (
+                   SELECT 1 FROM own_replies r
+                   JOIN messages om ON om.id = r.message_id
+                   WHERE r.norm_irt = lower(trim(trim(l.message_id), '<>'))
+                     AND (om.flags & 16) = 0 AND om.hidden_by IS NULL
+               ))
+         )
+         SELECT thread_id, id, account_id, mailbox_id, date
+         FROM winners
+         WHERE rn = 1;
+         INSERT INTO store_counts (id, needs_reply) VALUES (1, (SELECT COUNT(*) FROM needs_reply_threads))
+         ON CONFLICT(id) DO UPDATE SET needs_reply = excluded.needs_reply;",
+    )?;
+    Ok(())
+}
+
+/// Recomputes `message_views`, `own_replies`, `mailbox_counts` smart-view columns (via triggers),
+/// and `needs_reply_threads` when the set of own email addresses or an account email changes.
+pub(crate) fn rebuild_views_for_identity_change(conn: &Connection) -> Result<()> {
+    let has_msgs: bool = conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM messages)")?.query_row([], |r| r.get(0))?;
+    if !has_msgs {
+        return Ok(());
+    }
+    let own = own_emails_conn(conn)?;
+    let acct_emails: HashMap<String, String> = {
+        let mut st = conn.prepare_cached("SELECT id, email FROM accounts")?;
+        st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<_>>()?
+    };
+    conn.execute("DELETE FROM own_replies", [])?;
+    let mut st_upsert_view = conn.prepare_cached(
+        "INSERT INTO message_views (message_id, bits) VALUES (?1, ?2)
+         ON CONFLICT(message_id) DO UPDATE SET bits = excluded.bits",
+    )?;
+    let mut st_ins_reply = conn.prepare_cached("INSERT OR IGNORE INTO own_replies (norm_irt, message_id) VALUES (?1, ?2)")?;
+    let mut st_sel =
+        conn.prepare_cached("SELECT id, account_id, in_reply_to, from_name, from_email, to_json, cc_json, subject, snippet FROM messages")?;
+    let rows = st_sel.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
+            r.get::<_, String>(8)?,
+        ))
+    })?;
+    for row in rows {
+        let (id, acct_id, irt, from_name, from_email, to_json, cc_json, subject, snippet) = row?;
+        let acct_email = acct_emails.get(&acct_id).map(String::as_str).unwrap_or("");
+        let has_own = json_addrs_has_own(&to_json, &cc_json, &own);
+        let bits = classify_message_parts(&subject, &snippet, from_name.as_deref(), from_email.as_deref(), has_own, acct_email, &own);
+        st_upsert_view.execute(params![id, bits])?;
+        if (bits & VIEW_FROM_OWN) != 0
+            && let Some(irt) = irt.as_deref()
+        {
+            let norm = normalize_msg_id(irt);
+            if !norm.is_empty() {
+                st_ins_reply.execute(params![norm, id])?;
+            }
+        }
+    }
+    rebuild_needs_reply_conn(conn)?;
+    Ok(())
 }
 
 struct Dsu {
@@ -265,164 +658,239 @@ impl Dsu {
 impl Store {
     /// Every email address belonging to the user across all connected accounts and identities.
     pub fn own_emails(&self) -> Result<Vec<String>> {
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        let mut push = |e: String| {
-            let lc = e.trim().to_ascii_lowercase();
-            if !lc.is_empty() && seen.insert(lc.clone()) {
-                out.push(lc);
-            }
-        };
-        {
-            let mut st = self.conn.prepare("SELECT email FROM accounts")?;
-            for r in st.query_map([], |r| r.get::<_, String>(0))? {
-                push(r?);
-            }
-        }
-        {
-            let mut st = self.conn.prepare("SELECT email FROM identities")?;
-            for r in st.query_map([], |r| r.get::<_, String>(0))? {
-                push(r?);
-            }
-        }
-        Ok(out)
+        own_emails_conn(&self.conn)
     }
 
     /// Needs-reply view: awake inbox messages whose latest turn is from an external non-automated
     /// human addressed to one of the user's identities, with no subsequent reply from the user.
     pub fn list_needs_reply(&self, limit: usize) -> Result<Vec<ListItem>> {
-        let own = self.own_emails()?;
-        let candidates = self.list(&ListFilter::AllInboxes, limit.saturating_mul(4).max(200))?;
-        let mut latest_by_thread: HashMap<ThreadId, i64> = HashMap::new();
-        let mut latest_own_by_thread: HashMap<ThreadId, i64> = HashMap::new();
-        {
-            let mut st =
-                self.conn.prepare("SELECT thread_id, from_email, date FROM messages WHERE (flags & 16) = 0 AND hidden_by IS NULL")?;
-            let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, i64>(2)?)))?;
-            for row in rows {
-                let (tid, from_email, date) = row?;
-                let tid = ThreadId::new(tid);
-                latest_by_thread.entry(tid.clone()).and_modify(|d| *d = (*d).max(date)).or_insert(date);
-                if let Some(fe) = from_email
-                    && own.iter().any(|o| o.eq_ignore_ascii_case(fe.trim()))
-                {
-                    latest_own_by_thread.entry(tid).and_modify(|d| *d = (*d).max(date)).or_insert(date);
-                }
-            }
-        }
-        // Also check replies linked by RFC 5322 In-Reply-To across folders (e.g. Sent).
-        let mut replied_header_ids: HashSet<String> = HashSet::new();
-        {
-            let mut st = self.conn.prepare(
-                "SELECT in_reply_to, from_email FROM messages WHERE in_reply_to IS NOT NULL AND (flags & 16) = 0 AND hidden_by IS NULL",
-            )?;
-            let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?;
-            for row in rows {
-                let (irt, from_email) = row?;
-                if let Some(fe) = from_email
-                    && own.iter().any(|o| o.eq_ignore_ascii_case(fe.trim()))
-                {
-                    replied_header_ids.insert(normalize_msg_id(&irt));
-                }
-            }
-        }
-
-        let mut seen_threads = HashSet::new();
-        let mut out = Vec::new();
-        for it in candidates {
-            if !seen_threads.insert(it.meta.thread.clone()) {
-                continue;
-            }
-            let thread_latest = latest_by_thread.get(&it.meta.thread).copied().unwrap_or(it.meta.date);
-            if it.meta.date < thread_latest {
-                continue;
-            }
-            let own_later = latest_own_by_thread.get(&it.meta.thread).is_some_and(|&d| d >= it.meta.date)
-                || it.meta.message_id.as_deref().is_some_and(|mid| replied_header_ids.contains(&normalize_msg_id(mid)));
-            if is_needs_reply(&it.meta, &own, own_later) {
-                out.push(it);
-                if out.len() >= limit {
-                    break;
-                }
-            }
-        }
-        Ok(out)
+        let sql = format!(
+            "SELECT {MSG_COLS}, a.color, a.email,
+                    (SELECT COUNT(*) FROM messages t WHERE t.thread_id = m.thread_id)
+             FROM needs_reply_threads n
+             JOIN messages m ON m.id = n.message_id
+             JOIN accounts a ON a.id = m.account_id
+             WHERE (m.flags & 16) = 0 AND m.hidden_by IS NULL
+             ORDER BY n.date DESC
+             LIMIT ?1"
+        );
+        let mut st = self.conn.prepare_cached(&sql)?;
+        let rows = st.query_map(params![limit as i64], |r| {
+            Ok(ListItem {
+                meta: message_row(r)?,
+                account_color: r.get(MSG_N)?,
+                account_email: r.get(MSG_N + 1)?,
+                thread_count: r.get(MSG_N + 2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// O(1) maintained count of threads needing a reply.
     pub fn needs_reply_count(&self) -> Result<u32> {
-        Ok(self.list_needs_reply(500)?.len() as u32)
+        let n: i64 = self
+            .conn
+            .prepare_cached("SELECT needs_reply FROM store_counts WHERE id = 1")?
+            .query_row([], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0);
+        Ok(n.max(0) as u32)
     }
 
     /// Starred count across every non-deleted, non-hidden message.
     pub fn starred_count(&self) -> Result<u32> {
-        Ok(self.conn.query_row(
-            "SELECT COUNT(*) FROM messages WHERE (flags & 2) != 0 AND (flags & 16) = 0 AND hidden_by IS NULL",
-            [],
-            |r| r.get(0),
-        )?)
+        let n: i64 = self.conn.prepare_cached("SELECT COALESCE(SUM(starred_live), 0) FROM mailbox_counts")?.query_row([], |r| r.get(0))?;
+        Ok(n.max(0) as u32)
     }
 
-    /// Active snoozed message count.
+    /// Active snoozed message count (drives from the small `snoozes` table).
     pub fn snoozed_count(&self) -> Result<u32> {
-        Ok(self.conn.query_row(
-            "SELECT COUNT(*) FROM messages m
-             WHERE EXISTS (SELECT 1 FROM snoozes z WHERE z.key = coalesce(m.message_id, m.id) AND z.account_id = m.account_id)
-               AND (m.flags & 16) = 0 AND m.hidden_by IS NULL",
-            [],
-            |r| r.get(0),
-        )?)
+        let n: i64 = self
+            .conn
+            .prepare_cached(
+                "SELECT
+                (SELECT COUNT(*) FROM snoozes z
+                 CROSS JOIN messages m ON m.account_id = z.account_id AND m.message_id = z.key
+                 WHERE (m.flags & 16) = 0 AND m.hidden_by IS NULL)
+              + (SELECT COUNT(*) FROM snoozes z
+                 CROSS JOIN messages m ON m.id = z.key AND m.message_id IS NULL AND m.account_id = z.account_id
+                 WHERE (m.flags & 16) = 0 AND m.hidden_by IS NULL)",
+            )?
+            .query_row([], |r| r.get(0))?;
+        Ok(n.max(0) as u32)
     }
 
     /// Local draft count (state = 'draft').
     pub fn drafts_count(&self) -> Result<u32> {
-        let local: u32 = self.conn.query_row("SELECT COUNT(*) FROM drafts WHERE state = 'draft'", [], |r| r.get(0))?;
-        let remote: u32 = self.conn.query_row(
-            "SELECT COUNT(*) FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id
-             WHERE mb.role = 'drafts' AND (m.flags & 16) = 0 AND m.hidden_by IS NULL",
-            [],
-            |r| r.get(0),
-        )?;
-        Ok(local.max(remote))
+        let local: u32 = self.conn.prepare_cached("SELECT COUNT(*) FROM drafts WHERE state = 'draft'")?.query_row([], |r| r.get(0))?;
+        let remote: i64 = self
+            .conn
+            .prepare_cached(
+                "SELECT COALESCE(SUM(c.live_count), 0)
+                 FROM mailbox_counts c
+                 JOIN mailboxes mb ON mb.id = c.mailbox_id
+                 WHERE mb.role = 'drafts'",
+            )?
+            .query_row([], |r| r.get(0))?;
+        Ok(local.max(remote.max(0) as u32))
     }
 
-    /// Awake unread inbox count per account.
+    /// Awake unread inbox count per account (from maintained `mailbox_counts` minus snoozed).
     pub fn unread_by_account(&self) -> Result<HashMap<AccountId, u32>> {
-        let mut st = self.conn.prepare(
-            "SELECT m.account_id, COUNT(*) FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id
-             WHERE mb.role = 'inbox' AND (m.flags & 1) = 0 AND (m.flags & 16) = 0 AND m.hidden_by IS NULL
-               AND NOT EXISTS (SELECT 1 FROM snoozes z WHERE z.key = coalesce(m.message_id, m.id) AND z.account_id = m.account_id)
-             GROUP BY m.account_id",
-        )?;
-        let rows = st.query_map([], |r| Ok((AccountId::new(r.get::<_, String>(0)?), r.get::<_, u32>(1)?)))?;
-        let mut map = HashMap::new();
-        for row in rows {
-            let (id, count) = row?;
-            map.insert(id, count);
+        let mut map: HashMap<AccountId, i64> = HashMap::new();
+        {
+            let mut st = self.conn.prepare_cached(
+                "SELECT mb.account_id, COALESCE(SUM(c.unread_live), 0)
+                 FROM mailbox_counts c
+                 JOIN mailboxes mb ON mb.id = c.mailbox_id
+                 WHERE mb.role = 'inbox'
+                 GROUP BY mb.account_id",
+            )?;
+            let rows = st.query_map([], |r| Ok((AccountId::new(r.get::<_, String>(0)?), r.get::<_, i64>(1)?)))?;
+            for row in rows {
+                let (id, count) = row?;
+                if count > 0 {
+                    map.insert(id, count);
+                }
+            }
         }
-        Ok(map)
+        if !map.is_empty() {
+            let mut st = self.conn.prepare_cached(
+                "SELECT account_id, COUNT(*) FROM (
+                     SELECT m.account_id FROM snoozes z
+                     CROSS JOIN messages m ON m.account_id = z.account_id AND m.message_id = z.key
+                     JOIN mailboxes mb ON mb.id = m.mailbox_id
+                     WHERE mb.role = 'inbox' AND (m.flags & 1) = 0 AND (m.flags & 16) = 0 AND m.hidden_by IS NULL
+                     UNION ALL
+                     SELECT m.account_id FROM snoozes z
+                     CROSS JOIN messages m ON m.id = z.key AND m.message_id IS NULL AND m.account_id = z.account_id
+                     JOIN mailboxes mb ON mb.id = m.mailbox_id
+                     WHERE mb.role = 'inbox' AND (m.flags & 1) = 0 AND (m.flags & 16) = 0 AND m.hidden_by IS NULL
+                 ) GROUP BY account_id",
+            )?;
+            let rows = st.query_map([], |r| Ok((AccountId::new(r.get::<_, String>(0)?), r.get::<_, i64>(1)?)))?;
+            for row in rows {
+                let (id, snoozed) = row?;
+                if let Some(v) = map.get_mut(&id) {
+                    *v = (*v - snoozed).max(0);
+                }
+            }
+        }
+        Ok(map.into_iter().filter(|&(_, v)| v > 0).map(|(k, v)| (k, v as u32)).collect())
+    }
+
+    /// O(1) awake smart-view counts across all inboxes for `Customers`, `Receipts`, and `DeploysAlerts`.
+    pub fn smart_view_counts(&self) -> Result<HashMap<SmartView, u32>> {
+        let (mut customers, mut receipts, mut deploys): (i64, i64, i64) = self
+            .conn
+            .prepare_cached(
+                "SELECT COALESCE(SUM(c.sv_customers), 0),
+                        COALESCE(SUM(c.sv_receipts), 0),
+                        COALESCE(SUM(c.sv_deploys), 0)
+                 FROM mailbox_counts c
+                 JOIN mailboxes mb ON mb.id = c.mailbox_id
+                 WHERE mb.role = 'inbox'",
+            )?
+            .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        if customers > 0 || receipts > 0 || deploys > 0 {
+            let (sc, sr, sd): (i64, i64, i64) = self
+                .conn
+                .prepare_cached(
+                    "SELECT
+                        COALESCE(SUM(CASE WHEN (bits & 4) != 0 THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN (bits & 2) != 0 THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN (bits & 1) != 0 THEN 1 ELSE 0 END), 0)
+                     FROM (
+                         SELECT v.bits FROM snoozes z
+                         CROSS JOIN messages m ON m.account_id = z.account_id AND m.message_id = z.key
+                         JOIN mailboxes mb ON mb.id = m.mailbox_id
+                         JOIN message_views v ON v.message_id = m.id
+                         WHERE mb.role = 'inbox' AND (m.flags & 16) = 0 AND m.hidden_by IS NULL AND (v.bits & 7) != 0
+                         UNION ALL
+                         SELECT v.bits FROM snoozes z
+                         CROSS JOIN messages m ON m.id = z.key AND m.message_id IS NULL AND m.account_id = z.account_id
+                         JOIN mailboxes mb ON mb.id = m.mailbox_id
+                         JOIN message_views v ON v.message_id = m.id
+                         WHERE mb.role = 'inbox' AND (m.flags & 16) = 0 AND m.hidden_by IS NULL AND (v.bits & 7) != 0
+                     )",
+                )?
+                .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            customers = (customers - sc).max(0);
+            receipts = (receipts - sr).max(0);
+            deploys = (deploys - sd).max(0);
+        }
+        let mut out = HashMap::with_capacity(3);
+        out.insert(SmartView::Customers, customers as u32);
+        out.insert(SmartView::Receipts, receipts as u32);
+        out.insert(SmartView::DeploysAlerts, deploys as u32);
+        Ok(out)
+    }
+
+    /// O(1) count of awake inbox messages matching one smart view.
+    pub fn smart_view_count(&self, view: SmartView) -> Result<u32> {
+        if view == SmartView::FollowUps {
+            return Ok(self.follow_ups()?.len() as u32);
+        }
+        Ok(self.smart_view_counts()?.get(&view).copied().unwrap_or(0))
     }
 
     /// Lists smart-view matching items (for `FollowUps`, use [`Store::follow_ups`]).
     pub fn list_smart_view(&self, view: SmartView, limit: usize) -> Result<Vec<ListItem>> {
-        let own = self.own_emails()?;
-        let all = self.list(&ListFilter::AllInboxes, limit.saturating_mul(4).max(200))?;
-        Ok(all.into_iter().filter(|it| matches_smart_view(view, it, &own)).take(limit).collect())
+        let bit = match view {
+            SmartView::DeploysAlerts => VIEW_DEPLOYS,
+            SmartView::Receipts => VIEW_RECEIPTS,
+            SmartView::Customers => VIEW_CUSTOMERS,
+            SmartView::FollowUps => return Ok(Vec::new()),
+        };
+        let sql = format!(
+            "SELECT {MSG_COLS}, a.color, a.email,
+                    (SELECT COUNT(*) FROM messages t WHERE t.thread_id = m.thread_id)
+             FROM messages m
+             JOIN mailboxes mb ON mb.id = m.mailbox_id
+             JOIN accounts a ON a.id = m.account_id
+             JOIN message_views v ON v.message_id = m.id
+             WHERE mb.role = 'inbox'
+               AND (m.flags & 16) = 0 AND m.hidden_by IS NULL
+               AND (v.bits & ?2) != 0
+               AND NOT EXISTS (SELECT 1 FROM snoozes z WHERE z.account_id = m.account_id AND z.key = coalesce(m.message_id, m.id))
+             ORDER BY m.date DESC
+             LIMIT ?1"
+        );
+        let mut st = self.conn.prepare_cached(&sql)?;
+        let rows = st.query_map(params![limit as i64, bit], |r| {
+            Ok(ListItem {
+                meta: message_row(r)?,
+                account_color: r.get(MSG_N)?,
+                account_email: r.get(MSG_N + 1)?,
+                thread_count: r.get(MSG_N + 2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Snoozed messages with their exact return timestamps, soonest first.
     pub fn list_snoozed(&self, limit: usize) -> Result<Vec<SnoozedEntry>> {
         let sql = format!(
-            "SELECT {MSG_COLS}, a.color, a.email,
-                    (SELECT COUNT(*) FROM messages t WHERE t.thread_id = m.thread_id),
-                    z.until
-             FROM messages m
-             JOIN mailboxes mb ON mb.id = m.mailbox_id
-             JOIN accounts a ON a.id = m.account_id
-             JOIN snoozes z ON z.key = coalesce(m.message_id, m.id) AND z.account_id = m.account_id
-             WHERE (m.flags & 16) = 0 AND m.hidden_by IS NULL
-             ORDER BY z.until ASC LIMIT ?1"
+            "SELECT * FROM (
+                 SELECT {MSG_COLS}, a.color, a.email,
+                        (SELECT COUNT(*) FROM messages t WHERE t.thread_id = m.thread_id),
+                        z.until AS snooze_until
+                 FROM snoozes z
+                 CROSS JOIN messages m ON m.account_id = z.account_id AND m.message_id = z.key
+                 JOIN accounts a ON a.id = m.account_id
+                 WHERE (m.flags & 16) = 0 AND m.hidden_by IS NULL
+                 UNION ALL
+                 SELECT {MSG_COLS}, a.color, a.email,
+                        (SELECT COUNT(*) FROM messages t WHERE t.thread_id = m.thread_id),
+                        z.until AS snooze_until
+                 FROM snoozes z
+                 CROSS JOIN messages m ON m.id = z.key AND m.message_id IS NULL AND m.account_id = z.account_id
+                 JOIN accounts a ON a.id = m.account_id
+                 WHERE (m.flags & 16) = 0 AND m.hidden_by IS NULL
+             )
+             ORDER BY snooze_until ASC LIMIT ?1"
         );
-        let mut st = self.conn.prepare(&sql)?;
+        let mut st = self.conn.prepare_cached(&sql)?;
         let rows = st.query_map(params![limit as i64], |r: &Row<'_>| {
             Ok(SnoozedEntry {
                 item: ListItem {
@@ -447,8 +915,16 @@ impl Store {
             keys.push(r.as_str());
         }
         let mut removed = 0;
+        let mut affected = Vec::new();
         for k in keys {
-            removed += self.conn.execute("DELETE FROM snoozes WHERE key = ?1 AND account_id = ?2", params![k, msg.account.as_str()])?;
+            let n = self.conn.execute("DELETE FROM snoozes WHERE key = ?1 AND account_id = ?2", params![k, msg.account.as_str()])?;
+            if n > 0 {
+                removed += n;
+                affected.extend(self.threads_for_snooze_key(&msg.account, k)?);
+            }
+        }
+        if !affected.is_empty() {
+            refresh_needs_reply_threads_conn(&self.conn, &affected)?;
         }
         Ok(removed)
     }
@@ -822,6 +1298,7 @@ impl Store {
                     self.conn.execute("UPDATE messages SET flags = flags & ~1, hidden_by = NULL WHERE id = ?1", [mid.as_str()])?;
                     if let Ok(m) = self.message(&MessageId::new(&mid)) {
                         let _ = self.recount(&m.mailbox);
+                        let _ = refresh_needs_reply_threads_conn(&self.conn, std::slice::from_ref(&m.thread));
                     }
                 }
                 f.triggered = true;

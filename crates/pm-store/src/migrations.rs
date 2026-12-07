@@ -278,4 +278,188 @@ CREATE TABLE templates (
 );
 CREATE INDEX templates_by_shortcut ON templates (shortcut);
 "#,
+    // 10: performance schema (WP-4): normalized message_refs, in_reply_to index, partial live /
+    // unread / starred indexes, snoozes(account_id, key), and maintained counters for O(1) counts.
+    // All DDL uses IF NOT EXISTS so migration v10 can resume cleanly after an interruption before
+    // `PRAGMA user_version = 10` commits. Data backfill and trigger creation happen in
+    // `Store::migrate_v10`.
+    r#"
+CREATE TABLE IF NOT EXISTS message_refs (
+    account_id TEXT NOT NULL,
+    ref        TEXT NOT NULL,
+    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    PRIMARY KEY (account_id, ref, message_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS message_refs_by_message ON message_refs (message_id);
+
+CREATE INDEX IF NOT EXISTS messages_by_irt ON messages (account_id, in_reply_to)
+    WHERE in_reply_to IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS messages_live_by_mailbox ON messages (mailbox_id, date DESC)
+    WHERE (flags & 16) = 0 AND hidden_by IS NULL;
+CREATE INDEX IF NOT EXISTS messages_live_by_date ON messages (date DESC, mailbox_id, account_id)
+    WHERE (flags & 16) = 0 AND hidden_by IS NULL;
+CREATE INDEX IF NOT EXISTS messages_unread_live ON messages (mailbox_id, account_id)
+    WHERE (flags & 1) = 0 AND (flags & 16) = 0 AND hidden_by IS NULL;
+CREATE INDEX IF NOT EXISTS messages_starred_live ON messages (date DESC)
+    WHERE (flags & 2) != 0 AND (flags & 16) = 0 AND hidden_by IS NULL;
+
+CREATE INDEX IF NOT EXISTS snoozes_by_account_key ON snoozes (account_id, key);
+
+CREATE TABLE IF NOT EXISTS message_views (
+    message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    bits       INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS own_replies (
+    norm_irt   TEXT NOT NULL,
+    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    PRIMARY KEY (norm_irt, message_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS own_replies_by_message ON own_replies (message_id);
+
+CREATE TABLE IF NOT EXISTS mailbox_counts (
+    mailbox_id   TEXT PRIMARY KEY REFERENCES mailboxes(id) ON DELETE CASCADE,
+    total_count  INTEGER NOT NULL DEFAULT 0,
+    live_count   INTEGER NOT NULL DEFAULT 0,
+    unread_live  INTEGER NOT NULL DEFAULT 0,
+    starred_live INTEGER NOT NULL DEFAULT 0,
+    sv_customers INTEGER NOT NULL DEFAULT 0,
+    sv_receipts  INTEGER NOT NULL DEFAULT 0,
+    sv_deploys   INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS needs_reply_threads (
+    thread_id  TEXT PRIMARY KEY,
+    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    account_id TEXT NOT NULL,
+    mailbox_id TEXT NOT NULL,
+    date       INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS needs_reply_by_date ON needs_reply_threads (date DESC);
+CREATE INDEX IF NOT EXISTS needs_reply_by_message ON needs_reply_threads (message_id);
+
+CREATE TABLE IF NOT EXISTS store_counts (
+    id          INTEGER PRIMARY KEY CHECK (id = 1),
+    needs_reply INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+INSERT OR IGNORE INTO store_counts (id, needs_reply) VALUES (1, 0);
+"#,
 ];
+
+/// Triggers installed at the end of migration v10 (after resumable chunked backfill) so
+/// `mailbox_counts` and `store_counts` stay in sync across every write, update, and cascade delete.
+pub(crate) const V10_TRIGGERS: &str = r#"
+CREATE TRIGGER IF NOT EXISTS mailboxes_counts_ai AFTER INSERT ON mailboxes BEGIN
+    INSERT OR IGNORE INTO mailbox_counts (mailbox_id) VALUES (new.id);
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_counts_ai AFTER INSERT ON messages BEGIN
+    INSERT OR IGNORE INTO mailbox_counts (mailbox_id) VALUES (new.mailbox_id);
+    UPDATE mailbox_counts SET
+        total_count  = total_count + 1,
+        live_count   = live_count   + CASE WHEN (new.flags & 16) = 0 AND new.hidden_by IS NULL THEN 1 ELSE 0 END,
+        unread_live  = unread_live  + CASE WHEN (new.flags & 1) = 0 AND (new.flags & 16) = 0 AND new.hidden_by IS NULL THEN 1 ELSE 0 END,
+        starred_live = starred_live + CASE WHEN (new.flags & 2) != 0 AND (new.flags & 16) = 0 AND new.hidden_by IS NULL THEN 1 ELSE 0 END
+    WHERE mailbox_id = new.mailbox_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_counts_au_same AFTER UPDATE OF flags, hidden_by ON messages
+WHEN old.mailbox_id = new.mailbox_id
+ AND (old.flags != new.flags OR old.hidden_by IS NOT new.hidden_by)
+BEGIN
+    UPDATE mailbox_counts SET
+        live_count   = live_count
+                       + (CASE WHEN (new.flags & 16) = 0 AND new.hidden_by IS NULL THEN 1 ELSE 0 END)
+                       - (CASE WHEN (old.flags & 16) = 0 AND old.hidden_by IS NULL THEN 1 ELSE 0 END),
+        unread_live  = unread_live
+                       + (CASE WHEN (new.flags & 1) = 0 AND (new.flags & 16) = 0 AND new.hidden_by IS NULL THEN 1 ELSE 0 END)
+                       - (CASE WHEN (old.flags & 1) = 0 AND (old.flags & 16) = 0 AND old.hidden_by IS NULL THEN 1 ELSE 0 END),
+        starred_live = starred_live
+                       + (CASE WHEN (new.flags & 2) != 0 AND (new.flags & 16) = 0 AND new.hidden_by IS NULL THEN 1 ELSE 0 END)
+                       - (CASE WHEN (old.flags & 2) != 0 AND (old.flags & 16) = 0 AND old.hidden_by IS NULL THEN 1 ELSE 0 END),
+        sv_deploys   = sv_deploys
+                       + ((CASE WHEN (new.flags & 16) = 0 AND new.hidden_by IS NULL THEN 1 ELSE 0 END)
+                          - (CASE WHEN (old.flags & 16) = 0 AND old.hidden_by IS NULL THEN 1 ELSE 0 END))
+                         * CASE WHEN (COALESCE((SELECT bits FROM message_views WHERE message_id = new.id), 0) & 1) != 0 THEN 1 ELSE 0 END,
+        sv_receipts  = sv_receipts
+                       + ((CASE WHEN (new.flags & 16) = 0 AND new.hidden_by IS NULL THEN 1 ELSE 0 END)
+                          - (CASE WHEN (old.flags & 16) = 0 AND old.hidden_by IS NULL THEN 1 ELSE 0 END))
+                         * CASE WHEN (COALESCE((SELECT bits FROM message_views WHERE message_id = new.id), 0) & 2) != 0 THEN 1 ELSE 0 END,
+        sv_customers = sv_customers
+                       + ((CASE WHEN (new.flags & 16) = 0 AND new.hidden_by IS NULL THEN 1 ELSE 0 END)
+                          - (CASE WHEN (old.flags & 16) = 0 AND old.hidden_by IS NULL THEN 1 ELSE 0 END))
+                         * CASE WHEN (COALESCE((SELECT bits FROM message_views WHERE message_id = new.id), 0) & 4) != 0 THEN 1 ELSE 0 END
+    WHERE mailbox_id = new.mailbox_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_counts_au_move AFTER UPDATE OF mailbox_id ON messages
+WHEN old.mailbox_id != new.mailbox_id
+BEGIN
+    UPDATE mailbox_counts SET
+        total_count  = total_count - 1,
+        live_count   = live_count   - CASE WHEN (old.flags & 16) = 0 AND old.hidden_by IS NULL THEN 1 ELSE 0 END,
+        unread_live  = unread_live  - CASE WHEN (old.flags & 1) = 0 AND (old.flags & 16) = 0 AND old.hidden_by IS NULL THEN 1 ELSE 0 END,
+        starred_live = starred_live - CASE WHEN (old.flags & 2) != 0 AND (old.flags & 16) = 0 AND old.hidden_by IS NULL THEN 1 ELSE 0 END,
+        sv_deploys   = sv_deploys   - CASE WHEN (old.flags & 16) = 0 AND old.hidden_by IS NULL AND (COALESCE((SELECT bits FROM message_views WHERE message_id = old.id), 0) & 1) != 0 THEN 1 ELSE 0 END,
+        sv_receipts  = sv_receipts  - CASE WHEN (old.flags & 16) = 0 AND old.hidden_by IS NULL AND (COALESCE((SELECT bits FROM message_views WHERE message_id = old.id), 0) & 2) != 0 THEN 1 ELSE 0 END,
+        sv_customers = sv_customers - CASE WHEN (old.flags & 16) = 0 AND old.hidden_by IS NULL AND (COALESCE((SELECT bits FROM message_views WHERE message_id = old.id), 0) & 4) != 0 THEN 1 ELSE 0 END
+    WHERE mailbox_id = old.mailbox_id;
+    INSERT OR IGNORE INTO mailbox_counts (mailbox_id) VALUES (new.mailbox_id);
+    UPDATE mailbox_counts SET
+        total_count  = total_count + 1,
+        live_count   = live_count   + CASE WHEN (new.flags & 16) = 0 AND new.hidden_by IS NULL THEN 1 ELSE 0 END,
+        unread_live  = unread_live  + CASE WHEN (new.flags & 1) = 0 AND (new.flags & 16) = 0 AND new.hidden_by IS NULL THEN 1 ELSE 0 END,
+        starred_live = starred_live + CASE WHEN (new.flags & 2) != 0 AND (new.flags & 16) = 0 AND new.hidden_by IS NULL THEN 1 ELSE 0 END,
+        sv_deploys   = sv_deploys   + CASE WHEN (new.flags & 16) = 0 AND new.hidden_by IS NULL AND (COALESCE((SELECT bits FROM message_views WHERE message_id = new.id), 0) & 1) != 0 THEN 1 ELSE 0 END,
+        sv_receipts  = sv_receipts  + CASE WHEN (new.flags & 16) = 0 AND new.hidden_by IS NULL AND (COALESCE((SELECT bits FROM message_views WHERE message_id = new.id), 0) & 2) != 0 THEN 1 ELSE 0 END,
+        sv_customers = sv_customers + CASE WHEN (new.flags & 16) = 0 AND new.hidden_by IS NULL AND (COALESCE((SELECT bits FROM message_views WHERE message_id = new.id), 0) & 4) != 0 THEN 1 ELSE 0 END
+    WHERE mailbox_id = new.mailbox_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_counts_bd BEFORE DELETE ON messages BEGIN
+    UPDATE mailbox_counts SET
+        total_count  = total_count - 1,
+        live_count   = live_count   - CASE WHEN (old.flags & 16) = 0 AND old.hidden_by IS NULL THEN 1 ELSE 0 END,
+        unread_live  = unread_live  - CASE WHEN (old.flags & 1) = 0 AND (old.flags & 16) = 0 AND old.hidden_by IS NULL THEN 1 ELSE 0 END,
+        starred_live = starred_live - CASE WHEN (old.flags & 2) != 0 AND (old.flags & 16) = 0 AND old.hidden_by IS NULL THEN 1 ELSE 0 END,
+        sv_deploys   = sv_deploys   - CASE WHEN (old.flags & 16) = 0 AND old.hidden_by IS NULL AND (COALESCE((SELECT bits FROM message_views WHERE message_id = old.id), 0) & 1) != 0 THEN 1 ELSE 0 END,
+        sv_receipts  = sv_receipts  - CASE WHEN (old.flags & 16) = 0 AND old.hidden_by IS NULL AND (COALESCE((SELECT bits FROM message_views WHERE message_id = old.id), 0) & 2) != 0 THEN 1 ELSE 0 END,
+        sv_customers = sv_customers - CASE WHEN (old.flags & 16) = 0 AND old.hidden_by IS NULL AND (COALESCE((SELECT bits FROM message_views WHERE message_id = old.id), 0) & 4) != 0 THEN 1 ELSE 0 END
+    WHERE mailbox_id = old.mailbox_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS message_views_ai AFTER INSERT ON message_views
+WHEN (new.bits & 7) != 0
+BEGIN
+    UPDATE mailbox_counts SET
+        sv_deploys   = sv_deploys   + CASE WHEN (new.bits & 1) != 0 THEN 1 ELSE 0 END,
+        sv_receipts  = sv_receipts  + CASE WHEN (new.bits & 2) != 0 THEN 1 ELSE 0 END,
+        sv_customers = sv_customers + CASE WHEN (new.bits & 4) != 0 THEN 1 ELSE 0 END
+    WHERE mailbox_id = (
+        SELECT mailbox_id FROM messages
+        WHERE id = new.message_id AND (flags & 16) = 0 AND hidden_by IS NULL
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS message_views_au AFTER UPDATE OF bits ON message_views
+WHEN (old.bits & 7) != (new.bits & 7)
+BEGIN
+    UPDATE mailbox_counts SET
+        sv_deploys   = sv_deploys   + (CASE WHEN (new.bits & 1) != 0 THEN 1 ELSE 0 END) - (CASE WHEN (old.bits & 1) != 0 THEN 1 ELSE 0 END),
+        sv_receipts  = sv_receipts  + (CASE WHEN (new.bits & 2) != 0 THEN 1 ELSE 0 END) - (CASE WHEN (old.bits & 2) != 0 THEN 1 ELSE 0 END),
+        sv_customers = sv_customers + (CASE WHEN (new.bits & 4) != 0 THEN 1 ELSE 0 END) - (CASE WHEN (old.bits & 4) != 0 THEN 1 ELSE 0 END)
+    WHERE mailbox_id = (
+        SELECT mailbox_id FROM messages
+        WHERE id = new.message_id AND (flags & 16) = 0 AND hidden_by IS NULL
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS needs_reply_ai AFTER INSERT ON needs_reply_threads BEGIN
+    UPDATE store_counts SET needs_reply = needs_reply + 1 WHERE id = 1;
+END;
+
+CREATE TRIGGER IF NOT EXISTS needs_reply_ad AFTER DELETE ON needs_reply_threads BEGIN
+    UPDATE store_counts SET needs_reply = needs_reply - 1 WHERE id = 1;
+END;
+"#;

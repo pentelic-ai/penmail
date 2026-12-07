@@ -17,6 +17,7 @@ mod migrations;
 pub mod query;
 pub mod views;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use pm_core::{
@@ -256,7 +257,12 @@ impl Store {
 
     fn prepare(&mut self) -> Result<()> {
         self.conn.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;",
+            "PRAGMA journal_mode = WAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16000;",
         )?;
         self.migrate()
     }
@@ -272,6 +278,10 @@ impl Store {
             return Err(Error::TooNew { found: at, known: MIGRATIONS.len() });
         }
         for (i, sql) in MIGRATIONS.iter().enumerate().skip(at) {
+            if i == 9 {
+                self.migrate_v10(sql)?;
+                continue;
+            }
             let tx = self.conn.transaction()?;
             tx.execute_batch(sql)?;
             tx.execute_batch(&format!("PRAGMA user_version = {}", i + 1))?;
@@ -280,9 +290,150 @@ impl Store {
         Ok(())
     }
 
+    /// Resumable migration v10: idempotent DDL, chunked backfill of `message_refs`,
+    /// `message_views`, and `own_replies` checkpointed in `kv` (`migration.v10.cursor`), then
+    /// finalization of `mailbox_counts`, `needs_reply_threads`, triggers, and `user_version = 10`.
+    fn migrate_v10(&mut self, ddl: &str) -> Result<()> {
+        const CURSOR_KEY: &str = "migration.v10.cursor";
+        const CHUNK_SIZE: i64 = 5_000;
+
+        // Larger page cache while migrating so a 40 MB encrypted store stays decrypted in RAM
+        // across index creation, chunked backfill, and final aggregation.
+        let _ = self.conn.execute_batch("PRAGMA cache_size = -64000;");
+        let res = (|| -> Result<()> {
+            // 1. Idempotent DDL (tables + indexes, all IF NOT EXISTS).
+            {
+                let tx = self.conn.transaction()?;
+                tx.execute_batch(ddl)?;
+                tx.commit()?;
+            }
+
+            // 2. Resumable chunked backfill checkpointed by messages.rowid in kv.
+            let mut cursor: i64 = self.kv(CURSOR_KEY)?.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+            let own = views::own_emails_conn(&self.conn)?;
+            let acct_emails: HashMap<String, String> = {
+                let mut st = self.conn.prepare("SELECT id, email FROM accounts")?;
+                st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<_>>()?
+            };
+
+            loop {
+                type RowTuple =
+                    (i64, String, String, Option<String>, String, Option<String>, Option<String>, String, String, String, String);
+                let batch: Vec<RowTuple> = {
+                    let mut st = self.conn.prepare_cached(
+                        "SELECT rowid, id, account_id, in_reply_to, refs, from_name, from_email, to_json, cc_json, subject, snippet
+                         FROM messages
+                         WHERE rowid > ?1
+                         ORDER BY rowid ASC
+                         LIMIT ?2",
+                    )?;
+                    st.query_map(params![cursor, CHUNK_SIZE], |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                            r.get(8)?,
+                            r.get(9)?,
+                            r.get(10)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<_>>()?
+                };
+                if batch.is_empty() {
+                    break;
+                }
+                let tx = self.conn.transaction()?;
+                {
+                    let mut st_ref =
+                        tx.prepare_cached("INSERT OR IGNORE INTO message_refs (account_id, ref, message_id) VALUES (?1, ?2, ?3)")?;
+                    let mut st_view = tx.prepare_cached(
+                        "INSERT INTO message_views (message_id, bits) VALUES (?1, ?2)
+                         ON CONFLICT(message_id) DO UPDATE SET bits = excluded.bits",
+                    )?;
+                    let mut st_reply = tx.prepare_cached("INSERT OR IGNORE INTO own_replies (norm_irt, message_id) VALUES (?1, ?2)")?;
+                    for (rowid, id, acct_id, irt, refs_json, from_name, from_email, to_json, cc_json, subject, snippet) in &batch {
+                        cursor = *rowid;
+                        if !refs_json.is_empty()
+                            && refs_json != "[]"
+                            && let Ok(refs) = serde_json::from_str::<Vec<String>>(refs_json)
+                        {
+                            for r in refs {
+                                if !r.is_empty() {
+                                    st_ref.execute(params![acct_id, r, id])?;
+                                }
+                            }
+                        }
+                        let acct_email = acct_emails.get(acct_id).map(String::as_str).unwrap_or("");
+                        let has_own = views::json_addrs_has_own(to_json, cc_json, &own);
+                        let bits = views::classify_message_parts(
+                            subject,
+                            snippet,
+                            from_name.as_deref(),
+                            from_email.as_deref(),
+                            has_own,
+                            acct_email,
+                            &own,
+                        );
+                        if bits != 0 {
+                            st_view.execute(params![id, bits])?;
+                        }
+                        if (bits & views::VIEW_FROM_OWN) != 0
+                            && let Some(irt) = irt.as_deref()
+                        {
+                            let norm = views::normalize_msg_id(irt);
+                            if !norm.is_empty() {
+                                st_reply.execute(params![norm, id])?;
+                            }
+                        }
+                    }
+                }
+                tx.execute(
+                    "INSERT INTO kv (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![CURSOR_KEY, cursor.to_string()],
+                )?;
+                tx.commit()?;
+            }
+
+            // 3. Finalization: populate maintained counts, install triggers, clear cursor, bump user_version.
+            let tx = self.conn.transaction()?;
+            tx.execute_batch(
+                "INSERT OR REPLACE INTO mailbox_counts
+                     (mailbox_id, total_count, live_count, unread_live, starred_live, sv_customers, sv_receipts, sv_deploys)
+                 SELECT
+                     mb.id,
+                     COUNT(m.id),
+                     COALESCE(SUM(CASE WHEN (m.flags & 16) = 0 AND m.hidden_by IS NULL THEN 1 ELSE 0 END), 0),
+                     COALESCE(SUM(CASE WHEN (m.flags & 1) = 0 AND (m.flags & 16) = 0 AND m.hidden_by IS NULL THEN 1 ELSE 0 END), 0),
+                     COALESCE(SUM(CASE WHEN (m.flags & 2) != 0 AND (m.flags & 16) = 0 AND m.hidden_by IS NULL THEN 1 ELSE 0 END), 0),
+                     COALESCE(SUM(CASE WHEN (m.flags & 16) = 0 AND m.hidden_by IS NULL AND (COALESCE(v.bits, 0) & 4) != 0 THEN 1 ELSE 0 END), 0),
+                     COALESCE(SUM(CASE WHEN (m.flags & 16) = 0 AND m.hidden_by IS NULL AND (COALESCE(v.bits, 0) & 2) != 0 THEN 1 ELSE 0 END), 0),
+                     COALESCE(SUM(CASE WHEN (m.flags & 16) = 0 AND m.hidden_by IS NULL AND (COALESCE(v.bits, 0) & 1) != 0 THEN 1 ELSE 0 END), 0)
+                 FROM mailboxes mb
+                 LEFT JOIN messages m ON m.mailbox_id = mb.id
+                 LEFT JOIN message_views v ON v.message_id = m.id
+                 GROUP BY mb.id;",
+            )?;
+            views::rebuild_needs_reply_conn(&tx)?;
+            tx.execute_batch(migrations::V10_TRIGGERS)?;
+            tx.execute("DELETE FROM kv WHERE key = ?1", [CURSOR_KEY])?;
+            tx.execute_batch("PRAGMA user_version = 10;")?;
+            tx.commit()?;
+            Ok(())
+        })();
+        let _ = self.conn.execute_batch("PRAGMA cache_size = -16000;");
+        res
+    }
+
     // ───────────────────────────── accounts ─────────────────────────────
 
     pub fn upsert_account(&self, a: &Account) -> Result<()> {
+        let prev_email: Option<String> =
+            self.conn.query_row("SELECT email FROM accounts WHERE id = ?1", [a.id.as_str()], |r| r.get(0)).optional()?;
         // IMAP settings as stored since M1, or `{"aliases": [...]}` for accounts without them.
         let settings = match (&a.imap, a.aliases.is_empty()) {
             (Some(imap), _) => Some(serde_json::to_string(imap)?),
@@ -295,6 +446,9 @@ impl Store {
              ON CONFLICT(id) DO UPDATE SET provider = ?2, email = ?3, display_name = ?4, color = ?5, settings = ?6",
             params![a.id.as_str(), a.provider.as_str(), a.email, a.display_name, a.color, settings],
         )?;
+        if prev_email.as_deref().is_none_or(|e| !e.eq_ignore_ascii_case(&a.email)) {
+            views::rebuild_views_for_identity_change(&self.conn)?;
+        }
         Ok(())
     }
 
@@ -350,6 +504,7 @@ impl Store {
             paths.extend(att_paths);
         }
         self.conn.execute("DELETE FROM accounts WHERE id = ?1", [id.as_str()])?;
+        views::rebuild_views_for_identity_change(&self.conn)?;
         if let Some(dir) = &self.bodies {
             for p in paths {
                 let _ = std::fs::remove_file(dir.join(p));
@@ -431,12 +586,17 @@ impl Store {
 
     /// Inserts or updates a mailbox, keeping its sync state.
     pub fn upsert_mailbox(&self, m: &Mailbox) -> Result<()> {
+        let prev_role: Option<String> =
+            self.conn.query_row("SELECT role FROM mailboxes WHERE id = ?1", [m.id.as_str()], |r| r.get(0)).optional()?;
         self.conn.execute(
             "INSERT INTO mailboxes (id, account_id, remote_name, name, role, uid_validity, unread, total)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(id) DO UPDATE SET name = ?4, role = ?5, unread = ?7, total = ?8",
             params![m.id.as_str(), m.account.as_str(), m.remote_name, m.name, m.role.as_str(), m.uid_validity, m.unread, m.total],
         )?;
+        if prev_role.as_deref().is_some_and(|r| r != m.role.as_str()) {
+            views::rebuild_needs_reply_conn(&self.conn)?;
+        }
         Ok(())
     }
 
@@ -470,6 +630,9 @@ impl Store {
         for m in existing.iter().filter(|m| !keep.contains(&m.id)) {
             n += self.conn.execute("DELETE FROM mailboxes WHERE id = ?1", [m.id.as_str()])?;
         }
+        if n > 0 {
+            views::rebuild_needs_reply_conn(&self.conn)?;
+        }
         Ok(n)
     }
 
@@ -490,13 +653,17 @@ impl Store {
     /// Records sync progress. A new UIDVALIDITY drops every message stored under the old one.
     pub fn set_sync_state(&self, mailbox: &MailboxId, s: SyncState) -> Result<()> {
         let old = self.sync_state(mailbox)?;
-        if old.uid_validity.is_some() && old.uid_validity != s.uid_validity {
+        let reset = old.uid_validity.is_some() && old.uid_validity != s.uid_validity;
+        if reset {
             self.conn.execute("DELETE FROM messages WHERE mailbox_id = ?1", [mailbox.as_str()])?;
         }
         self.conn.execute(
             "UPDATE mailboxes SET uid_validity = ?2, uid_next = ?3, highest_modseq = ?4, synced_at = strftime('%s','now') WHERE id = ?1",
             params![mailbox.as_str(), s.uid_validity, s.uid_next, s.highest_modseq.map(|v| v as i64)],
         )?;
+        if reset {
+            views::rebuild_needs_reply_conn(&self.conn)?;
+        }
         Ok(())
     }
 
@@ -529,22 +696,29 @@ impl Store {
     pub fn coverage(&self, mailbox: &MailboxId) -> Result<Coverage> {
         Ok(self
             .conn
-            .query_row(
-                "SELECT (SELECT COUNT(*) FROM messages WHERE mailbox_id = ?1), server_total, backfill_done FROM mailboxes WHERE id = ?1",
-                [mailbox.as_str()],
-                |r| Ok(Coverage { stored: r.get(0)?, server: r.get(1)?, complete: r.get(2)? }),
-            )
+            .prepare_cached(
+                "SELECT COALESCE(c.total_count, 0), mb.server_total, mb.backfill_done
+                 FROM mailboxes mb
+                 LEFT JOIN mailbox_counts c ON c.mailbox_id = mb.id
+                 WHERE mb.id = ?1",
+            )?
+            .query_row([mailbox.as_str()], |r| Ok(Coverage { stored: r.get(0)?, server: r.get(1)?, complete: r.get(2)? }))
             .optional()?
             .unwrap_or_default())
     }
 
     /// Coverage of every mailbox with `role` (inboxes, say) across accounts.
     pub fn coverage_by_role(&self, role: MailboxRole) -> Result<Coverage> {
-        let mut st = self.conn.prepare("SELECT id FROM mailboxes WHERE role = ?1")?;
-        let ids: Vec<String> = st.query_map([role.as_str()], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        let mut st = self.conn.prepare_cached(
+            "SELECT COALESCE(c.total_count, 0), mb.server_total, mb.backfill_done
+             FROM mailboxes mb
+             LEFT JOIN mailbox_counts c ON c.mailbox_id = mb.id
+             WHERE mb.role = ?1",
+        )?;
+        let rows = st.query_map([role.as_str()], |r| Ok(Coverage { stored: r.get(0)?, server: r.get(1)?, complete: r.get(2)? }))?;
         let mut c = Coverage { complete: true, ..Coverage::default() };
-        for id in ids {
-            c = c.combine(self.coverage(&MailboxId::new(id))?);
+        for row in rows {
+            c = c.combine(row?);
         }
         Ok(c)
     }
@@ -577,17 +751,20 @@ impl Store {
     pub fn update_flags(&mut self, mailbox: &MailboxId, changes: &[(u32, Flags)]) -> Result<usize> {
         let tx = self.conn.transaction()?;
         let mut n = 0;
+        let mut affected = Vec::new();
         for (uid, server) in changes {
-            let row: Option<(String, i64)> = tx
-                .query_row("SELECT id, flags FROM messages WHERE mailbox_id = ?1 AND uid = ?2", params![mailbox.as_str(), uid], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })
+            let row: Option<(String, i64, String, Option<String>)> = tx
+                .prepare_cached("SELECT id, flags, thread_id, in_reply_to FROM messages WHERE mailbox_id = ?1 AND uid = ?2")?
+                .query_row(params![mailbox.as_str(), uid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
                 .optional()?;
-            let Some((id, local)) = row else { continue };
+            let Some((id, local, thread_id, irt)) = row else { continue };
             let local = Flags::from_bits(local);
             let mut f = *server;
-            let mut st = tx.prepare_cached("SELECT DISTINCT kind FROM ops WHERE message_id = ?1 AND state IN ('pending', 'running')")?;
-            let kinds: Vec<String> = st.query_map([&id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            let kinds: Vec<String> = {
+                let mut st =
+                    tx.prepare_cached("SELECT DISTINCT kind FROM ops WHERE message_id = ?1 AND state IN ('pending', 'running')")?;
+                st.query_map([&id], |r| r.get(0))?.collect::<Result<_, _>>()?
+            };
             for k in kinds {
                 match k.as_str() {
                     "seen" => f.seen = local.seen,
@@ -596,8 +773,19 @@ impl Store {
                 }
             }
             if f != local {
-                n += tx.execute("UPDATE messages SET flags = ?2 WHERE id = ?1", params![id, f.bits()])?;
+                n += tx.prepare_cached("UPDATE messages SET flags = ?2 WHERE id = ?1")?.execute(params![id, f.bits()])?;
+                if f.answered != local.answered || f.draft != local.draft || f.deleted != local.deleted {
+                    affected.push(ThreadId::new(thread_id));
+                    if f.deleted != local.deleted
+                        && let Some(irt) = irt.as_deref()
+                    {
+                        affected.extend(views::threads_for_header_id_conn(&tx, irt)?);
+                    }
+                }
             }
+        }
+        if !affected.is_empty() {
+            views::refresh_needs_reply_threads_conn(&tx, &affected)?;
         }
         tx.commit()?;
         Ok(n)
@@ -605,19 +793,32 @@ impl Store {
 
     /// Deletes one stored message (with its cached body and cached attachments).
     pub fn delete_message(&self, id: &MessageId) -> Result<usize> {
-        let path: Option<String> =
-            self.conn.query_row("SELECT body_path FROM messages WHERE id = ?1", [id.as_str()], |r| r.get(0)).optional()?.flatten();
+        let meta: Option<(Option<String>, String, Option<String>)> = self
+            .conn
+            .query_row("SELECT body_path, thread_id, in_reply_to FROM messages WHERE id = ?1", [id.as_str()], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?;
         let att_paths: Vec<String> = {
             let mut st = self.conn.prepare("SELECT cache_path FROM attachments WHERE message_id = ?1 AND cache_path IS NOT NULL")?;
             st.query_map([id.as_str()], |r| r.get(0))?.collect::<Result<_, _>>()?
         };
         let n = self.conn.execute("DELETE FROM messages WHERE id = ?1", [id.as_str()])?;
-        if let Some(dir) = &self.bodies {
-            if let Some(p) = path {
-                let _ = std::fs::remove_file(dir.join(p));
+        if n > 0
+            && let Some((path, thread_id, irt)) = meta
+        {
+            let mut affected = vec![ThreadId::new(thread_id)];
+            if let Some(irt) = irt.as_deref() {
+                affected.extend(views::threads_for_header_id_conn(&self.conn, irt)?);
             }
-            for p in att_paths {
-                let _ = std::fs::remove_file(dir.join(p));
+            views::refresh_needs_reply_threads_conn(&self.conn, &affected)?;
+            if let Some(dir) = &self.bodies {
+                if let Some(p) = path {
+                    let _ = std::fs::remove_file(dir.join(p));
+                }
+                for p in att_paths {
+                    let _ = std::fs::remove_file(dir.join(p));
+                }
             }
         }
         Ok(n)
@@ -626,21 +827,43 @@ impl Store {
     /// Drops messages the server expunged (QRESYNC VANISHED, or missing from a UID search).
     pub fn remove_uids(&self, mailbox: &MailboxId, uids: &[u32]) -> Result<usize> {
         let mut n = 0;
+        let mut affected = Vec::new();
         for uid in uids {
-            n += self.conn.execute("DELETE FROM messages WHERE mailbox_id = ?1 AND uid = ?2", params![mailbox.as_str(), uid])?;
+            let info: Option<(String, Option<String>)> = self
+                .conn
+                .prepare_cached("SELECT thread_id, in_reply_to FROM messages WHERE mailbox_id = ?1 AND uid = ?2")?
+                .query_row(params![mailbox.as_str(), uid], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            let del = self
+                .conn
+                .prepare_cached("DELETE FROM messages WHERE mailbox_id = ?1 AND uid = ?2")?
+                .execute(params![mailbox.as_str(), uid])?;
+            n += del;
+            if del > 0
+                && let Some((tid, irt)) = info
+            {
+                affected.push(ThreadId::new(tid));
+                if let Some(irt) = irt.as_deref() {
+                    affected.extend(views::threads_for_header_id_conn(&self.conn, irt)?);
+                }
+            }
+        }
+        if !affected.is_empty() {
+            views::refresh_needs_reply_threads_conn(&self.conn, &affected)?;
         }
         Ok(n)
     }
 
     /// Recounts a mailbox's unread and total from stored messages.
     pub fn recount(&self, mailbox: &MailboxId) -> Result<()> {
-        self.conn.execute(
-            "UPDATE mailboxes SET
-               total = (SELECT COUNT(*) FROM messages WHERE mailbox_id = ?1),
-               unread = (SELECT COUNT(*) FROM messages WHERE mailbox_id = ?1 AND (flags & 1) = 0 AND hidden_by IS NULL)
+        self.conn
+            .prepare_cached(
+                "UPDATE mailboxes SET
+               total  = COALESCE((SELECT total_count FROM mailbox_counts WHERE mailbox_id = ?1), 0),
+               unread = COALESCE((SELECT unread_live FROM mailbox_counts WHERE mailbox_id = ?1), 0)
              WHERE id = ?1",
-            [mailbox.as_str()],
-        )?;
+            )?
+            .execute([mailbox.as_str()])?;
         Ok(())
     }
 
@@ -652,28 +875,88 @@ impl Store {
     /// The server's flags win, except for a flag the person changed here that hasn't reached the
     /// server yet (a pending or running op): that one keeps its local value until the op lands.
     pub fn upsert_messages(&mut self, msgs: &mut [MessageMeta]) -> Result<()> {
+        if msgs.is_empty() {
+            return Ok(());
+        }
         let tx = self.conn.transaction()?;
-        for m in msgs.iter_mut() {
-            m.thread = resolve_thread(&tx, m)?;
-            let local: Option<i64> = tx.query_row("SELECT flags FROM messages WHERE id = ?1", [m.id.as_str()], |r| r.get(0)).optional()?;
-            if let Some(local) = local.map(Flags::from_bits) {
-                let mut st =
-                    tx.prepare_cached("SELECT DISTINCT kind FROM ops WHERE message_id = ?1 AND state IN ('pending', 'running')")?;
-                let kinds: Vec<String> = st.query_map([m.id.as_str()], |r| r.get(0))?.collect::<Result<_, _>>()?;
-                for k in kinds {
-                    match k.as_str() {
-                        "seen" => m.flags.seen = local.seen,
-                        "flagged" => m.flags.flagged = local.flagged,
-                        _ => {}
-                    }
-                }
+        let own = views::own_emails_conn(&tx)?;
+        let acct_emails: HashMap<String, String> = {
+            let mut st = tx.prepare_cached("SELECT id, email FROM accounts")?;
+            st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<_>>()?
+        };
+
+        struct ContactDelta {
+            name: Option<String>,
+            last_seen: i64,
+            msg_count: i64,
+            hours: [u32; 24],
+            has_hours: bool,
+        }
+        let mut contact_deltas: HashMap<(String, String), ContactDelta> = HashMap::new();
+        let mut add_contact = |acct: &AccountId, addr: &Address, date: i64, record_hour: bool| {
+            let email = addr.email.trim().to_ascii_lowercase();
+            if email.is_empty() || !email.contains('@') {
+                return;
             }
-            tx.execute(
+            let name = addr.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
+            let entry = contact_deltas.entry((acct.as_str().to_owned(), email)).or_insert_with(|| ContactDelta {
+                name: None,
+                last_seen: date,
+                msg_count: 0,
+                hours: [0; 24],
+                has_hours: false,
+            });
+            if let Some(n) = name {
+                entry.name = Some(n.to_owned());
+            }
+            entry.last_seen = entry.last_seen.max(date);
+            entry.msg_count += 1;
+            if record_hour && date > 0 {
+                let hour = (date.rem_euclid(86_400) / 3600) as usize;
+                entry.hours[hour] = entry.hours[hour].saturating_add(1);
+                entry.has_hours = true;
+            }
+        };
+
+        let mut affected_threads: Vec<ThreadId> = Vec::with_capacity(msgs.len());
+        {
+            let mut st_existing = tx.prepare_cached("SELECT flags, thread_id FROM messages WHERE id = ?1")?;
+            let mut st_ops =
+                tx.prepare_cached("SELECT DISTINCT kind FROM ops WHERE message_id = ?1 AND state IN ('pending', 'running')")?;
+            let mut st_insert = tx.prepare_cached(
                 "INSERT INTO messages (id, account_id, mailbox_id, uid, remote_id, message_id, in_reply_to, refs, thread_id,
                     from_name, from_email, to_json, cc_json, subject, snippet, date, flags, size, has_attachments)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
                  ON CONFLICT(id) DO UPDATE SET flags = ?17, snippet = CASE WHEN ?15 <> '' THEN ?15 ELSE snippet END",
-                params![
+            )?;
+            let mut st_ref = tx.prepare_cached("INSERT OR IGNORE INTO message_refs (account_id, ref, message_id) VALUES (?1, ?2, ?3)")?;
+            let mut st_view = tx.prepare_cached(
+                "INSERT INTO message_views (message_id, bits) VALUES (?1, ?2)
+                 ON CONFLICT(message_id) DO UPDATE SET bits = excluded.bits",
+            )?;
+            let mut st_reply = tx.prepare_cached("INSERT OR IGNORE INTO own_replies (norm_irt, message_id) VALUES (?1, ?2)")?;
+
+            for m in msgs.iter_mut() {
+                let existing: Option<(i64, String)> = st_existing.query_row([m.id.as_str()], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+                let is_update = existing.is_some();
+                if let Some((local_bits, existing_thread)) = existing {
+                    m.thread = ThreadId::new(existing_thread);
+                    let local = Flags::from_bits(local_bits);
+                    let kinds: Vec<String> = st_ops.query_map([m.id.as_str()], |r| r.get(0))?.collect::<Result<_, _>>()?;
+                    for k in kinds {
+                        match k.as_str() {
+                            "seen" => m.flags.seen = local.seen,
+                            "flagged" => m.flags.flagged = local.flagged,
+                            _ => {}
+                        }
+                    }
+                } else {
+                    m.thread = resolve_thread(&tx, m)?;
+                }
+                let refs_json = if m.references.is_empty() { "[]".to_owned() } else { serde_json::to_string(&m.references)? };
+                let to_json = if m.to.is_empty() { "[]".to_owned() } else { serde_json::to_string(&m.to)? };
+                let cc_json = if m.cc.is_empty() { "[]".to_owned() } else { serde_json::to_string(&m.cc)? };
+                st_insert.execute(params![
                     m.id.as_str(),
                     m.account.as_str(),
                     m.mailbox.as_str(),
@@ -681,45 +964,132 @@ impl Store {
                     m.remote_id,
                     m.message_id,
                     m.in_reply_to,
-                    serde_json::to_string(&m.references)?,
+                    refs_json,
                     m.thread.as_str(),
-                    m.from.as_ref().and_then(|a| a.name.clone()),
-                    m.from.as_ref().map(|a| a.email.clone()),
-                    serde_json::to_string(&m.to)?,
-                    serde_json::to_string(&m.cc)?,
+                    m.from.as_ref().and_then(|a| a.name.as_deref()),
+                    m.from.as_ref().map(|a| a.email.as_str()),
+                    to_json,
+                    cc_json,
                     m.subject,
                     m.snippet,
                     m.date,
                     m.flags.bits(),
                     m.size,
                     m.has_attachments,
-                ],
-            )?;
-            if let Some(from) = &m.from {
-                record_contact_tx(&tx, &m.account, from, m.date, true)?;
-            }
-            for addr in m.to.iter().chain(&m.cc) {
-                record_contact_tx(&tx, &m.account, addr, m.date, false)?;
+                ])?;
+
+                if !is_update {
+                    for r in &m.references {
+                        if !r.is_empty() {
+                            st_ref.execute(params![m.account.as_str(), r.as_str(), m.id.as_str()])?;
+                        }
+                    }
+                }
+
+                let acct_email = acct_emails.get(m.account.as_str()).map(String::as_str).unwrap_or("");
+                if !is_update || !m.snippet.is_empty() {
+                    let bits = views::classify_message_meta(m, acct_email, &own);
+                    if bits != 0 || is_update {
+                        st_view.execute(params![m.id.as_str(), bits])?;
+                    }
+                    if (bits & views::VIEW_FROM_OWN) != 0
+                        && let Some(irt) = m.in_reply_to.as_deref()
+                    {
+                        if !is_update {
+                            let norm = views::normalize_msg_id(irt);
+                            if !norm.is_empty() {
+                                st_reply.execute(params![norm, m.id.as_str()])?;
+                            }
+                        }
+                        affected_threads.extend(views::threads_for_header_id_conn(&tx, irt)?);
+                    }
+                } else if let Some(irt) = m.in_reply_to.as_deref() {
+                    affected_threads.extend(views::threads_for_header_id_conn(&tx, irt)?);
+                }
+
+                affected_threads.push(m.thread.clone());
+                if let Some(from) = &m.from {
+                    add_contact(&m.account, from, m.date, true);
+                }
+                for addr in m.to.iter().chain(&m.cc) {
+                    add_contact(&m.account, addr, m.date, false);
+                }
             }
         }
+
+        // Flush aggregated contact deltas (O(distinct contacts in batch) instead of O(recipients)).
+        if !contact_deltas.is_empty() {
+            let mut st_get = tx.prepare_cached("SELECT hour_hist FROM contacts WHERE account_id = ?1 AND email = ?2")?;
+            let mut st_put = tx.prepare_cached(
+                "INSERT INTO contacts (account_id, email, name, last_seen, msg_count, hour_hist)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(account_id, email) DO UPDATE SET
+                     name = COALESCE(?3, contacts.name),
+                     last_seen = MAX(contacts.last_seen, ?4),
+                     msg_count = contacts.msg_count + ?5,
+                     hour_hist = ?6",
+            )?;
+            for ((acct_id, email), delta) in contact_deltas {
+                let existing_hist: Option<String> = st_get.query_row(params![&acct_id, &email], |r| r.get(0)).optional()?;
+                let hist_json = if delta.has_hours {
+                    let mut hist = existing_hist.as_deref().and_then(|s| serde_json::from_str::<Vec<u32>>(s).ok()).unwrap_or_default();
+                    if hist.len() < 24 {
+                        hist.resize(24, 0);
+                    }
+                    for (slot, add) in hist.iter_mut().zip(delta.hours.iter()) {
+                        *slot = slot.saturating_add(*add);
+                    }
+                    serde_json::to_string(&hist)?
+                } else {
+                    existing_hist.unwrap_or_else(|| "[]".into())
+                };
+                st_put.execute(params![acct_id, email, delta.name.as_deref(), delta.last_seen, delta.msg_count, hist_json])?;
+            }
+        }
+
+        views::refresh_needs_reply_threads_conn(&tx, &affected_threads)?;
         tx.commit()?;
         Ok(())
     }
 
     pub fn set_flags(&self, id: &MessageId, flags: Flags) -> Result<()> {
-        self.conn.execute("UPDATE messages SET flags = ?2 WHERE id = ?1", params![id.as_str(), flags.bits()])?;
+        let info: Option<(String, Option<String>)> = self
+            .conn
+            .prepare_cached("SELECT thread_id, in_reply_to FROM messages WHERE id = ?1")?
+            .query_row([id.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        self.conn.prepare_cached("UPDATE messages SET flags = ?2 WHERE id = ?1")?.execute(params![id.as_str(), flags.bits()])?;
+        if let Some((tid, irt)) = info {
+            let mut affected = vec![ThreadId::new(tid)];
+            if let Some(irt) = irt.as_deref() {
+                affected.extend(views::threads_for_header_id_conn(&self.conn, irt)?);
+            }
+            views::refresh_needs_reply_threads_conn(&self.conn, &affected)?;
+        }
         Ok(())
     }
 
     /// Deletes stored messages of `mailbox` whose UIDs aren't in `keep` (expunged on the server).
     pub fn retain_uids(&self, mailbox: &MailboxId, keep: &[u32]) -> Result<usize> {
-        let mut st = self.conn.prepare("SELECT id, uid FROM messages WHERE mailbox_id = ?1 AND uid > 0")?;
-        let stored: Vec<(String, u32)> = st.query_map([mailbox.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        let mut st = self.conn.prepare("SELECT id, uid, thread_id, in_reply_to FROM messages WHERE mailbox_id = ?1 AND uid > 0")?;
+        let stored: Vec<(String, u32, String, Option<String>)> =
+            st.query_map([mailbox.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
         let mut n = 0;
-        for (id, uid) in stored {
+        let mut affected = Vec::new();
+        for (id, uid, tid, irt) in stored {
             if !keep.contains(&uid) {
-                n += self.conn.execute("DELETE FROM messages WHERE id = ?1", [id])?;
+                let del = self.conn.prepare_cached("DELETE FROM messages WHERE id = ?1")?.execute([id])?;
+                n += del;
+                if del > 0 {
+                    affected.push(ThreadId::new(tid));
+                    if let Some(irt) = irt.as_deref() {
+                        affected.extend(views::threads_for_header_id_conn(&self.conn, irt)?);
+                    }
+                }
             }
+        }
+        if !affected.is_empty() {
+            views::refresh_needs_reply_threads_conn(&self.conn, &affected)?;
         }
         Ok(n)
     }
@@ -764,36 +1134,29 @@ impl Store {
         if let ListFilter::SmartView(sv) = filter {
             return self.list_smart_view(*sv, limit);
         }
+        if matches!(filter, ListFilter::Snoozed) {
+            return Ok(self.list_snoozed(limit)?.into_iter().map(|e| e.item).collect());
+        }
         const AWAKE: &str =
-            "NOT EXISTS (SELECT 1 FROM snoozes z WHERE z.key = coalesce(m.message_id, m.id) AND z.account_id = m.account_id)";
+            "NOT EXISTS (SELECT 1 FROM snoozes z WHERE z.account_id = m.account_id AND z.key = coalesce(m.message_id, m.id))";
         let inbox = format!("mb.role = 'inbox' AND {AWAKE}");
         let inbox_acct = format!("{inbox} AND m.account_id = ?2");
         let (cond, arg): (&str, String) = match filter {
             ListFilter::AllInboxes => (&inbox, String::new()),
             ListFilter::Starred => ("(m.flags & 2) != 0", String::new()),
-            ListFilter::Snoozed => (
-                "EXISTS (SELECT 1 FROM snoozes z WHERE z.key = coalesce(m.message_id, m.id) AND z.account_id = m.account_id)",
-                String::new(),
-            ),
             ListFilter::AccountInbox(a) => (&inbox_acct, a.to_string()),
             ListFilter::Mailbox(id) => ("m.mailbox_id = ?2", id.to_string()),
             ListFilter::Role(r) => ("mb.role = ?2", r.as_str().to_owned()),
-            ListFilter::NeedsReply | ListFilter::SmartView(_) => unreachable!(),
-        };
-        let order = match filter {
-            ListFilter::Snoozed => {
-                "(SELECT until FROM snoozes z WHERE z.key = coalesce(m.message_id, m.id) AND z.account_id = m.account_id)"
-            }
-            _ => "m.date DESC",
+            ListFilter::Snoozed | ListFilter::NeedsReply | ListFilter::SmartView(_) => unreachable!(),
         };
         let sql = format!(
             "SELECT {MSG_COLS}, a.color, a.email,
                     (SELECT COUNT(*) FROM messages t WHERE t.thread_id = m.thread_id)
              FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id JOIN accounts a ON a.id = m.account_id
              WHERE {cond} AND (m.flags & 16) = 0 AND m.hidden_by IS NULL
-             ORDER BY {order} LIMIT ?1"
+             ORDER BY m.date DESC LIMIT ?1"
         );
-        let mut st = self.conn.prepare(&sql)?;
+        let mut st = self.conn.prepare_cached(&sql)?;
         let map = |r: &Row<'_>| {
             Ok(ListItem {
                 meta: message_row(r)?,
@@ -808,7 +1171,7 @@ impl Store {
 
     fn list_subfilter_sql(filter: &ListFilter, sub: &ListSubfilter, first_param: usize, args: &mut Vec<String>) -> (String, &'static str) {
         const AWAKE: &str =
-            "NOT EXISTS (SELECT 1 FROM snoozes z WHERE z.key = coalesce(m.message_id, m.id) AND z.account_id = m.account_id)";
+            "NOT EXISTS (SELECT 1 FROM snoozes z WHERE z.account_id = m.account_id AND z.key = coalesce(m.message_id, m.id))";
         let mut conds: Vec<String> = vec!["(m.flags & 16) = 0".into(), "m.hidden_by IS NULL".into()];
         let push_arg = |v: String, args: &mut Vec<String>| {
             args.push(v);
@@ -823,7 +1186,7 @@ impl Store {
             }
             ListFilter::Snoozed => {
                 conds.push(
-                    "EXISTS (SELECT 1 FROM snoozes z WHERE z.key = coalesce(m.message_id, m.id) AND z.account_id = m.account_id)".into(),
+                    "EXISTS (SELECT 1 FROM snoozes z WHERE z.account_id = m.account_id AND z.key = coalesce(m.message_id, m.id))".into(),
                 );
             }
             ListFilter::AccountInbox(a) => {
@@ -855,36 +1218,179 @@ impl Store {
         }
         let order = match filter {
             ListFilter::Snoozed => {
-                "(SELECT until FROM snoozes z WHERE z.key = coalesce(m.message_id, m.id) AND z.account_id = m.account_id)"
+                "(SELECT until FROM snoozes z WHERE z.account_id = m.account_id AND z.key = coalesce(m.message_id, m.id))"
             }
             _ => "m.date DESC",
         };
         (conds.join(" AND "), order)
     }
 
-    fn matches_subfilter(it: &ListItem, sub: &ListSubfilter) -> bool {
-        if sub.unread_only && !it.meta.unread() {
-            return false;
+    fn snoozed_inbox_count(&self, unread_only: bool, account: Option<&str>, accounts: &[AccountId]) -> Result<i64> {
+        let mut conds: Vec<String> = vec!["mb.role = 'inbox'".into(), "(m.flags & 16) = 0".into(), "m.hidden_by IS NULL".into()];
+        let mut args: Vec<String> = Vec::new();
+        if unread_only {
+            conds.push("(m.flags & 1) = 0".into());
         }
-        if sub.attachments_only && !it.meta.has_attachments {
-            return false;
+        if let Some(a) = account {
+            args.push(a.to_owned());
+            conds.push(format!("m.account_id = ?{}", args.len()));
         }
-        if !sub.accounts.is_empty() && !sub.accounts.contains(&it.meta.account) {
-            return false;
+        if !accounts.is_empty() {
+            let mut ph = Vec::with_capacity(accounts.len());
+            for a in accounts {
+                args.push(a.to_string());
+                ph.push(format!("?{}", args.len()));
+            }
+            conds.push(format!("m.account_id IN ({})", ph.join(", ")));
         }
-        true
+        let w = conds.join(" AND ");
+        let sql = format!(
+            "SELECT
+                (SELECT COUNT(*) FROM snoozes z
+                 CROSS JOIN messages m ON m.account_id = z.account_id AND m.message_id = z.key
+                 JOIN mailboxes mb ON mb.id = m.mailbox_id
+                 WHERE {w})
+              + (SELECT COUNT(*) FROM snoozes z
+                 CROSS JOIN messages m ON m.id = z.key AND m.message_id IS NULL AND m.account_id = z.account_id
+                 JOIN mailboxes mb ON mb.id = m.mailbox_id
+                 WHERE {w})"
+        );
+        let params: Vec<&dyn rusqlite::ToSql> = args.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+        Ok(self.conn.prepare_cached(&sql)?.query_row(params.as_slice(), |r| r.get(0))?)
     }
 
     /// Total messages matching `filter` and `sub` without materialising rows (for query-based
     /// select-all and "Select all N in this folder").
     pub fn count_list(&self, filter: &ListFilter, sub: &ListSubfilter) -> Result<usize> {
-        if matches!(filter, ListFilter::NeedsReply) {
-            let items = self.list_needs_reply(10_000)?;
-            return Ok(items.into_iter().filter(|it| Self::matches_subfilter(it, sub)).count());
-        }
-        if let ListFilter::SmartView(sv) = filter {
-            let items = self.list_smart_view(*sv, 10_000)?;
-            return Ok(items.into_iter().filter(|it| Self::matches_subfilter(it, sub)).count());
+        let is_default_sub = !sub.unread_only && !sub.attachments_only && sub.accounts.is_empty();
+        match filter {
+            ListFilter::NeedsReply => {
+                if is_default_sub {
+                    return Ok(self.needs_reply_count()? as usize);
+                }
+                let mut conds: Vec<String> = vec!["(m.flags & 16) = 0".into(), "m.hidden_by IS NULL".into()];
+                let mut args = Vec::new();
+                if sub.unread_only {
+                    conds.push("(m.flags & 1) = 0".into());
+                }
+                if sub.attachments_only {
+                    conds.push("m.has_attachments = 1".into());
+                }
+                if !sub.accounts.is_empty() {
+                    let mut ph = Vec::with_capacity(sub.accounts.len());
+                    for a in &sub.accounts {
+                        args.push(a.to_string());
+                        ph.push(format!("?{}", args.len()));
+                    }
+                    conds.push(format!("m.account_id IN ({})", ph.join(", ")));
+                }
+                let sql = format!(
+                    "SELECT COUNT(*) FROM needs_reply_threads n
+                     JOIN messages m ON m.id = n.message_id
+                     WHERE {}",
+                    conds.join(" AND ")
+                );
+                let params: Vec<&dyn rusqlite::ToSql> = args.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+                let n: i64 = self.conn.prepare_cached(&sql)?.query_row(params.as_slice(), |r| r.get(0))?;
+                return Ok(n.max(0) as usize);
+            }
+            ListFilter::SmartView(sv) => {
+                if is_default_sub {
+                    return Ok(self.smart_view_count(*sv)? as usize);
+                }
+                let bit = match sv {
+                    SmartView::DeploysAlerts => views::VIEW_DEPLOYS,
+                    SmartView::Receipts => views::VIEW_RECEIPTS,
+                    SmartView::Customers => views::VIEW_CUSTOMERS,
+                    SmartView::FollowUps => return Ok(0),
+                };
+                let mut args = Vec::new();
+                let (where_sql, _) = Self::list_subfilter_sql(&ListFilter::AllInboxes, sub, 2, &mut args);
+                let sql = format!(
+                    "SELECT COUNT(*) FROM messages m
+                     JOIN mailboxes mb ON mb.id = m.mailbox_id
+                     JOIN message_views v ON v.message_id = m.id
+                     WHERE {where_sql} AND (v.bits & ?1) != 0"
+                );
+                let mut params: Vec<&dyn rusqlite::ToSql> = vec![&bit];
+                for a in &args {
+                    params.push(a);
+                }
+                let n: i64 = self.conn.prepare_cached(&sql)?.query_row(params.as_slice(), |r| r.get(0))?;
+                return Ok(n.max(0) as usize);
+            }
+            ListFilter::Snoozed if is_default_sub => {
+                return Ok(self.snoozed_count()? as usize);
+            }
+            ListFilter::Starred if is_default_sub => {
+                return Ok(self.starred_count()? as usize);
+            }
+            ListFilter::AllInboxes if !sub.attachments_only => {
+                let col = if sub.unread_only { "c.unread_live" } else { "c.live_count" };
+                let total: i64 = if sub.accounts.is_empty() {
+                    self.conn
+                        .prepare_cached(&format!(
+                            "SELECT COALESCE(SUM({col}), 0) FROM mailbox_counts c JOIN mailboxes mb ON mb.id = c.mailbox_id WHERE mb.role = 'inbox'"
+                        ))?
+                        .query_row([], |r| r.get(0))?
+                } else {
+                    let mut args = Vec::with_capacity(sub.accounts.len());
+                    let mut ph = Vec::with_capacity(sub.accounts.len());
+                    for a in &sub.accounts {
+                        args.push(a.to_string());
+                        ph.push(format!("?{}", args.len()));
+                    }
+                    let sql = format!(
+                        "SELECT COALESCE(SUM({col}), 0) FROM mailbox_counts c
+                         JOIN mailboxes mb ON mb.id = c.mailbox_id
+                         WHERE mb.role = 'inbox' AND mb.account_id IN ({})",
+                        ph.join(", ")
+                    );
+                    let params: Vec<&dyn rusqlite::ToSql> = args.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+                    self.conn.prepare_cached(&sql)?.query_row(params.as_slice(), |r| r.get(0))?
+                };
+                let snoozed = self.snoozed_inbox_count(sub.unread_only, None, &sub.accounts)?;
+                return Ok((total - snoozed).max(0) as usize);
+            }
+            ListFilter::AccountInbox(acct) if !sub.attachments_only => {
+                if !sub.accounts.is_empty() && !sub.accounts.contains(acct) {
+                    return Ok(0);
+                }
+                let col = if sub.unread_only { "c.unread_live" } else { "c.live_count" };
+                let total: i64 = self
+                    .conn
+                    .prepare_cached(&format!(
+                        "SELECT COALESCE(SUM({col}), 0) FROM mailbox_counts c
+                         JOIN mailboxes mb ON mb.id = c.mailbox_id
+                         WHERE mb.role = 'inbox' AND mb.account_id = ?1"
+                    ))?
+                    .query_row([acct.as_str()], |r| r.get(0))?;
+                let snoozed = self.snoozed_inbox_count(sub.unread_only, Some(acct.as_str()), &[])?;
+                return Ok((total - snoozed).max(0) as usize);
+            }
+            ListFilter::Mailbox(mb_id) if !sub.attachments_only && sub.accounts.is_empty() => {
+                let col = if sub.unread_only { "unread_live" } else { "live_count" };
+                let n: i64 = self
+                    .conn
+                    .prepare_cached(&format!("SELECT COALESCE({col}, 0) FROM mailbox_counts WHERE mailbox_id = ?1"))?
+                    .query_row([mb_id.as_str()], |r| r.get(0))
+                    .optional()?
+                    .unwrap_or(0);
+                return Ok(n.max(0) as usize);
+            }
+            ListFilter::Role(role) if !sub.attachments_only && sub.accounts.is_empty() => {
+                let col = if sub.unread_only { "c.unread_live" } else { "c.live_count" };
+                let n: i64 = self
+                    .conn
+                    .prepare_cached(&format!(
+                        "SELECT COALESCE(SUM({col}), 0) FROM mailbox_counts c
+                         JOIN mailboxes mb ON mb.id = c.mailbox_id
+                         WHERE mb.role = ?1"
+                    ))?
+                    .query_row([role.as_str()], |r| r.get(0))?;
+                return Ok(n.max(0) as usize);
+            }
+            _ => {}
         }
         let mut args = Vec::new();
         let (where_sql, _) = Self::list_subfilter_sql(filter, sub, 1, &mut args);
@@ -893,7 +1399,7 @@ impl Store {
              WHERE {where_sql}"
         );
         let params: Vec<&dyn rusqlite::ToSql> = args.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
-        let n: i64 = self.conn.query_row(&sql, params.as_slice(), |r| r.get(0))?;
+        let n: i64 = self.conn.prepare_cached(&sql)?.query_row(params.as_slice(), |r| r.get(0))?;
         Ok(n.max(0) as usize)
     }
 
@@ -903,25 +1409,63 @@ impl Store {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        let lim = limit as i64;
+        let off = offset as i64;
         if matches!(filter, ListFilter::NeedsReply) {
-            let items = self.list_needs_reply(offset.saturating_add(limit))?;
-            return Ok(items
-                .into_iter()
-                .filter(|it| Self::matches_subfilter(it, sub))
-                .skip(offset)
-                .take(limit)
-                .map(|it| it.meta.id)
-                .collect());
+            let mut conds: Vec<String> = vec!["(m.flags & 16) = 0".into(), "m.hidden_by IS NULL".into()];
+            let mut args = Vec::new();
+            if sub.unread_only {
+                conds.push("(m.flags & 1) = 0".into());
+            }
+            if sub.attachments_only {
+                conds.push("m.has_attachments = 1".into());
+            }
+            if !sub.accounts.is_empty() {
+                let mut ph = Vec::with_capacity(sub.accounts.len());
+                for a in &sub.accounts {
+                    args.push(a.to_string());
+                    ph.push(format!("?{}", 2 + args.len()));
+                }
+                conds.push(format!("m.account_id IN ({})", ph.join(", ")));
+            }
+            let sql = format!(
+                "SELECT m.id FROM needs_reply_threads n
+                 JOIN messages m ON m.id = n.message_id
+                 WHERE {}
+                 ORDER BY n.date DESC LIMIT ?1 OFFSET ?2",
+                conds.join(" AND ")
+            );
+            let mut params: Vec<&dyn rusqlite::ToSql> = vec![&lim, &off];
+            for a in &args {
+                params.push(a);
+            }
+            let mut st = self.conn.prepare_cached(&sql)?;
+            let rows = st.query_map(params.as_slice(), |r| Ok(MessageId::new(r.get::<_, String>(0)?)))?;
+            return Ok(rows.collect::<Result<_, _>>()?);
         }
         if let ListFilter::SmartView(sv) = filter {
-            let items = self.list_smart_view(*sv, offset.saturating_add(limit))?;
-            return Ok(items
-                .into_iter()
-                .filter(|it| Self::matches_subfilter(it, sub))
-                .skip(offset)
-                .take(limit)
-                .map(|it| it.meta.id)
-                .collect());
+            let bit = match sv {
+                SmartView::DeploysAlerts => views::VIEW_DEPLOYS,
+                SmartView::Receipts => views::VIEW_RECEIPTS,
+                SmartView::Customers => views::VIEW_CUSTOMERS,
+                SmartView::FollowUps => return Ok(Vec::new()),
+            };
+            let mut args = Vec::new();
+            let (where_sql, _) = Self::list_subfilter_sql(&ListFilter::AllInboxes, sub, 4, &mut args);
+            let sql = format!(
+                "SELECT m.id FROM messages m
+                 JOIN mailboxes mb ON mb.id = m.mailbox_id
+                 JOIN message_views v ON v.message_id = m.id
+                 WHERE {where_sql} AND (v.bits & ?3) != 0
+                 ORDER BY m.date DESC LIMIT ?1 OFFSET ?2"
+            );
+            let mut params: Vec<&dyn rusqlite::ToSql> = vec![&lim, &off, &bit];
+            for a in &args {
+                params.push(a);
+            }
+            let mut st = self.conn.prepare_cached(&sql)?;
+            let rows = st.query_map(params.as_slice(), |r| Ok(MessageId::new(r.get::<_, String>(0)?)))?;
+            return Ok(rows.collect::<Result<_, _>>()?);
         }
         let mut args = Vec::new();
         let (where_sql, order) = Self::list_subfilter_sql(filter, sub, 3, &mut args);
@@ -930,13 +1474,11 @@ impl Store {
              WHERE {where_sql}
              ORDER BY {order} LIMIT ?1 OFFSET ?2"
         );
-        let lim = limit as i64;
-        let off = offset as i64;
         let mut params: Vec<&dyn rusqlite::ToSql> = vec![&lim, &off];
         for a in &args {
             params.push(a);
         }
-        let mut st = self.conn.prepare(&sql)?;
+        let mut st = self.conn.prepare_cached(&sql)?;
         let rows = st.query_map(params.as_slice(), |r| Ok(MessageId::new(r.get::<_, String>(0)?)))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -956,47 +1498,33 @@ impl Store {
         AND lower(coalesce(m.from_email, '')) NOT LIKE 'no-reply%' \
         AND lower(coalesce(m.from_email, '')) NOT LIKE 'notifications@%'";
 
-    /// Unread count across every inbox.
+    /// Unread count across every inbox (awake, live messages).
     pub fn unread_inbox_count(&self) -> Result<u32> {
-        Ok(self.conn.query_row(
-            "SELECT COUNT(*) FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id WHERE mb.role = 'inbox' AND (m.flags & 1) = 0 AND m.hidden_by IS NULL
-               AND NOT EXISTS (SELECT 1 FROM snoozes z WHERE z.key = coalesce(m.message_id, m.id) AND z.account_id = m.account_id)",
-            [],
-            |r| r.get(0),
-        )?)
+        let total: i64 = self
+            .conn
+            .prepare_cached(
+                "SELECT COALESCE(SUM(c.unread_live), 0)
+                 FROM mailbox_counts c
+                 JOIN mailboxes mb ON mb.id = c.mailbox_id
+                 WHERE mb.role = 'inbox'",
+            )?
+            .query_row([], |r| r.get(0))?;
+        if total <= 0 {
+            return Ok(0);
+        }
+        let snoozed = self.snoozed_inbox_count(true, None, &[])?;
+        Ok((total - snoozed).max(0) as u32)
     }
 
     /// Total non-deleted messages currently indexed in the local store.
     pub fn indexed_message_count(&self) -> Result<u64> {
-        let n: i64 = self.conn.query_row("SELECT COUNT(*) FROM messages WHERE (flags & 16) = 0 AND hidden_by IS NULL", [], |r| r.get(0))?;
+        let n: i64 = self.conn.prepare_cached("SELECT COALESCE(SUM(live_count), 0) FROM mailbox_counts")?.query_row([], |r| r.get(0))?;
         Ok(n.max(0) as u64)
     }
 
     /// Snoozed messages with their wake-up timestamp, soonest first.
     pub fn snoozed_with_until(&self, limit: usize) -> Result<Vec<(ListItem, i64)>> {
-        let sql = format!(
-            "SELECT {MSG_COLS}, a.color, a.email,
-                    (SELECT COUNT(*) FROM messages t WHERE t.thread_id = m.thread_id),
-                    z.until
-             FROM messages m
-             JOIN accounts a ON a.id = m.account_id
-             JOIN snoozes z ON z.key = coalesce(m.message_id, m.id) AND z.account_id = m.account_id
-             WHERE (m.flags & 16) = 0 AND m.hidden_by IS NULL
-             ORDER BY z.until ASC LIMIT ?1"
-        );
-        let mut st = self.conn.prepare(&sql)?;
-        let rows = st.query_map(params![limit as i64], |r| {
-            Ok((
-                ListItem {
-                    meta: message_row(r)?,
-                    account_color: r.get(MSG_N)?,
-                    account_email: r.get(MSG_N + 1)?,
-                    thread_count: r.get(MSG_N + 2)?,
-                },
-                r.get(MSG_N + 3)?,
-            ))
-        })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        Ok(self.list_snoozed(limit)?.into_iter().map(|e| (e.item, e.until)).collect())
     }
 
     /// Full-text search over headers, snippets and cached bodies, with every word required (as a
@@ -1020,19 +1548,32 @@ impl Store {
     /// Runs a parsed [`query::Query`] with an explicit `now` timestamp (for relative `after:` /
     /// `before:` windows in deterministic tests and headless scenes).
     pub fn search_query_at(&self, q: &query::Query, now: i64, limit: usize) -> Result<Vec<ListItem>> {
-        if q.is_empty() {
+        if q.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
+        let has_bodies: bool = self.conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM bodies_fts LIMIT 1)")?.query_row([], |r| r.get(0))?;
+        let prefer_date_order = self.search_prefers_date_order(q, has_bodies, limit)?;
         let mut args: Vec<String> = Vec::new();
-        let predicate = build_query_where(q, now, &mut args);
+        let predicate = build_query_where(q, now, has_bodies, prefer_date_order, &mut args);
+        let join_kw = if prefer_date_order { "CROSS JOIN" } else { "JOIN" };
+        // Deferred row fetch: find the top `limit` rowids before reading full message payloads
+        // and thread counts. When FTS matches exceed `limit`, walk `messages_live_by_date` in
+        // date order and probe the FTS set so common terms never read or sort the whole table.
         let sql = format!(
-            "SELECT {MSG_COLS}, a.color, a.email,
+            "WITH matched AS (
+                 SELECT m.rowid AS rid, m.date AS dt
+                 FROM messages m {join_kw} mailboxes mb ON mb.id = m.mailbox_id {join_kw} accounts a ON a.id = m.account_id
+                 WHERE (m.flags & 16) = 0 AND m.hidden_by IS NULL AND ({predicate})
+                 ORDER BY m.date DESC LIMIT ?1
+             )
+             SELECT {MSG_COLS}, a.color, a.email,
                     (SELECT COUNT(*) FROM messages t WHERE t.thread_id = m.thread_id)
-             FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id JOIN accounts a ON a.id = m.account_id
-             WHERE (m.flags & 16) = 0 AND m.hidden_by IS NULL AND ({predicate})
-             ORDER BY m.date DESC LIMIT ?1"
+             FROM matched
+             JOIN messages m ON m.rowid = matched.rid
+             JOIN accounts a ON a.id = m.account_id
+             ORDER BY matched.dt DESC"
         );
-        let mut st = self.conn.prepare(&sql)?;
+        let mut st = self.conn.prepare_cached(&sql)?;
         let limit = limit as i64;
         let mut params: Vec<&dyn rusqlite::ToSql> = vec![&limit];
         for a in &args {
@@ -1049,13 +1590,80 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Probes in O(limit) whether the FTS clause of `q` matches more than `limit` rows, so
+    /// high-cardinality queries walk `messages_live_by_date` while rare queries drive from FTS.
+    fn search_prefers_date_order(&self, q: &query::Query, has_bodies: bool, limit: usize) -> Result<bool> {
+        if !q.or_branches.is_empty() {
+            return Ok(false);
+        }
+        let off = limit as i64;
+        if !has_bodies {
+            let mut fts_parts: Vec<String> = Vec::new();
+            for w in &q.words {
+                if let Some(m) = query::word_match(w) {
+                    fts_parts.push(format!("({m})"));
+                }
+            }
+            if let Some(fm) = query::field_match(q) {
+                fts_parts.push(format!("({fm})"));
+            }
+            if fts_parts.is_empty() {
+                return Ok(false);
+            }
+            let expr = fts_parts.join(" AND ");
+            let over: Option<i64> = self
+                .conn
+                .prepare_cached("SELECT 1 FROM messages_fts WHERE messages_fts MATCH ?1 LIMIT 1 OFFSET ?2")?
+                .query_row(params![expr, off], |r| r.get(0))
+                .optional()?;
+            return Ok(over.is_some());
+        }
+        let mut had_fts = false;
+        let mut all_over = true;
+        if let Some(fm) = query::field_match(q) {
+            had_fts = true;
+            let over: Option<i64> = self
+                .conn
+                .prepare_cached("SELECT 1 FROM messages_fts WHERE messages_fts MATCH ?1 LIMIT 1 OFFSET ?2")?
+                .query_row(params![fm, off], |r| r.get(0))
+                .optional()?;
+            if over.is_none() {
+                all_over = false;
+            }
+        }
+        if all_over {
+            for w in &q.words {
+                if let Some(m) = query::word_match(w) {
+                    had_fts = true;
+                    let over: Option<i64> = self
+                        .conn
+                        .prepare_cached(
+                            "SELECT 1 FROM (
+                                 SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?1
+                                 UNION
+                                 SELECT rowid FROM bodies_fts WHERE bodies_fts MATCH ?1
+                             ) LIMIT 1 OFFSET ?2",
+                        )?
+                        .query_row(params![m, off], |r| r.get(0))
+                        .optional()?;
+                    if over.is_none() {
+                        all_over = false;
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(had_fts && all_over)
+    }
+
     /// Total messages matching search query `q` (optionally scoped to `accounts`).
     pub fn count_search_at(&self, q: &query::Query, now: i64, accounts: &[AccountId]) -> Result<usize> {
         if q.is_empty() {
             return Ok(0);
         }
+        let has_bodies: bool = self.conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM bodies_fts LIMIT 1)")?.query_row([], |r| r.get(0))?;
         let mut args: Vec<String> = Vec::new();
-        let predicate = build_query_where(q, now, &mut args);
+        let predicate = build_query_where(q, now, has_bodies, false, &mut args);
         let acct_sql = if accounts.is_empty() {
             String::new()
         } else {
@@ -1075,7 +1683,7 @@ impl Store {
         for a in &args {
             params.push(a);
         }
-        let n: i64 = self.conn.query_row(&sql, params.as_slice(), |r| r.get(0))?;
+        let n: i64 = self.conn.prepare_cached(&sql)?.query_row(params.as_slice(), |r| r.get(0))?;
         Ok(n.max(0) as usize)
     }
 
@@ -1084,8 +1692,9 @@ impl Store {
         if q.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
+        let has_bodies: bool = self.conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM bodies_fts LIMIT 1)")?.query_row([], |r| r.get(0))?;
         let mut args: Vec<String> = Vec::new();
-        let predicate = build_query_where(q, now, &mut args);
+        let predicate = build_query_where(q, now, has_bodies, false, &mut args);
         let acct_sql = if accounts.is_empty() {
             String::new()
         } else {
@@ -1109,7 +1718,7 @@ impl Store {
             params.push(a);
         }
         params.push(&off);
-        let mut st = self.conn.prepare(&sql)?;
+        let mut st = self.conn.prepare_cached(&sql)?;
         let rows = st.query_map(params.as_slice(), |r| Ok(MessageId::new(r.get::<_, String>(0)?)))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -1415,10 +2024,17 @@ impl Store {
             tx.execute("UPDATE messages SET flags = ?2 WHERE id = ?1", params![id.as_str(), action.apply_flags(m.flags).bits()])?;
         }
         tx.execute(
-            "UPDATE mailboxes SET unread = (SELECT COUNT(*) FROM messages WHERE mailbox_id = ?1 AND (flags & 1) = 0 AND hidden_by IS NULL)
+            "UPDATE mailboxes SET unread = COALESCE((SELECT unread_live FROM mailbox_counts WHERE mailbox_id = ?1), 0)
              WHERE id = ?1",
             [m.mailbox.as_str()],
         )?;
+        let mut affected = vec![m.thread.clone()];
+        if action.moves()
+            && let Some(irt) = m.in_reply_to.as_deref()
+        {
+            affected.extend(views::threads_for_header_id_conn(&tx, irt)?);
+        }
+        views::refresh_needs_reply_threads_conn(&tx, &affected)?;
         tx.commit()?;
         Ok(op)
     }
@@ -1495,6 +2111,13 @@ impl Store {
                 if matches!(op.action, MailAction::MoveToRole { .. } | MailAction::MoveTo { .. } | MailAction::CopyThenArchive { .. }) {
                     // Show it again where it was; the restore op moves it back on the server.
                     self.conn.execute("UPDATE messages SET hidden_by = NULL WHERE id = ?1", [op.message.as_str()])?;
+                    if let Ok(m) = self.message(&op.message) {
+                        let mut affected = vec![m.thread];
+                        if let Some(irt) = m.in_reply_to.as_deref() {
+                            affected.extend(views::threads_for_header_id_conn(&self.conn, irt)?);
+                        }
+                        views::refresh_needs_reply_threads_conn(&self.conn, &affected)?;
+                    }
                     let dest = op.dest.clone().unwrap_or_default();
                     let action = MailAction::Restore { to: op.mailbox.clone() };
                     self.conn.execute(
@@ -1526,6 +2149,13 @@ impl Store {
         let Some(op) = self.op(id)? else { return Ok(()) };
         if op.action.moves() {
             self.conn.execute("UPDATE messages SET hidden_by = NULL WHERE id = ?1 AND hidden_by = ?2", params![op.message.as_str(), id])?;
+            if let Ok(m) = self.message(&op.message) {
+                let mut affected = vec![m.thread];
+                if let Some(irt) = m.in_reply_to.as_deref() {
+                    affected.extend(views::threads_for_header_id_conn(&self.conn, irt)?);
+                }
+                views::refresh_needs_reply_threads_conn(&self.conn, &affected)?;
+            }
         } else {
             // Only when no newer change of the same kind is still on its way.
             let newer: i64 = self.conn.query_row(
@@ -1564,6 +2194,16 @@ impl Store {
 
     // ───────────────────────────── snooze ─────────────────────────────
 
+    pub(crate) fn threads_for_snooze_key(&self, account: &AccountId, key: &str) -> Result<Vec<ThreadId>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT thread_id FROM messages WHERE account_id = ?1 AND message_id = ?2
+             UNION
+             SELECT thread_id FROM messages WHERE id = ?2 AND message_id IS NULL AND account_id = ?1",
+        )?;
+        let rows = st.query_map(params![account.as_str(), key], |r| Ok(ThreadId::new(r.get::<_, String>(0)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Snoozes a message until `until` (unix seconds): it leaves the inbox and comes back then.
     /// Keyed by its Message-ID so the snooze survives moves and can sync between Macs.
     pub fn snooze(&self, id: &MessageId, until: i64, now: i64) -> Result<()> {
@@ -1574,6 +2214,7 @@ impl Store {
              ON CONFLICT(key) DO UPDATE SET until = ?4, created_at = ?5",
             params![key, m.account.as_str(), m.id.as_str(), until, now],
         )?;
+        views::refresh_needs_reply_threads_conn(&self.conn, std::slice::from_ref(&m.thread))?;
         Ok(())
     }
 
@@ -1581,7 +2222,11 @@ impl Store {
     pub fn unsnooze(&self, id: &MessageId) -> Result<bool> {
         let m = self.message(id)?;
         let key = m.message_id.clone().unwrap_or_else(|| m.id.to_string());
-        Ok(self.conn.execute("DELETE FROM snoozes WHERE key = ?1 AND account_id = ?2", params![key, m.account.as_str()])? > 0)
+        let removed = self.conn.execute("DELETE FROM snoozes WHERE key = ?1 AND account_id = ?2", params![key, m.account.as_str()])? > 0;
+        if removed {
+            views::refresh_needs_reply_threads_conn(&self.conn, std::slice::from_ref(&m.thread))?;
+        }
+        Ok(removed)
     }
 
     /// When a message's snooze ends, if it's snoozed.
@@ -1598,16 +2243,29 @@ impl Store {
     /// stand out. Returns the message ids that woke.
     pub fn wake_due(&mut self, now: i64) -> Result<Vec<MessageId>> {
         let tx = self.conn.transaction()?;
-        let woke: Vec<MessageId> = {
+        let woke_rows: Vec<(MessageId, ThreadId)> = {
             let mut st = tx.prepare(
-                "SELECT m.id FROM snoozes z JOIN messages m ON coalesce(m.message_id, m.id) = z.key AND m.account_id = z.account_id
+                "SELECT m.id, m.thread_id FROM snoozes z
+                 CROSS JOIN messages m ON m.account_id = z.account_id AND m.message_id = z.key
+                 WHERE z.until <= ?1
+                 UNION ALL
+                 SELECT m.id, m.thread_id FROM snoozes z
+                 CROSS JOIN messages m ON m.id = z.key AND m.message_id IS NULL AND m.account_id = z.account_id
                  WHERE z.until <= ?1",
             )?;
-            st.query_map([now], |r| Ok(MessageId::new(r.get::<_, String>(0)?)))?.collect::<Result<_, _>>()?
+            st.query_map([now], |r| Ok((MessageId::new(r.get::<_, String>(0)?), ThreadId::new(r.get::<_, String>(1)?))))?
+                .collect::<Result<_, _>>()?
         };
         tx.execute("DELETE FROM snoozes WHERE until <= ?1", [now])?;
-        for id in &woke {
+        let mut woke = Vec::with_capacity(woke_rows.len());
+        let mut threads = Vec::with_capacity(woke_rows.len());
+        for (id, tid) in woke_rows {
             tx.execute("UPDATE messages SET flags = flags & ~1 WHERE id = ?1", [id.as_str()])?;
+            woke.push(id);
+            threads.push(tid);
+        }
+        if !threads.is_empty() {
+            views::refresh_needs_reply_threads_conn(&tx, &threads)?;
         }
         tx.commit()?;
         Ok(woke)
@@ -1631,12 +2289,23 @@ impl Store {
              ON CONFLICT(key) DO UPDATE SET until = ?3, account_id = ?2",
             params![key, account.as_str(), until, now],
         )?;
+        let affected = self.threads_for_snooze_key(account, key)?;
+        if !affected.is_empty() {
+            views::refresh_needs_reply_threads_conn(&self.conn, &affected)?;
+        }
         Ok(())
     }
 
     /// Ends a snooze by its vault key (woken or undone on another Mac).
     pub fn delete_snooze_key(&self, key: &str, account: &AccountId) -> Result<bool> {
-        Ok(self.conn.execute("DELETE FROM snoozes WHERE key = ?1 AND account_id = ?2", params![key, account.as_str()])? > 0)
+        let removed = self.conn.execute("DELETE FROM snoozes WHERE key = ?1 AND account_id = ?2", params![key, account.as_str()])? > 0;
+        if removed {
+            let affected = self.threads_for_snooze_key(account, key)?;
+            if !affected.is_empty() {
+                views::refresh_needs_reply_threads_conn(&self.conn, &affected)?;
+            }
+        }
+        Ok(removed)
     }
 
     // ───────────────────────────── key/value ─────────────────────────────
@@ -1696,7 +2365,12 @@ impl Store {
 
     /// Removes one sending identity (deleted on another Mac).
     pub fn delete_identity(&self, account: &AccountId, email: &str) -> Result<bool> {
-        Ok(self.conn.execute("DELETE FROM identities WHERE account_id = ?1 AND email = ?2", params![account.as_str(), email])? > 0)
+        let removed =
+            self.conn.execute("DELETE FROM identities WHERE account_id = ?1 AND email = ?2", params![account.as_str(), email])? > 0;
+        if removed {
+            views::rebuild_views_for_identity_change(&self.conn)?;
+        }
+        Ok(removed)
     }
 
     // ───────────────────────────── drafts and the outbox ─────────────────────────────
@@ -1867,16 +2541,25 @@ impl Store {
     // ───────────────────────────── identities ─────────────────────────────
 
     pub fn upsert_identity(&self, i: &Identity) -> Result<i64> {
+        let existed: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM identities WHERE account_id = ?1 AND email = ?2)",
+            params![i.account.as_str(), i.email],
+            |r| r.get(0),
+        )?;
         self.conn.execute(
             "INSERT INTO identities (account_id, email, name, signature, is_default) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(account_id, email) DO UPDATE SET name = ?3, signature = ?4, is_default = ?5",
             params![i.account.as_str(), i.email, i.name, i.signature, i.is_default],
         )?;
-        Ok(self.conn.query_row(
+        let id = self.conn.query_row(
             "SELECT id FROM identities WHERE account_id = ?1 AND email = ?2",
             params![i.account.as_str(), i.email],
             |r| r.get(0),
-        )?)
+        )?;
+        if !existed {
+            views::rebuild_views_for_identity_change(&self.conn)?;
+        }
+        Ok(id)
     }
 
     pub fn identities(&self, account: &AccountId) -> Result<Vec<Identity>> {
@@ -2264,25 +2947,33 @@ fn resolve_thread(conn: &Connection, m: &MessageMeta) -> rusqlite::Result<Thread
     {
         refs.push(irt);
     }
-    for r in &refs {
-        let found: Option<String> = conn
-            .query_row(
-                "SELECT thread_id FROM messages WHERE message_id = ?1 AND account_id = ?2 LIMIT 1",
-                params![r, m.account.as_str()],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(t) = found {
-            return Ok(ThreadId::new(t));
+    if !refs.is_empty() {
+        let mut st = conn.prepare_cached("SELECT thread_id FROM messages WHERE message_id = ?1 AND account_id = ?2 LIMIT 1")?;
+        for r in &refs {
+            let found: Option<String> = st.query_row(params![r, m.account.as_str()], |row| row.get(0)).optional()?;
+            if let Some(t) = found {
+                return Ok(ThreadId::new(t));
+            }
         }
     }
     if let Some(own) = m.message_id.as_deref() {
         let found: Option<String> = conn
-            .query_row(
-                "SELECT thread_id FROM messages WHERE account_id = ?2 AND (in_reply_to = ?1 OR instr(refs, json_quote(?1)) > 0) LIMIT 1",
-                params![own, m.account.as_str()],
-                |row| row.get(0),
-            )
+            .prepare_cached(
+                "SELECT thread_id FROM messages WHERE account_id = ?1 AND in_reply_to = ?2 AND in_reply_to IS NOT NULL LIMIT 1",
+            )?
+            .query_row(params![m.account.as_str(), own], |row| row.get(0))
+            .optional()?;
+        if let Some(t) = found {
+            return Ok(ThreadId::new(t));
+        }
+        let found: Option<String> = conn
+            .prepare_cached(
+                "SELECT m.thread_id FROM message_refs r
+                 JOIN messages m ON m.id = r.message_id
+                 WHERE r.account_id = ?1 AND r.ref = ?2
+                 LIMIT 1",
+            )?
+            .query_row(params![m.account.as_str(), own], |row| row.get(0))
             .optional()?;
         if let Some(t) = found {
             return Ok(ThreadId::new(t));
@@ -2297,7 +2988,7 @@ fn folder_predicate(f: &str, args: &mut Vec<String>) -> String {
         format!("?{}", args.len() + 1)
     };
     if f == "snoozed" {
-        return "EXISTS (SELECT 1 FROM snoozes z WHERE z.key = coalesce(m.message_id, m.id) AND z.account_id = m.account_id)".into();
+        return "EXISTS (SELECT 1 FROM snoozes z WHERE z.account_id = m.account_id AND z.key = coalesce(m.message_id, m.id))".into();
     }
     let role = match f {
         "inbox" => "inbox",
@@ -2313,9 +3004,10 @@ fn folder_predicate(f: &str, args: &mut Vec<String>) -> String {
     format!("(mb.role = {r} OR lower(mb.remote_name) = {p} OR lower(mb.name) = {p})")
 }
 
-fn build_query_where(q: &query::Query, now: i64, args: &mut Vec<String>) -> String {
+fn build_query_where(q: &query::Query, now: i64, has_bodies: bool, prefer_date_order: bool, args: &mut Vec<String>) -> String {
     if !q.or_branches.is_empty() {
-        let parts: Vec<String> = q.or_branches.iter().map(|b| format!("({})", build_query_where(b, now, args))).collect();
+        let parts: Vec<String> =
+            q.or_branches.iter().map(|b| format!("({})", build_query_where(b, now, has_bodies, false, args))).collect();
         return parts.join(" OR ");
     }
     let mut conds: Vec<String> = Vec::new();
@@ -2323,12 +3015,39 @@ fn build_query_where(q: &query::Query, now: i64, args: &mut Vec<String>) -> Stri
         args.push(v);
         format!("?{}", args.len() + 1)
     };
-    let either =
-        "SELECT rowid FROM messages_fts WHERE messages_fts MATCH {p} UNION SELECT rowid FROM bodies_fts WHERE bodies_fts MATCH {p}";
-    for w in &q.words {
-        if let Some(m) = query::word_match(w) {
+    let rowid_lhs = if prefer_date_order { "+m.rowid" } else { "m.rowid" };
+    let either = if has_bodies {
+        "SELECT rowid FROM messages_fts WHERE messages_fts MATCH {p} UNION SELECT rowid FROM bodies_fts WHERE bodies_fts MATCH {p}"
+    } else {
+        "SELECT rowid FROM messages_fts WHERE messages_fts MATCH {p}"
+    };
+    if !has_bodies {
+        // When no bodies are indexed, combine positive free words and header field operators into
+        // one FTS5 MATCH so FTS5 intersects posting lists natively instead of intersecting two
+        // separate temp B-trees.
+        let mut fts_parts: Vec<String> = Vec::new();
+        for w in &q.words {
+            if let Some(m) = query::word_match(w) {
+                fts_parts.push(format!("({m})"));
+            }
+        }
+        if let Some(fm) = query::field_match(q) {
+            fts_parts.push(format!("({fm})"));
+        }
+        if !fts_parts.is_empty() {
+            let p = arg(fts_parts.join(" AND "), args);
+            conds.push(format!("{rowid_lhs} IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH {p})"));
+        }
+    } else {
+        for w in &q.words {
+            if let Some(m) = query::word_match(w) {
+                let p = arg(m, args);
+                conds.push(format!("{rowid_lhs} IN ({})", either.replace("{p}", &p)));
+            }
+        }
+        if let Some(m) = query::field_match(q) {
             let p = arg(m, args);
-            conds.push(format!("m.rowid IN ({})", either.replace("{p}", &p)));
+            conds.push(format!("{rowid_lhs} IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH {p})"));
         }
     }
     for w in &q.not_words {
@@ -2336,10 +3055,6 @@ fn build_query_where(q: &query::Query, now: i64, args: &mut Vec<String>) -> Stri
             let p = arg(m, args);
             conds.push(format!("m.rowid NOT IN ({})", either.replace("{p}", &p)));
         }
-    }
-    if let Some(m) = query::field_match(q) {
-        let p = arg(m, args);
-        conds.push(format!("m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH {p})"));
     }
     for acct in &q.account {
         let p = arg(format!("%{}%", acct.to_ascii_lowercase()), args);
