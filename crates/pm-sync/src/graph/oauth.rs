@@ -234,7 +234,7 @@ fn now() -> i64 {
 }
 
 async fn token_request(http: &reqwest::Client, token_url: &str, form: &[(&str, &str)]) -> Result<Tokens> {
-    let res = http.post(token_url).form(form).send().await.map_err(|e| Error::Other(format!("network: {e}")))?;
+    let res = http.post(token_url).form(form).send().await.map_err(|e| crate::reqwest_err("Microsoft sign-in", e))?;
     let status = res.status();
     let body: TokenResponse = res.json().await.map_err(|e| Error::Other(format!("Microsoft sign-in: {e}")))?;
     if let Some(err) = body.error.or_else(|| (!status.is_success()).then(|| format!("HTTP {status}"))) {

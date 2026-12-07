@@ -291,9 +291,10 @@ fn compact_row(s: &AppState, i: &Ink, vis_pos: usize, idx: usize) -> El {
         .child(el().size(6.0, 6.0).radius(3.0).fill(if unread { i.accent } else { Color::TRANSPARENT }))
         .child(top)
         .child(text(subject).font(sans(size::XS, 400.0)).color(if unread || on { i.emphasis } else { i.muted }).grow(1.0).truncate())
-        .children(
-            s.sys.queued_reply_for(&m.id).is_some().then(|| crate::ui::banners::queued_badge(i, &format!("row-queued-{}", m.id), "queued")),
-        );
+        .children(s.sys.queued_reply_for(&m.id).map(|qd| {
+            let lbl = if crate::system::SystemState::is_draft_retrying(qd) { "retrying" } else { "queued" };
+            crate::ui::banners::queued_badge(i, &format!("row-queued-{}", m.id), lbl)
+        }));
     if on {
         r = r.child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(2.0).fill(i.accent));
     }
@@ -463,9 +464,10 @@ fn standard_row(s: &AppState, i: &Ink, vis_pos: usize, idx: usize) -> El {
             .child(text(format!("Merged across {} mailboxes", conv.accounts.len())).font(mono(size::XS)).color(i.muted).truncate());
     } else {
         meta = meta.child(text(format!("→ {}", it.account_email)).font(mono(size::XS)).color(i.icon).grow(1.0).truncate());
-        // Package F (`states-03`): amber queued tag whenever the outbox holds a draft for this thread.
-        if s.sys.queued_reply_for(&m.id).is_some() {
-            meta = meta.child(crate::ui::banners::queued_badge(i, &format!("row-queued-{}", m.id), "queued"));
+        // Package F (`states-03`): amber queued/retrying tag whenever the outbox holds a draft for this thread.
+        if let Some(qd) = s.sys.queued_reply_for(&m.id) {
+            let lbl = if crate::system::SystemState::is_draft_retrying(qd) { "retrying" } else { "queued" };
+            meta = meta.child(crate::ui::banners::queued_badge(i, &format!("row-queued-{}", m.id), lbl));
         }
         // Package C: threads answered here or elsewhere carry a "Replied" tag.
         if m.flags.answered || s.replied_ids.contains(&m.id) {
@@ -598,7 +600,7 @@ pub(super) fn msg_row(s: &AppState, i: &Ink, vis: &[usize], vis_pos: usize, idx:
     let read_fx = s.fx.read_for(&m.id);
     let arrived = s.fx.arrived.contains(&m.id).then_some(s.fx.seq);
     let dragging = s.macos.drag.is_dragging_message(&m.id);
-    let queued = s.sys.queued_reply_for(&m.id).is_some();
+    let queued = s.sys.queued_reply_for(&m.id).map(crate::system::SystemState::is_draft_retrying);
     let version = (
         (s.selected == Some(idx), m.unread(), m.flags.bits(), s.replied_ids.contains(&m.id), it.thread_count, vis_pos, i.is_dark()),
         (star_fx, read_fx, arrived, dragging, queued),

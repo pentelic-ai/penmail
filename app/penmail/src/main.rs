@@ -658,6 +658,7 @@ fn scenes() -> &'static [Scene] {
         ("disk-full", system::scene_disk_full),
         ("compose-failed", system::scene_compose_failed),
         ("compose-offline", system::scene_compose_offline),
+        ("account-unreachable", system::scene_account_unreachable),
     ]
 }
 

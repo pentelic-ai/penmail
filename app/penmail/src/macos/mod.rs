@@ -7,6 +7,7 @@ pub mod menus;
 pub mod notify;
 #[cfg(target_os = "macos")]
 pub mod quicklook;
+pub mod reachability;
 pub mod services;
 pub mod tray;
 

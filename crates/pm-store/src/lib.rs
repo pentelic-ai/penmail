@@ -1325,6 +1325,11 @@ impl Store {
         Ok(self.conn.execute("UPDATE ops SET state = 'pending' WHERE state = 'running'", [])?)
     }
 
+    /// Makes every backed-off pending op immediately claimable at `now` (e.g. on reconnect).
+    pub fn requeue_pending_ops(&self, now: i64) -> Result<usize> {
+        Ok(self.conn.execute("UPDATE ops SET not_before = ?1 WHERE state = 'pending' AND not_before > ?1", [now])?)
+    }
+
     /// Drops finished ops older than `before` (the log only needs recent ones for undo).
     pub fn prune_ops(&self, before: i64) -> Result<usize> {
         Ok(self.conn.execute("DELETE FROM ops WHERE state IN ('done', 'failed', 'cancelled') AND created_at < ?1", [before])?)
@@ -1611,6 +1616,14 @@ impl Store {
             "UPDATE drafts SET state = 'queued', send_at = ?2, error = NULL WHERE account_id = ?1 AND state IN ('failed', 'queued')",
             params![account.as_str(), send_at],
         )?)
+    }
+
+    /// Makes every deferred queued draft (offline or transient retry backoff) immediately claimable
+    /// at `now` without disturbing scheduled sends or drafts still in their undo window.
+    pub fn requeue_deferred_drafts(&self, now: i64) -> Result<usize> {
+        Ok(self
+            .conn
+            .execute("UPDATE drafts SET send_at = ?1, error = NULL WHERE state = 'queued' AND error IS NOT NULL AND send_at > ?1", [now])?)
     }
 
     /// After a crash mid-send, a `sending` draft may or may not have gone out. It becomes a failed

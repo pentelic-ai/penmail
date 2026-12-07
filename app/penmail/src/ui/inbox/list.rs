@@ -101,8 +101,10 @@ fn account_filter_row(s: &AppState, i: &Ink) -> El {
             .border(1.0, if selected { i.accent } else { Color::TRANSPARENT })
             .on_press(move |s: &mut AppState| s.toggle_account_filter(id.clone()))
             .child(account_dot(a.color, 8.0));
-        // F (`states-04`): a mailbox that needs sign-in or has a changed certificate wears a warning ring.
-        if !selected && (s.sys.auth_issue_for(&a.id).is_some() || s.sys.tls_issue_for(&a.id).is_some()) {
+        // F (`states-04`) / X: a mailbox that needs sign-in, has a changed certificate, or can't connect wears a warning ring.
+        if !selected
+            && (s.sys.auth_issue_for(&a.id).is_some() || s.sys.tls_issue_for(&a.id).is_some() || s.sys.unreachable_for(&a.id).is_some())
+        {
             dot_btn = dot_btn.border(1.0, i.warning);
         }
         if dimmed {
@@ -1087,6 +1089,9 @@ pub(super) fn list(s: &AppState, i: &Ink) -> El {
     if let Some(rl) = s.sys.rate_limits.first() {
         pane = pane.child(crate::ui::banners::rate_limited_card(i, rl, s.now_secs(), false, true));
     }
+    if let Some((acct, info)) = s.active_unreachable_banner() {
+        pane = pane.child(crate::ui::banners::account_unreachable_banner(s, i, acct, info));
+    }
     if let Some(disk) = s.sys.disk.as_ref().filter(|d| d.low && !s.sys.disk_dismissed) {
         pane = pane.child(crate::ui::banners::disk_full_card(i, disk, false, true));
     }
@@ -1373,7 +1378,9 @@ fn outbox_list(s: &AppState, i: &Ink) -> El {
     for (idx, d) in s.sys.outbox.iter().enumerate() {
         let on = s.sys.outbox_selected == Some(idx);
         let acct_color = s.account(&d.account).map(|a| a.color).unwrap_or(0);
+        let retrying = crate::system::SystemState::is_draft_retrying(d);
         let badge = match d.state {
+            pm_core::DraftState::Queued if retrying => crate::ui::banners::queued_badge(i, &format!("ob-q-{idx}"), "retrying"),
             pm_core::DraftState::Queued => crate::ui::banners::queued_badge(i, &format!("ob-q-{idx}"), "queued"),
             pm_core::DraftState::Sending => row()
                 .h(17.0)
@@ -1403,6 +1410,32 @@ fn outbox_list(s: &AppState, i: &Ink) -> El {
         let to_lbl = if d.to.trim().is_empty() { "(no recipient)".to_owned() } else { d.to.clone() };
         let subj = if d.subject.trim().is_empty() { "(no subject)".to_owned() } else { d.subject.clone() };
         let snip = pm_core::snippet_of(&d.body, 120);
+        let retry_msg = retrying.then(|| d.error.clone().unwrap_or_else(|| crate::system::TRANSIENT_SEND_RETRY_MSG.to_owned()));
+        let mut body_col = col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(3.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(text(to_lbl.clone()).font(sans(size::MD, 500.0)).color(i.ink).grow(1.0).truncate())
+                    .child(text(super::row::short_time(d.updated_at, now_ts)).font(mono(size::XS)).color(i.muted)),
+            )
+            .child(text(subj.clone()).font(sans(size::SM, 400.0)).color(i.emphasis).truncate())
+            .child(text(snip).font(sans(size::SM, 400.0)).color(i.muted).truncate());
+        if let Some(msg) = retry_msg {
+            body_col = body_col.child(text(msg).key(format!("outbox-retry-msg-{}", d.id)).font(mono(size::XS)).color(i.warning).truncate());
+        }
+        body_col = body_col.child(
+            row()
+                .mt(3.0)
+                .gap(6.0)
+                .center_y()
+                .child(text(format!("as {}", d.from.email)).font(mono(size::XS)).color(i.icon).truncate())
+                .child(badge),
+        );
         let r = row()
             .key(format!("outbox-row-{}", d.id))
             .role("listitem")
@@ -1425,30 +1458,7 @@ fn outbox_list(s: &AppState, i: &Ink) -> El {
             } else {
                 crate::theme::account_hue(acct_color)
             }))
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(3.0)
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(6.0)
-                            .center_y()
-                            .child(text(to_lbl).font(sans(size::MD, 500.0)).color(i.ink).grow(1.0).truncate())
-                            .child(text(super::row::short_time(d.updated_at, now_ts)).font(mono(size::XS)).color(i.muted)),
-                    )
-                    .child(text(subj).font(sans(size::SM, 400.0)).color(i.emphasis).truncate())
-                    .child(text(snip).font(sans(size::SM, 400.0)).color(i.muted).truncate())
-                    .child(
-                        row()
-                            .mt(3.0)
-                            .gap(6.0)
-                            .center_y()
-                            .child(text(format!("as {}", d.from.email)).font(mono(size::XS)).color(i.icon).truncate())
-                            .child(badge),
-                    ),
-            );
+            .child(body_col);
         rows = rows.child(r);
     }
     pane.child(col().key("outbox-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(rows))

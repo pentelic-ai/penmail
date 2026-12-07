@@ -4333,3 +4333,260 @@ fn r_switching_threads_and_reduce_motion_land_instantly_and_shortcuts_fit() {
     let (sheet, _) = srt.presented("shortcuts").expect("shortcuts");
     assert!(sheet[1] >= 38.0 && sheet[1] + sheet[3] <= 876.0, "shortcuts sheet clipped: {sheet:?}");
 }
+
+#[test]
+fn one_account_timeout_leaves_app_online_and_marks_only_that_account() {
+    let mut rt = rt(|s| {
+        crate::system::scene_account_unreachable(s);
+        s.sys.account_unreachable.clear();
+        s.clock_now = Some(10_000);
+    });
+    let acct0 = rt.state.accounts[0].clone();
+    let acct1 = rt.state.accounts[1].clone();
+
+    rt.state.record_sync_error_with_retry(&acct0, &pm_sync::Error::Timeout("imap.northwind.example".into()), Some(30));
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+
+    assert!(rt.state.sys.network_online, "single account timeout must leave app online");
+    assert_eq!(rt.state.sys.account_unreachable.len(), 1);
+    let info = rt.state.sys.unreachable_for(&acct0.id).expect("failing account marked unreachable");
+    assert_eq!(info.attempts, 1);
+    assert_eq!(info.since, 10_000);
+    assert_eq!(info.tooltip(10_000), "Can't reach imap.northwind.example · retrying in 30 s");
+    assert!(rt.state.sys.unreachable_for(&acct1.id).is_none(), "healthy accounts stay unmarked");
+
+    // Sidebar shows a small warning dot only for the failing account; no banner yet and no Outbox.
+    assert!(rt.find(&format!("acct-unreachable-dot-{}", acct0.id)).is_some());
+    assert!(rt.find(&format!("acct-unreachable-dot-{}", acct1.id)).is_none());
+    assert!(rt.find("account-unreachable-banner").is_none());
+    assert!(rt.find("f-outbox").is_none(), "Outbox must not auto-appear when online");
+}
+
+#[test]
+fn successful_sync_clears_stale_offline_state() {
+    let mut rt = rt(crate::sample::inbox);
+    let acct0 = rt.state.accounts[0].clone();
+
+    assert!(!rt.state.apply_reachability(false));
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.sys.network_online);
+    assert!(rt.find("f-outbox").is_some());
+
+    // Any successful sync proves connectivity and immediately heals stale offline state.
+    let healed = rt.state.record_sync_success(&acct0.id);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(healed);
+    assert!(rt.state.sys.network_online);
+    assert!(rt.state.sys.offline_since.is_none());
+    assert!(rt.state.sys.offline_toast.is_none());
+    assert!(rt.find("f-outbox").is_none());
+}
+
+#[test]
+fn reachability_unsatisfied_offline_then_satisfied_online_flushes_outbox_and_ops() {
+    use crate::macos::reachability::PathStatus;
+
+    let mut rt = rt(crate::sample::inbox);
+    rt.state.clock_now = Some(20_000);
+
+    // Unsatisfied -> offline.
+    assert!(!rt.state.apply_reachability(PathStatus::Unsatisfied.is_online()));
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.sys.network_online);
+    assert!(rt.state.sys.offline_since.is_some());
+    assert!(rt.find("f-outbox").is_some());
+
+    // Prepare a deferred offline Outbox draft and a backed-off pending op in a store.
+    let mut store = pm_store::Store::open_in_memory().unwrap();
+    let acct = rt.state.accounts[0].clone();
+    store.upsert_account(&acct).unwrap();
+    let mb = pm_core::Mailbox {
+        id: pm_core::MailboxId::for_remote(&acct.id, "INBOX"),
+        account: acct.id.clone(),
+        remote_name: "INBOX".into(),
+        name: "Inbox".into(),
+        role: pm_core::MailboxRole::Inbox,
+        uid_validity: Some(1),
+        unread: 1,
+        total: 1,
+    };
+    store.upsert_mailbox(&mb).unwrap();
+    let mut m = rt.state.items[0].meta.clone();
+    m.account = acct.id.clone();
+    m.mailbox = mb.id.clone();
+    store.upsert_messages(&mut [m.clone()]).unwrap();
+    let op_id = store.apply_action(&m.id, &pm_core::MailAction::Seen { on: true }, 20_000).unwrap();
+    assert_eq!(store.claim_ops(20_000, 10).unwrap().len(), 1);
+    store.retry_op(op_id, "offline", 20_120).unwrap();
+
+    let draft = pm_core::Draft {
+        id: "d-offline".into(),
+        account: acct.id.clone(),
+        kind: pm_core::DraftKind::Reply,
+        from: pm_core::Address::new(Some("Alex Rivera"), acct.email.clone()),
+        to: "Mira Santos <mira@lakeside.example>".into(),
+        cc: String::new(),
+        bcc: String::new(),
+        subject: "Re: Status".into(),
+        body: "Will send on reconnect.".into(),
+        markdown: false,
+        attachments: vec![],
+        in_reply_to: None,
+        references: vec![],
+        source: None,
+        state: pm_core::DraftState::Queued,
+        send_at: Some(20_060),
+        error: Some("offline".into()),
+        updated_at: 20_000,
+    };
+    store.save_draft(&draft).unwrap();
+    store.defer_draft("d-offline", 20_060, Some("offline")).unwrap();
+    assert!(store.claim_due(20_010).unwrap().is_empty());
+    assert!(store.claim_ops(20_010, 10).unwrap().is_empty());
+
+    // Satisfied -> online, triggering immediate outbox + ops flush.
+    assert!(rt.state.apply_reachability(PathStatus::Satisfied.is_online()));
+    assert!(rt.state.sys.network_online);
+    assert!(rt.state.sys.offline_since.is_none());
+    assert_eq!(store.requeue_deferred_drafts(20_010).unwrap(), 1);
+    assert_eq!(store.requeue_pending_ops(20_010).unwrap(), 1);
+    assert_eq!(store.claim_due(20_010).unwrap().len(), 1);
+    assert_eq!(store.claim_ops(20_010, 10).unwrap().len(), 1);
+
+    // Reconciling a stale false without an external edge still recovers to online.
+    rt.state.sys.network_online = false;
+    assert!(rt.state.apply_reachability(true));
+    assert!(rt.state.sys.network_online);
+}
+
+#[test]
+fn send_timeout_while_reachable_retries_rather_than_showing_offline() {
+    let mut rt = rt(crate::sample::inbox);
+    rt.state.clock_now = Some(30_000);
+    let acct = rt.state.accounts[0].clone();
+    let draft = pm_core::Draft {
+        id: "d-retry".into(),
+        account: acct.id.clone(),
+        kind: pm_core::DraftKind::Reply,
+        from: pm_core::Address::new(Some("Alex Rivera"), acct.email.clone()),
+        to: "Mira Santos <mira@lakeside.example>".into(),
+        cc: String::new(),
+        bcc: String::new(),
+        subject: "Re: Export".into(),
+        body: "Retrying cleanly.".into(),
+        markdown: false,
+        attachments: vec![],
+        in_reply_to: None,
+        references: vec![],
+        source: None,
+        state: pm_core::DraftState::Sending,
+        send_at: Some(30_000),
+        error: None,
+        updated_at: 30_000,
+    };
+    rt.state.sys.outbox.push(draft);
+
+    let err = pm_sync::Error::Timeout("smtp.northwind.example".into());
+    // 1st failure -> 15 s backoff, stays online, no offline toast.
+    rt.state.record_send_failure("d-retry", &acct, "mira@lakeside.example", &err);
+    assert!(rt.state.sys.network_online);
+    assert!(rt.state.sys.offline_toast.is_none());
+    assert_eq!(rt.state.sys.outbox[0].state, pm_core::DraftState::Queued);
+    assert_eq!(rt.state.sys.outbox[0].send_at, Some(30_015));
+    assert_eq!(rt.state.sys.outbox[0].error.as_deref(), Some(crate::system::TRANSIENT_SEND_RETRY_MSG));
+
+    // 2nd failure -> 30 s backoff; 3rd failure -> 60 s backoff.
+    rt.state.record_send_failure("d-retry", &acct, "mira@lakeside.example", &err);
+    assert_eq!(rt.state.sys.outbox[0].send_at, Some(30_030));
+    rt.state.record_send_failure("d-retry", &acct, "mira@lakeside.example", &err);
+    assert_eq!(rt.state.sys.outbox[0].send_at, Some(30_060));
+    assert!(rt.state.sys.network_online);
+
+    // Outbox row displays "Couldn't reach the server, retrying".
+    rt.state.set_folder(crate::state::Folder::Outbox);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("outbox-row-d-retry").is_some());
+    assert!(rt.find("outbox-retry-msg-d-retry").is_some());
+
+    // By contrast, when OS reachability says offline, send failure queues with the offline toast.
+    rt.state.apply_reachability(false);
+    rt.state.record_send_failure("d-retry", &acct, "mira@lakeside.example", &err);
+    assert_eq!(rt.state.sys.offline_toast.as_deref(), Some("Reply queued · sends when you reconnect"));
+    assert_eq!(rt.state.sys.outbox[0].error.as_deref(), Some("offline"));
+}
+
+#[test]
+fn three_consecutive_failures_show_per_account_banner_and_clear_on_success() {
+    let mut rt = rt(|s| {
+        crate::system::scene_account_unreachable(s);
+        s.sys.account_unreachable.clear();
+        s.clock_now = Some(10_000);
+    });
+    let acct = rt.state.accounts[0].clone();
+    let err = pm_sync::Error::Timeout("imap.northwind.example".into());
+
+    // 1st failure at t = 10_000: dot only, no banner.
+    rt.state.record_sync_error_with_retry(&acct, &err, Some(30));
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find(&format!("acct-unreachable-dot-{}", acct.id)).is_some());
+    assert!(rt.find("account-unreachable-banner").is_none());
+
+    // 2nd failure at t = 10_060: still no banner.
+    rt.state.clock_now = Some(10_060);
+    rt.state.record_sync_error_with_retry(&acct, &err, Some(30));
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("account-unreachable-banner").is_none());
+
+    // 3rd failure at t = 10_090 (under 2 minutes): still no banner.
+    rt.state.clock_now = Some(10_090);
+    rt.state.record_sync_error_with_retry(&acct, &err, Some(30));
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("account-unreachable-banner").is_none());
+
+    // Past 2 minutes (t = 10_120) with 3 consecutive failures: per-account banner appears!
+    rt.state.clock_now = Some(10_120);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.sys.network_online);
+    assert!(rt.find("account-unreachable-banner").is_some());
+    assert!(rt.find("unreachable-retry").is_some());
+
+    // Dismissing hides the banner while keeping the sidebar warning dot.
+    click(&mut rt, "unreachable-dismiss");
+    assert!(rt.find("account-unreachable-banner").is_none());
+    assert!(rt.find(&format!("acct-unreachable-dot-{}", acct.id)).is_some());
+
+    // Successful sync clears both the banner and the sidebar warning dot.
+    rt.state.record_sync_success(&acct.id);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.sys.account_unreachable.is_empty());
+    assert!(rt.find(&format!("acct-unreachable-dot-{}", acct.id)).is_none());
+    assert!(rt.find("account-unreachable-banner").is_none());
+
+    // Scene `account-unreachable` Retry button clears the banner and passes layout audit at 1100x700 and 1440x900.
+    for (w, h) in [(1100.0_f32, 700.0_f32), (1440.0_f32, 900.0_f32)] {
+        for dark in [true, false] {
+            let mut s = AppState::new();
+            crate::system::scene_account_unreachable(&mut s);
+            let mut r = Runtime::new(s, crate::ui::view, (w, h), Env { system_dark: dark, scale: 2.0 });
+            r.on_key = Some(crate::on_key);
+            r.poll = Some(crate::poll);
+            settle(&mut r);
+            let v = layout_violations(&r);
+            assert!(v.is_empty(), "account-unreachable @ {}x{} dark={dark} violations: {v:?}", w as u32, h as u32);
+            assert!(r.find("account-unreachable-banner").is_some());
+            click(&mut r, "unreachable-retry");
+            assert!(r.find("account-unreachable-banner").is_none());
+            assert!(r.state.sys.account_unreachable.is_empty());
+        }
+    }
+}

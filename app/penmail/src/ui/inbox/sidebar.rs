@@ -195,6 +195,9 @@ fn account_row(s: &AppState, i: &Ink, a: &Account, tree_mode: bool) -> El {
     let unread = account_unread(s, a);
     let count = if unread > 0 { Some(unread) } else { None };
     let failing = s.sync_errors.iter().any(|(id, _)| id == &a.id);
+    let unreachable = s.sys.unreachable_for(&a.id);
+    let help_text = unreachable.map(|u| u.tooltip(s.now_secs())).unwrap_or_else(|| format!("{} · {}", a.email, s.provider_name(a)));
+    let row_label = if unreachable.is_some() { format!("{}, can't connect", a.label()) } else { a.label().to_owned() };
     let lead_el = match &s.fx.connected {
         // `prov-*` (motion-06): the mailbox that just connected draws its ring and pops a tick
         // over its dot, then settles back to the dot.
@@ -231,8 +234,8 @@ fn account_row(s: &AppState, i: &Ink, a: &Account, tree_mode: bool) -> El {
         let mut r = row()
             .key(format!("f-acct-{}", a.id))
             .role("listitem")
-            .label(a.label())
-            .help(format!("{} · {}", a.email, s.provider_name(a)))
+            .label(row_label)
+            .help(help_text)
             .focusable(true)
             .h(30.0)
             .mx(8.0)
@@ -265,6 +268,9 @@ fn account_row(s: &AppState, i: &Ink, a: &Account, tree_mode: bool) -> El {
                     .grow(1.0)
                     .truncate(),
             );
+        if unreachable.is_some() {
+            r = r.child(el().key(format!("acct-unreachable-dot-{}", a.id)).size(6.0, 6.0).radius(3.0).shrink_by(0.0).fill(i.warning));
+        }
         if let Some(n) = count {
             r = r.child(text(n.to_string()).font(mono(size::XS)).color(if active { i.accent } else { i.muted }));
         }
@@ -276,8 +282,8 @@ fn account_row(s: &AppState, i: &Ink, a: &Account, tree_mode: bool) -> El {
     let mut r = row()
         .key(format!("f-acct-{}", a.id))
         .role("listitem")
-        .label(a.label())
-        .help(format!("{} · {}", a.email, s.provider_name(a)))
+        .label(row_label)
+        .help(help_text)
         .focusable(true)
         .focus_selected(active)
         .h(30.0)
@@ -310,6 +316,9 @@ fn account_row(s: &AppState, i: &Ink, a: &Account, tree_mode: bool) -> El {
                 .grow(1.0)
                 .truncate(),
         );
+    if unreachable.is_some() {
+        r = r.child(el().key(format!("acct-unreachable-dot-{}", a.id)).size(6.0, 6.0).radius(3.0).shrink_by(0.0).fill(i.warning));
+    }
     if let Some(n) = count {
         r = r.child(text(n.to_string()).font(mono(size::XS)).color(if active { i.accent } else { i.muted }));
     }
@@ -752,7 +761,9 @@ fn collapsed_rail(s: &AppState, i: &Ink) -> El {
         let unread = account_unread(s, a);
         let key = format!("f-acct-{}", a.id);
         let shortcut = (idx < 8).then(|| format!("⌘{}", idx + 1));
-        accts = accts.child(rail_item(
+        let unreachable = s.sys.unreachable_for(&a.id);
+        let provider = unreachable.map(|u| u.tooltip(s.now_secs())).unwrap_or_else(|| s.provider_name(a).to_owned());
+        let mut item = rail_item(
             key.clone(),
             28.0,
             account_dot(a.color, 8.0),
@@ -761,14 +772,25 @@ fn collapsed_rail(s: &AppState, i: &Ink) -> El {
             RailHover {
                 key,
                 label: a.label().to_owned(),
-                provider: Some(s.provider_name(a).to_owned()),
+                provider: Some(provider),
                 unread: (unread > 0).then_some(unread),
                 dot_hue: Some(a.color),
                 shortcut,
                 y_hint: 300 + (idx as u32) * 28,
             },
             f,
-        ));
+        );
+        if unreachable.is_some() {
+            item = item.child(
+                el().key(format!("acct-unreachable-dot-{}", a.id))
+                    .pin(None, Some(5.0), Some(6.0), None)
+                    .size(5.0, 5.0)
+                    .radius(2.5)
+                    .fill(i.warning)
+                    .border(1.0, i.bg),
+            );
+        }
+        accts = accts.child(item);
     }
 
     let mut smarts = col().w_full().items_center();

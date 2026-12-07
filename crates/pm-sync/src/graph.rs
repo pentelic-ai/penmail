@@ -231,7 +231,7 @@ impl GraphProvider {
             if let Some(b) = body {
                 rb = rb.json(b);
             }
-            let res = rb.send().await.map_err(|e| Error::Other(format!("network: {e}")))?;
+            let res = rb.send().await.map_err(|e| crate::reqwest_err("Graph", e))?;
             match res.status().as_u16() {
                 401 if !forced => forced = true,
                 429 | 503 if throttled < 3 => {
@@ -508,7 +508,7 @@ impl Provider for GraphProvider {
     async fn fetch_raw(&self, msg: &MessageMeta) -> Result<Vec<u8>> {
         let id = msg.remote_id.as_deref().ok_or_else(|| Error::Other("Graph: message has no id".into()))?;
         let res = self.call(reqwest::Method::GET, &format!("/me/messages/{id}/$value"), None).await?;
-        Ok(check(res).await?.bytes().await.map_err(|e| Error::Other(format!("Graph: {e}")))?.to_vec())
+        Ok(check(res).await?.bytes().await.map_err(|e| crate::reqwest_err("Graph body", e))?.to_vec())
     }
 
     async fn fetch_attachments(&self, msg: &MessageMeta) -> Result<Vec<Attachment>> {
@@ -541,7 +541,7 @@ impl Provider for GraphProvider {
                 .map_err(|e| Error::Other(format!("Graph attachment base64: {e}")));
         }
         let res = self.call(reqwest::Method::GET, &format!("/me/messages/{id}/attachments/{att_id}/$value"), None).await?;
-        Ok(check(res).await?.bytes().await.map_err(|e| Error::Other(format!("Graph: {e}")))?.to_vec())
+        Ok(check(res).await?.bytes().await.map_err(|e| crate::reqwest_err("Graph attachment", e))?.to_vec())
     }
 
     async fn send(&self, msg: &Outgoing) -> Result<String> {

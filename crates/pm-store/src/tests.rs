@@ -1096,6 +1096,53 @@ fn outbox_defer_requeue_contacts_and_cache_trim() {
 }
 
 #[test]
+fn reconnect_requeues_deferred_drafts_and_backed_off_ops() {
+    let mut s = Store::open_in_memory().unwrap();
+    let acc = account("a1", "alex@northwind.example");
+    s.upsert_account(&acc).unwrap();
+    let inb = inbox("a1");
+    s.upsert_mailbox(&inb).unwrap();
+    let m = msg("a1", 1, "Sync op", "m1@example", &[], 1_000);
+    s.upsert_messages(&mut [m.clone()]).unwrap();
+
+    // Deferred offline draft + future scheduled draft + in-undo-window draft.
+    let mut deferred = draft("d-deferred");
+    deferred.account = acc.id.clone();
+    let mut scheduled = draft("d-scheduled");
+    scheduled.account = acc.id.clone();
+    let mut undo_win = draft("d-undo");
+    undo_win.account = acc.id.clone();
+    s.save_draft(&deferred).unwrap();
+    s.save_draft(&scheduled).unwrap();
+    s.save_draft(&undo_win).unwrap();
+    s.defer_draft("d-deferred", 5_000, Some("offline")).unwrap();
+    s.schedule_draft("d-scheduled", 9_000, 1_000).unwrap();
+    s.queue_draft("d-undo", 1_060).unwrap();
+
+    // Pending op backed off into the future.
+    let op_id = s.apply_action(&m.id, &pm_core::MailAction::Seen { on: true }, 1_000).unwrap();
+    let claimed = s.claim_ops(1_000, 10).unwrap();
+    assert_eq!(claimed.len(), 1);
+    s.retry_op(op_id, "offline", 5_000).unwrap();
+    assert!(s.claim_ops(1_050, 10).unwrap().is_empty());
+
+    // On reconnect at t = 1_050: deferred draft and backed-off op become immediately due,
+    // while scheduled and undo-window drafts keep their send_at.
+    assert_eq!(s.requeue_deferred_drafts(1_050).unwrap(), 1);
+    assert_eq!(s.requeue_pending_ops(1_050).unwrap(), 1);
+
+    let due_drafts = s.claim_due(1_050).unwrap();
+    assert_eq!(due_drafts.len(), 1);
+    assert_eq!(due_drafts[0].id, "d-deferred");
+    assert_eq!(s.draft("d-scheduled").unwrap().unwrap().send_at, Some(9_000));
+    assert_eq!(s.draft("d-undo").unwrap().unwrap().send_at, Some(1_060));
+
+    let due_ops = s.claim_ops(1_050, 10).unwrap();
+    assert_eq!(due_ops.len(), 1);
+    assert_eq!(due_ops[0].id, op_id);
+}
+
+#[test]
 fn inbox_zero_stats_archived_today_and_median_reply() {
     let mut s = Store::open_in_memory().unwrap();
     let acc = account("a1", "alex@northwind.example");
