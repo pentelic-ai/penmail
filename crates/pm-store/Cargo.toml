@@ -20,5 +20,9 @@ thiserror.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 
+[[bench]]
+name = "reload"
+harness = false
+
 [lints]
 workspace = true

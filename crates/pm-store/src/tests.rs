@@ -1314,3 +1314,359 @@ fn existing_ids_returns_only_stored_messages() {
     assert!(found.contains(&present3));
     assert!(!found.contains(&absent));
 }
+
+#[test]
+fn resolve_thread_uses_message_refs_and_in_reply_to() {
+    let mut s = Store::open_in_memory().unwrap();
+    s.upsert_account(&account("a1", "support@fernhill.example")).unwrap();
+    s.upsert_mailbox(&inbox("a1")).unwrap();
+
+    // Case 1: grandchild arrives first with references = [root, child] and in_reply_to = child.
+    // Root arrives later and must join via message_refs even though in_reply_to != root.
+    let mut grandchild = msg("a1", 3, "Re: Re: topic", "gc@x.example", &["root@x.example", "child@x.example"], 300);
+    grandchild.in_reply_to = Some("child@x.example".into());
+    grandchild.references = vec!["root@x.example".into(), "child@x.example".into()];
+    let root = msg("a1", 1, "topic", "root@x.example", &[], 100);
+    s.upsert_messages(&mut [grandchild.clone()]).unwrap();
+    s.upsert_messages(&mut [root.clone()]).unwrap();
+    let gc_row = s.message(&grandchild.id).unwrap();
+    let root_row = s.message(&root.id).unwrap();
+    assert_eq!(gc_row.thread, root_row.thread);
+
+    // Case 2: reply with in_reply_to only (empty references) arrives before its parent.
+    let mut reply_only_irt = msg("a1", 5, "Re: solo", "r2@x.example", &[], 500);
+    reply_only_irt.in_reply_to = Some("p2@x.example".into());
+    reply_only_irt.references = vec![];
+    let parent2 = msg("a1", 4, "solo", "p2@x.example", &[], 400);
+    s.upsert_messages(&mut [reply_only_irt.clone()]).unwrap();
+    s.upsert_messages(&mut [parent2.clone()]).unwrap();
+    assert_eq!(s.message(&reply_only_irt.id).unwrap().thread, s.message(&parent2.id).unwrap().thread);
+}
+
+#[test]
+fn maintained_counters_stay_exact_across_mutations() {
+    let mut s = Store::open_in_memory().unwrap();
+    let a1 = account("a1", "support@fernhill.example");
+    let a2 = account("a2", "alerts@northwind.example");
+    s.upsert_account(&a1).unwrap();
+    s.upsert_account(&a2).unwrap();
+    let mb1 = inbox("a1");
+    let mb2 = inbox("a2");
+    let mb1_sent = Mailbox {
+        id: MailboxId::for_remote(&a1.id, "Sent"),
+        account: a1.id.clone(),
+        remote_name: "Sent".into(),
+        name: "Sent".into(),
+        role: MailboxRole::Sent,
+        uid_validity: Some(7),
+        unread: 0,
+        total: 0,
+    };
+    let mb1_drafts = Mailbox {
+        id: MailboxId::for_remote(&a1.id, "Drafts"),
+        account: a1.id.clone(),
+        remote_name: "Drafts".into(),
+        name: "Drafts".into(),
+        role: MailboxRole::Drafts,
+        uid_validity: Some(7),
+        unread: 0,
+        total: 0,
+    };
+    s.upsert_mailbox(&mb1).unwrap();
+    s.upsert_mailbox(&mb2).unwrap();
+    s.upsert_mailbox(&mb1_sent).unwrap();
+    s.upsert_mailbox(&mb1_drafts).unwrap();
+
+    // 1. Customer + Receipt + NeedsReply + Starred + Unread
+    let mut m1 = msg("a1", 1, "Invoice export needed", "m1@lakeside.example", &[], 100);
+    m1.flags.flagged = true;
+    // 2. Deploys & alerts (unread, automated -> not needs-reply, not customers)
+    let mut m2 = msg("a2", 1, "Deploy failed on prod", "m2@deploy.example", &[], 200);
+    m2.from = Some(Address::new(Some("Deploy Bot"), "noreply@deploy.example"));
+    m2.to = vec![Address::new(None, "alerts@northwind.example")];
+    // 3. Human customer with no snippet initially; later updated with "exit code" to flip DeploysAlerts.
+    let mut m3 = msg("a1", 2, "Quick question", "m3@okafor.example", &[], 300);
+    m3.from = Some(Address::new(Some("Sam Okafor"), "sam@okafor.example"));
+    m3.snippet = String::new();
+    // 4. Remote draft
+    let mut m4 = msg("a1", 3, "WIP draft", "m4@fernhill.example", &[], 400);
+    m4.mailbox = mb1_drafts.id.clone();
+    m4.id = MessageId::imap(&mb1_drafts.id, 7, 3);
+    m4.flags.draft = true;
+    m4.flags.seen = true;
+
+    s.upsert_messages(&mut [m1.clone(), m2.clone(), m3.clone(), m4.clone()]).unwrap();
+
+    let assert_counts_match_lists = |s: &Store| {
+        assert_eq!(s.needs_reply_count().unwrap() as usize, s.list_needs_reply(500).unwrap().len());
+        let svs = s.smart_view_counts().unwrap();
+        for sv in [SmartView::Customers, SmartView::Receipts, SmartView::DeploysAlerts] {
+            assert_eq!(svs[&sv] as usize, s.list_smart_view(sv, 500).unwrap().len(), "smart view {sv:?}");
+            assert_eq!(s.smart_view_count(sv).unwrap(), svs[&sv]);
+            assert_eq!(s.count_list(&ListFilter::SmartView(sv), &ListSubfilter::default()).unwrap(), svs[&sv] as usize);
+        }
+        assert_eq!(
+            s.count_list(&ListFilter::AllInboxes, &ListSubfilter::default()).unwrap(),
+            s.list(&ListFilter::AllInboxes, 500).unwrap().len()
+        );
+        assert_eq!(s.count_list(&ListFilter::Starred, &ListSubfilter::default()).unwrap(), s.starred_count().unwrap() as usize);
+        assert_eq!(s.count_list(&ListFilter::Snoozed, &ListSubfilter::default()).unwrap(), s.snoozed_count().unwrap() as usize);
+        assert_eq!(s.count_list(&ListFilter::NeedsReply, &ListSubfilter::default()).unwrap(), s.needs_reply_count().unwrap() as usize);
+    };
+
+    assert_counts_match_lists(&s);
+    assert_eq!(s.indexed_message_count().unwrap(), 4);
+    assert_eq!(s.unread_inbox_count().unwrap(), 3);
+    assert_eq!(s.starred_count().unwrap(), 1);
+    assert_eq!(s.drafts_count().unwrap(), 1);
+    assert_eq!(s.needs_reply_count().unwrap(), 2); // m1 and m3
+    assert_eq!(s.smart_view_count(SmartView::Customers).unwrap(), 2); // m1 and m3 (support@)
+    assert_eq!(s.smart_view_count(SmartView::Receipts).unwrap(), 1); // m1
+    assert_eq!(s.smart_view_count(SmartView::DeploysAlerts).unwrap(), 1); // m2
+    assert_eq!(s.coverage_by_role(MailboxRole::Inbox).unwrap().stored, 3);
+
+    // Re-upsert m3 with snippet containing "exit code" -> flips from Customers to DeploysAlerts.
+    let mut m3_upd = m3.clone();
+    m3_upd.snippet = "Build failed with exit code 1".into();
+    s.upsert_messages(&mut [m3_upd]).unwrap();
+    assert_counts_match_lists(&s);
+    assert_eq!(s.smart_view_count(SmartView::DeploysAlerts).unwrap(), 2);
+    assert_eq!(s.smart_view_count(SmartView::Customers).unwrap(), 1);
+
+    // Snooze m1 -> hides from inbox, unread, smart views, and needs-reply; appears in snoozed.
+    s.snooze(&m1.id, 5_000, 1_000).unwrap();
+    assert_counts_match_lists(&s);
+    assert_eq!(s.snoozed_count().unwrap(), 1);
+    assert_eq!(s.unread_inbox_count().unwrap(), 2);
+    assert_eq!(s.unread_by_account().unwrap().get(&a1.id).copied(), Some(1));
+    assert_eq!(s.needs_reply_count().unwrap(), 1);
+    assert_eq!(s.smart_view_count(SmartView::Receipts).unwrap(), 0);
+
+    // Wake due snooze -> restores m1 unread + needs-reply + receipts.
+    assert_eq!(s.wake_due(6_000).unwrap(), vec![m1.id.clone()]);
+    assert_counts_match_lists(&s);
+    assert_eq!(s.snoozed_count().unwrap(), 0);
+    assert_eq!(s.unread_inbox_count().unwrap(), 3);
+    assert_eq!(s.needs_reply_count().unwrap(), 2);
+    assert_eq!(s.smart_view_count(SmartView::Receipts).unwrap(), 1);
+
+    // Cross-thread own reply via In-Reply-To (different thread_id via conv:) clears m1 from needs-reply.
+    let mut sent_reply = msg("a1", 10, "Re: Invoice export needed", "my-reply@fernhill.example", &[], 500);
+    sent_reply.mailbox = mb1_sent.id.clone();
+    sent_reply.id = MessageId::imap(&mb1_sent.id, 7, 10);
+    sent_reply.thread = ThreadId::new("conv:separate-thread");
+    sent_reply.in_reply_to = Some("m1@lakeside.example".into());
+    sent_reply.from = Some(Address::new(Some("Alex Rivera"), "support@fernhill.example"));
+    sent_reply.to = vec![Address::new(None, "mira@lakeside.example")];
+    sent_reply.flags.seen = true;
+    s.upsert_messages(&mut [sent_reply.clone()]).unwrap();
+    assert_counts_match_lists(&s);
+    assert_eq!(s.needs_reply_count().unwrap(), 1); // only m3 now
+
+    // Deleting the sent reply restores m1 to needs-reply.
+    s.delete_message(&sent_reply.id).unwrap();
+    assert_counts_match_lists(&s);
+    assert_eq!(s.needs_reply_count().unwrap(), 2);
+
+    // Archive m1 via apply_action -> hides m1; undo restores it.
+    let op = s.apply_action(&m1.id, &MailAction::MoveToRole { role: MailboxRole::Archive }, 2_000).unwrap();
+    assert_counts_match_lists(&s);
+    assert_eq!(s.indexed_message_count().unwrap(), 3);
+    assert_eq!(s.starred_count().unwrap(), 0);
+    assert_eq!(s.needs_reply_count().unwrap(), 1);
+    s.undo_op(op, 2_001).unwrap();
+    assert_counts_match_lists(&s);
+    assert_eq!(s.indexed_message_count().unwrap(), 4);
+    assert_eq!(s.starred_count().unwrap(), 1);
+    assert_eq!(s.needs_reply_count().unwrap(), 2);
+
+    // Marking m1 answered removes it from needs-reply; unmarking restores it.
+    s.set_flags(&m1.id, Flags { answered: true, flagged: true, ..Flags::default() }).unwrap();
+    assert_counts_match_lists(&s);
+    assert_eq!(s.needs_reply_count().unwrap(), 1);
+    s.set_flags(&m1.id, Flags { flagged: true, ..Flags::default() }).unwrap();
+    assert_counts_match_lists(&s);
+    assert_eq!(s.needs_reply_count().unwrap(), 2);
+
+    // Adding an identity that matches sam@okafor.example treats m3 as from_own -> rebuilds views & needs-reply.
+    s.upsert_identity(&Identity {
+        id: 0,
+        account: a1.id.clone(),
+        email: "sam@okafor.example".into(),
+        name: Some("Sam".into()),
+        signature: None,
+        is_default: false,
+    })
+    .unwrap();
+    assert_counts_match_lists(&s);
+    assert_eq!(s.needs_reply_count().unwrap(), 1);
+    s.delete_identity(&a1.id, "sam@okafor.example").unwrap();
+    assert_counts_match_lists(&s);
+    assert_eq!(s.needs_reply_count().unwrap(), 2);
+}
+
+#[test]
+fn v10_migration_is_resumable_and_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = StoreKey::from_bytes([9; 32]);
+    let db_path = dir.path().join("penmail.db");
+    std::fs::create_dir_all(dir.path().join("bodies")).unwrap();
+
+    let inbox_id = inbox("a1").id;
+    let sent_id = MailboxId::for_remote(&AccountId::new("a1"), "Sent");
+
+    // Build a v9 encrypted database directly, then simulate a crash mid-v10 backfill.
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(&key.sqlcipher_pragma()).unwrap();
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;").unwrap();
+        for (i, sql) in MIGRATIONS.iter().enumerate().take(9) {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(sql).unwrap();
+            tx.execute_batch(&format!("PRAGMA user_version = {}", i + 1)).unwrap();
+            tx.commit().unwrap();
+        }
+        conn.execute(
+            "INSERT INTO accounts (id, provider, email, color, position, created_at) VALUES ('a1', 'imap', 'support@fernhill.example', 0, 0, 1000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mailboxes (id, account_id, remote_name, name, role, uid_validity, unread, total)
+             VALUES (?1, 'a1', 'INBOX', 'Inbox', 'inbox', 7, 0, 0),
+                    (?2, 'a1', 'Sent', 'Sent', 'sent', 7, 0, 0)",
+            params![inbox_id.as_str(), sent_id.as_str()],
+        )
+        .unwrap();
+        // Insert 4 messages:
+        // 1: customer invoice (unread, starred, needs reply)
+        // 2: grandchild referencing [root-x, child-x] (read, deploy alert)
+        // 3: human message replied to by message 4 in Sent
+        // 4: own reply in Sent with in_reply_to = m3@x.example
+        conn.execute(
+            "INSERT INTO messages (id, account_id, mailbox_id, uid, message_id, in_reply_to, refs, thread_id,
+                from_name, from_email, to_json, cc_json, subject, snippet, date, flags, size, has_attachments)
+            VALUES
+              ('m-1', 'a1', ?1, 1, 'm1@x.example', NULL, '[]', 't1',
+               'Mira Santos', 'mira@lakeside.example', '[{\"name\":null,\"email\":\"support@fernhill.example\"}]', '[]',
+               'Quarterly invoice', 'Please confirm', 100, 2, 1000, 0),
+              ('m-2', 'a1', ?1, 2, 'gc@x.example', 'child-x@example', '[\"root-x@example\",\"child-x@example\"]', 't2',
+               'Monitor', 'noreply@monitor.example', '[{\"name\":null,\"email\":\"support@fernhill.example\"}]', '[]',
+               'Deploy alert', 'exit code 1', 200, 1, 1000, 0),
+              ('m-3', 'a1', ?1, 3, 'm3@x.example', NULL, '[]', 't3',
+               'Jordan Lee', 'jordan@brightwater.example', '[{\"name\":null,\"email\":\"support@fernhill.example\"}]', '[]',
+               'Portal access', 'Can you reset?', 300, 0, 1000, 0),
+              ('m-4', 'a1', ?2, 4, 'm4@fernhill.example', 'm3@x.example', '[\"m3@x.example\"]', 'conv:sent-t4',
+               'Alex Rivera', 'support@fernhill.example', '[{\"name\":null,\"email\":\"jordan@brightwater.example\"}]', '[]',
+               'Re: Portal access', 'Done!', 350, 1, 1000, 0)",
+            params![inbox_id.as_str(), sent_id.as_str()],
+        )
+        .unwrap();
+
+        // Simulate a partial v10 migration that crashed after DDL and processing rowid 1 only.
+        conn.execute_batch(MIGRATIONS[9]).unwrap();
+        let first_rowid: i64 = conn.query_row("SELECT rowid FROM messages WHERE id = 'm-1'", [], |r| r.get(0)).unwrap();
+        conn.execute(
+            "INSERT INTO message_views (message_id, bits) VALUES ('m-1', ?1)",
+            [views::VIEW_RECEIPTS | views::VIEW_CUSTOMERS | views::VIEW_NEEDS_REPLY_BASE],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO kv (key, value) VALUES ('migration.v10.cursor', ?1)", [first_rowid.to_string()]).unwrap();
+        // user_version is still 9!
+        assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 9);
+    }
+
+    // Reopening resumes cleanly from cursor, finishes rows 2..4, clears cursor, and advances to v10.
+    let mut s = Store::open(dir.path(), key).unwrap();
+    assert_eq!(s.schema_version().unwrap(), MIGRATIONS.len());
+    assert!(s.kv("migration.v10.cursor").unwrap().is_none());
+    assert_eq!(s.indexed_message_count().unwrap(), 4);
+    assert_eq!(s.unread_inbox_count().unwrap(), 2); // m1 and m3
+    assert_eq!(s.starred_count().unwrap(), 1); // m1
+    assert_eq!(s.needs_reply_count().unwrap(), 1); // m1 only (m3 was answered by m4 via in_reply_to)
+    assert_eq!(s.smart_view_count(SmartView::Receipts).unwrap(), 1);
+    assert_eq!(s.smart_view_count(SmartView::DeploysAlerts).unwrap(), 1);
+    assert_eq!(s.smart_view_count(SmartView::Customers).unwrap(), 2); // m1 and m3
+
+    // Verify backfilled message_refs resolves a late-arriving root for grandchild 'gc@x.example'.
+    let mut root = msg("a1", 9, "Root", "root-x@example", &[], 50);
+    s.upsert_messages(std::slice::from_mut(&mut root)).unwrap();
+    assert_eq!(s.message(&root.id).unwrap().thread, ThreadId::new("t2"));
+}
+
+#[test]
+fn query_plans_use_wp4_indexes_without_full_scans() {
+    let s = seeded();
+    let explain = |sql: &str| -> String {
+        let mut st = s.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        st.query_map([], |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect::<Vec<_>>().join(" | ")
+    };
+
+    let irt_plan =
+        explain("SELECT thread_id FROM messages WHERE account_id = 'a1' AND in_reply_to = 'm1@x' AND in_reply_to IS NOT NULL LIMIT 1");
+    assert!(irt_plan.contains("messages_by_irt"), "expected messages_by_irt, got: {irt_plan}");
+
+    let refs_plan = explain(
+        "SELECT m.thread_id FROM message_refs r JOIN messages m ON m.id = r.message_id WHERE r.account_id = 'a1' AND r.ref = 'm1@x' LIMIT 1",
+    );
+    assert!(refs_plan.contains("SEARCH r USING PRIMARY KEY"), "expected message_refs PK, got: {refs_plan}");
+
+    let snooze_plan = explain(
+        "SELECT COUNT(*) FROM snoozes z CROSS JOIN messages m ON m.account_id = z.account_id AND m.message_id = z.key WHERE (m.flags & 16) = 0 AND m.hidden_by IS NULL",
+    );
+    assert!(snooze_plan.contains("SCAN z") && !snooze_plan.contains("SCAN m"), "expected snoozes-outer plan, got: {snooze_plan}");
+
+    let list_plan = explain(
+        "SELECT m.id FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id JOIN accounts a ON a.id = m.account_id
+         WHERE mb.role = 'inbox' AND (m.flags & 16) = 0 AND m.hidden_by IS NULL
+         ORDER BY m.date DESC LIMIT 500",
+    );
+    assert!(
+        list_plan.contains("messages_live_by_mailbox") || list_plan.contains("messages_live_by_date"),
+        "expected live partial index, got: {list_plan}"
+    );
+
+    let fts_date_plan = explain(
+        "SELECT m.rowid FROM messages m CROSS JOIN mailboxes mb ON mb.id = m.mailbox_id CROSS JOIN accounts a ON a.id = m.account_id
+         WHERE (m.flags & 16) = 0 AND m.hidden_by IS NULL
+           AND +m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH '\"invoice\"*')
+         ORDER BY m.date DESC LIMIT 500",
+    );
+    assert!(fts_date_plan.contains("messages_live_by_date"), "expected messages_live_by_date, got: {fts_date_plan}");
+    assert!(!fts_date_plan.contains("USE TEMP B-TREE FOR ORDER BY"), "unexpected sort in plan: {fts_date_plan}");
+}
+
+#[test]
+fn adaptive_fts_search_matches_high_and_low_cardinality_and_bodies() {
+    let mut s = Store::open_in_memory().unwrap();
+    s.upsert_account(&account("a1", "support@fernhill.example")).unwrap();
+    s.upsert_mailbox(&inbox("a1")).unwrap();
+    let mut batch = Vec::with_capacity(600);
+    for i in 0..600_u32 {
+        let subj = if i == 42 { format!("Quarterly invoice xylophone {i}") } else { format!("Quarterly invoice item {i}") };
+        batch.push(msg("a1", i + 1, &subj, &format!("m{i}@x.example"), &[], 1_700_000_000 + i64::from(i) * 10));
+    }
+    s.upsert_messages(&mut batch).unwrap();
+
+    // High-cardinality (> limit) query walks messages_live_by_date in newest-first order.
+    let q_common = query::parse("invoice");
+    let top50 = s.search_query_at(&q_common, 1_700_100_000, 50).unwrap();
+    assert_eq!(top50.len(), 50);
+    assert_eq!(top50[0].meta.uid, 600);
+    assert_eq!(top50[49].meta.uid, 551);
+    assert_eq!(s.count_search_at(&q_common, 1_700_100_000, &[]).unwrap(), 600);
+
+    // Low-cardinality (<= limit) query drives from FTS.
+    let q_rare = query::parse("xylophone");
+    let rare_hits = s.search_query_at(&q_rare, 1_700_100_000, 50).unwrap();
+    assert_eq!(rare_hits.len(), 1);
+    assert_eq!(rare_hits[0].meta.uid, 43);
+
+    // With bodies_fts populated, combining a common header word + rare body word still finds it.
+    let target_id = batch[10].id.clone();
+    s.put_body(&target_id, b"Subject: x\r\n\r\nSecret ramen recipe", "Secret ramen recipe").unwrap();
+    let q_body = query::parse("invoice ramen");
+    let body_hits = s.search_query_at(&q_body, 1_700_100_000, 50).unwrap();
+    assert_eq!(body_hits.len(), 1);
+    assert_eq!(body_hits[0].meta.id, target_id);
+}

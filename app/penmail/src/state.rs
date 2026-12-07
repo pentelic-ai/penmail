@@ -1597,12 +1597,10 @@ impl AppState {
         self.inbox.starred_count = store.starred_count().unwrap_or(0);
         self.inbox.drafts_count = store.drafts_count().unwrap_or(0);
         self.inbox.account_unreads = store.unread_by_account().unwrap_or_default();
+        let mut smart_counts = store.smart_view_counts().unwrap_or_default();
+        smart_counts.insert(pm_store::SmartView::FollowUps, self.inbox.follow_ups.len() as u32);
         for sv in pm_store::SmartView::ALL {
-            let c = match sv {
-                pm_store::SmartView::FollowUps => self.inbox.follow_ups.len() as u32,
-                other => store.list_smart_view(other, 500).map(|v| v.len() as u32).unwrap_or(0),
-            };
-            self.inbox.smart_counts.insert(sv, c);
+            self.inbox.smart_counts.insert(sv, smart_counts.get(&sv).copied().unwrap_or(0));
         }
 
         let keep = self.selected_item().map(|i| i.meta.id.clone());
@@ -1673,11 +1671,6 @@ impl AppState {
         self.search_ui.indexed_total = store.indexed_message_count().unwrap_or(0);
         self.search_ui.saved = crate::search::load_saved(&store);
         self.coverage = store.coverage_by_role(MailboxRole::Inbox).unwrap_or_default();
-        self.sys.outbox = store.outbox_drafts().unwrap_or_default();
-        if self.folder == Folder::Outbox {
-            self.sys.outbox_selected =
-                self.sys.outbox_selected.filter(|&n| n < self.sys.outbox.len()).or((!self.sys.outbox.is_empty()).then_some(0));
-        }
         self.selected =
             keep.and_then(|id| self.items.iter().position(|i| i.meta.id == id)).or(if self.items.is_empty() { None } else { Some(0) });
         self.contacts = store.contacts(200).unwrap_or_default();
