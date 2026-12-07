@@ -351,6 +351,11 @@ ALTER TABLE accounts ADD COLUMN parent_id TEXT REFERENCES accounts(id) ON DELETE
 ALTER TABLE accounts ADD COLUMN send_mode TEXT NOT NULL DEFAULT 'unknown';
 CREATE INDEX accounts_by_parent ON accounts (parent_id);
 "#,
+    // 12: device-local push/doorbell state on accounts (never synced to the vault).
+    r#"
+ALTER TABLE accounts ADD COLUMN push_state TEXT;
+ALTER TABLE accounts ADD COLUMN push_checked_at INTEGER;
+"#,
 ];
 
 /// Triggers installed at the end of migration v10 (after resumable chunked backfill) so

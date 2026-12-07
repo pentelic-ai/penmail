@@ -82,6 +82,8 @@ impl Section {
                 ("Connected mailboxes", "accounts mailboxes reconnect sync all reorder colour hue"),
                 ("Background sync", "idle push background sync menu bar helper"),
                 ("Display name & aliases", "display name send-as alias primary verified"),
+                ("Delivery", "delivery instant push polling doorbell imap turn on admin approval"),
+                ("Privacy diagnostics", "privacy diagnostics imap read-only microsoft new-mail signal"),
                 ("Sync window", "sync window last 2 years 30 days 6 months 1 year all mail"),
                 ("Remove account", "remove disconnect delete mailbox local cache danger"),
             ],
@@ -1172,6 +1174,7 @@ pub struct Settings {
     pub detail_alias_name: rune::TextEdit,
     pub detail_alias_error: Option<String>,
     pub detail_menu: Option<DetailMenu>,
+    pub detail_admin_url_copied: bool,
     // Identities & routing controls.
     pub routing_builder_open: bool,
     pub routing_builder: RoutingBuilder,
@@ -1213,6 +1216,7 @@ impl Settings {
             detail_alias_name: rune::TextEdit::new(""),
             detail_alias_error: None,
             detail_menu: None,
+            detail_admin_url_copied: false,
             routing_builder_open: false,
             routing_builder: RoutingBuilder::default(),
             routing_test_open: false,
@@ -1247,6 +1251,7 @@ impl Settings {
         self.detail_alias_name = rune::TextEdit::new("");
         self.detail_alias_error = None;
         self.detail_menu = None;
+        self.detail_admin_url_copied = false;
         self.hue_picker_for = None;
     }
 }

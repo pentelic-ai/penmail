@@ -21,6 +21,7 @@ pub mod dsn;
 pub mod fake_imap;
 pub mod gmail;
 pub mod graph;
+pub use graph::doorbell;
 pub mod imap;
 pub mod oauth_loopback;
 pub mod parse;
@@ -65,6 +66,8 @@ pub enum Error {
     SendDenied { mailbox: String },
     #[error("Microsoft needs permission for shared mailboxes")]
     ConsentNeeded { admin: bool },
+    #[error("IMAP access not granted: {0}")]
+    ImapNotGranted(String),
     #[error("IMAP: {0}")]
     Imap(String),
     #[error("sending failed: {0}")]
@@ -616,7 +619,8 @@ impl Error {
             | Error::NoAccess { .. }
             | Error::NoMailbox { .. }
             | Error::SendDenied { .. }
-            | Error::ConsentNeeded { .. } => false,
+            | Error::ConsentNeeded { .. }
+            | Error::ImapNotGranted(_) => false,
             Error::Imap(m) => {
                 let lc = m.to_ascii_lowercase();
                 looks_like_timeout(&lc)
@@ -760,6 +764,18 @@ pub fn token_source_with_url(
     scopes: &str,
 ) -> Result<Arc<graph::oauth::TokenSource>> {
     token_source_inner(parent, secrets, token_url, scopes, None)
+}
+
+/// Like [`token_source_with_url`], reusing a caller-supplied `reqwest::Client` (e.g. a
+/// `pool_idle_timeout(None)` client in paused-time tests).
+pub fn token_source_with_url_and_client(
+    parent: &Account,
+    secrets: &pm_crypto::keychain::Shared,
+    token_url: &str,
+    scopes: &str,
+    http: reqwest::Client,
+) -> Result<Arc<graph::oauth::TokenSource>> {
+    token_source_inner(parent, secrets, token_url, scopes, Some(http))
 }
 
 fn token_source_inner(

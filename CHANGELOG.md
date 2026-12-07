@@ -39,6 +39,7 @@ The first public beta: a keyboard-first Mac mail client for people with too many
 - **Plan limits and devices** (#13, #16): when the plan's device or mailbox limit is reached, a
   clear sheet shows what Plus adds and how to free a slot. Adds sign out, and a grace period for
   plan checks while offline.
+- **Instant delivery for Microsoft 365 and Outlook.com**: optional read-only Exchange Online IMAP IDLE doorbell (`EXAMINE INBOX` + `IDLE`, requested incrementally) triggers an immediate Microsoft Graph inbox delta while keeping all mail strictly between your Mac and Microsoft, with Delivery status, admin-consent link support, and Privacy diagnostics in Settings -> Account detail.
 - **Encrypted synced setup, groundwork** (#13, #14): pairing crypto for approving a new Mac from
   another device, and the end-to-end encrypted vault engine. Screens come later.
 

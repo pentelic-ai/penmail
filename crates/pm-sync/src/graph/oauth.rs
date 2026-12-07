@@ -15,7 +15,7 @@ use base64::Engine as _;
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
-pub use crate::oauth_loopback::{Loopback, OAUTH_TIMEOUT, RedirectOutcome, TokenSource, WaitOutcome, loopback_html};
+pub use crate::oauth_loopback::{AccessToken, Loopback, OAUTH_TIMEOUT, RedirectOutcome, Resource, TokenSource, WaitOutcome, loopback_html};
 use crate::{Error, Result};
 
 pub const CLIENT_ID: &str = "9e2676ab-23b1-4a89-a324-cacd2295ec93";
@@ -24,12 +24,30 @@ pub const AUTHORITY: &str = "https://login.microsoftonline.com/common";
 pub const SCOPES: &str = "openid offline_access User.Read Mail.ReadWrite Mail.Send MailboxSettings.ReadWrite";
 /// Additional delegated scopes for Microsoft 365 shared mailboxes (work or school accounts only).
 pub const SHARED_SCOPES: &str = "Mail.ReadWrite.Shared Mail.Send.Shared";
+/// Exchange Online delegated IMAP scope, requested incrementally for the read-only instant-delivery doorbell.
+pub const IMAP_SCOPE: &str = "https://outlook.office.com/IMAP.AccessAsUser.All";
+/// Scope string sent to `/token` when minting an Exchange Online IMAP access token.
+pub const IMAP_SCOPES: &str = "https://outlook.office.com/IMAP.AccessAsUser.All offline_access";
 /// Microsoft's tenant ID for personal (consumer) Microsoft accounts (Outlook.com / Live / Hotmail).
 pub const CONSUMER_TENANT: &str = "9188040d-6c67-4c5b-b112-36a304b66dad";
 
 /// Scope string for Microsoft sign-in or step-up shared-mailbox consent.
 pub fn scopes(shared: bool) -> String {
     if shared { format!("{SCOPES} {SHARED_SCOPES}") } else { SCOPES.to_owned() }
+}
+
+/// Appends [`IMAP_SCOPE`] to `base` for incremental instant-delivery consent on `/authorize`
+/// (preserving any existing `.Shared` scopes without duplicating `IMAP_SCOPE`).
+pub fn with_imap_scope(base: &str) -> String {
+    let trimmed = base.trim();
+    if trimmed.is_empty() {
+        return format!("{SCOPES} {IMAP_SCOPE}");
+    }
+    if trimmed.split_whitespace().any(|s| s.eq_ignore_ascii_case(IMAP_SCOPE)) {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed} {IMAP_SCOPE}")
+    }
 }
 
 /// True when `granted` (a space-separated scope string) includes both shared-mailbox scopes.
@@ -65,10 +83,33 @@ pub fn tid_from_id_token(id_token: &str) -> Option<String> {
     if tid.is_empty() { None } else { Some(tid.to_owned()) }
 }
 
-/// The tenant admin-consent URL shown when an organization restricts user consent.
+/// The tenant admin-consent URL shown when an organization restricts user consent for shared mailboxes.
 pub fn admin_consent_url(tenant: Option<&str>) -> String {
     let t = tenant.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("organizations");
     format!("https://login.microsoftonline.com/{t}/adminconsent?client_id={CLIENT_ID}")
+}
+
+/// Admin-consent URL an organisation's Entra administrator can open to grant [`IMAP_SCOPE`] for Penmail.
+pub fn imap_admin_consent_url() -> String {
+    let mut u = url::Url::parse(&format!("{AUTHORITY}/v2.0/adminconsent")).expect("static authority URL");
+    u.query_pairs_mut()
+        .append_pair("client_id", CLIENT_ID)
+        .append_pair("scope", IMAP_SCOPE)
+        .append_pair("redirect_uri", "http://localhost");
+    u.into()
+}
+
+/// True when a Microsoft OAuth error description indicates the tenant requires administrator approval.
+pub fn is_admin_approval_error(_error: &str, desc: &str) -> bool {
+    let lc = desc.to_ascii_lowercase();
+    desc.contains("AADSTS90094")
+        || lc.contains("admin approval")
+        || lc.contains("need admin")
+        || lc.contains("needs admin")
+        || lc.contains("only an admin can grant")
+        || lc.contains("performed by an administrator")
+        || lc.contains("admin_consent")
+        || lc.contains("admin consent")
 }
 
 /// One sign-in attempt.
@@ -114,12 +155,20 @@ impl Attempt {
         Ok(Self { verifier, state, redirect_uri: redirect_uri.to_owned(), url: u.into() })
     }
 
+    /// A new attempt that requests [`SCOPES`], optionally appending [`IMAP_SCOPE`] incrementally
+    /// when `extra_consent` is true.
+    pub fn new_with_consent(redirect_uri: &str, login_hint: Option<&str>, extra_consent: bool) -> Result<Self> {
+        let scope = if extra_consent { with_imap_scope(SCOPES) } else { SCOPES.to_owned() };
+        Self::new(redirect_uri, login_hint, &scope)
+    }
+
     pub fn verifier(&self) -> &str {
         &self.verifier
     }
 
     /// Checks a redirect's query (`code=…&state=…`, or `error=…`), distinguishing user cancellation
-    /// (`access_denied` / `consent_required`) from hard errors.
+    /// (`access_denied` / `consent_required`) and tenant admin-approval refusals (`AADSTS90094`)
+    /// from hard errors.
     pub fn accept_redirect(&self, query: &str) -> Result<RedirectOutcome> {
         let pairs: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes()).into_owned().collect();
         let get = |k: &str| pairs.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
@@ -130,8 +179,9 @@ impl Attempt {
         }
         if let Some(e) = get("error") {
             let desc = get("error_description").unwrap_or_default();
-            if desc.contains("AADSTS90094") || desc.to_ascii_lowercase().contains("admin approval") {
-                return Err(Error::ConsentNeeded { admin: true });
+            if is_admin_approval_error(&e, &desc) {
+                let first = desc.lines().next().unwrap_or("Need admin approval").to_owned();
+                return Ok(RedirectOutcome::AdminApprovalRequired(first));
             }
             if matches!(e.as_str(), "access_denied" | "consent_required") {
                 return Ok(RedirectOutcome::Cancelled(e));
@@ -185,6 +235,8 @@ pub struct Tokens {
     pub refresh: Option<Zeroizing<String>>,
     /// Unix seconds.
     pub expires_at: i64,
+    /// Relative lifetime advertised by the token endpoint, in seconds.
+    pub expires_in: i64,
     /// Granted scopes from the token response's `scope` field.
     pub granted: Vec<String>,
     /// Tenant id (`tid`) decoded from `id_token`, if present.
@@ -208,6 +260,7 @@ impl std::fmt::Debug for Tokens {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Tokens")
             .field("expires_at", &self.expires_at)
+            .field("expires_in", &self.expires_in)
             .field("granted", &self.granted)
             .field("tenant", &self.tenant)
             .finish_non_exhaustive()
@@ -220,15 +273,18 @@ fn now() -> i64 {
 
 fn classify_consent_error(err: &str, desc: &str) -> Option<bool> {
     let lc = desc.to_ascii_lowercase();
-    let is_consent = err == "consent_required" || desc.contains("AADSTS65001") || desc.contains("AADSTS90094");
+    let is_consent = err == "consent_required"
+        || desc.contains("AADSTS65001")
+        || desc.contains("AADSTS90094")
+        || (matches!(err, "invalid_grant" | "interaction_required")
+            && (lc.contains("has not consented") || lc.contains("admin approval") || lc.contains("consent_required")));
     if !is_consent {
         return None;
     }
-    let admin = desc.contains("AADSTS90094") || lc.contains("admin approval") || lc.contains("needs admin") || lc.contains("admin consent");
-    Some(admin)
+    Some(is_admin_approval_error(err, desc))
 }
 
-async fn token_request(http: &reqwest::Client, token_url: &str, form: &[(&str, &str)]) -> Result<Tokens> {
+async fn token_request(http: &reqwest::Client, token_url: &str, form: &[(&str, &str)], resource: Resource) -> Result<Tokens> {
     let res = http.post(token_url).form(form).send().await.map_err(|e| crate::reqwest_err("Microsoft sign-in", e))?;
     let status = res.status();
     let body: TokenResponse = res.json().await.map_err(|e| Error::Other(format!("Microsoft sign-in: {e}")))?;
@@ -242,6 +298,12 @@ async fn token_request(http: &reqwest::Client, token_url: &str, form: &[(&str, &
             _ => Error::Other(format!("Microsoft sign-in: {err} {}", desc.lines().next().unwrap_or(""))),
         });
     }
+    if resource == Resource::Imap
+        && let Some(ref scope) = body.scope
+        && !scope.to_ascii_lowercase().contains("imap.accessasuser.all")
+    {
+        return Err(Error::ImapNotGranted(format!("IMAP scope not granted ({scope})")));
+    }
     let access = body.access_token.ok_or_else(|| Error::Other("Microsoft sign-in: no access token".into()))?;
     let granted = body.scope.as_deref().map(|s| s.split_whitespace().map(str::to_owned).collect()).unwrap_or_default();
     let tenant = body.id_token.as_deref().and_then(tid_from_id_token);
@@ -249,12 +311,13 @@ async fn token_request(http: &reqwest::Client, token_url: &str, form: &[(&str, &
         access: Zeroizing::new(access),
         refresh: body.refresh_token.map(Zeroizing::new),
         expires_at: now() + body.expires_in,
+        expires_in: body.expires_in,
         granted,
         tenant,
     })
 }
 
-/// Trades an authorization code for tokens.
+/// Trades an authorization code for Microsoft Graph tokens.
 pub async fn exchange(http: &reqwest::Client, token_url: &str, attempt: &Attempt, code: &str, scopes: &str) -> Result<Tokens> {
     token_request(
         http,
@@ -267,17 +330,39 @@ pub async fn exchange(http: &reqwest::Client, token_url: &str, attempt: &Attempt
             ("code_verifier", attempt.verifier()),
             ("scope", scopes),
         ],
+        Resource::Graph,
     )
     .await
 }
 
+/// Refreshes a Microsoft Graph access token with `scopes`.
 pub async fn refresh(http: &reqwest::Client, token_url: &str, refresh_token: &str, scopes: &str) -> Result<Tokens> {
     token_request(
         http,
         token_url,
         &[("client_id", CLIENT_ID), ("grant_type", "refresh_token"), ("refresh_token", refresh_token), ("scope", scopes)],
+        Resource::Graph,
     )
     .await
+}
+
+/// Refreshes an Exchange Online IMAP access token from the shared refresh token.
+pub async fn refresh_imap(http: &reqwest::Client, token_url: &str, refresh_token: &str) -> Result<Tokens> {
+    token_request(
+        http,
+        token_url,
+        &[("client_id", CLIENT_ID), ("grant_type", "refresh_token"), ("refresh_token", refresh_token), ("scope", IMAP_SCOPES)],
+        Resource::Imap,
+    )
+    .await
+}
+
+/// Refreshes an access token for `resource` (Graph base scopes or Exchange Online IMAP).
+pub async fn refresh_for(http: &reqwest::Client, token_url: &str, refresh_token: &str, resource: Resource) -> Result<Tokens> {
+    match resource {
+        Resource::Graph => refresh(http, token_url, refresh_token, SCOPES).await,
+        Resource::Imap => refresh_imap(http, token_url, refresh_token).await,
+    }
 }
 
 pub fn token_url() -> String {
@@ -461,6 +546,43 @@ mod tests {
         assert_eq!(shared_q.get("login_hint").map(String::as_str), Some("alex@northwind.example"));
     }
 
+    #[test]
+    fn authorize_url_includes_imap_scope_only_when_asked() {
+        let without = Attempt::new_with_consent("http://localhost:53682", Some("mira@lakeside.example"), false).unwrap();
+        let u_without = url::Url::parse(&without.url).unwrap();
+        let q_without: std::collections::HashMap<_, _> = u_without.query_pairs().into_owned().collect();
+        assert!(!q_without["scope"].contains(IMAP_SCOPE), "default authorize URL must omit IMAP scope");
+        assert!(q_without["scope"].contains("Mail.ReadWrite"));
+
+        let with = Attempt::new_with_consent("http://localhost:53682", Some("mira@lakeside.example"), true).unwrap();
+        let u_with = url::Url::parse(&with.url).unwrap();
+        let q_with: std::collections::HashMap<_, _> = u_with.query_pairs().into_owned().collect();
+        assert!(q_with["scope"].contains(IMAP_SCOPE), "extra_consent authorize URL must include IMAP scope");
+        assert!(q_with["scope"].contains("Mail.ReadWrite"));
+        assert_eq!(q_with.get("login_hint").map(String::as_str), Some("mira@lakeside.example"));
+
+        // Preserves existing shared scopes when adding IMAP scope.
+        let combined = with_imap_scope(&scopes(true));
+        assert!(combined.contains("Mail.ReadWrite.Shared"));
+        assert!(combined.contains(IMAP_SCOPE));
+
+        let admin = url::Url::parse(&imap_admin_consent_url()).unwrap();
+        let qa: std::collections::HashMap<_, _> = admin.query_pairs().into_owned().collect();
+        assert_eq!(qa["client_id"], CLIENT_ID);
+        assert_eq!(qa["scope"], IMAP_SCOPE);
+    }
+
+    #[test]
+    fn accept_redirect_detects_admin_approval_required() {
+        let a = Attempt::new_with_consent("http://localhost:1", Some("alex@northwind.example"), true).unwrap();
+        let q = format!(
+            "error=access_denied&error_description=AADSTS90094%3A+This+operation+can+only+be+performed+by+an+administrator&state={}",
+            a.state
+        );
+        let outcome = a.accept_redirect(&q).unwrap();
+        assert!(matches!(outcome, RedirectOutcome::AdminApprovalRequired(ref msg) if msg.contains("AADSTS90094")), "{outcome:?}");
+    }
+
     #[tokio::test]
     async fn refresh_sends_recorded_scopes() {
         use wiremock::matchers::{body_string_contains, method, path};
@@ -509,6 +631,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oauth_single_flight() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        struct SerialResponder {
+            in_flight: Arc<AtomicUsize>,
+            peak: Arc<AtomicUsize>,
+            calls: Arc<AtomicUsize>,
+            seen_rts: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+
+        impl Respond for SerialResponder {
+            fn respond(&self, req: &Request) -> ResponseTemplate {
+                let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak.fetch_max(cur, Ordering::SeqCst);
+                let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let body_str = std::str::from_utf8(&req.body).unwrap_or("");
+                let pairs: std::collections::HashMap<String, String> =
+                    url::form_urlencoded::parse(body_str.as_bytes()).into_owned().collect();
+                let rt = pairs.get("refresh_token").cloned().unwrap_or_default();
+                let scope = pairs.get("scope").cloned().unwrap_or_default();
+                self.seen_rts.lock().unwrap().push(rt);
+                let is_imap = scope.contains("IMAP.AccessAsUser.All");
+                let next_rt = format!("rt-{}", n + 1);
+                let access = if is_imap { "at-imap" } else { "at-graph" };
+                let resp_scope = if is_imap { IMAP_SCOPES } else { SCOPES };
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_delay(Duration::from_millis(40)).set_body_json(serde_json::json!({
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "access_token": access,
+                    "refresh_token": next_rt,
+                    "scope": resp_scope,
+                }))
+            }
+        }
+
+        let server = MockServer::start().await;
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen_rts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(SerialResponder {
+                in_flight: in_flight.clone(),
+                peak: peak.clone(),
+                calls: calls.clone(),
+                seen_rts: seen_rts.clone(),
+            })
+            .mount(&server)
+            .await;
+
+        let secrets: pm_crypto::keychain::Shared = Arc::new(pm_crypto::keychain::Memory::new());
+        secrets.set("svc", "mira@lakeside.example", b"rt-1", pm_crypto::keychain::Scope::Device).unwrap();
+        let src = TokenSource::new(
+            reqwest::Client::new(),
+            format!("{}/token", server.uri()),
+            secrets.clone(),
+            "svc".into(),
+            "mira@lakeside.example".into(),
+            SCOPES.into(),
+        );
+
+        let (g_res, i_res) = tokio::join!(src.access_for(Resource::Graph, false), src.access_for(Resource::Imap, false));
+        assert_eq!(g_res.unwrap().token.as_str(), "at-graph");
+        assert_eq!(i_res.unwrap().token.as_str(), "at-imap");
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "expected exactly 2 token calls");
+        assert_eq!(peak.load(Ordering::SeqCst), 1, "token refreshes must be strictly serialised");
+        // The second call must have read the rotated refresh token written by the first call.
+        let rts = seen_rts.lock().unwrap().clone();
+        assert_eq!(rts, vec!["rt-1".to_owned(), "rt-2".to_owned()]);
+        let stored = secrets.get("svc", "mira@lakeside.example", pm_crypto::keychain::Scope::Device).unwrap().unwrap();
+        assert_eq!(stored.as_slice(), b"rt-3", "Keychain must hold the last rotated refresh token");
+    }
+
+    #[tokio::test]
     async fn consent_errors_map_to_consent_needed() {
         use wiremock::matchers::{body_string_contains, method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -541,6 +742,53 @@ mod tests {
         let e2 = refresh(&http, &url, "rt-admin", &scopes(true)).await.unwrap_err();
         assert!(matches!(e2, Error::ConsentNeeded { admin: true }), "{e2:?}");
         assert!(matches!(e2.classify(), crate::ErrorKind::Consent { admin: true }));
+    }
+
+    #[tokio::test]
+    async fn imap_refresh_errors_map_to_consent_needed_and_imap_not_granted() {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains("refresh_token=rt-no-consent"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "error": "invalid_grant",
+                "error_description": "AADSTS65001: The user or administrator has not consented to use the application."
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains("refresh_token=rt-admin"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "error": "invalid_grant",
+                "error_description": "AADSTS90094: This operation can only be performed by an administrator."
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains("refresh_token=rt-missing-scope"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "access_token": "at-wrong",
+                "scope": "User.Read"
+            })))
+            .mount(&server)
+            .await;
+
+        let http = reqwest::Client::new();
+        let url = format!("{}/token", server.uri());
+        let err1 = refresh_for(&http, &url, "rt-no-consent", Resource::Imap).await.unwrap_err();
+        assert!(matches!(err1, Error::ConsentNeeded { admin: false }), "{err1:?}");
+
+        let err_admin = refresh_for(&http, &url, "rt-admin", Resource::Imap).await.unwrap_err();
+        assert!(matches!(err_admin, Error::ConsentNeeded { admin: true }), "{err_admin:?}");
+
+        let err2 = refresh_for(&http, &url, "rt-missing-scope", Resource::Imap).await.unwrap_err();
+        assert!(matches!(err2, Error::ImapNotGranted(_)), "{err2:?}");
     }
 
     #[test]

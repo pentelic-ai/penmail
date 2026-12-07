@@ -29,6 +29,12 @@ pub enum AppendFault {
     Reject(String),
 }
 
+#[derive(Debug, Clone)]
+enum IdleEvent {
+    Line(String),
+    Bye(String),
+}
+
 #[derive(Debug)]
 struct Inner {
     mailboxes: BTreeMap<String, BTreeMap<u32, Vec<u8>>>,
@@ -37,9 +43,16 @@ struct Inner {
     moved: Vec<(String, u32, String)>,
     append_fault: AppendFault,
     logins: usize,
+    connections: usize,
     idle_count: usize,
+    done_count: usize,
+    commands: Vec<String>,
+    xoauth2_payloads: Vec<String>,
+    auth_reject: Option<String>,
     idle_entered: Arc<tokio::sync::Notify>,
+    done_seen: Arc<tokio::sync::Notify>,
     inbox_changed: Arc<tokio::sync::Notify>,
+    idle_events: tokio::sync::broadcast::Sender<IdleEvent>,
 }
 
 /// An in-memory IMAP4rev1 server that speaks real wire protocol over `tokio::io::duplex`.
@@ -60,6 +73,7 @@ impl FakeImap {
         let mut mailboxes = BTreeMap::new();
         mailboxes.insert("INBOX".into(), BTreeMap::new());
         mailboxes.insert("Archive".into(), BTreeMap::new());
+        let (idle_events, _) = tokio::sync::broadcast::channel(32);
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 mailboxes,
@@ -68,9 +82,16 @@ impl FakeImap {
                 moved: Vec::new(),
                 append_fault: AppendFault::None,
                 logins: 0,
+                connections: 0,
                 idle_count: 0,
+                done_count: 0,
+                commands: Vec::new(),
+                xoauth2_payloads: Vec::new(),
+                auth_reject: None,
                 idle_entered: Arc::new(tokio::sync::Notify::new()),
+                done_seen: Arc::new(tokio::sync::Notify::new()),
                 inbox_changed: Arc::new(tokio::sync::Notify::new()),
+                idle_events,
             })),
         }
     }
@@ -106,6 +127,81 @@ impl FakeImap {
     /// Number of IMAP `IDLE` commands entered so far.
     pub fn idle_count(&self) -> usize {
         self.inner.lock().map(|g| g.idle_count).unwrap_or(0)
+    }
+
+    /// Number of `DONE` commands received so far.
+    pub fn done_count(&self) -> usize {
+        self.inner.lock().map(|g| g.done_count).unwrap_or(0)
+    }
+
+    /// Total IMAP connections opened to this fake server.
+    pub fn connection_count(&self) -> usize {
+        self.inner.lock().map(|g| g.connections).unwrap_or(0)
+    }
+
+    /// Every IMAP command verb received across all sessions (uppercase, including `DONE`).
+    pub fn commands(&self) -> Vec<String> {
+        self.inner.lock().map(|g| g.commands.clone()).unwrap_or_default()
+    }
+
+    /// Decoded SASL XOAUTH2 payloads sent to `AUTHENTICATE XOAUTH2`.
+    pub fn xoauth2_payloads(&self) -> Vec<String> {
+        self.inner.lock().map(|g| g.xoauth2_payloads.clone()).unwrap_or_default()
+    }
+
+    /// Makes `AUTHENTICATE` reply `NO <reason>` when `Some`.
+    pub fn set_auth_reject(&self, reason: Option<String>) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.auth_reject = reason;
+        }
+    }
+
+    /// Injects `* <count> EXISTS` into every currently idling session.
+    pub fn inject_exists(&self, count: u32) {
+        if let Ok(g) = self.inner.lock() {
+            let _ = g.idle_events.send(IdleEvent::Line(format!("* {count} EXISTS")));
+        }
+    }
+
+    /// Injects `* <seq> EXPUNGE` into every currently idling session.
+    pub fn inject_expunge(&self, seq: u32) {
+        if let Ok(g) = self.inner.lock() {
+            let _ = g.idle_events.send(IdleEvent::Line(format!("* {seq} EXPUNGE")));
+        }
+    }
+
+    /// Injects `* BYE` and drops every currently idling session.
+    pub fn inject_bye(&self) {
+        if let Ok(g) = self.inner.lock() {
+            let _ = g.idle_events.send(IdleEvent::Bye("* BYE Server closing connection".into()));
+        }
+    }
+
+    /// Waits until at least `target` `DONE` commands have been received.
+    pub async fn wait_for_done(&self, target: usize) {
+        loop {
+            let notify = {
+                let Ok(g) = self.inner.lock() else { return };
+                if g.done_count >= target {
+                    return;
+                }
+                g.done_seen.clone()
+            };
+            notify.notified().await;
+        }
+    }
+
+    /// Returns a stream factory wired to this fake IMAP server (for [`crate::graph::doorbell::Doorbell`]).
+    pub fn stream_factory(&self) -> impl Fn() -> crate::Result<Stream> + Send + Sync + 'static {
+        let state = self.inner.clone();
+        move || {
+            let (client, server) = tokio::io::duplex(65_536);
+            let st = state.clone();
+            tokio::spawn(async move {
+                let _ = serve_session(server, st).await;
+            });
+            Ok(Stream::Duplex(client))
+        }
     }
 
     /// Waits until at least `target` IDLE sessions have entered the idling state.
@@ -253,6 +349,9 @@ async fn write_fetch_entries<W: AsyncWriteExt + Unpin>(wr: &mut W, entries: &[(u
 }
 
 async fn serve_session(stream: tokio::io::DuplexStream, state: Arc<Mutex<Inner>>) -> std::io::Result<()> {
+    if let Ok(mut g) = state.lock() {
+        g.connections += 1;
+    }
     let (rd, mut wr) = tokio::io::split(stream);
     let mut reader = BufReader::new(rd);
     wr.write_all(b"* OK Fake IMAP4rev1 ready\r\n").await?;
@@ -272,7 +371,44 @@ async fn serve_session(stream: tokio::io::DuplexStream, state: Arc<Mutex<Inner>>
             continue;
         };
         let (cmd, args) = rest.split_once(' ').unwrap_or((rest, ""));
-        match cmd.to_ascii_uppercase().as_str() {
+        let cmd_upper = cmd.to_ascii_uppercase();
+        if let Ok(mut g) = state.lock() {
+            g.commands.push(cmd_upper.clone());
+        }
+        match cmd_upper.as_str() {
+            "AUTHENTICATE" => {
+                use base64::Engine as _;
+                let (_mech, ir) = args.split_once(' ').unwrap_or((args, ""));
+                let b64 = if !ir.trim().is_empty() {
+                    ir.trim().to_owned()
+                } else {
+                    wr.write_all(b"+ \r\n").await?;
+                    wr.flush().await?;
+                    let mut resp_line = String::new();
+                    let rn = reader.read_line(&mut resp_line).await?;
+                    if rn == 0 {
+                        break;
+                    }
+                    resp_line.trim().to_owned()
+                };
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(b64.as_bytes())
+                    .ok()
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                    .unwrap_or_default();
+                let reject = if let Ok(mut g) = state.lock() {
+                    g.logins += 1;
+                    g.xoauth2_payloads.push(decoded);
+                    g.auth_reject.clone()
+                } else {
+                    None
+                };
+                if let Some(reason) = reject {
+                    wr.write_all(format!("{tag} NO {reason}\r\n").as_bytes()).await?;
+                } else {
+                    wr.write_all(format!("{tag} OK AUTHENTICATE completed\r\n").as_bytes()).await?;
+                }
+            }
             "LOGIN" => {
                 if let Ok(mut g) = state.lock() {
                     g.logins += 1;
@@ -280,7 +416,7 @@ async fn serve_session(stream: tokio::io::DuplexStream, state: Arc<Mutex<Inner>>
                 wr.write_all(format!("{tag} OK LOGIN completed\r\n").as_bytes()).await?;
             }
             "CAPABILITY" => {
-                wr.write_all(b"* CAPABILITY IMAP4rev1 MOVE UIDPLUS IDLE\r\n").await?;
+                wr.write_all(b"* CAPABILITY IMAP4rev1 AUTH=XOAUTH2 SASL-IR MOVE UIDPLUS IDLE\r\n").await?;
                 wr.write_all(format!("{tag} OK CAPABILITY completed\r\n").as_bytes()).await?;
             }
             "LIST" => {
@@ -309,16 +445,18 @@ async fn serve_session(stream: tokio::io::DuplexStream, state: Arc<Mutex<Inner>>
                 wr.write_all(b"* OK [UIDVALIDITY 1] UIDs valid\r\n").await?;
                 wr.write_all(format!("* OK [UIDNEXT {uid_next}] Predicted next UID\r\n").as_bytes()).await?;
                 wr.write_all(b"* FLAGS (\\Seen \\Flagged \\Deleted \\Draft \\Answered)\r\n").await?;
-                wr.write_all(format!("{tag} OK [READ-WRITE] {cmd} completed\r\n").as_bytes()).await?;
+                let access = if cmd_upper == "EXAMINE" { "READ-ONLY" } else { "READ-WRITE" };
+                wr.write_all(format!("{tag} OK [{access}] {cmd} completed\r\n").as_bytes()).await?;
             }
             "IDLE" => {
+                let (idle_entered, inbox_changed, mut idle_rx) = {
+                    let Ok(mut g) = state.lock() else { break };
+                    let rx = g.idle_events.subscribe();
+                    g.idle_count += 1;
+                    (g.idle_entered.clone(), g.inbox_changed.clone(), rx)
+                };
                 wr.write_all(b"+ idling\r\n").await?;
                 wr.flush().await?;
-                let (idle_entered, inbox_changed) = {
-                    let Ok(mut g) = state.lock() else { break };
-                    g.idle_count += 1;
-                    (g.idle_entered.clone(), g.inbox_changed.clone())
-                };
                 idle_entered.notify_waiters();
                 let mut done_line = String::new();
                 loop {
@@ -330,7 +468,18 @@ async fn serve_session(stream: tokio::io::DuplexStream, state: Arc<Mutex<Inner>>
                                 return Ok(());
                             }
                             if done_line.trim().eq_ignore_ascii_case("DONE") {
+                                let done_notify = if let Ok(mut g) = state.lock() {
+                                    g.commands.push("DONE".into());
+                                    g.done_count += 1;
+                                    Some(g.done_seen.clone())
+                                } else {
+                                    None
+                                };
                                 wr.write_all(format!("{tag} OK IDLE terminated\r\n").as_bytes()).await?;
+                                wr.flush().await?;
+                                if let Some(n) = done_notify {
+                                    n.notify_waiters();
+                                }
                                 break;
                             }
                         }
@@ -338,6 +487,21 @@ async fn serve_session(stream: tokio::io::DuplexStream, state: Arc<Mutex<Inner>>
                             let exists = state.lock().ok().and_then(|g| g.mailboxes.get(&selected).map(BTreeMap::len)).unwrap_or(0);
                             wr.write_all(format!("* {exists} EXISTS\r\n").as_bytes()).await?;
                             wr.flush().await?;
+                        }
+                        ev = idle_rx.recv() => {
+                            match ev {
+                                Ok(IdleEvent::Line(l)) => {
+                                    wr.write_all(format!("{l}\r\n").as_bytes()).await?;
+                                    wr.flush().await?;
+                                }
+                                Ok(IdleEvent::Bye(l)) => {
+                                    wr.write_all(format!("{l}\r\n").as_bytes()).await?;
+                                    wr.flush().await?;
+                                    return Ok(());
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
+                            }
                         }
                     }
                 }

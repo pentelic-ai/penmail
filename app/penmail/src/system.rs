@@ -132,10 +132,13 @@ pub struct ReauthFlow {
     pub oauth_focus_returned_at: Option<f64>,
     /// True once the grace period elapsed after returning to Penmail with no redirect.
     pub oauth_abandoned: bool,
-    /// Whether the active Google reconnect attempt requests `prompt=consent`.
+    /// Whether the active OAuth reconnect attempt requests extra consent (`prompt=consent` for
+    /// Google, or incremental `IMAP.AccessAsUser.All` for Microsoft instant delivery).
     pub oauth_consent: bool,
     /// Prompt shown when Google requires explicit consent ("Continue" or "Try again").
     pub oauth_consent_needed: Option<crate::state::OAuthConsentNeeded>,
+    /// Copyable Entra admin-consent URL shown when Microsoft returns "Need admin approval".
+    pub admin_consent_url: Option<String>,
 }
 
 impl ReauthFlow {
@@ -159,6 +162,7 @@ impl ReauthFlow {
         self.oauth_abandoned = false;
         self.oauth_consent = false;
         self.oauth_consent_needed = None;
+        self.admin_consent_url = None;
     }
 }
 
@@ -306,6 +310,8 @@ pub struct SystemState {
     pub shared_warnings: Vec<crate::shared::SharedWarning>,
     /// Pre-confirmation banner after `ErrorSendAsDenied` on a shared mailbox.
     pub send_denied: Option<crate::shared::SendDeniedPrompt>,
+    /// Device-local push/doorbell delivery states by account (never synced to the vault).
+    pub push_states: HashMap<AccountId, pm_core::PushState>,
     /// Headless spec-board view (`None` in normal app usage).
     pub board: Option<BoardView>,
 }
@@ -341,6 +347,7 @@ impl Default for SystemState {
             send_retry_attempts: HashMap::new(),
             shared_warnings: Vec::new(),
             send_denied: None,
+            push_states: HashMap::new(),
             board: None,
         }
     }
@@ -1051,6 +1058,23 @@ impl AppState {
         }
     }
 
+    /// Returns the device-local push/doorbell delivery state for `id`, if known.
+    pub fn push_state_for(&self, id: &AccountId) -> Option<&pm_core::PushState> {
+        self.sys.push_states.get(id)
+    }
+
+    /// Updates the cached UI push/doorbell delivery state for `id`.
+    pub fn set_push_state(&mut self, id: &AccountId, state: Option<pm_core::PushState>) {
+        match state {
+            Some(st) => {
+                self.sys.push_states.insert(id.clone(), st);
+            }
+            None => {
+                self.sys.push_states.remove(id);
+            }
+        }
+    }
+
     /// Opens the provider-specific reconnect sheet for `id`.
     pub fn open_reauth(&mut self, id: &AccountId) {
         let Some(account) = self.account(id).cloned() else { return };
@@ -1069,7 +1093,17 @@ impl AppState {
             oauth_abandoned: false,
             oauth_consent: false,
             oauth_consent_needed: None,
+            admin_consent_url: None,
         });
+    }
+
+    /// Opens the Microsoft reconnect sheet for `id` and starts incremental OAuth consent for
+    /// `IMAP.AccessAsUser.All` (used by Settings -> Account detail -> "Turn on instant delivery").
+    pub fn open_reauth_microsoft_instant_delivery(&mut self, id: &AccountId, clock: Option<f64>) {
+        self.open_reauth(id);
+        if self.sys.reauth.as_ref().is_some_and(|r| r.account.provider == ProviderKind::Graph) {
+            self.start_reauth_oauth(clock, true);
+        }
     }
 
     /// Opens the Gmail reconnect sheet for `id` and immediately starts Google OAuth with
@@ -1133,13 +1167,14 @@ impl AppState {
         flow.oauth_abandoned = false;
         flow.oauth_consent = consent;
         flow.oauth_consent_needed = None;
+        flow.admin_consent_url = None;
         self.copied = false;
         match account.provider {
             ProviderKind::Graph => {
                 if crate::worker::ctx().is_some() {
-                    crate::worker::reauth_microsoft(seq, account);
+                    crate::worker::reauth_microsoft(seq, account, consent);
                 } else if let Ok(attempt) =
-                    pm_sync::graph::oauth::Attempt::new("http://localhost:53682", Some(&account.email), pm_sync::graph::oauth::SCOPES)
+                    pm_sync::graph::oauth::Attempt::new_with_consent("http://localhost:53682", Some(&account.email), consent)
                     && let Some(r) = self.sys.reauth.as_mut()
                 {
                     r.oauth_url = Some(attempt.url);
@@ -1276,6 +1311,24 @@ impl AppState {
         }
         r.reset_oauth_idle();
         r.oauth_consent_needed = Some(crate::state::OAuthConsentNeeded { message: msg, action_label, is_error });
+        true
+    }
+
+    /// Handles Microsoft's "Need admin approval" response during instant-delivery consent:
+    /// records `PushState::AdminApproval`, surfaces the copyable admin-consent URL calmly, and
+    /// keeps polling without any nag banner.
+    pub fn reauth_admin_approval_for_seq(&mut self, seq: u64, id: &AccountId, admin_url: String) -> bool {
+        let Some(r) = self.sys.reauth.as_mut() else { return false };
+        if !r.is_active_oauth(seq) {
+            return false;
+        }
+        r.reset_oauth_idle();
+        r.admin_consent_url = Some(admin_url);
+        r.note = Some(
+            "Your organisation requires an admin to approve IMAP access. Share the link below with your admin; Penmail will keep checking every 10 s while in front."
+                .into(),
+        );
+        self.set_push_state(id, Some(pm_core::PushState::AdminApproval));
         true
     }
 

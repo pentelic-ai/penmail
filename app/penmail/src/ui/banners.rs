@@ -798,13 +798,25 @@ pub fn reauth_sheet(s: &AppState, i: &Ink) -> [El; 2] {
     let acct = &flow.account;
     let prov_name = provider_short_name(acct);
     let (eyebrow, heading, subtitle, cta_idle, cta_busy) = match acct.provider {
-        ProviderKind::Graph => (
-            "Outlook / Microsoft 365 · PKCE OAuth",
-            format!("Reconnect {}", acct.label()),
-            "Sign in with Microsoft in your browser to refresh your token. Your mail and local cache stay untouched.",
-            "Sign in with Microsoft",
-            "Waiting for Microsoft…",
-        ),
+        ProviderKind::Graph => {
+            if flow.oauth_consent {
+                (
+                    "Outlook / Microsoft 365 · Instant Delivery",
+                    format!("Turn on instant delivery for {}", acct.label()),
+                    "Sign in with Microsoft to grant read-only IMAP access (used only as a new-mail signal). Your mail and local cache stay untouched.",
+                    "Sign in with Microsoft",
+                    "Waiting for Microsoft…",
+                )
+            } else {
+                (
+                    "Outlook / Microsoft 365 · PKCE OAuth",
+                    format!("Reconnect {}", acct.label()),
+                    "Sign in with Microsoft in your browser to refresh your token. Your mail and local cache stay untouched.",
+                    "Sign in with Microsoft",
+                    "Waiting for Microsoft…",
+                )
+            }
+        }
         ProviderKind::Resend => (
             "Resend Inboxes · API Key",
             format!("Update Resend key for {}", acct.label()),
@@ -988,6 +1000,38 @@ pub fn reauth_sheet(s: &AppState, i: &Ink) -> [El; 2] {
                         .child(el().size(6.0, 6.0).radius(3.0).fill(i.muted))
                         .child(text(note.clone()).font(mono(size::XS)).color(i.muted).wrap().grow(1.0)),
                 );
+                if let Some(admin_url) = &flow.admin_consent_url {
+                    let copy_url = admin_url.clone();
+                    info = info.child(
+                        row()
+                            .key("reauth-admin-consent")
+                            .w_full()
+                            .mt(6.0)
+                            .px(10.0)
+                            .py(8.0)
+                            .gap(10.0)
+                            .center_y()
+                            .fill(i.subtle)
+                            .border(1.0, i.border)
+                            .child(
+                                col()
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .gap(2.0)
+                                    .child(label("Admin consent URL", i.muted))
+                                    .child(text(admin_url.clone()).font(mono(size::XS)).color(i.emphasis).truncate()),
+                            )
+                            .child(
+                                crate::ui::parts::copy_button(i, "reauth-copy-admin-consent", "Copy admin link", s.copied, None, Size::Sm)
+                                    .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                                        tx.copy(copy_url.clone());
+                                        s.copied = true;
+                                        s.fx.copied_at = Some(tx.clock());
+                                        s.toast("Copied Microsoft admin-consent URL");
+                                    }),
+                            ),
+                    );
+                }
             }
             body = body.child(info);
         }

@@ -603,7 +603,7 @@ pub fn post_mail(prefs: &NotifyPrefs, msg: &MessageMeta, account_email: &str, pl
     let sender = msg.from.as_ref().map(|f| f.display().to_owned()).unwrap_or_else(|| "New message".into());
     let subject = if msg.subject.is_empty() { "(no subject)".into() } else { msg.subject.clone() };
     let body = if prefs.show_route_in_banner { format!("{}\n→ {account_email}", msg.snippet) } else { msg.snippet.clone() };
-    post_grouped(
+    let posted = post_grouped(
         msg.id.as_str(),
         &sender,
         &subject,
@@ -611,7 +611,9 @@ pub fn post_mail(prefs: &NotifyPrefs, msg: &MessageMeta, account_email: &str, pl
         msg.account.as_str(),
         account_email,
         play_sound && prefs.sound != NotifySound::None,
-    )
+    );
+    crate::latency::record_banner_posted(msg);
+    posted
 }
 
 /// Posts the sample test notification banner from Settings > Notifications.

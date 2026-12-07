@@ -17,6 +17,7 @@ mod encryption;
 mod icons;
 mod inbox_view;
 mod keys;
+mod latency;
 mod macos;
 mod motion;
 mod onboarding;
@@ -465,6 +466,43 @@ fn scenes() -> &'static [Scene] {
         }),
         ("settings-accounts", |s| sample::settings(s, settings::Section::Accounts)),
         ("settings-account-detail", |s| sample::settings(s, settings::Section::AccountDetail)),
+        ("account-detail-instant", |s| {
+            sample::settings(s, settings::Section::AccountDetail);
+            if let Some(acct) = s.accounts.iter().find(|a| a.id.as_str() == "set-3").cloned() {
+                s.sync_errors.retain(|(e, _)| e != &acct.id);
+                s.set_push_state(&acct.id, Some(pm_core::PushState::On));
+                if let Some(st) = &mut s.settings {
+                    st.open_detail(&acct);
+                }
+            }
+        }),
+        ("account-detail-noimap", |s| {
+            sample::settings(s, settings::Section::AccountDetail);
+            if let Some(acct) = s.accounts.iter().find(|a| a.id.as_str() == "set-4").cloned() {
+                s.set_push_state(&acct.id, Some(pm_core::PushState::ImapDisabled));
+                if let Some(st) = &mut s.settings {
+                    st.open_detail(&acct);
+                }
+            }
+        }),
+        ("account-detail-needs-consent", |s| {
+            sample::settings(s, settings::Section::AccountDetail);
+            if let Some(acct) = s.accounts.iter().find(|a| a.id.as_str() == "set-4").cloned() {
+                s.set_push_state(&acct.id, Some(pm_core::PushState::NeedsConsent));
+                if let Some(st) = &mut s.settings {
+                    st.open_detail(&acct);
+                }
+            }
+        }),
+        ("account-detail-admin-approval", |s| {
+            sample::settings(s, settings::Section::AccountDetail);
+            if let Some(acct) = s.accounts.iter().find(|a| a.id.as_str() == "set-4").cloned() {
+                s.set_push_state(&acct.id, Some(pm_core::PushState::AdminApproval));
+                if let Some(st) = &mut s.settings {
+                    st.open_detail(&acct);
+                }
+            }
+        }),
         ("settings-identities", |s| sample::settings(s, settings::Section::Identities)),
         ("settings-signatures", |s| sample::settings(s, settings::Section::Signatures)),
         ("settings-appearance", |s| sample::settings(s, settings::Section::Appearance)),

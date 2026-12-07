@@ -85,6 +85,48 @@ pub type ImapSession = Session<Stream>;
 
 type StreamFactory = std::sync::Arc<dyn Fn() -> Result<Stream> + Send + Sync>;
 
+/// SASL XOAUTH2 authenticator (`user=<email>\x01auth=Bearer <token>\x01\x01`), shared by IMAP
+/// providers and the Microsoft Exchange Online read-only doorbell.
+pub struct Xoauth2Authenticator {
+    payload: zeroize::Zeroizing<String>,
+    sent: bool,
+}
+
+impl std::fmt::Debug for Xoauth2Authenticator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Xoauth2Authenticator").field("sent", &self.sent).finish_non_exhaustive()
+    }
+}
+
+impl Xoauth2Authenticator {
+    /// Builds the XOAUTH2 SASL response for `user` and `access_token`.
+    pub fn new(user: &str, access_token: &str) -> Self {
+        Self { payload: zeroize::Zeroizing::new(format!("user={user}\x01auth=Bearer {access_token}\x01\x01")), sent: false }
+    }
+
+    /// Base64-encoded SASL Initial Response (RFC 4959 `SASL-IR`) for `AUTHENTICATE XOAUTH2 <b64>`.
+    pub fn initial_response(&mut self) -> zeroize::Zeroizing<String> {
+        use base64::Engine as _;
+        self.sent = true;
+        zeroize::Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(self.payload.as_bytes()))
+    }
+}
+
+impl async_imap::Authenticator for Xoauth2Authenticator {
+    type Response = Vec<u8>;
+
+    fn process(&mut self, _challenge: &[u8]) -> Self::Response {
+        if self.sent {
+            // After an XOAUTH2 error continuation challenge, send an empty response so the server
+            // completes with its tagged `NO` error line.
+            Vec::new()
+        } else {
+            self.sent = true;
+            self.payload.as_bytes().to_vec()
+        }
+    }
+}
+
 /// An IMAP/SMTP account.
 pub struct ImapProvider {
     account: AccountId,
@@ -114,7 +156,7 @@ fn imap_err(e: async_imap::error::Error) -> Error {
 }
 
 /// True when an IMAP IDLE wait ended because of a timeout or a normal server/NAT idle disconnect.
-fn is_idle_timeout_or_drop(e: &async_imap::error::Error) -> bool {
+pub(crate) fn is_idle_timeout_or_drop(e: &async_imap::error::Error) -> bool {
     match e {
         async_imap::error::Error::ConnectionLost => true,
         async_imap::error::Error::Io(io) => matches!(
