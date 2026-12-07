@@ -584,6 +584,89 @@ impl Provider for ImapProvider {
         Ok(raw)
     }
 
+    async fn fetch_raw_batch(&self, msgs: &[MessageMeta], max_bytes: usize, max_total_bytes: u64) -> crate::PrefetchBatch {
+        let mut batch = crate::PrefetchBatch::default();
+        if msgs.is_empty() || max_total_bytes == 0 {
+            return batch;
+        }
+        let mut groups: Vec<(String, Vec<&MessageMeta>)> = Vec::new();
+        for msg in msgs {
+            if msg.uid == 0 {
+                continue;
+            }
+            if msg.size > 0 && msg.size as usize > max_bytes {
+                batch.oversized.push((msg.id.clone(), msg.size));
+                continue;
+            }
+            let remote = remote_name(&msg.mailbox, &self.account);
+            if let Some((_, list)) = groups.iter_mut().find(|(r, _)| r == &remote) {
+                list.push(msg);
+            } else {
+                groups.push((remote, vec![msg]));
+            }
+        }
+        if groups.is_empty() {
+            return batch;
+        }
+        let Ok(mut s) = self.session().await else {
+            batch.stopped_early = true;
+            return batch;
+        };
+        let mut total = 0u64;
+        'outer: for (remote, group) in groups {
+            if timed("EXAMINE PREFETCH", async { s.examine(&remote).await.map_err(imap_err) }).await.is_err() {
+                continue;
+            }
+            for chunk in group.chunks(10) {
+                if total >= max_total_bytes {
+                    break 'outer;
+                }
+                let mut planned = 0u64;
+                let mut wanted: Vec<&MessageMeta> = Vec::with_capacity(chunk.len());
+                for m in chunk {
+                    let est = u64::from(m.size);
+                    if est > 0 && total.saturating_add(planned).saturating_add(est) > max_total_bytes {
+                        continue;
+                    }
+                    planned = planned.saturating_add(est);
+                    wanted.push(m);
+                }
+                if wanted.is_empty() {
+                    continue;
+                }
+                let set: Vec<String> = wanted.iter().map(|m| m.uid.to_string()).collect();
+                let fetches: Vec<Fetch> = match timed("PREFETCH BODY", async {
+                    s.uid_fetch(set.join(","), "(UID BODY.PEEK[])").await.map_err(imap_err)?.try_collect().await.map_err(imap_err)
+                })
+                .await
+                {
+                    Ok(f) => f,
+                    Err(_) => {
+                        batch.stopped_early = true;
+                        break 'outer;
+                    }
+                };
+                for f in &fetches {
+                    let (Some(uid), Some(raw)) = (f.uid, f.body()) else { continue };
+                    let Some(m) = wanted.iter().find(|m| m.uid == uid) else { continue };
+                    if raw.len() > max_bytes {
+                        let recorded = (raw.len() as u64).min(u64::from(u32::MAX)) as u32;
+                        batch.oversized.push((m.id.clone(), recorded));
+                        continue;
+                    }
+                    let len = raw.len() as u64;
+                    if total.saturating_add(len) > max_total_bytes {
+                        continue;
+                    }
+                    total = total.saturating_add(len);
+                    batch.fetched.push((m.id.clone(), raw.to_vec()));
+                }
+            }
+        }
+        let _ = s.logout().await;
+        batch
+    }
+
     async fn fetch_attachment(&self, msg: &MessageMeta, att: &Attachment) -> Result<Vec<u8>> {
         if let Some(section) = att.part_id.as_deref()
             && let Some(nums) = parse_section_nums(section)

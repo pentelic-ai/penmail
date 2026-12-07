@@ -866,6 +866,15 @@ impl Provider for GraphProvider {
         Ok(check(res, &self.owner).await?.bytes().await.map_err(|e| crate::reqwest_err("Graph body", e))?.to_vec())
     }
 
+    async fn fetch_raw_capped(&self, msg: &MessageMeta, max_bytes: usize) -> Result<crate::CappedBody> {
+        if msg.size > 0 && msg.size as usize > max_bytes {
+            return Ok(crate::CappedBody::TooLarge(u64::from(msg.size)));
+        }
+        let id = msg.remote_id.as_deref().ok_or_else(|| Error::Other("Graph: message has no id".into()))?;
+        let res = self.call(reqwest::Method::GET, &format!("{}/messages/{id}/$value", self.owner.root()), None).await?;
+        crate::read_response_capped("Graph body", check(res, &self.owner).await?, max_bytes).await
+    }
+
     async fn fetch_attachments(&self, msg: &MessageMeta) -> Result<Vec<Attachment>> {
         let id = msg.remote_id.as_deref().ok_or_else(|| Error::Other("Graph: message has no id".into()))?;
         let path = format!("{}/messages/{id}/attachments?$select=id,name,contentType,size,isInline,contentId", self.owner.root());

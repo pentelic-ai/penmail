@@ -1487,3 +1487,51 @@ async fn no_subject_address_snippet_or_query_leaks_through_any_error_path() {
         }
     }
 }
+
+#[tokio::test]
+async fn gmail_fetch_raw_capped_skips_oversized_and_fetches_small() {
+    let (server, p, _secrets) = setup().await;
+    let small_raw = b"From: mira@lakeside.example\r\nSubject: Small Gmail\r\n\r\nHello Gmail\r\n".to_vec();
+    let small_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&small_raw);
+    Mock::given(method("GET"))
+        .and(path("/messages/g-small"))
+        .and(query_param("format", "raw"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": "g-small", "raw": small_b64 })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // Oversized by sizeEstimate must NEVER hit /messages/g-big.
+    Mock::given(method("GET")).and(path("/messages/g-big")).respond_with(ResponseTemplate::new(500)).expect(0).mount(&server).await;
+
+    let mk = |rid: &str, size: u32| MessageMeta {
+        id: MessageId::new(format!("acc/gmail/{rid}")),
+        account: AccountId::new("acc"),
+        mailbox: MailboxId::for_remote(&AccountId::new("acc"), "INBOX"),
+        uid: 0,
+        remote_id: Some(rid.into()),
+        thread: ThreadId::new(rid),
+        message_id: None,
+        in_reply_to: None,
+        references: vec![],
+        from: None,
+        to: vec![],
+        cc: vec![],
+        subject: rid.into(),
+        snippet: String::new(),
+        date: 1_796_395_260,
+        flags: Flags::default(),
+        size,
+        has_attachments: false,
+    };
+    let m_small = mk("g-small", small_raw.len() as u32);
+    let m_big = mk("g-big", 300 * 1024);
+
+    let batch = p.fetch_raw_batch(&[m_small.clone(), m_big.clone()], 256 * 1024, 25 * 1024 * 1024).await;
+    assert!(!batch.stopped_early);
+    assert_eq!(batch.fetched.len(), 1);
+    assert_eq!(batch.fetched[0].0, m_small.id);
+    assert_eq!(batch.fetched[0].1, small_raw);
+    assert_eq!(batch.oversized.len(), 1);
+    assert_eq!(batch.oversized[0].0, m_big.id);
+    assert_eq!(batch.oversized[0].1, 300 * 1024);
+}

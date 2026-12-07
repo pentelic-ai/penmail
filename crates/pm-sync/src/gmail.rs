@@ -809,6 +809,21 @@ impl Provider for GmailProvider {
         decode_base64url_raw(&raw)
     }
 
+    async fn fetch_raw_capped(&self, msg: &MessageMeta, max_bytes: usize) -> Result<crate::CappedBody> {
+        if msg.size > 0 && msg.size as usize > max_bytes {
+            return Ok(crate::CappedBody::TooLarge(u64::from(msg.size)));
+        }
+        let id = msg.remote_id.as_deref().ok_or_else(|| Error::Other("Gmail: message has no id".into()))?;
+        let path = format!("/messages/{}", encode_segment(id));
+        let resp: RawMessageResponse = self.get_json(&path, &[("format", "raw")], Priority::Background, cost::MESSAGES_GET_RAW).await?;
+        let raw = resp.raw.ok_or_else(|| Error::Other("Gmail: message had no raw body".into()))?;
+        let bytes = decode_base64url_raw(&raw)?;
+        if bytes.len() > max_bytes {
+            return Ok(crate::CappedBody::TooLarge(bytes.len() as u64));
+        }
+        Ok(crate::CappedBody::Fits(bytes))
+    }
+
     async fn send(&self, _msg: &Outgoing) -> Result<String> {
         Err(Error::Unsupported("Sending Gmail"))
     }

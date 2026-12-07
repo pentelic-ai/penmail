@@ -66,6 +66,7 @@ impl From<Error> for pm_core::Error {
 pub struct StoreKey(VaultKey);
 
 const STORE_KEY_SERVICE: &str = "ai.pentelic.penmail.store-key";
+const BODY_TRIM_CUTOFF_KV: &str = "cache.body_trim_cutoff";
 
 impl StoreKey {
     pub fn from_bytes(b: [u8; 32]) -> Self {
@@ -2099,6 +2100,7 @@ impl Store {
 
     /// Evicts encrypted raw message files older than `cutoff_unix` from the local body cache while
     /// keeping message headers, snippets, and search indexes intact. Returns `(evicted, bytes_freed)`.
+    /// Also records `cutoff_unix` so background body prefetch will not re-download trimmed messages.
     pub fn trim_cached_bodies(&self, cutoff_unix: i64) -> Result<(usize, u64)> {
         let Some(dir) = &self.bodies else {
             return Ok((0, 0));
@@ -2117,7 +2119,89 @@ impl Store {
             }
             self.conn.execute("UPDATE messages SET body_path = NULL WHERE id = ?1", [id])?;
         }
+        let prev = self.body_trim_cutoff()?.unwrap_or(i64::MIN);
+        if cutoff_unix > prev {
+            self.set_kv(BODY_TRIM_CUTOFF_KV, &cutoff_unix.to_string())?;
+        }
         Ok((count, bytes))
+    }
+
+    /// Most recent `trim_cached_bodies` cutoff timestamp, if any. Background prefetch skips
+    /// messages older than this cutoff so trimmed bodies stay evicted.
+    pub fn body_trim_cutoff(&self) -> Result<Option<i64>> {
+        Ok(self.kv(BODY_TRIM_CUTOFF_KV)?.and_then(|v| v.trim().parse::<i64>().ok()))
+    }
+
+    /// Total bytes on disk currently occupied by cached encrypted raw bodies (`messages.body_path`).
+    pub fn cached_bodies_bytes(&self) -> Result<u64> {
+        let Some(dir) = &self.bodies else {
+            return Ok(0);
+        };
+        let mut st = self.conn.prepare("SELECT body_path FROM messages WHERE body_path IS NOT NULL")?;
+        let rels: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+        let mut total = 0u64;
+        for rel in rels {
+            if let Ok(meta) = std::fs::metadata(dir.join(rel)) {
+                total = total.saturating_add(meta.len());
+            }
+        }
+        Ok(total)
+    }
+
+    /// Records a message's observed raw byte size when its stored size is still unknown (`0`),
+    /// preventing repeated prefetch attempts on oversized messages from providers whose deltas omit
+    /// `RFC822.SIZE` (such as Microsoft Graph).
+    pub fn set_message_size_if_unknown(&self, id: &MessageId, size: u32) -> Result<()> {
+        if size > 0 {
+            self.conn.execute("UPDATE messages SET size = ?2 WHERE id = ?1 AND size = 0", params![id.as_str(), size])?;
+        }
+        Ok(())
+    }
+
+    /// Returns uncached background-prefetch candidates from the newest `limit` unread awake inbox
+    /// messages of `account`, skipping any message already cached on disk, older than the latest
+    /// `trim_cached_bodies` cutoff, or larger than `max_size_bytes`.
+    pub fn prefetch_candidates(&self, account: &AccountId, limit: usize, max_size_bytes: u32) -> Result<Vec<MessageMeta>> {
+        let trim_cutoff = self.body_trim_cutoff()?;
+        let sql = format!(
+            "SELECT {MSG_COLS}, m.body_path
+             FROM messages m
+             JOIN mailboxes mb ON mb.id = m.mailbox_id
+             WHERE m.account_id = ?1
+               AND mb.role = 'inbox'
+               AND (m.flags & 1) = 0
+               AND (m.flags & 16) = 0
+               AND m.hidden_by IS NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM snoozes z
+                   WHERE z.key = coalesce(m.message_id, m.id) AND z.account_id = m.account_id
+               )
+             ORDER BY m.date DESC
+             LIMIT ?2"
+        );
+        let mut st = self.conn.prepare(&sql)?;
+        let rows: Vec<(MessageMeta, Option<String>)> = st
+            .query_map(params![account.as_str(), limit as i64], |r| Ok((message_row(r)?, r.get(MSG_N)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        let mut out = Vec::new();
+        for (meta, body_path) in rows {
+            let cached_on_disk = match (&body_path, &self.bodies) {
+                (Some(rel), Some(dir)) => dir.join(rel).exists(),
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if cached_on_disk {
+                continue;
+            }
+            if trim_cutoff.is_some_and(|cut| meta.date < cut) {
+                continue;
+            }
+            if meta.size > 0 && meta.size > max_size_bytes {
+                continue;
+            }
+            out.push(meta);
+        }
+        Ok(out)
     }
 
     /// Distinct sender email addresses from stored mail, newest first, for bounce contact suggestions.

@@ -2009,3 +2009,54 @@ fn account_push_state_round_trips_and_survives_account_upsert() {
     s.set_account_push_state(&a.id, None, None).unwrap();
     assert_eq!(s.account_push_state(&a.id).unwrap(), (None, None));
 }
+
+#[test]
+fn prefetch_candidates_respect_limit_size_cached_and_trim_cutoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Store::open(dir.path(), StoreKey::generate().unwrap()).unwrap();
+    let a1 = account("a1", "alex@northwind.example");
+    s.upsert_account(&a1).unwrap();
+    s.upsert_mailbox(&inbox("a1")).unwrap();
+
+    // 55 unread messages, newest first: #55 is newest, #1 is oldest.
+    // Make #54 already seen (excluded), #53 oversized > 256 KB (excluded), #52 already cached (excluded).
+    let mut batch = Vec::new();
+    for k in 1..=55_u32 {
+        let mut m = msg("a1", k, &format!("Unread {k}"), "mira@lakeside.example", &[], 10_000 + i64::from(k) * 100);
+        m.size = if k == 53 { 300 * 1024 } else { 4_096 };
+        m.flags.seen = k == 54;
+        batch.push(m);
+    }
+    s.upsert_messages(&mut batch).unwrap();
+    let cached_id = batch[51].id.clone(); // k = 52
+    let old_id = batch[9].id.clone(); // k = 10, date = 11_000
+    s.put_body(&cached_id, b"cached raw payload", "cached text").unwrap();
+    s.put_body(&old_id, b"old raw payload", "old text").unwrap();
+    assert!(s.cached_bodies_bytes().unwrap() > 0);
+
+    // Top 50 unread are k=55, 53..=5 (since k=54 is seen). Of those 50, k=53 is > 256 KB,
+    // k=52 and k=10 are already cached on disk -> 47 candidates.
+    let cands = s.prefetch_candidates(&a1.id, 50, 256 * 1024).unwrap();
+    assert_eq!(cands.len(), 47);
+    assert_eq!(cands[0].uid, 55);
+    assert!(!cands.iter().any(|m| m.uid == 54 || m.uid == 53 || m.uid == 52 || m.uid == 10));
+    // Older than the newest 50 unread (k=4..=1) are not selected.
+    assert!(!cands.iter().any(|m| m.uid <= 4));
+
+    // Trimming bodies older than 12_500 evicts old_id (date=11_000) and records the cutoff,
+    // so prefetch will not re-fetch messages with date < 12_500 (k <= 24).
+    let (evicted, _) = s.trim_cached_bodies(12_500).unwrap();
+    assert_eq!(evicted, 1);
+    assert_eq!(s.body_trim_cutoff().unwrap(), Some(12_500));
+    let after_trim = s.prefetch_candidates(&a1.id, 50, 256 * 1024).unwrap();
+    assert!(after_trim.iter().all(|m| m.date >= 12_500));
+    assert!(!after_trim.iter().any(|m| m.id == old_id));
+
+    // Recording observed size for an unknown-size message removes it from future candidates.
+    let mut unknown = msg("a1", 99, "Big Graph mail", "jordan@brightwater.example", &[], 20_000);
+    unknown.size = 0;
+    s.upsert_messages(std::slice::from_mut(&mut unknown)).unwrap();
+    assert!(s.prefetch_candidates(&a1.id, 50, 256 * 1024).unwrap().iter().any(|m| m.id == unknown.id));
+    s.set_message_size_if_unknown(&unknown.id, 300 * 1024).unwrap();
+    assert!(!s.prefetch_candidates(&a1.id, 50, 256 * 1024).unwrap().iter().any(|m| m.id == unknown.id));
+}

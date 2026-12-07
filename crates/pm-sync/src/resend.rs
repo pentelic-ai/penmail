@@ -672,6 +672,25 @@ impl Provider for ResendProvider {
         Ok(rebuild(&e))
     }
 
+    async fn fetch_raw_capped(&self, msg: &MessageMeta, max_bytes: usize) -> Result<crate::CappedBody> {
+        if msg.size > 0 && msg.size as usize > max_bytes {
+            return Ok(crate::CappedBody::TooLarge(u64::from(msg.size)));
+        }
+        let id = msg.remote_id.as_deref().ok_or_else(|| Error::Other("Resend: message has no id".into()))?;
+        let sent = msg.mailbox.as_str().ends_with(SENT);
+        let path = if sent { format!("/emails/{id}") } else { format!("/emails/receiving/{id}") };
+        let e: Value = self.get(&path).await?.json().await.map_err(|e| Error::Other(format!("Resend: {e}")))?;
+        if let Some(u) = e["raw"]["download_url"].as_str()
+            && let Ok(res) = self.http.get(u).send().await
+            && res.status().is_success()
+            && let Ok(capped) = crate::read_response_capped("Resend body", res, max_bytes).await
+        {
+            return Ok(capped);
+        }
+        let raw = rebuild(&e);
+        if raw.len() > max_bytes { Ok(crate::CappedBody::TooLarge(raw.len() as u64)) } else { Ok(crate::CappedBody::Fits(raw)) }
+    }
+
     async fn fetch_attachments(&self, msg: &MessageMeta) -> Result<Vec<Attachment>> {
         let id = msg.remote_id.as_deref().ok_or_else(|| Error::Other("Resend: message has no id".into()))?;
         let path = format!("/emails/receiving/{id}/attachments");
