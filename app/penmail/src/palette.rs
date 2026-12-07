@@ -79,6 +79,10 @@ pub enum Cmd {
     OpenSubmenu(SubmenuKind),
     ToggleSummary,
     ToggleBriefing,
+    NextThreadMessage,
+    PrevThreadMessage,
+    ToggleThreadMessage,
+    ToggleExpandThread,
 }
 
 /// Leading glyph category for `ui/palette.rs`.
@@ -760,6 +764,48 @@ pub fn commands(s: &AppState) -> Vec<Item> {
         false,
         Cmd::ToggleBriefing,
     );
+    if s.selected_item().is_some() {
+        add(
+            "Navigation",
+            "Next message in thread",
+            "Jump to the next message within the open thread".into(),
+            String::new(),
+            "N",
+            RowIcon::ArrowRight,
+            false,
+            Cmd::NextThreadMessage,
+        );
+        add(
+            "Navigation",
+            "Previous message in thread",
+            "Jump to the previous message within the open thread".into(),
+            String::new(),
+            "P",
+            RowIcon::ArrowRight,
+            false,
+            Cmd::PrevThreadMessage,
+        );
+        add(
+            "View",
+            "Expand or collapse focused message",
+            "Toggle the focused collapsed row in this thread".into(),
+            String::new(),
+            "O",
+            RowIcon::Layers,
+            false,
+            Cmd::ToggleThreadMessage,
+        );
+        add(
+            "View",
+            "Expand or collapse all messages in thread",
+            "Toggle every earlier message and collapse gap".into(),
+            String::new(),
+            ";",
+            RowIcon::Layers,
+            false,
+            Cmd::ToggleExpandThread,
+        );
+    }
     v
 }
 
@@ -1080,6 +1126,16 @@ pub fn run(s: &mut AppState, cmd: Cmd, tx: &mut Tx) {
             s.toggle_ai_summary();
         }
         Cmd::ToggleBriefing => s.toggle_briefing(),
+        Cmd::NextThreadMessage => {
+            s.step_thread_message(1, tx);
+        }
+        Cmd::PrevThreadMessage => {
+            s.step_thread_message(-1, tx);
+        }
+        Cmd::ToggleThreadMessage => {
+            s.toggle_focused_thread_item(tx);
+        }
+        Cmd::ToggleExpandThread => s.toggle_expand_thread(),
     }
 }
 

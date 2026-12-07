@@ -14,7 +14,7 @@ SCENES=(
   limit-rules send-later send-later-free first-sync syncing empty
   onboarding-welcome onboarding-providers onboarding-reconnect onboarding-microsoft onboarding-imap onboarding-imap-test onboarding-resend onboarding-resend-dns
   onboarding-accounts onboarding-personalize onboarding-shortcuts onboarding-first-sync onboarding-first-inbox inbox-zero
-  reading-01 reading-02 reading-04 reading-05 reading-06 reading-09
+  reading-01 reading-02 reading-04 reading-05 reading-06 reading-09 reading-long-thread-real
   inbox-unified inbox-needs-reply inbox-account-filter inbox-bulk-select inbox-snoozed inbox-merged
   inbox-sidebar-tree inbox-collapsed-rail inbox-morning-briefing inbox-starred inbox-follow-ups compose-follow-up
   search-suggest search-no-results go-to-account triage

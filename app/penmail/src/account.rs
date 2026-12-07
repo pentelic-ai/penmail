@@ -31,6 +31,8 @@ pub mod keys {
     pub const UNDO_SEND_SECS: &str = "pref.undo_send_secs";
     /// On-device AI summaries (Settings -> Privacy). On by default where available.
     pub const AI_SUMMARIES: &str = "pref.ai_summaries";
+    /// Per-thread AI summary collapsed/read state (device-only, never synced).
+    pub const AI_SUMMARY_PREFS: &str = "pref.ai_summary_prefs";
     /// Keep local index synced in background (Settings -> Accounts). On unless set to "false".
     pub const BACKGROUND_SYNC: &str = "pref.background_sync";
     /// Locally recorded signed-out devices from the last 30 days (Settings -> Devices).

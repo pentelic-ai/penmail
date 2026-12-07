@@ -623,6 +623,7 @@ fn scenes() -> &'static [Scene] {
         ("reading-06", sample::reading_06),
         ("reading-09", sample::reading_09),
         ("reading-long-thread-html", sample::reading_long_thread_html),
+        ("reading-long-thread-real", sample::reading_long_thread_real),
         ("onboarding-welcome", onboarding::samples::welcome),
         ("onboarding-providers", onboarding::samples::providers),
         ("onboarding-reconnect", onboarding::samples::reconnect),
@@ -803,6 +804,7 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     sync_macos_chrome(s);
     changed |= s.tick_system(now, tx);
     changed |= ui::add_account::poll(s, now, tx);
+    changed |= reader_state::poll_reader_scroll(s, tx);
     changed | poll_reader(s)
 }
 
@@ -1015,6 +1017,12 @@ fn main() -> std::process::ExitCode {
                     let clamped = h.clamp(reader_state::HTML_SLOT_MIN_H, reader_state::HTML_SLOT_MAX_H);
                     if s.reader.html_content_height.is_none_or(|prev| (prev - clamped).abs() >= 1.0) {
                         s.reader.html_content_height = Some(clamped);
+                        if s.reader.reanchor_on_html_height && !s.reader.user_scrolled.load(std::sync::atomic::Ordering::Relaxed) {
+                            s.reader.reanchor_on_html_height = false;
+                            if let Some(id) = s.body.id.clone() {
+                                s.reader.pending_scroll = Some(reader_state::ReaderScrollTarget::LandOnOpen { msg_id: id });
+                            }
+                        }
                     }
                 }
             });

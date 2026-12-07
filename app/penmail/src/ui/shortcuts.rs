@@ -23,6 +23,8 @@ pub const SECTIONS: [(&str, &[ShortcutEntry]); 5] = [
         &[
             ("Next conversation", "J"),
             ("Previous conversation", "K"),
+            ("Next message in thread", "N"),
+            ("Previous message in thread", "P"),
             ("Open conversation", "↵"),
             ("Back to list", "U"),
             ("Go to All Inboxes", "G I"),
@@ -80,7 +82,8 @@ pub const SECTIONS: [(&str, &[ShortcutEntry]); 5] = [
             ("Toggle Newsreader reading mode", "⌘⇧R"),
             ("Switch comfortable / compact rows", "⌘⇧D"),
             ("Switch light / dark appearance", "⌘⇧L"),
-            ("Expand all messages in thread", "⇧O"),
+            ("Expand collapsed message", "O"),
+            ("Expand or collapse all in thread", ";"),
         ],
     ),
 ];
@@ -277,7 +280,7 @@ pub fn sheet(s: &AppState, i: &Ink) -> [El; 2] {
 
     let top_band = row()
         .w_full()
-        .items_start()
+        .items_stretch()
         .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
         .child(column(i, SECTIONS[0].0, &nav_rows, q, false))
         .child(column(i, SECTIONS[1].0, &tri_rows, q, false).border_sides([0.0, 0.0, 0.0, 1.0], i.border))
@@ -285,7 +288,7 @@ pub fn sheet(s: &AppState, i: &Ink) -> [El; 2] {
 
     let bottom_band = row()
         .w_full()
-        .items_start()
+        .items_stretch()
         .child(column(i, SECTIONS[3].0, &acc_rows, q, true))
         .child(column(i, SECTIONS[4].0, &view_rows, q, true).border_sides([0.0, 0.0, 0.0, 1.0], i.border));
 

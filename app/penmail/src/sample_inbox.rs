@@ -174,6 +174,7 @@ fn mira_body(item: &ListItem, off: UtcOffset) -> Body {
         from: Some(from),
         snippet: snippet.into(),
         date: local_ts(day, h, 15, off),
+        flags: Flags { seen: true, ..Flags::default() },
         ..item.meta.clone()
     };
     Body {
@@ -209,6 +210,7 @@ fn jordan_body(item: &ListItem, off: UtcOffset) -> Body {
         from: Some(from),
         snippet: snippet.into(),
         date: local_ts(day, 11, 20, off),
+        flags: Flags { seen: true, ..Flags::default() },
         ..item.meta.clone()
     };
     Body {
@@ -252,6 +254,7 @@ fn sam_invoice_body(item: &ListItem, off: UtcOffset, snoozed_version: bool) -> B
         from: Some(Address::new(Some("You"), "billing@northwind.example")),
         snippet: earlier_snippet.into(),
         date: local_ts(3, 15, 40, off),
+        flags: Flags { seen: true, ..Flags::default() },
         ..item.meta.clone()
     }];
     Body { id: Some(item.meta.id.clone()), html: None, text: Some(text.into()), blocked_images: 0, earlier }

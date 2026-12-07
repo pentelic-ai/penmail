@@ -181,6 +181,7 @@ pub fn body(item: &ListItem) -> Body {
             from: Some(from),
             snippet: snippet.into(),
             date: NOW - 3 * 86_400 - (2 - n as i64) * 3600,
+            flags: Flags { seen: true, ..Flags::default() },
             ..item.meta.clone()
         };
         vec![
@@ -804,8 +805,10 @@ Dropped a quick 30-minute kickoff for Monday morning so we can test document upl
     ];
     s.reader.collapse_gap = Some(CollapseGap {
         count: 2,
+        unread_count: 0,
         names: "You, Casey Morales".into(),
         dates: "Tue - Wed".into(),
+        insert_at: 1,
         messages: vec![
             mk_earlier(
                 1,
@@ -1346,4 +1349,290 @@ pub fn reading_long_thread_html(s: &mut AppState) {
             footer_right: "Cutover checklist · Support".into(),
         });
     }
+}
+
+/// Builds a real in-memory [`pm_store::Store`] populated with neutral `.example` accounts, a
+/// 10-message thread (9 earlier + 1 open latest message), and a short 2-message thread, along
+/// with the raw RFC 5322 message bodies (since `Store::open_in_memory()` has no on-disk `bodies/`
+/// directory). Used by both the `reading-long-thread-real` scene and headless tests to exercise
+/// the exact non-sample `sync_reader_for_store` code path.
+pub fn build_real_thread_store(unread_earlier: &[usize], html: bool) -> (pm_store::Store, std::collections::HashMap<MessageId, Vec<u8>>) {
+    let mut store = pm_store::Store::open_in_memory().expect("in-memory store");
+    let mut raw_bodies = std::collections::HashMap::new();
+    let accts = accounts();
+    for a in &accts {
+        store.upsert_account(a).expect("upsert account");
+        let mb = pm_core::Mailbox {
+            id: MailboxId::for_remote(&a.id, "INBOX"),
+            account: a.id.clone(),
+            remote_name: "INBOX".into(),
+            name: "Inbox".into(),
+            role: pm_core::MailboxRole::Inbox,
+            uid_validity: Some(1),
+            unread: 1,
+            total: 10,
+        };
+        store.upsert_mailbox(&mb).expect("upsert mailbox");
+    }
+
+    let acct0 = &accts[0];
+    let mb0 = MailboxId::for_remote(&acct0.id, "INBOX");
+    let thread_id = ThreadId::new("real-thread-q4-cutover");
+    let subject = "Re: Q4 portal cutover schedule and audit checklist";
+
+    let earlier_specs: [(&str, &str, &str, i64); 9] = [
+        (
+            "Jordan Lee",
+            "jordan@brightwater.example",
+            "Opening the Q4 cutover thread so legal, billing, and ops stay synced before Monday.",
+            21 * 86_400,
+        ),
+        (
+            "Alex Rivera",
+            "support@fernhill.example",
+            "Confirmed Monday 07:00 EST maintenance window with zero-downtime failover.",
+            18 * 86_400,
+        ),
+        ("Mira Santos", "mira@lakeside.example", "Lakeside exhibits queue is cleared; only the Q3 archive export remains.", 14 * 86_400),
+        ("Sam Okafor", "sam@harbor.example", "Harbor webhook signing keys rotated in staging and verified against replay.", 10 * 86_400),
+        ("Theo Marsh", "theo@cedar.example", "DNS TTL lowered to 60s across northwind.example and fernhill.example zones.", 7 * 86_400),
+        ("Nina Okoro", "nina@harbor.example", "Load test passed at 4,200 concurrent IMAP sessions with p99 latency at 48ms.", 5 * 86_400),
+        ("Jordan Lee", "jordan@brightwater.example", "Brightwater partners signed off on the 16 named seats and audit export.", 4 * 86_400),
+        ("Sam Okafor", "sam@harbor.example", "Invoice #NW-4092 reconciled; awaiting final net settlement breakdown.", 2 * 86_400),
+        ("Nina Okoro", "nina@harbor.example", "Green light from infrastructure; Mira is posting the final checklist next.", 4 * 3_600),
+    ];
+
+    let mut msgs = Vec::with_capacity(12);
+    for (idx, (name, email, snippet, age_secs)) in earlier_specs.iter().enumerate() {
+        let seen = !unread_earlier.contains(&idx);
+        let id = MessageId::imap(&mb0, 1, 500 + idx as u32);
+        let msg_id_hdr = format!("<q4-cutover-{idx}@northwind.example>");
+        msgs.push(MessageMeta {
+            id: id.clone(),
+            account: acct0.id.clone(),
+            mailbox: mb0.clone(),
+            uid: 500 + idx as u32,
+            remote_id: None,
+            thread: thread_id.clone(),
+            message_id: Some(msg_id_hdr),
+            in_reply_to: if idx == 0 { None } else { Some(format!("<q4-cutover-{}@northwind.example>", idx - 1)) },
+            references: Vec::new(),
+            from: Some(Address::new(Some(*name), *email)),
+            to: vec![Address::new(None, acct0.email.clone())],
+            cc: Vec::new(),
+            subject: subject.into(),
+            snippet: (*snippet).into(),
+            date: NOW - age_secs,
+            flags: Flags { seen, ..Flags::default() },
+            size: 1800,
+            has_attachments: false,
+        });
+    }
+
+    let open_id = MessageId::imap(&mb0, 1, 509);
+    msgs.push(MessageMeta {
+        id: open_id.clone(),
+        account: acct0.id.clone(),
+        mailbox: mb0.clone(),
+        uid: 509,
+        remote_id: None,
+        thread: thread_id,
+        message_id: Some("<q4-cutover-9@northwind.example>".into()),
+        in_reply_to: Some("<q4-cutover-8@northwind.example>".into()),
+        references: Vec::new(),
+        from: Some(Address::new(Some("Mira Santos"), "mira@lakeside.example")),
+        to: vec![Address::new(None, acct0.email.clone())],
+        cc: vec![Address::new(None, "jordan@brightwater.example"), Address::new(None, "sam@harbor.example")],
+        subject: subject.into(),
+        snippet: "All nine pre-flight checks passed. Posting the final Q4 cutover runbook and sign-off items below.".into(),
+        date: NOW - 19 * 60,
+        flags: Flags { seen: true, ..Flags::default() },
+        size: 6400,
+        has_attachments: false,
+    });
+
+    // Short 2-message thread on billing@northwind.example so tests can verify short threads don't scroll.
+    let acct1 = &accts[1];
+    let mb1 = MailboxId::for_remote(&acct1.id, "INBOX");
+    let short_thread = ThreadId::new("real-thread-short-invoice");
+    let short_earlier_id = MessageId::imap(&mb1, 1, 600);
+    let short_open_id = MessageId::imap(&mb1, 1, 601);
+    msgs.push(MessageMeta {
+        id: short_earlier_id.clone(),
+        account: acct1.id.clone(),
+        mailbox: mb1.clone(),
+        uid: 600,
+        remote_id: None,
+        thread: short_thread.clone(),
+        message_id: Some("<inv-2291-0@oakline.example>".into()),
+        in_reply_to: None,
+        references: Vec::new(),
+        from: Some(Address::new(Some("Sam Okafor"), "sam@oakline.example")),
+        to: vec![Address::new(None, acct1.email.clone())],
+        cc: Vec::new(),
+        subject: "Invoice INV-2291 credit memo".into(),
+        snippet: "Could you confirm the duplicate October retainer line was credited?".into(),
+        date: NOW - 86_400,
+        flags: Flags { seen: true, ..Flags::default() },
+        size: 1024,
+        has_attachments: false,
+    });
+    msgs.push(MessageMeta {
+        id: short_open_id.clone(),
+        account: acct1.id.clone(),
+        mailbox: mb1,
+        uid: 601,
+        remote_id: None,
+        thread: short_thread,
+        message_id: Some("<inv-2291-1@oakline.example>".into()),
+        in_reply_to: Some("<inv-2291-0@oakline.example>".into()),
+        references: Vec::new(),
+        from: Some(Address::new(Some("Sam Okafor"), "sam@oakline.example")),
+        to: vec![Address::new(None, acct1.email.clone())],
+        cc: Vec::new(),
+        subject: "Invoice INV-2291 credit memo".into(),
+        snippet: "Confirmed, the $1,850.00 credit memo landed cleanly. Thanks Alex!".into(),
+        date: NOW - 48 * 60,
+        flags: Flags { seen: true, ..Flags::default() },
+        size: 920,
+        has_attachments: false,
+    });
+
+    store.upsert_messages(&mut msgs).expect("upsert messages");
+
+    // Store raw RFC 5322 bodies for earlier messages so keyboard/click expansion loads real bodies.
+    for (idx, (name, email, snippet, _)) in earlier_specs.iter().enumerate() {
+        let id = MessageId::imap(&mb0, 1, 500 + idx as u32);
+        let raw = format!(
+            "From: {name} <{email}>\r\nTo: support@fernhill.example\r\nSubject: {subject}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{snippet}\r\n\r\nAll verification artifacts are archived in the local audit log."
+        );
+        store.put_body(&id, raw.as_bytes(), snippet).expect("put earlier body");
+        raw_bodies.insert(id, raw.into_bytes());
+    }
+
+    let plain_open_text = "\
+Hi Alex,
+
+All nine pre-flight workstreams are green across Northwind, Lakeside, Brightwater, and Harbor. Here is the final cutover runbook for Monday's 07:00 EST window so everyone has the exact sequence in one place.
+
+1. DNS and TLS handoff: Theo lowered TTLs to 60 seconds across `northwind.example` and `fernhill.example`, and OCSP stapling is verified on both `us-east` and `eu-west` gateways.
+
+2. IMAP and Graph dual-write: Nina's load test held 4,200 concurrent IMAP sessions at 48ms p99 latency. Dual-write stays active for 24 hours after cutover so rollback remains a single flag flip if any downstream webhook stalls.
+
+3. Webhook signing and replay checks: Sam rotated the Harbor inbound signing keys in staging and validated strict timestamp windows against replay. No dropped events across the 12-hour soak run.
+
+4. Named seats and archive export: Jordan signed off on all 16 Brightwater seats, and the Q3 Lakeside archive bundle finished verifying SHA-256 checksums across all 412 exhibits.
+
+5. Settlement reconciliation: Invoice #NW-4092 is reconciled at $9,300.00 net after the staging load-test credit. Billing is ready to release the batch as soon as you reply with final sign-off before 17:00 EST.
+
+6. Post-cutover monitoring: Automated smoke probes run every 60 seconds for 48 hours and write results strictly to the local encrypted audit vault with zero external telemetry.
+
+7. Rollback trigger and escalation path: If IMAP IDLE reconnect error rates cross 0.5% or Graph delta sync lags more than 90 seconds over two consecutive probe windows, Theo flips the traffic weight back to the primary pool and alerts the on-call rotation immediately.
+
+8. Customer communication window: Jordan will post the completion note to Brightwater Partners at 07:30 EST once Nina signs off on the post-cutover verification log below.
+
+```cutover-smoke.log · staging dry-run | 0 failures · 14.2s
+06:58:10 [dns]   northwind.example TTL=60s verified on us-east, eu-west
+06:58:14 [tls]   OCSP stapling active (expires 2027-03-04)
+06:58:19 [imap]  4,200 concurrent IDLE sessions · p99=48ms
+06:58:24 [hook]  Harbor replay check passed · 0 dropped events
+```
+
+Please reply here once you've reviewed the checklist and we will lock the Monday cutover window.
+
+Best,
+Mira
+
+On Thu, Dec 4, 2026 at 5:30 PM, Nina Okoro <nina@harbor.example> wrote:
+> Green light from infrastructure; Mira is posting the final checklist next.
+> All staging nodes are warm and standby failover tested under load.
+> Let us know if Brightwater needs an earlier dry-run slot on Sunday evening.";
+
+    let raw_open = if html {
+        format!(
+            "From: Mira Santos <mira@lakeside.example>\r\n\
+To: alex@northwind.example\r\n\
+Cc: jordan@brightwater.example, sam@harbor.example\r\n\
+Subject: {subject}\r\n\
+Authentication-Results: mx.northwind.example; spf=pass; dkim=pass; dmarc=pass\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/alternative; boundary=\"pm-cutover-bound\"\r\n\r\n\
+--pm-cutover-bound\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\r\n\
+{plain_open_text}\r\n\
+--pm-cutover-bound\r\n\
+Content-Type: text/html; charset=utf-8\r\n\r\n\
+<html><body>\
+<img src=\"https://cdn.lakeside.example/q4-cutover-header.png\" alt=\"Q4 Cutover\" width=\"600\" height=\"120\" />\
+<h2>Final Q4 Cutover Runbook &amp; Settlement Sheet</h2>\
+<p>All nine pre-flight workstreams are green across Northwind, Lakeside, Brightwater, and Harbor.</p>\
+<p>Dual-write stays active for 24 hours after Monday's 07:00 EST window, and automated smoke probes verify IMAP, Graph, and Resend delivery every 60 seconds.</p>\
+<p>Net Q4 settlement totals $9,300.00 after the staging load-test credit. Reply with final sign-off before 17:00 EST.</p>\
+</body></html>\r\n\
+--pm-cutover-bound--\r\n"
+        )
+    } else {
+        format!(
+            "From: Mira Santos <mira@lakeside.example>\r\n\
+To: alex@northwind.example\r\n\
+Cc: jordan@brightwater.example, sam@harbor.example\r\n\
+Subject: {subject}\r\n\
+Authentication-Results: mx.northwind.example; spf=pass; dkim=pass; dmarc=pass\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\r\n\
+{plain_open_text}\r\n"
+        )
+    };
+    store.put_body(&open_id, raw_open.as_bytes(), plain_open_text).expect("put open body");
+    raw_bodies.insert(open_id, raw_open.into_bytes());
+
+    let short_raw = "From: Sam Okafor <sam@oakline.example>\r\n\
+To: billing@northwind.example\r\n\
+Subject: Invoice INV-2291 credit memo\r\n\
+Authentication-Results: mx.northwind.example; spf=pass; dkim=pass\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\r\n\
+Confirmed, the $1,850.00 credit memo landed cleanly. Thanks Alex!\r\n";
+    store
+        .put_body(&short_open_id, short_raw.as_bytes(), "Confirmed, the $1,850.00 credit memo landed cleanly. Thanks Alex!")
+        .expect("put short body");
+    raw_bodies.insert(short_open_id, short_raw.as_bytes().to_vec());
+    let short_earlier_raw = b"From: Sam Okafor <sam@oakline.example>\r\nSubject: Invoice INV-2291 credit memo\r\n\r\nCould you confirm the duplicate October retainer line was credited?\r\n";
+    store
+        .put_body(&short_earlier_id, short_earlier_raw, "Could you confirm the duplicate October retainer line was credited?")
+        .expect("put short earlier");
+    raw_bodies.insert(short_earlier_id, short_earlier_raw.to_vec());
+
+    (store, raw_bodies)
+}
+
+/// Loads `item_idx` from a real [`pm_store::Store`] into `AppState` via the exact non-sample
+/// `sync_reader_for_store` code path (never setting `s.sample = true`).
+pub fn open_real_thread_from_store(
+    s: &mut AppState,
+    store: &pm_store::Store,
+    raw_bodies: &std::collections::HashMap<MessageId, Vec<u8>>,
+    item_idx: usize,
+) {
+    s.phase = Phase::Inbox;
+    s.sample = false;
+    s.clock_now = Some(NOW);
+    s.accounts = store.accounts().unwrap_or_default();
+    s.items = store.list(&crate::state::Folder::AllInboxes.filter(), 50).unwrap_or_default();
+    s.unread = store.unread_inbox_count().unwrap_or(0);
+    s.inbox.needs_reply_count = store.needs_reply_count().unwrap_or(0);
+    s.selected = (!s.items.is_empty()).then_some(item_idx.min(s.items.len().saturating_sub(1)));
+    if let Some(item) = s.selected_item().cloned() {
+        let store_raw = store.body(&item.meta.id).ok().flatten();
+        let raw = store_raw.as_deref().or_else(|| raw_bodies.get(&item.meta.id).map(Vec::as_slice));
+        s.sync_reader_for_store(store, &item, raw);
+    }
+}
+
+/// `reading-long-thread-real`: 10-message thread built via the real non-sample `pm_store::Store`
+/// and `sync_reader_for_store` code path with neutral `.example` data. Verifies real collapse gap
+/// computation and instant landing on the open message's header.
+pub fn reading_long_thread_real(s: &mut AppState) {
+    let (store, raw_bodies) = build_real_thread_store(&[], false);
+    open_real_thread_from_store(s, &store, &raw_bodies, 0);
+    s.sample_items = s.items.clone();
+    s.sample = true;
 }

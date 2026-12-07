@@ -7,12 +7,32 @@
 use std::collections::{HashMap, HashSet};
 
 use pm_ai::{Availability, BriefingInput, BriefingSummary, BriefingThread, ThreadInput, ThreadMessage, ThreadSummary};
-use pm_core::{DraftKind, MessageId};
+use pm_core::{DraftKind, MessageId, MessageMeta, ThreadId};
 use pm_store::ListItem;
 use rune::TextEdit;
+use serde::{Deserialize, Serialize};
 
 use crate::compose::Compose;
 use crate::state::{AppState, Body, Folder};
+
+/// Device-only persisted collapse/read choice for a thread's on-device AI summary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SummaryThreadPref {
+    /// User explicitly collapsed the summary for this thread.
+    Collapsed,
+    /// User explicitly expanded the summary for this thread.
+    Expanded,
+    /// First-open expanded summary was already shown; subsequent opens default to collapsed.
+    Read,
+}
+
+/// Cap stored per-thread summary prefs so the local device `kv` table stays bounded.
+const MAX_SUMMARY_PREFS: usize = 500;
+/// Open message bodies shorter than this (non-quoted characters) default the summary to collapsed.
+const SHORT_OPEN_BODY_CHARS: usize = 240;
+/// Minimum total messages in a thread to treat it as a long thread for first-open summary expansion.
+const LONG_THREAD_MIN_MESSAGES: usize = 4;
 
 /// Cached on-device summary state for one message thread.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +66,8 @@ pub struct AiState {
     pub summary_collapsed: bool,
     /// Cached per-message thread summaries.
     pub summaries: HashMap<MessageId, ThreadSummaryState>,
+    /// Per-thread summary collapse/read state, persisted on this device only (`pref.ai_summary_prefs`).
+    pub summary_prefs: HashMap<ThreadId, SummaryThreadPref>,
     /// On-device one-paragraph morning briefing text.
     pub briefing: BriefingState,
 }
@@ -58,6 +80,7 @@ impl Default for AiState {
             summary_open: true,
             summary_collapsed: false,
             summaries: HashMap::new(),
+            summary_prefs: HashMap::new(),
             briefing: BriefingState::Idle,
         }
     }
@@ -95,9 +118,16 @@ pub fn insert_quick_reply_into(c: &mut Compose, reply: &str) {
 }
 
 /// Builds a [`ThreadInput`] from the selected message and its loaded body/earlier messages.
+#[cfg(test)]
 pub fn build_thread_input(item: &ListItem, body: &Body) -> ThreadInput {
-    let mut messages = Vec::with_capacity(body.earlier.len() + 1);
-    for m in &body.earlier {
+    build_thread_input_with_earlier(item, body, &body.earlier)
+}
+
+/// Builds a [`ThreadInput`] using the full chronological list of earlier messages (including any
+/// folded into the reader's collapse gap).
+pub fn build_thread_input_with_earlier(item: &ListItem, body: &Body, all_earlier: &[MessageMeta]) -> ThreadInput {
+    let mut messages = Vec::with_capacity(all_earlier.len() + 1);
+    for m in all_earlier {
         let from = m
             .from
             .as_ref()
@@ -215,6 +245,39 @@ pub fn build_briefing_input(s: &AppState) -> BriefingInput {
     BriefingInput { user_name: Some(first_name(s)), date_label: briefing_date_label(crate::ui::inbox::now(s)), threads }
 }
 
+/// Whether the open message body is short enough that the AI summary should collapse to one line
+/// by default (leaving more vertical room for the message itself).
+pub fn is_open_message_short(body: &Body, meta: &MessageMeta) -> bool {
+    let raw = body.text.as_deref().unwrap_or(&meta.snippet);
+    let (visible, _) = crate::reader_state::split_quoted_text(raw);
+    let trimmed = visible.trim();
+    let non_empty_lines = trimmed.lines().filter(|l| !l.trim().is_empty()).count();
+    trimmed.chars().count() < SHORT_OPEN_BODY_CHARS && non_empty_lines < 4
+}
+
+/// Loads device-only per-thread AI summary collapse/read preferences from the local store.
+pub fn load_summary_prefs(store: &pm_store::Store) -> HashMap<ThreadId, SummaryThreadPref> {
+    store
+        .kv_json::<HashMap<String, SummaryThreadPref>>(crate::account::keys::AI_SUMMARY_PREFS)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(k, v)| (ThreadId::new(k), v))
+        .collect()
+}
+
+/// Serializes per-thread AI summary preferences into a bounded JSON map for device-only storage.
+pub fn encode_summary_prefs(prefs: &HashMap<ThreadId, SummaryThreadPref>) -> HashMap<String, SummaryThreadPref> {
+    let mut entries: Vec<(&ThreadId, SummaryThreadPref)> = prefs.iter().map(|(k, &v)| (k, v)).collect();
+    if entries.len() > MAX_SUMMARY_PREFS {
+        // Keep explicit user choices first when trimming to the cap.
+        entries.sort_by_key(|(k, v)| (matches!(v, SummaryThreadPref::Read), k.as_str()));
+        entries.truncate(MAX_SUMMARY_PREFS);
+    }
+    entries.into_iter().map(|(k, v)| (k.as_str().to_owned(), v)).collect()
+}
+
 impl AppState {
     /// Applies runtime availability and the Privacy toggle (`prefs.privacy.ai_summaries`).
     pub fn set_ai_status(&mut self, availability: Availability, enabled: bool) {
@@ -281,10 +344,49 @@ impl AppState {
         true
     }
 
-    /// Collapses or expands the summary card body when clicking its header strip.
+    /// Collapses or expands the summary card body when clicking its header strip, persisting the
+    /// choice per thread on this device only.
     pub fn toggle_ai_summary_collapsed(&mut self) {
         if self.ai.active() {
             self.ai.summary_collapsed = !self.ai.summary_collapsed;
+            if let Some(thread) = self.selected_item().map(|it| it.meta.thread.clone()) {
+                let pref = if self.ai.summary_collapsed { SummaryThreadPref::Collapsed } else { SummaryThreadPref::Expanded };
+                self.ai.summary_prefs.insert(thread, pref);
+                if !self.sample {
+                    crate::worker::save_ai_summary_prefs(encode_summary_prefs(&self.ai.summary_prefs));
+                }
+            }
+        }
+    }
+
+    /// Sets `ai.summary_collapsed` for the newly opened thread:
+    /// - honors an explicit user choice (`Collapsed` / `Expanded`) persisted per thread;
+    /// - collapses to one line by default if the summary was already read (`Read`), if the thread
+    ///   is short (< 4 messages), or if the open message is short;
+    /// - expands on first open of a long thread with a substantive open message, then records
+    ///   `Read` on this device so later opens collapse by default.
+    pub fn apply_ai_summary_collapse_default(&mut self, item: &ListItem) {
+        let gap_count = self.reader.collapse_gap.as_ref().map_or(0, |g| g.count);
+        let total_messages = (self.body.earlier.len() + gap_count + 1).max(item.thread_count as usize);
+        let thread = &item.meta.thread;
+        match self.ai.summary_prefs.get(thread).copied() {
+            Some(SummaryThreadPref::Collapsed) | Some(SummaryThreadPref::Read) => {
+                self.ai.summary_collapsed = true;
+            }
+            Some(SummaryThreadPref::Expanded) => {
+                self.ai.summary_collapsed = false;
+            }
+            None => {
+                let open_short = is_open_message_short(&self.body, &item.meta);
+                let expand = total_messages >= LONG_THREAD_MIN_MESSAGES && !open_short;
+                self.ai.summary_collapsed = !expand;
+                if expand && self.ai.active() && self.ai.summary_open {
+                    self.ai.summary_prefs.insert(thread.clone(), SummaryThreadPref::Read);
+                    if !self.sample {
+                        crate::worker::save_ai_summary_prefs(encode_summary_prefs(&self.ai.summary_prefs));
+                    }
+                }
+            }
         }
     }
 
@@ -330,7 +432,8 @@ impl AppState {
         if self.ai.summaries.contains_key(&item.meta.id) {
             return;
         }
-        let input = build_thread_input(&item, &self.body);
+        let all_earlier = self.ordered_earlier_messages();
+        let input = build_thread_input_with_earlier(&item, &self.body, &all_earlier);
         self.ai.summaries.insert(item.meta.id.clone(), ThreadSummaryState::Loading);
         crate::worker::summarize_thread(item.meta.id, input);
     }
@@ -393,6 +496,7 @@ pub fn sample_reading_summary(s: &mut AppState) {
         third.from = Some(pm_core::Address::new(Some("Mira Santos"), "mira@lakeside.example"));
         third.snippet = "Started the export at 8:10am, still waiting on the download bundle email.".into();
         third.date = crate::sample::now() - 86 * 60;
+        third.flags.seen = true;
         s.body.earlier.push(third);
         s.ai.summaries.insert(
             id,
