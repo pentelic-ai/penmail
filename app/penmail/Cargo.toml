@@ -44,5 +44,12 @@ block2.workspace = true
 objc2-foundation.workspace = true
 objc2-app-kit.workspace = true
 
+[dev-dependencies]
+async-trait.workspace = true
+tempfile.workspace = true
+wiremock.workspace = true
+zeroize.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
 [lints]
 workspace = true

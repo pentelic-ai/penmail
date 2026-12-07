@@ -626,3 +626,107 @@ async fn graph_429_with_long_retry_after_returns_rate_limited() {
         other => panic!("expected RateLimited, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn well_known_is_memoised_and_batch_folds_four_folders_with_fallback() {
+    let (server, p, _) = setup().await;
+    let base = server.uri();
+
+    let wk_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    struct CountJson {
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+        body: Value,
+    }
+    impl Respond for CountJson {
+        fn respond(&self, _: &Request) -> ResponseTemplate {
+            self.hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(self.body.clone())
+        }
+    }
+
+    Mock::given(method("GET"))
+        .and(path("/me/mailFolders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(fixture("folders.json", &base)))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/me/mailFolders/AQMkAArchive/childFolders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(fixture("archive-children.json", &base)))
+        .mount(&server)
+        .await;
+    for (name, id) in [("inbox", "AQMkAInbox"), ("sentitems", "AQMkASent"), ("archive", "AQMkAArchive"), ("deleteditems", "AQMkADeleted")] {
+        Mock::given(method("GET"))
+            .and(path(format!("/me/mailFolders/{name}")))
+            .respond_with(CountJson { hits: wk_hits.clone(), body: json!({ "id": id }) })
+            .mount(&server)
+            .await;
+    }
+
+    let first = p.list_mailboxes().await.unwrap();
+    assert_eq!(wk_hits.load(std::sync::atomic::Ordering::SeqCst), 4);
+    let second = p.list_mailboxes().await.unwrap();
+    assert_eq!(first.len(), second.len());
+    assert_eq!(wk_hits.load(std::sync::atomic::Ordering::SeqCst), 4, "well_known must be memoised");
+
+    // 4 folder deltas fold into a single POST /$batch with relative URLs.
+    let mk_req = |remote: &str, role: MailboxRole| DeltaRequest {
+        mailbox: Mailbox {
+            id: MailboxId::for_remote(&AccountId::new("acc"), remote),
+            account: AccountId::new("acc"),
+            remote_name: remote.into(),
+            name: remote.into(),
+            role,
+            uid_validity: None,
+            unread: 0,
+            total: 0,
+        },
+        state: Default::default(),
+        lowest_uid: None,
+        token: Some(format!("{base}/me/mailFolders/{remote}/messages/delta?$deltatoken=dt-{remote}")),
+        oldest_date: None,
+        oldest_remote_id: None,
+    };
+    let reqs = vec![
+        mk_req("AQMkASent", MailboxRole::Sent),
+        mk_req("AQMkADrafts", MailboxRole::Drafts),
+        mk_req("AQMkAArchive", MailboxRole::Archive),
+        mk_req("AQMkADeleted", MailboxRole::Trash),
+    ];
+
+    Mock::given(method("POST"))
+        .and(path("/$batch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "responses": [
+                {"id": "0", "status": 200, "body": {"value": [], "@odata.deltaLink": format!("{base}/me/mailFolders/AQMkASent/messages/delta?$deltatoken=next-0")}},
+                {"id": "1", "status": 200, "body": {"value": [], "@odata.deltaLink": format!("{base}/me/mailFolders/AQMkADrafts/messages/delta?$deltatoken=next-1")}},
+                {"id": "2", "status": 200, "body": {"value": [], "@odata.deltaLink": format!("{base}/me/mailFolders/AQMkAArchive/messages/delta?$deltatoken=next-2")}},
+                {"id": "3", "status": 200, "body": {"value": [], "@odata.deltaLink": format!("{base}/me/mailFolders/AQMkADeleted/messages/delta?$deltatoken=next-3")}}
+            ]
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+
+    let deltas = p.sync_deltas(&reqs, 200).await.unwrap();
+    assert_eq!(deltas.len(), 4);
+    assert!(deltas.iter().all(Delta::is_empty));
+    assert!(deltas[0].token.as_deref().unwrap().ends_with("next-0"));
+    assert!(deltas[3].token.as_deref().unwrap().ends_with("next-3"));
+
+    // Sequential fallback when /$batch fails with 500.
+    Mock::given(method("POST")).and(path("/$batch")).respond_with(ResponseTemplate::new(500)).mount(&server).await;
+    for remote in ["AQMkASent", "AQMkADrafts", "AQMkAArchive", "AQMkADeleted"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/me/mailFolders/{remote}/messages/delta")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "value": [],
+                "@odata.deltaLink": format!("{base}/me/mailFolders/{remote}/messages/delta?$deltatoken=fallback-{remote}")
+            })))
+            .mount(&server)
+            .await;
+    }
+    let fallback = p.sync_deltas(&reqs, 200).await.unwrap();
+    assert_eq!(fallback.len(), 4);
+    assert!(fallback[0].token.as_deref().unwrap().ends_with("fallback-AQMkASent"));
+    assert!(fallback[3].token.as_deref().unwrap().ends_with("fallback-AQMkADeleted"));
+}

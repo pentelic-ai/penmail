@@ -42,6 +42,42 @@ pub const fn parse_path_status(raw: i32) -> PathStatus {
     }
 }
 
+/// Snapshot of OS network path status plus an interface-set fingerprint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PathSnapshot {
+    pub status: PathStatus,
+    pub interface_fingerprint: u64,
+}
+
+/// Reachability events delivered by [`PathMonitor`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathEvent {
+    /// Path status update (`Satisfied` means online).
+    Status(PathStatus),
+    /// Path stayed `Satisfied`, but its active interface set changed (e.g. Wi-Fi to Ethernet or VPN).
+    PathChanged,
+}
+
+impl PathEvent {
+    /// True when the event represents a currently satisfied route.
+    pub const fn is_online(self) -> bool {
+        matches!(self, Self::Status(PathStatus::Satisfied) | Self::PathChanged)
+    }
+}
+
+/// Classifies a transition from `prev` to `next` into a [`PathEvent`].
+///
+/// Emits [`PathEvent::PathChanged`] when the path remains `Satisfied` across a change in its
+/// interface set (so long-lived push sockets bound to the old interface reconnect at once).
+pub const fn classify_path_transition(prev: Option<PathSnapshot>, next: PathSnapshot) -> PathEvent {
+    match prev {
+        Some(p) if p.status.is_online() && next.status.is_online() && p.interface_fingerprint != next.interface_fingerprint => {
+            PathEvent::PathChanged
+        }
+        _ => PathEvent::Status(next.status),
+    }
+}
+
 /// Live OS reachability monitor. Dropping cancels and releases the underlying `NWPathMonitor`.
 pub struct PathMonitor {
     online: Arc<AtomicBool>,
@@ -57,8 +93,8 @@ impl fmt::Debug for PathMonitor {
 
 impl PathMonitor {
     /// Starts observing OS network path changes, updating `shared_online` on every callback and
-    /// emitting each [`PathStatus`] on the returned channel.
-    pub fn start(shared_online: Arc<AtomicBool>) -> (Self, mpsc::UnboundedReceiver<PathStatus>) {
+    /// emitting each [`PathEvent`] on the returned channel.
+    pub fn start(shared_online: Arc<AtomicBool>) -> (Self, mpsc::UnboundedReceiver<PathEvent>) {
         let (tx, rx) = mpsc::unbounded_channel();
         #[cfg(target_os = "macos")]
         {
@@ -68,7 +104,7 @@ impl PathMonitor {
         #[cfg(not(target_os = "macos"))]
         {
             shared_online.store(true, Ordering::Release);
-            let _ = tx.send(PathStatus::Satisfied);
+            let _ = tx.send(PathEvent::Status(PathStatus::Satisfied));
             (Self { online: shared_online }, rx)
         }
     }
@@ -84,13 +120,13 @@ impl PathMonitor {
 mod mac {
     use std::ffi::{c_char, c_void};
     use std::ptr;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use block2::{Block, RcBlock};
     use tokio::sync::mpsc;
 
-    use super::{PathStatus, parse_path_status};
+    use super::{PathEvent, PathSnapshot, PathStatus, classify_path_transition, parse_path_status};
 
     #[link(name = "Network", kind = "framework")]
     unsafe extern "C" {
@@ -100,12 +136,53 @@ mod mac {
         fn nw_path_monitor_start(monitor: *mut c_void);
         fn nw_path_monitor_cancel(monitor: *mut c_void);
         fn nw_path_get_status(path: *mut c_void) -> i32;
+        fn nw_path_uses_interface_type(path: *mut c_void, interface_type: i32) -> bool;
+        fn nw_path_enumerate_interfaces(path: *mut c_void, enumerate_block: *const Block<dyn Fn(*mut c_void) -> u8>);
+        fn nw_interface_get_index(interface: *mut c_void) -> u32;
+        fn nw_interface_get_type(interface: *mut c_void) -> i32;
         fn nw_release(obj: *mut c_void);
     }
 
     unsafe extern "C" {
         fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> *mut c_void;
         fn dispatch_release(obj: *mut c_void);
+    }
+
+    fn interface_fingerprint(path: *mut c_void) -> u64 {
+        let mut mask: u64 = 0;
+        for t in 0..=4 {
+            // SAFETY: `path` is a valid non-null `nw_path_t` passed by Network.framework.
+            if unsafe { nw_path_uses_interface_type(path, t) } {
+                mask |= 1u64 << (t as u32);
+            }
+        }
+        let entries: Arc<Mutex<Vec<(u32, i32)>>> = Arc::new(Mutex::new(Vec::new()));
+        let entries_cb = entries.clone();
+        let block = RcBlock::new(move |iface: *mut c_void| -> u8 {
+            if !iface.is_null() {
+                // SAFETY: `iface` is a valid `nw_interface_t` provided during enumeration.
+                let idx = unsafe { nw_interface_get_index(iface) };
+                let kind = unsafe { nw_interface_get_type(iface) };
+                if let Ok(mut list) = entries_cb.lock() {
+                    list.push((idx, kind));
+                }
+            }
+            1
+        });
+        // SAFETY: `nw_path_enumerate_interfaces` takes a `NW_NOESCAPE` block and invokes it synchronously.
+        unsafe { nw_path_enumerate_interfaces(path, &*block) };
+        let mut list = entries.lock().map(|g| g.clone()).unwrap_or_default();
+        list.sort_unstable();
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        mix(&mut hash, mask);
+        for (idx, kind) in list {
+            mix(&mut hash, (u64::from(idx) << 32) | (kind as u32 as u64));
+        }
+        hash
     }
 
     pub(super) struct NativeMonitor {
@@ -120,7 +197,7 @@ mod mac {
     unsafe impl Sync for NativeMonitor {}
 
     impl NativeMonitor {
-        pub(super) fn start(online: Arc<AtomicBool>, tx: mpsc::UnboundedSender<PathStatus>) -> Option<Self> {
+        pub(super) fn start(online: Arc<AtomicBool>, tx: mpsc::UnboundedSender<PathEvent>) -> Option<Self> {
             // SAFETY: `nw_path_monitor_create` takes no arguments and returns a retained monitor or NULL.
             let monitor = unsafe { nw_path_monitor_create() };
             if monitor.is_null() {
@@ -133,15 +210,24 @@ mod mac {
                 unsafe { nw_release(monitor) };
                 return None;
             }
+            let prev: Mutex<Option<PathSnapshot>> = Mutex::new(None);
             let handler = RcBlock::new(move |path: *mut c_void| {
-                let status = if path.is_null() {
-                    PathStatus::Invalid
+                let snapshot = if path.is_null() {
+                    PathSnapshot { status: PathStatus::Invalid, interface_fingerprint: 0 }
                 } else {
                     // SAFETY: `path` is a valid non-null `nw_path_t` passed by Network.framework.
-                    parse_path_status(unsafe { nw_path_get_status(path) })
+                    let status = parse_path_status(unsafe { nw_path_get_status(path) });
+                    let fp = if status.is_online() { interface_fingerprint(path) } else { 0 };
+                    PathSnapshot { status, interface_fingerprint: fp }
                 };
-                online.store(status.is_online(), Ordering::Release);
-                let _ = tx.send(status);
+                online.store(snapshot.status.is_online(), Ordering::Release);
+                let event = {
+                    let mut guard = prev.lock().unwrap_or_else(|e| e.into_inner());
+                    let ev = classify_path_transition(*guard, snapshot);
+                    *guard = Some(snapshot);
+                    ev
+                };
+                let _ = tx.send(event);
             });
             // SAFETY: `monitor` and `queue` are valid; `nw_path_monitor_set_update_handler` copies
             // the block before returning; `set_queue` is called before `start`.
@@ -186,17 +272,30 @@ mod tests {
         assert_eq!(parse_path_status(99), PathStatus::Invalid);
     }
 
+    #[test]
+    fn path_changed_emitted_only_when_interface_set_changes_while_online() {
+        let wifi = PathSnapshot { status: PathStatus::Satisfied, interface_fingerprint: 11 };
+        let ethernet = PathSnapshot { status: PathStatus::Satisfied, interface_fingerprint: 22 };
+        let offline = PathSnapshot { status: PathStatus::Unsatisfied, interface_fingerprint: 0 };
+
+        assert_eq!(classify_path_transition(None, wifi), PathEvent::Status(PathStatus::Satisfied));
+        assert_eq!(classify_path_transition(Some(wifi), wifi), PathEvent::Status(PathStatus::Satisfied));
+        assert_eq!(classify_path_transition(Some(wifi), ethernet), PathEvent::PathChanged);
+        assert_eq!(classify_path_transition(Some(ethernet), offline), PathEvent::Status(PathStatus::Unsatisfied));
+        assert_eq!(classify_path_transition(Some(offline), ethernet), PathEvent::Status(PathStatus::Satisfied));
+    }
+
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn nw_path_monitor_delivers_initial_status_and_drops_cleanly() {
         let shared = Arc::new(AtomicBool::new(true));
         let (monitor, mut rx) = PathMonitor::start(shared.clone());
-        let status = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
             .await
             .expect("NWPathMonitor should deliver initial path snapshot")
             .expect("channel should stay open while monitor is alive");
-        assert_eq!(monitor.is_online(), status.is_online());
-        assert_eq!(shared.load(Ordering::Acquire), status.is_online());
+        assert_eq!(monitor.is_online(), ev.is_online());
+        assert_eq!(shared.load(Ordering::Acquire), ev.is_online());
         drop(monitor);
     }
 }

@@ -730,6 +730,25 @@ impl Store {
         Ok(st.query_map([mailbox.as_str()], |r| r.get(0))?.collect::<Result<_, _>>()?)
     }
 
+    /// Subset of `ids` already present in the `messages` table (hidden rows included).
+    pub fn existing_ids(&self, ids: &[MessageId]) -> Result<std::collections::HashSet<MessageId>> {
+        let mut found = std::collections::HashSet::new();
+        if ids.is_empty() {
+            return Ok(found);
+        }
+        // Chunk below SQLite's bind parameter limit (999) for large deltas.
+        for chunk in ids.chunks(500) {
+            let placeholders = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
+            let sql = format!("SELECT id FROM messages WHERE id IN ({placeholders})");
+            let mut st = self.conn.prepare(&sql)?;
+            let params = rusqlite::params_from_iter(chunk.iter().map(MessageId::as_str));
+            for row in st.query_map(params, |r| r.get::<_, String>(0))? {
+                found.insert(MessageId::new(row?));
+            }
+        }
+        Ok(found)
+    }
+
     pub fn message(&self, id: &MessageId) -> Result<MessageMeta> {
         self.conn
             .query_row(&format!("SELECT {MSG_COLS} FROM messages m WHERE m.id = ?1"), [id.as_str()], message_row)

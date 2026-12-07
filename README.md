@@ -21,6 +21,7 @@ Penmail brings Gmail, Google Workspace, Microsoft 365, Outlook, Resend Inboxes, 
 - **Reply as the right you.** The From address locks to the account that received the thread.
 - **Keyboard first.** Every action is one key or ⌘K away.
 - **Your mail stays between you and your provider.** Mail, the search index and mailbox sign-ins stay on your Mac, with credentials in the macOS Keychain. Mail never passes through Pentelic servers.
+- **Instant where it's free, cheap where it isn't.** IMAP stays connected with IDLE (10 min keepalive, TCP keepalive, immediate reconnect on wake and network changes). Microsoft 365 and Resend check on an activity-tiered cadence (10 s while key, 60 s in the background on AC, 120 s on battery, 300 s in Low Power Mode, paused while asleep), with immediate focus and wake kicks and zero UI reloads on empty deltas.
 
 ## Accounts and pricing
 

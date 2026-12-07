@@ -182,6 +182,21 @@ pub struct DeltaRequest {
     pub oldest_remote_id: Option<String>,
 }
 
+/// Provider rate-limit hint parsed from HTTP response headers (e.g. Resend `ratelimit-*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Backpressure {
+    pub remaining: u32,
+    pub limit: u32,
+    pub reset_secs: Option<u64>,
+}
+
+impl Backpressure {
+    /// True when fewer than 20 % of the rate-limit window remains.
+    pub const fn should_slow_down(self) -> bool {
+        self.limit > 0 && (self.remaining as u64) * 5 < (self.limit as u64)
+    }
+}
+
 /// What changed in a mailbox since the last sync.
 #[derive(Debug, Clone, Default)]
 pub struct Delta {
@@ -207,8 +222,10 @@ pub struct Delta {
     /// range that aren't listed were expunged.
     pub present: Option<Vec<u32>>,
     pub backfill_done: Option<bool>,
-    /// A new delta token (Graph).
+    /// A new delta token (Graph / Resend).
     pub token: Option<String>,
+    /// Optional rate-limit backpressure hint reported by the provider.
+    pub backpressure: Option<Backpressure>,
     /// How this delta was computed, for logs and tests.
     pub mode: SyncMode,
 }
@@ -241,6 +258,22 @@ impl Delta {
             auth_results: b.auth_results,
             ..Self::default()
         }
+    }
+
+    /// True when this delta carries no message, flag, removal, or coverage changes.
+    /// A refreshed sync `token` (e.g. a Graph `@odata.deltaLink`) alone does not make a delta
+    /// non-empty, allowing callers to persist tokens lazily without reloading the UI.
+    pub fn is_empty(&self) -> bool {
+        self.messages.is_empty()
+            && self.bodies.is_empty()
+            && self.attachments.is_empty()
+            && self.auth_results.is_empty()
+            && self.flags.is_empty()
+            && self.vanished.is_empty()
+            && self.removed_ids.is_empty()
+            && self.present.is_none()
+            && self.backfill_done.is_none()
+            && self.server_total.is_none()
     }
 }
 
@@ -325,6 +358,8 @@ pub struct SyncReport {
 pub enum Change {
     /// Something changed in the watched mailbox: sync it again.
     MailboxChanged,
+    /// A push doorbell (e.g. Exchange Online IMAP IDLE) rang; run the provider's inbox delta.
+    Ring,
     /// No news before the keep-alive timeout; re-enter IDLE.
     Timeout,
     /// Stopped from outside.
@@ -386,6 +421,12 @@ pub trait Provider: Send + Sync {
             out.push(Delta::from_batch(self.fetch_recent(&r.mailbox, window).await?));
         }
         Ok(out)
+    }
+
+    /// Brings a single mailbox (typically Inbox) up to date. Default delegates to `sync_deltas`.
+    async fn sync_inbox(&self, req: &DeltaRequest, window: u32) -> Result<Delta> {
+        let mut deltas = self.sync_deltas(std::slice::from_ref(req), window).await?;
+        deltas.pop().ok_or_else(|| Error::Other("provider returned no delta".into()))
     }
 
     /// Up to `batch` headers older than what's stored (below `req.lowest_uid`, or continuing a
@@ -638,7 +679,23 @@ pub fn graph_for(account: &Account, secrets: &pm_crypto::keychain::Shared) -> Re
 }
 
 pub fn provider_for(account: &Account, secrets: &pm_crypto::keychain::Shared) -> Result<Box<dyn Provider>> {
+    provider_for_with_client(account, secrets, None)
+}
+
+/// Builds the provider for an account, optionally reusing a shared `reqwest::Client` for warm
+/// HTTP/2 connection pooling.
+pub fn provider_for_with_client(
+    account: &Account,
+    secrets: &pm_crypto::keychain::Shared,
+    http: Option<reqwest::Client>,
+) -> Result<Box<dyn Provider>> {
     use pm_core::ProviderKind as K;
+    let client = |shared: Option<reqwest::Client>| -> Result<reqwest::Client> {
+        match shared {
+            Some(c) => Ok(c),
+            None => reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).build().map_err(|e| Error::Other(e.to_string())),
+        }
+    };
     match account.provider {
         K::Imap => {
             let settings = account.imap.clone().ok_or(Error::NoSettings)?;
@@ -650,8 +707,7 @@ pub fn provider_for(account: &Account, secrets: &pm_crypto::keychain::Shared) ->
             Ok(Box::new(imap::ImapProvider::new(account.id.clone(), settings, password).with_pinned_sha256(pinned)))
         }
         K::Graph => {
-            let http =
-                reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).build().map_err(|e| Error::Other(e.to_string()))?;
+            let http = client(http)?;
             let tokens = graph::oauth::TokenSource::new(
                 http.clone(),
                 graph::oauth::token_url(),
@@ -666,8 +722,7 @@ pub fn provider_for(account: &Account, secrets: &pm_crypto::keychain::Shared) ->
                 .get(&account.credential_service(), &account.email, pm_crypto::keychain::Scope::Device)?
                 .ok_or(Error::NoCredentials)?;
             let key = String::from_utf8(key.to_vec()).map_err(|_| Error::NoCredentials)?;
-            let http =
-                reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).build().map_err(|e| Error::Other(e.to_string()))?;
+            let http = client(http)?;
             // An account's addresses: its own plus any extra receiving addresses (identities).
             let mut addresses = vec![account.email.clone()];
             addresses.extend(account.aliases.iter().cloned());

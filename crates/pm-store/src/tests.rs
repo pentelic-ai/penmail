@@ -1297,3 +1297,20 @@ fn count_list_and_paginated_ids_support_subfilters_and_search() {
     let s_ids = s.search_ids_at(&q, 1_700_010_000, &[a2.id], 2, 3).unwrap();
     assert_eq!(s_ids.len(), 3);
 }
+
+#[test]
+fn existing_ids_returns_only_stored_messages() {
+    let s = seeded();
+    assert!(s.existing_ids(&[]).unwrap().is_empty());
+
+    let inb = inbox("a1");
+    let present1 = MessageId::imap(&inb.id, 7, 1);
+    let present3 = MessageId::imap(&inb.id, 7, 3);
+    let absent = MessageId::new("a1/graph/not-stored");
+
+    let found = s.existing_ids(&[present1.clone(), absent.clone(), present3.clone()]).unwrap();
+    assert_eq!(found.len(), 2);
+    assert!(found.contains(&present1));
+    assert!(found.contains(&present3));
+    assert!(!found.contains(&absent));
+}

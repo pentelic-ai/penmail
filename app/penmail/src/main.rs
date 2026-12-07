@@ -8,6 +8,7 @@
 //! Headless runs use sample data and never touch the network or the Keychain.
 
 mod account;
+mod activity;
 mod ai;
 mod cmd_scenes;
 mod compose;
@@ -846,6 +847,11 @@ fn sync_macos_chrome(s: &mut AppState) {
         macos::dock::apply(badge);
     }
     macos::tray::update_title(s, needs_reply, has_err);
+    let pairing_watch = !s.sample
+        && (s.settings.as_ref().is_some_and(|st| st.section == settings::Section::Devices)
+            || s.approval.is_some()
+            || matches!(s.vault, encryption::Vault::Unlock(_)));
+    worker::set_pairing_watch_active(pairing_watch);
     if let Some(handle) = MAIN_HANDLE.get() {
         macos::menus::sync_menus(handle, s);
     }
@@ -978,6 +984,8 @@ fn main() -> std::process::ExitCode {
         })
         .standard_menus()
         .keep_running()
+        .on_focus(|_, focused, _| worker::set_focus(focused))
+        .on_power(|_, ev, _| worker::power(ev))
         .on_close(|s, tx| {
             if !s.macos.notify.keep_menu_bar_running {
                 tx.quit();
@@ -1094,5 +1102,7 @@ fn main() -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 
+#[cfg(test)]
+mod sync_tests;
 #[cfg(test)]
 mod tests;

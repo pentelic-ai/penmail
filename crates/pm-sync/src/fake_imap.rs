@@ -36,6 +36,10 @@ struct Inner {
     appended: Vec<AppendedMessage>,
     moved: Vec<(String, u32, String)>,
     append_fault: AppendFault,
+    logins: usize,
+    idle_count: usize,
+    idle_entered: Arc<tokio::sync::Notify>,
+    inbox_changed: Arc<tokio::sync::Notify>,
 }
 
 /// An in-memory IMAP4rev1 server that speaks real wire protocol over `tokio::io::duplex`.
@@ -63,6 +67,10 @@ impl FakeImap {
                 appended: Vec::new(),
                 moved: Vec::new(),
                 append_fault: AppendFault::None,
+                logins: 0,
+                idle_count: 0,
+                idle_entered: Arc::new(tokio::sync::Notify::new()),
+                inbox_changed: Arc::new(tokio::sync::Notify::new()),
             })),
         }
     }
@@ -74,13 +82,43 @@ impl FakeImap {
         }
     }
 
-    /// Inserts a raw RFC 5322 message with `uid` into `mailbox`.
+    /// Inserts a raw RFC 5322 message with `uid` into `mailbox` (and wakes any IDLE session on INBOX).
     pub fn insert_message(&self, mailbox: &str, uid: u32, raw: Vec<u8>) {
-        if let Ok(mut g) = self.inner.lock() {
+        let notify = if let Ok(mut g) = self.inner.lock() {
             g.mailboxes.entry(mailbox.to_owned()).or_default().insert(uid, raw);
             if uid >= g.next_uid {
                 g.next_uid = uid + 1;
             }
+            mailbox.eq_ignore_ascii_case("INBOX").then(|| g.inbox_changed.clone())
+        } else {
+            None
+        };
+        if let Some(n) = notify {
+            n.notify_waiters();
+        }
+    }
+
+    /// Number of IMAP `LOGIN` commands handled so far.
+    pub fn login_count(&self) -> usize {
+        self.inner.lock().map(|g| g.logins).unwrap_or(0)
+    }
+
+    /// Number of IMAP `IDLE` commands entered so far.
+    pub fn idle_count(&self) -> usize {
+        self.inner.lock().map(|g| g.idle_count).unwrap_or(0)
+    }
+
+    /// Waits until at least `target` IDLE sessions have entered the idling state.
+    pub async fn wait_for_idle(&self, target: usize) {
+        loop {
+            let notify = {
+                let Ok(g) = self.inner.lock() else { return };
+                if g.idle_count >= target {
+                    return;
+                }
+                g.idle_entered.clone()
+            };
+            notify.notified().await;
         }
     }
 
@@ -159,6 +197,61 @@ fn parse_first_arg(rest: &str) -> (String, &str) {
     }
 }
 
+fn parse_uid_set(spec: &str, all: &[u32]) -> Vec<u32> {
+    let mut out = Vec::new();
+    for part in spec.split(',') {
+        let p = part.trim();
+        if let Some((a, b)) = p.split_once(':') {
+            let start: u32 = a.trim().parse().unwrap_or(1);
+            let end: u32 = if b.trim() == "*" { u32::MAX } else { b.trim().parse().unwrap_or(start) };
+            let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
+            for &u in all {
+                if u >= lo && u <= hi && !out.contains(&u) {
+                    out.push(u);
+                }
+            }
+        } else if let Ok(u) = p.parse::<u32>()
+            && all.contains(&u)
+            && !out.contains(&u)
+        {
+            out.push(u);
+        }
+    }
+    out
+}
+
+fn header_slice(raw: &[u8]) -> &[u8] {
+    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        &raw[..pos + 4]
+    } else if let Some(pos) = raw.windows(2).position(|w| w == b"\n\n") {
+        &raw[..pos + 2]
+    } else {
+        raw
+    }
+}
+
+async fn write_fetch_entries<W: AsyncWriteExt + Unpin>(wr: &mut W, entries: &[(usize, u32, Vec<u8>)], query: &str) -> std::io::Result<()> {
+    let upper = query.to_ascii_uppercase();
+    for (seq, uid, raw) in entries {
+        if upper.contains("HEADER") {
+            let hdr = header_slice(raw);
+            wr.write_all(
+                format!("* {seq} FETCH (UID {uid} FLAGS () RFC822.SIZE {} BODY[HEADER] {{{}}}\r\n", raw.len(), hdr.len()).as_bytes(),
+            )
+            .await?;
+            wr.write_all(hdr).await?;
+            wr.write_all(b")\r\n").await?;
+        } else if upper.contains("BODY.PEEK[]") || upper.contains("BODY[]") {
+            wr.write_all(format!("* {seq} FETCH (UID {uid} BODY[] {{{}}}\r\n", raw.len()).as_bytes()).await?;
+            wr.write_all(raw).await?;
+            wr.write_all(b")\r\n").await?;
+        } else {
+            wr.write_all(format!("* {seq} FETCH (UID {uid} FLAGS ())\r\n").as_bytes()).await?;
+        }
+    }
+    Ok(())
+}
+
 async fn serve_session(stream: tokio::io::DuplexStream, state: Arc<Mutex<Inner>>) -> std::io::Result<()> {
     let (rd, mut wr) = tokio::io::split(stream);
     let mut reader = BufReader::new(rd);
@@ -181,10 +274,13 @@ async fn serve_session(stream: tokio::io::DuplexStream, state: Arc<Mutex<Inner>>
         let (cmd, args) = rest.split_once(' ').unwrap_or((rest, ""));
         match cmd.to_ascii_uppercase().as_str() {
             "LOGIN" => {
+                if let Ok(mut g) = state.lock() {
+                    g.logins += 1;
+                }
                 wr.write_all(format!("{tag} OK LOGIN completed\r\n").as_bytes()).await?;
             }
             "CAPABILITY" => {
-                wr.write_all(b"* CAPABILITY IMAP4rev1 MOVE UIDPLUS\r\n").await?;
+                wr.write_all(b"* CAPABILITY IMAP4rev1 MOVE UIDPLUS IDLE\r\n").await?;
                 wr.write_all(format!("{tag} OK CAPABILITY completed\r\n").as_bytes()).await?;
             }
             "LIST" => {
@@ -204,22 +300,76 @@ async fn serve_session(stream: tokio::io::DuplexStream, state: Arc<Mutex<Inner>>
             }
             "EXAMINE" | "SELECT" => {
                 selected = unquote(args);
-                let exists = state.lock().ok().and_then(|g| g.mailboxes.get(&selected).map(BTreeMap::len)).unwrap_or(0);
+                let (exists, uid_next) = state
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.mailboxes.get(&selected).map(|m| (m.len(), m.keys().next_back().map(|u| u + 1).unwrap_or(1))))
+                    .unwrap_or((0, 1));
                 wr.write_all(format!("* {exists} EXISTS\r\n").as_bytes()).await?;
                 wr.write_all(b"* OK [UIDVALIDITY 1] UIDs valid\r\n").await?;
+                wr.write_all(format!("* OK [UIDNEXT {uid_next}] Predicted next UID\r\n").as_bytes()).await?;
                 wr.write_all(b"* FLAGS (\\Seen \\Flagged \\Deleted \\Draft \\Answered)\r\n").await?;
                 wr.write_all(format!("{tag} OK [READ-WRITE] {cmd} completed\r\n").as_bytes()).await?;
+            }
+            "IDLE" => {
+                wr.write_all(b"+ idling\r\n").await?;
+                wr.flush().await?;
+                let (idle_entered, inbox_changed) = {
+                    let Ok(mut g) = state.lock() else { break };
+                    g.idle_count += 1;
+                    (g.idle_entered.clone(), g.inbox_changed.clone())
+                };
+                idle_entered.notify_waiters();
+                let mut done_line = String::new();
+                loop {
+                    done_line.clear();
+                    tokio::select! {
+                        res = reader.read_line(&mut done_line) => {
+                            let n = res?;
+                            if n == 0 {
+                                return Ok(());
+                            }
+                            if done_line.trim().eq_ignore_ascii_case("DONE") {
+                                wr.write_all(format!("{tag} OK IDLE terminated\r\n").as_bytes()).await?;
+                                break;
+                            }
+                        }
+                        () = inbox_changed.notified() => {
+                            let exists = state.lock().ok().and_then(|g| g.mailboxes.get(&selected).map(BTreeMap::len)).unwrap_or(0);
+                            wr.write_all(format!("* {exists} EXISTS\r\n").as_bytes()).await?;
+                            wr.flush().await?;
+                        }
+                    }
+                }
+            }
+            "FETCH" => {
+                let (seq_tok, query) = args.split_once(' ').unwrap_or((args, ""));
+                let entries: Vec<(usize, u32, Vec<u8>)> = state
+                    .lock()
+                    .ok()
+                    .and_then(|g| {
+                        let m = g.mailboxes.get(&selected)?;
+                        let all: Vec<(usize, u32, Vec<u8>)> = m.iter().enumerate().map(|(i, (&u, raw))| (i + 1, u, raw.clone())).collect();
+                        let seqs: Vec<u32> = (1..=all.len() as u32).collect();
+                        let wanted = parse_uid_set(seq_tok, &seqs);
+                        Some(all.into_iter().filter(|(seq, _, _)| wanted.contains(&(*seq as u32))).collect())
+                    })
+                    .unwrap_or_default();
+                write_fetch_entries(&mut wr, &entries, query).await?;
+                wr.write_all(format!("{tag} OK FETCH completed\r\n").as_bytes()).await?;
             }
             "UID" => {
                 let (sub, sub_args) = args.split_once(' ').unwrap_or((args, ""));
                 match sub.to_ascii_uppercase().as_str() {
                     "SEARCH" => {
-                        let hits: Vec<u32> = if let Some(u_str) = sub_args.strip_prefix("UID ") {
-                            let target: u32 = u_str.trim().parse().unwrap_or(0);
+                        let hits: Vec<u32> = if let Some(spec) = sub_args.strip_prefix("UID ") {
                             state
                                 .lock()
                                 .ok()
-                                .and_then(|g| g.mailboxes.get(&selected).filter(|m| m.contains_key(&target)).map(|_| vec![target]))
+                                .and_then(|g| {
+                                    let keys: Vec<u32> = g.mailboxes.get(&selected)?.keys().copied().collect();
+                                    Some(parse_uid_set(spec.trim(), &keys))
+                                })
                                 .unwrap_or_default()
                         } else {
                             state
@@ -237,14 +387,24 @@ async fn serve_session(stream: tokio::io::DuplexStream, state: Arc<Mutex<Inner>>
                         wr.write_all(format!("{tag} OK SEARCH completed\r\n").as_bytes()).await?;
                     }
                     "FETCH" => {
-                        let (uid_tok, _) = sub_args.split_once(' ').unwrap_or((sub_args, ""));
-                        let uid: u32 = uid_tok.trim().parse().unwrap_or(0);
-                        let raw = state.lock().ok().and_then(|g| g.mailboxes.get(&selected).and_then(|m| m.get(&uid).cloned()));
-                        if let Some(bytes) = raw {
-                            wr.write_all(format!("* 1 FETCH (UID {uid} BODY[] {{{}}}\r\n", bytes.len()).as_bytes()).await?;
-                            wr.write_all(&bytes).await?;
-                            wr.write_all(b")\r\n").await?;
-                        }
+                        let (uid_tok, query) = sub_args.split_once(' ').unwrap_or((sub_args, ""));
+                        let entries: Vec<(usize, u32, Vec<u8>)> = state
+                            .lock()
+                            .ok()
+                            .and_then(|g| {
+                                let m = g.mailboxes.get(&selected)?;
+                                let keys: Vec<u32> = m.keys().copied().collect();
+                                let wanted = parse_uid_set(uid_tok.trim(), &keys);
+                                Some(
+                                    m.iter()
+                                        .enumerate()
+                                        .filter(|(_, (u, _))| wanted.contains(u))
+                                        .map(|(i, (&u, raw))| (i + 1, u, raw.clone()))
+                                        .collect(),
+                                )
+                            })
+                            .unwrap_or_default();
+                        write_fetch_entries(&mut wr, &entries, query).await?;
                         wr.write_all(format!("{tag} OK FETCH completed\r\n").as_bytes()).await?;
                     }
                     "MOVE" => {
