@@ -161,6 +161,7 @@ mod tests {
     fn rt(setup: fn(&mut AppState)) -> Runtime<AppState> {
         let mut s = AppState::new();
         setup(&mut s);
+        crate::theme::ensure_test_fonts();
         let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
         rt.on_key = Some(crate::on_key);
         rt.poll = Some(crate::poll);

@@ -4,7 +4,7 @@
 //!
 //! Folder drag-to-reorder lives in A's sidebar tree (`ui/inbox/sidebar.rs::tree_item`).
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use pm_core::{AccountId, MailboxId, MailboxRole, MessageId};
 use rune::{Drag, Phase, Tx, WakeKey};
@@ -126,8 +126,8 @@ pub struct RowDrag {
     pub pointer: [f32; 2],
     /// Resolved drop destination under the pointer, if any.
     pub target: Option<DropTarget>,
-    /// Collapsed account currently hovered, with start timestamp for 400 ms auto-expand.
-    pub hover_collapsed: Option<(AccountId, Instant)>,
+    /// Collapsed account currently hovered, with start timestamp on `Tx::clock` for 400 ms auto-expand.
+    pub hover_collapsed: Option<(AccountId, f64)>,
 }
 
 /// Active drag state embedded in `MacosState`.
@@ -234,7 +234,7 @@ pub fn handle_row_drag(message_id: MessageId, s: &mut AppState, d: &mut Drag, tx
                     match (hovered_acct, &drag.hover_collapsed) {
                         (Some(acct), Some((prev, _))) if prev == &acct => {}
                         (Some(acct), _) => {
-                            drag.hover_collapsed = Some((acct, Instant::now()));
+                            drag.hover_collapsed = Some((acct, tx.clock()));
                             tx.wake_after_key(WakeKey::new(7), AUTO_EXPAND_DELAY);
                         }
                         (None, _) => {
@@ -270,12 +270,12 @@ pub fn poll_auto_expand(s: &mut AppState, tx: &mut Tx) -> bool {
         drag.hover_collapsed = None;
         return false;
     }
-    let elapsed = since.elapsed();
-    if elapsed >= AUTO_EXPAND_DELAY {
+    let left = since + AUTO_EXPAND_DELAY.as_secs_f64() - tx.clock();
+    if left <= 0.0 {
         drag.hover_collapsed = None;
         s.expand_account(&acct);
         return true;
     }
-    tx.wake_after_key(WakeKey::new(7), AUTO_EXPAND_DELAY.saturating_sub(elapsed));
+    tx.wake_after_key(WakeKey::new(7), Duration::from_secs_f64(left));
     false
 }

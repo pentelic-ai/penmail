@@ -1922,6 +1922,7 @@ mod tests {
         let svc = StoreService::start(tmp.path().to_path_buf(), key, sink).unwrap();
 
         let (wake_tx, wake_rx) = mpsc::channel::<()>();
+        crate::theme::ensure_test_fonts();
         let mut rt = rune::Runtime::new(AppState::new(), crate::ui::view, (1440.0, 900.0), rune::Env::default());
         rt.state.phase = crate::state::Phase::Inbox;
         rt.state.clock_now = Some(1_701_000_000);

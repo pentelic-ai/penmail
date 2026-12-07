@@ -307,6 +307,24 @@ pub static FONTS: &[&[u8]] = &[
 ];
 pub const FAMILIES: (&str, &str) = ("Inter", "OpenMono");
 
+/// Registers every bundled app font into Rune's process-wide font registry once before any test
+/// `Runtime` is constructed, so parallel tests never observe mid-run font arrivals that trigger
+/// unrequested relayouts and layout animations.
+#[cfg(test)]
+pub(crate) fn ensure_test_fonts() -> &'static [String] {
+    static FAMILIES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    FAMILIES.get_or_init(|| {
+        let mut families = Vec::new();
+        for bytes in FONTS {
+            families.extend(rune::text::add_font(*bytes));
+        }
+        // Apply the arrived faces to Rune's shared default collection inside the OnceLock so
+        // concurrent test runtimes start already caught up on `full_faces::COUNT`.
+        let _ = rune::text::TextSystem::default();
+        families
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
