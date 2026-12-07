@@ -1,15 +1,17 @@
-//! The HTML mail reader: a sandboxed `WKWebView` placed as a child `NSView` of the app window's
-//! content view, its frame following a UI-drawn rect. Proven in the Rune spike
+//! The HTML mail reader: a sandboxed `WKWebView` hosted inside a clipped container `NSView`
+//! attached to the app window's content view, its frame following a UI-drawn slot rect and
+//! clipped to the reading pane's visible scroll viewport. Proven in the Rune spike
 //! (`spike/rune/REPORT.md`, branch `spike/rune`).
 //!
 //! Attaching (Rune):
-//! - `App::on_window` → `WindowHandle::with_raw_handle` gives the AppKit `ns_view` (winit's
+//! - `App::on_window` -> `WindowHandle::with_raw_handle` gives the AppKit `ns_view` (winit's
 //!   `WinitView`, flipped, so window points are the subview frame directly). Call [`attach`].
 //! - Each drawn frame, `App::on_frame_drawn` reads the slot's drawn rect (`rt.presented(key)`)
-//!   and calls [`set_frame`]. Use the *drawn* rect, not the layout target, or the view jumps to
-//!   the end of a spring for a frame.
+//!   and the reader's visible scroll viewport clip rect and calls [`set_frame`]. Use *drawn*
+//!   rects, not layout targets, or the view jumps to the end of a spring for a frame.
 //! - Nothing drawn by the UI can sit over the webview (it's an AppKit view above the Metal
-//!   layer): hide it with [`set_visible`] while a sheet or popover covers the reader.
+//!   layer): clip it to the visible reader viewport and hide it with [`set_visible`] while a
+//!   sheet or popover covers the reader.
 //!
 //! Security, each checked by the spike's beacon test (0 requests protected vs 5 unprotected):
 //! - JavaScript off (`WKWebpagePreferences.allowsContentJavaScript = NO`), no window opening.
@@ -33,8 +35,8 @@ use objc2_app_kit::{NSColor, NSEvent, NSMenu, NSMenuItem, NSView, NSWorkspace};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSError, NSString, NSURL, ns_string};
 use objc2_web_kit::{
-    WKContentRuleList, WKContentRuleListStore, WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationType,
-    WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWebpagePreferences, WKWebsiteDataStore, WKWindowFeatures,
+    WKContentRuleList, WKContentRuleListStore, WKNavigation, WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate,
+    WKNavigationType, WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWebpagePreferences, WKWebsiteDataStore, WKWindowFeatures,
 };
 
 /// Blocks every load except inline `data:`/`about:`/`cid:` URLs. WebKit's rule regexes don't
@@ -73,20 +75,115 @@ pub enum ContextAction {
     CopyMessageLink,
 }
 
+/// Computed container and webview frames for [`set_frame`].
+///
+/// The container sits at the exact visible intersection of `slot` and `clip` in window points
+/// (top-left origin), so clipped-away areas never intercept clicks or scroll events. The webview
+/// sits inside the flipped container offset by `slot.origin - container.origin` at `slot`'s full
+/// size, so scrolling keeps the document aligned pixel-for-pixel while clipping at every edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewFrames {
+    /// Clipped container (`PenmailClipView`) frame in `WinitView` coordinates `[x, y, w, h]`.
+    pub container: [f32; 4],
+    /// WebView frame inside `PenmailClipView` (flipped top-left origin) `[x, y, w, h]`.
+    pub web: [f32; 4],
+}
+
+/// Computes the clipped container frame and offset webview frame from `slot` and `clip` (both
+/// `[x, y, w, h]` in window points, top-left origin). Returns `None` when either rect is empty,
+/// non-finite, or they do not intersect by at least 1 pt on each axis.
+pub fn compute_view_frames(slot: [f32; 4], clip: [f32; 4]) -> Option<ViewFrames> {
+    if !slot.iter().all(|v| v.is_finite()) || !clip.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let [sx, sy, sw, sh] = slot;
+    let [cx, cy, cw, ch] = clip;
+    if sw < 1.0 || sh < 1.0 || cw < 1.0 || ch < 1.0 {
+        return None;
+    }
+    let vx0 = sx.max(cx);
+    let vy0 = sy.max(cy);
+    let vx1 = (sx + sw).min(cx + cw);
+    let vy1 = (sy + sh).min(cy + ch);
+    let vw = vx1 - vx0;
+    let vh = vy1 - vy0;
+    if vw < 1.0 || vh < 1.0 {
+        return None;
+    }
+    Some(ViewFrames { container: [vx0, vy0, vw, vh], web: [sx - vx0, sy - vy0, sw, sh] })
+}
+
+/// Measured layout and scroll dimensions of the loaded HTML document.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScrollMetrics {
+    pub content_height: f32,
+    pub slot_height: f32,
+    pub content_width: f32,
+    pub client_width: f32,
+    pub scroll_y: f32,
+}
+
+/// Decides whether a macOS `scrollWheel:` event (`scrollingDeltaX`, `scrollingDeltaY`) over the
+/// webview should be forwarded directly to the host Rune view (`reader-scroll`) instead of being
+/// consumed by `WKWebView`.
+///
+/// - When the HTML body fits vertically in its slot (the normal full-content-height mode) or
+///   metrics have not arrived yet, vertical scrolling always goes straight to `reader-scroll`.
+/// - Horizontal scrolls stay with `WKWebView` only when the HTML actually overflows horizontally.
+/// - For capped ultra-tall HTML bodies (`content_height > slot_height`), scrolls past the top or
+///   bottom boundary hand off cleanly to `reader-scroll` so there is never a double-scroll trap.
+pub fn should_forward_wheel(dx: f64, dy: f64, m: ScrollMetrics) -> bool {
+    const EPS: f32 = 2.0;
+    let horiz_overflow = m.content_width > m.client_width + EPS;
+    if horiz_overflow && dx.abs() > dy.abs() {
+        return false;
+    }
+    if m.content_height <= 0.0 || m.slot_height <= 0.0 || m.content_height <= m.slot_height + EPS {
+        return true;
+    }
+    // Tall capped document: macOS `scrollingDeltaY > 0` moves content down (scrolls up toward 0);
+    // `scrollingDeltaY < 0` moves content up (scrolls down toward `max_y`).
+    let max_y = (m.content_height - m.slot_height).max(0.0);
+    if dy > 0.0 && m.scroll_y <= 1.0 {
+        return true;
+    }
+    if dy < 0.0 && m.scroll_y >= max_y - 1.0 {
+        return true;
+    }
+    false
+}
+
+/// Parses `"height,scrollWidth,clientWidth,scrollY"` returned by the host-side layout probe.
+fn parse_content_metrics(raw: &str) -> Option<(f32, f32, f32, f32)> {
+    let mut parts = raw.trim().split(',');
+    let h: f32 = parts.next()?.trim().parse().ok()?;
+    let sw: f32 = parts.next()?.trim().parse().ok()?;
+    let cw: f32 = parts.next()?.trim().parse().ok()?;
+    let sy: f32 = parts.next()?.trim().parse().ok()?;
+    if ![h, sw, cw, sy].iter().all(|v| v.is_finite() && *v >= 0.0) {
+        return None;
+    }
+    Some((h, sw, cw, sy))
+}
+
 type ExitHook = Option<Box<dyn Fn(bool)>>;
 type ContextMenuHook = Option<Box<dyn Fn(ContextAction)>>;
+type ContentHeightHook = Option<Box<dyn Fn(f32)>>;
 
 thread_local! {
     static READER: RefCell<Option<Reader>> = const { RefCell::new(None) };
-    static LAST: Cell<[f32; 4]> = const { Cell::new([0.0; 4]) };
+    static LAST: Cell<([f32; 4], [f32; 4])> = const { Cell::new(([0.0; 4], [0.0; 4])) };
+    static LAST_FRAMES: Cell<Option<ViewFrames>> = const { Cell::new(None) };
     static HIDDEN: Cell<bool> = const { Cell::new(false) };
     static THEME: Cell<crate::Theme> = const { Cell::new(crate::Theme::Dark) };
     static ON_EXIT: RefCell<ExitHook> = const { RefCell::new(None) };
     static ON_CONTEXT: RefCell<ContextMenuHook> = const { RefCell::new(None) };
+    static ON_HEIGHT: RefCell<ContentHeightHook> = const { RefCell::new(None) };
     static MENU_TARGET: RefCell<Option<Retained<MenuTarget>>> = const { RefCell::new(None) };
 }
 
 struct Reader {
+    clip: Retained<PenmailClipView>,
     web: Retained<PenmailWebView>,
     delegate: Retained<Delegate>,
     block_rules: Option<Retained<WKContentRuleList>>,
@@ -98,6 +195,16 @@ struct Reader {
     loaded_body: Option<String>,
     loaded_theme: Option<crate::Theme>,
     loaded_allow_images: bool,
+    did_finish_load: bool,
+    metrics: ScrollMetrics,
+    last_measured_width: f32,
+    last_reported_height: Option<f32>,
+}
+
+/// Registers a callback invoked on the main thread when the HTML reader finishes laying out a
+/// loaded message and reports its natural content height in points.
+pub fn install_content_height_handler(on_height: impl Fn(f32) + 'static) {
+    ON_HEIGHT.with(|hook| *hook.borrow_mut() = Some(Box::new(on_height)));
 }
 
 fn emit_context(action: ContextAction) {
@@ -215,8 +322,151 @@ fn customize_reader_menu(menu: &NSMenu, mtm: MainThreadMarker) {
 }
 
 define_class!(
-    // SAFETY: WKWebView supports standard AppKit subclassing for `willOpenMenu:withEvent:`;
-    // PenmailWebView adds no ivars and no Drop.
+    // SAFETY: NSView supports standard AppKit subclassing for `isFlipped`;
+    // PenmailClipView adds no ivars and no Drop.
+    #[unsafe(super = NSView)]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PenmailReaderClipView"]
+    struct PenmailClipView;
+
+    impl PenmailClipView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+    }
+);
+
+fn host_content_view() -> Option<Retained<NSView>> {
+    READER.with(|r| {
+        let r = r.borrow();
+        let r = r.as_ref()?;
+        // SAFETY: `clip`'s superview is the window's content view (`WinitView`), read on main thread.
+        unsafe { r.clip.superview() }
+    })
+}
+
+fn current_scroll_metrics() -> ScrollMetrics {
+    READER.with(|r| r.borrow().as_ref().map_or_else(ScrollMetrics::default, |r| r.metrics))
+}
+
+/// Host-side DOM layout probe. `WKWebpagePreferences.allowsContentJavaScript = false` only blocks
+/// page-authored scripts; host `evaluateJavaScript` still reads layout geometry cleanly.
+const MEASURE_JS: &str = r#"(() => {
+  const b = document.body;
+  const d = document.documentElement;
+  if (!b || !d) return "0,0,0,0";
+  const padB = parseFloat(getComputedStyle(b).paddingBottom) || 0;
+  let h = 0;
+  try {
+    const range = document.createRange();
+    range.selectNodeContents(b);
+    const rr = range.getBoundingClientRect();
+    if (rr.height > 0) h = Math.max(h, rr.bottom + window.scrollY + padB);
+  } catch (_) {}
+  for (const el of b.children) {
+    const r = el.getBoundingClientRect();
+    if (r.height > 0) h = Math.max(h, r.bottom + window.scrollY + padB);
+  }
+  if (h <= 0) h = b.offsetHeight || 0;
+  const sw = Math.max(b.scrollWidth || 0, d.scrollWidth || 0);
+  const cw = d.clientWidth || b.clientWidth || 0;
+  const sy = window.scrollY || d.scrollTop || b.scrollTop || 0;
+  return Math.ceil(h) + "," + Math.ceil(sw) + "," + Math.ceil(cw) + "," + Math.max(0, Math.round(sy));
+})()"#;
+
+fn measure_content(web: &WKWebView) {
+    let slot_w = web.frame().size.width as f32;
+    let slot_h = web.frame().size.height as f32;
+    if slot_w < 40.0 {
+        return;
+    }
+    READER.with(|r| {
+        if let Some(r) = r.borrow_mut().as_mut() {
+            r.last_measured_width = slot_w;
+        }
+    });
+    let cb = block2::RcBlock::new(move |val: *mut AnyObject, _err: *mut NSError| {
+        if val.is_null() {
+            return;
+        }
+        // SAFETY: checking ObjC class on main-thread WebKit completion value.
+        let is_str: bool = unsafe { msg_send![val, isKindOfClass: NSString::class()] };
+        if !is_str {
+            return;
+        }
+        // SAFETY: verified `val` is an `NSString`.
+        let s: &NSString = unsafe { &*(val as *const NSString) };
+        let Some((h, sw, cw, sy)) = parse_content_metrics(&s.to_string()) else {
+            return;
+        };
+        let emit_h = READER.with(|r| {
+            let mut r = r.borrow_mut();
+            let r = r.as_mut()?;
+            r.metrics.content_height = h;
+            r.metrics.slot_height = r.web.frame().size.height as f32;
+            if r.metrics.slot_height <= 0.0 {
+                r.metrics.slot_height = slot_h;
+            }
+            r.metrics.content_width = sw;
+            r.metrics.client_width = cw;
+            r.metrics.scroll_y = sy;
+            if h >= 1.0 && r.last_reported_height.is_none_or(|prev| (prev - h).abs() >= 1.0) {
+                r.last_reported_height = Some(h);
+                Some(h)
+            } else {
+                None
+            }
+        });
+        if let Some(height) = emit_h {
+            ON_HEIGHT.with(|hook| {
+                if let Some(f) = hook.borrow().as_ref() {
+                    f(height);
+                }
+            });
+        }
+    });
+    // SAFETY: main-thread WebKit `evaluateJavaScript:completionHandler:` call on a live WKWebView.
+    unsafe {
+        let _: () = msg_send![web, evaluateJavaScript: &*NSString::from_str(MEASURE_JS), completionHandler: &*cb];
+    }
+}
+
+fn refresh_scroll_y(web: &WKWebView) {
+    let cb = block2::RcBlock::new(move |val: *mut AnyObject, _err: *mut NSError| {
+        if val.is_null() {
+            return;
+        }
+        // SAFETY: checking ObjC class on main-thread WebKit completion value.
+        let is_str: bool = unsafe { msg_send![val, isKindOfClass: NSString::class()] };
+        if !is_str {
+            return;
+        }
+        // SAFETY: verified `val` is an `NSString`.
+        let s: &NSString = unsafe { &*(val as *const NSString) };
+        if let Ok(sy) = s.to_string().trim().parse::<f32>()
+            && sy.is_finite()
+        {
+            READER.with(|r| {
+                if let Some(r) = r.borrow_mut().as_mut() {
+                    r.metrics.scroll_y = sy.max(0.0);
+                }
+            });
+        }
+    });
+    // SAFETY: main-thread WebKit `evaluateJavaScript:completionHandler:` call on a live WKWebView.
+    unsafe {
+        let _: () = msg_send![
+            web,
+            evaluateJavaScript: ns_string!("String(Math.max(0, Math.round(window.scrollY || document.documentElement.scrollTop || 0)))"),
+            completionHandler: &*cb
+        ];
+    }
+}
+
+define_class!(
+    // SAFETY: WKWebView supports standard AppKit subclassing for `willOpenMenu:withEvent:` and
+    // `scrollWheel:`; PenmailWebView adds no ivars and no Drop.
     #[unsafe(super = WKWebView)]
     #[thread_kind = MainThreadOnly]
     #[name = "PenmailWKWebView"]
@@ -231,6 +481,35 @@ define_class!(
             }
             if let Some(mtm) = MainThreadMarker::new() {
                 customize_reader_menu(menu, mtm);
+            }
+        }
+
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, event: &NSEvent) {
+            let dx = event.scrollingDeltaX();
+            let dy = event.scrollingDeltaY();
+            let metrics = current_scroll_metrics();
+            if should_forward_wheel(dx, dy, metrics)
+                && let Some(host) = host_content_view()
+            {
+                // SAFETY: forwarding live AppKit scroll event to `WinitView` on the main thread.
+                unsafe {
+                    let _: () = msg_send![&*host, scrollWheel: event];
+                }
+                return;
+            }
+            // SAFETY: forwarding to `-[WKWebView scrollWheel:]` on the main thread.
+            unsafe {
+                let _: () = msg_send![super(self), scrollWheel: event];
+            }
+            if metrics.content_height > metrics.slot_height + 2.0 {
+                READER.with(|r| {
+                    if let Some(r) = r.borrow_mut().as_mut() {
+                        let max_y = (r.metrics.content_height - r.metrics.slot_height).max(0.0);
+                        r.metrics.scroll_y = (r.metrics.scroll_y - dy as f32).clamp(0.0, max_y);
+                    }
+                });
+                refresh_scroll_y(self);
             }
         }
     }
@@ -265,6 +544,16 @@ define_class!(
                 open_external_or_mailto(&url_str);
             }
             handler.call((WKNavigationActionPolicy::Cancel,));
+        }
+
+        #[unsafe(method(webView:didFinishNavigation:))]
+        fn did_finish(&self, web: &WKWebView, _nav: Option<&WKNavigation>) {
+            READER.with(|r| {
+                if let Some(r) = r.borrow_mut().as_mut() {
+                    r.did_finish_load = true;
+                }
+            });
+            measure_content(web);
         }
     }
 
@@ -332,8 +621,8 @@ pub fn attach(ns_view: *mut std::ffi::c_void) {
     detach();
     // SAFETY: `ns_view` is the window's live NSView, borrowed on the main thread.
     let parent: &NSView = unsafe { &*(ns_view as *const NSView) };
-    // SAFETY: WebKit configuration setters on fresh objects, main thread.
-    let (web, delegate) = unsafe {
+    // SAFETY: WebKit and AppKit configuration setters on fresh objects, main thread.
+    let (clip, web, delegate) = unsafe {
         let config = WKWebViewConfiguration::new(mtm);
         config.setWebsiteDataStore(&WKWebsiteDataStore::nonPersistentDataStore(mtm));
         let page = WKWebpagePreferences::new(mtm);
@@ -342,10 +631,26 @@ pub fn attach(ns_view: *mut std::ffi::c_void) {
         let prefs = config.preferences();
         prefs.setJavaScriptCanOpenWindowsAutomatically(false);
         prefs.setTabFocusesLinks(true);
-        let frame = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(10.0, 10.0));
+        let zero = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(0.0, 0.0));
+        let clip: Retained<PenmailClipView> = {
+            let this = PenmailClipView::alloc(mtm).set_ivars(());
+            msg_send![super(this), initWithFrame: zero]
+        };
+        clip.setWantsLayer(true);
+        let responds_clip: bool = msg_send![&*clip, respondsToSelector: sel!(setClipsToBounds:)];
+        if responds_clip {
+            let _: () = msg_send![&*clip, setClipsToBounds: true];
+        }
+        let layer: *mut AnyObject = msg_send![&*clip, layer];
+        if !layer.is_null() {
+            let _: () = msg_send![layer, setMasksToBounds: true];
+        }
+        clip.setHidden(true);
+
+        let web_frame = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(10.0, 10.0));
         let web: Retained<PenmailWebView> = {
             let this = PenmailWebView::alloc(mtm).set_ivars(());
-            msg_send![super(this), initWithFrame: frame, configuration: &*config]
+            msg_send![super(this), initWithFrame: web_frame, configuration: &*config]
         };
         let delegate: Retained<Delegate> = {
             let this = Delegate::alloc(mtm).set_ivars(DelegateIvars::default());
@@ -356,11 +661,13 @@ pub fn attach(ns_view: *mut std::ffi::c_void) {
         web.setInspectable(cfg!(debug_assertions));
         web.setHidden(true);
         apply_theme(&web, THEME.with(Cell::get));
-        parent.addSubview(&web);
-        (web, delegate)
+        clip.addSubview(&web);
+        parent.addSubview(&clip);
+        (clip, web, delegate)
     };
     READER.with(|r| {
         *r.borrow_mut() = Some(Reader {
+            clip,
             web,
             delegate,
             block_rules: None,
@@ -370,9 +677,14 @@ pub fn attach(ns_view: *mut std::ffi::c_void) {
             loaded_body: None,
             loaded_theme: None,
             loaded_allow_images: false,
+            did_finish_load: false,
+            metrics: ScrollMetrics::default(),
+            last_measured_width: 0.0,
+            last_reported_height: None,
         })
     });
-    LAST.with(|l| l.set([0.0; 4]));
+    LAST.with(|l| l.set(([0.0; 4], [0.0; 4])));
+    LAST_FRAMES.with(|l| l.set(None));
     compile_rules(mtm);
 }
 
@@ -381,8 +693,11 @@ pub fn detach() {
     READER.with(|r| {
         if let Some(r) = r.borrow_mut().take() {
             r.web.removeFromSuperview();
+            r.clip.removeFromSuperview();
         }
     });
+    LAST.with(|l| l.set(([0.0; 4], [0.0; 4])));
+    LAST_FRAMES.with(|l| l.set(None));
 }
 
 fn compile_rules(mtm: MainThreadMarker) {
@@ -451,6 +766,10 @@ fn apply_rules(r: &mut Reader, allow_remote_images: bool) {
 
 fn load_now(r: &mut Reader, html: &str, allow_remote_images: bool) {
     apply_rules(r, allow_remote_images);
+    r.did_finish_load = false;
+    r.metrics.content_height = 0.0;
+    r.metrics.scroll_y = 0.0;
+    r.last_reported_height = None;
     r.delegate.ivars().allow_next.set(true);
     // SAFETY: main-thread WebKit call on a live webview.
     unsafe { r.web.loadHTMLString_baseURL(&NSString::from_str(html), None) };
@@ -546,23 +865,64 @@ pub fn load_body_with_remote_images(body_html: &str, theme: crate::Theme, allow_
 }
 
 fn apply_visibility(r: &Reader) {
-    let [_, _, w, h] = LAST.with(|l| l.get());
-    r.web.setHidden(HIDDEN.with(|h| h.get()) || w < 1.0 || h < 1.0);
+    let has_area = LAST_FRAMES.with(Cell::get).is_some();
+    let hidden = HIDDEN.with(Cell::get) || !has_area;
+    if hidden && reader_has_focus(r) {
+        let _ = unfocus_reader(r);
+    }
+    r.clip.setHidden(hidden);
+    r.web.setHidden(hidden);
 }
 
-/// Moves the reader to `[x, y, w, h]` in window points (top-left origin).
-pub fn set_frame(rect: [f32; 4]) {
-    if LAST.with(|l| l.get()) == rect {
+/// Moves the reader to `slot` (`[x, y, w, h]` in window points, top-left origin) clipped to
+/// `clip` (the reading pane's visible scroll viewport, `[x, y, w, h]`).
+///
+/// The container `PenmailClipView` takes the visible intersection of `slot` and `clip`; the
+/// webview sits inside it offset so its origin lines up with `slot`. When `slot` lies completely
+/// outside `clip`, both views are hidden so they cannot draw or take clicks/focus.
+pub fn set_frame(slot: [f32; 4], clip: [f32; 4]) {
+    if LAST.with(Cell::get) == (slot, clip) {
         return;
     }
-    LAST.with(|l| l.set(rect));
-    READER.with(|r| {
-        let r = r.borrow();
-        let Some(r) = r.as_ref() else { return };
-        let [x, y, w, h] = rect.map(f64::from);
-        r.web.setFrame(CGRect::new(CGPoint::new(x, y), CGSize::new(w.max(0.0), h.max(0.0))));
+    LAST.with(|l| l.set((slot, clip)));
+    let prev_frames = LAST_FRAMES.with(Cell::get);
+    let frames = compute_view_frames(slot, clip);
+    LAST_FRAMES.with(|l| l.set(frames));
+    let web_to_measure = READER.with(|r| {
+        let mut r = r.borrow_mut();
+        let r = r.as_mut()?;
+        let mut measure = None;
+        if let Some(f) = frames {
+            if prev_frames.is_none_or(|p| p.container != f.container) {
+                let [x, y, w, h] = f.container.map(f64::from);
+                r.clip.setFrame(CGRect::new(CGPoint::new(x, y), CGSize::new(w.max(0.0), h.max(0.0))));
+            }
+            if prev_frames.is_none_or(|p| p.web != f.web) {
+                let [x, y, w, h] = f.web.map(f64::from);
+                r.web.setFrame(CGRect::new(CGPoint::new(x, y), CGSize::new(w.max(0.0), h.max(0.0))));
+            }
+            r.metrics.slot_height = f.web[3];
+            if r.did_finish_load && f.web[2] >= 40.0 && (f.web[2] - r.last_measured_width).abs() > 2.0 {
+                measure = Some(r.web.clone());
+            }
+        } else if slot[2].is_finite() && slot[3].is_finite() && slot[2] >= 40.0 && slot[3] >= 1.0 {
+            // Slot is currently scrolled offscreen: keep views hidden, but size `web` to the
+            // real column width so WebKit measures natural content height before scrolling in.
+            let cur = r.web.frame();
+            if (cur.size.width as f32 - slot[2]).abs() > 0.5 || (cur.size.height as f32 - slot[3]).abs() > 0.5 {
+                r.web.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(f64::from(slot[2]), f64::from(slot[3]))));
+            }
+            r.metrics.slot_height = slot[3];
+            if r.did_finish_load && (slot[2] - r.last_measured_width).abs() > 2.0 {
+                measure = Some(r.web.clone());
+            }
+        }
         apply_visibility(r);
+        measure
     });
+    if let Some(web) = web_to_measure {
+        measure_content(&web);
+    }
 }
 
 /// Hides or shows the reader without moving it (sheets and popovers over the reader pane).
@@ -601,13 +961,24 @@ pub fn install_key_monitor(on_exit: impl Fn(bool) + 'static) {
     std::mem::forget(token);
 }
 
-/// Gives the webview keyboard focus.
+/// Gives the webview keyboard focus when visible and intersecting the viewport.
 pub fn focus() -> bool {
     READER.with(|r| {
         let r = r.borrow();
         let Some(r) = r.as_ref() else { return false };
+        if r.clip.isHidden() || r.web.isHidden() {
+            return false;
+        }
         r.web.window().is_some_and(|w| w.makeFirstResponder(Some(&r.web)))
     })
+}
+
+fn unfocus_reader(r: &Reader) -> bool {
+    // SAFETY: superview read on the main thread; `clip`'s superview is `WinitView`.
+    let (Some(win), Some(parent)) = (r.clip.window(), unsafe { r.clip.superview() }) else {
+        return false;
+    };
+    win.makeFirstResponder(Some(&parent))
 }
 
 /// Hands keyboard focus back to the window's content view.
@@ -615,12 +986,26 @@ pub fn unfocus() -> bool {
     READER.with(|r| {
         let r = r.borrow();
         let Some(r) = r.as_ref() else { return false };
-        // SAFETY: superview read on the main thread.
-        let (Some(win), Some(parent)) = (r.web.window(), unsafe { r.web.superview() }) else {
-            return false;
-        };
-        win.makeFirstResponder(Some(&parent))
+        unfocus_reader(r)
     })
+}
+
+fn reader_has_focus(r: &Reader) -> bool {
+    let Some(win) = r.web.window() else {
+        return false;
+    };
+    let Some(first) = win.firstResponder() else {
+        return false;
+    };
+    let first: &NSObject = &first;
+    // SAFETY: an NSResponder -> NSView class check on the main thread.
+    let is_view: bool = unsafe { msg_send![first, isKindOfClass: NSView::class()] };
+    if !is_view {
+        return false;
+    }
+    // SAFETY: just checked it is an NSView.
+    let view: &NSView = unsafe { &*(first as *const NSObject as *const NSView) };
+    view.isDescendantOf(&r.web)
 }
 
 /// Whether the webview (or something inside it) is first responder.
@@ -628,21 +1013,7 @@ pub fn has_focus() -> bool {
     READER.with(|r| {
         let r = r.borrow();
         let Some(r) = r.as_ref() else { return false };
-        let Some(win) = r.web.window() else {
-            return false;
-        };
-        let Some(first) = win.firstResponder() else {
-            return false;
-        };
-        let first: &NSObject = &first;
-        // SAFETY: an NSResponder → NSView class check on the main thread.
-        let is_view: bool = unsafe { msg_send![first, isKindOfClass: NSView::class()] };
-        if !is_view {
-            return false;
-        }
-        // SAFETY: just checked it is an NSView.
-        let view: &NSView = unsafe { &*(first as *const NSObject as *const NSView) };
-        view.isDescendantOf(&r.web)
+        reader_has_focus(r)
     })
 }
 
@@ -667,5 +1038,67 @@ mod tests {
         assert!(!is_openable("javascript:alert(1)"));
         assert!(!is_openable("file:///etc/passwd"));
         assert!(!is_openable("data:text/html,hi"));
+    }
+
+    #[test]
+    fn view_frames_clip_bottom_and_top_edges_and_hide_when_offscreen() {
+        let clip = [640.0, 38.0, 800.0, 718.0]; // y: 38..756
+
+        // Fully inside viewport: container matches slot, web at (0, 0).
+        let inside = compute_view_frames([672.0, 220.0, 736.0, 400.0], clip).expect("inside");
+        assert_eq!(inside.container, [672.0, 220.0, 736.0, 400.0]);
+        assert_eq!(inside.web, [0.0, 0.0, 736.0, 400.0]);
+
+        // Extending below viewport (long thread): clipped at y = 756.
+        let low = compute_view_frames([672.0, 680.0, 736.0, 500.0], clip).expect("low");
+        assert_eq!(low.container, [672.0, 680.0, 736.0, 76.0]);
+        assert_eq!(low.web, [0.0, 0.0, 736.0, 500.0]);
+
+        // Scrolled past both top and bottom edges: container fills viewport height, web offset negative.
+        let tall = compute_view_frames([672.0, -120.0, 736.0, 1200.0], clip).expect("tall");
+        assert_eq!(tall.container, [672.0, 38.0, 736.0, 718.0]);
+        assert_eq!(tall.web, [0.0, -158.0, 736.0, 1200.0]);
+
+        // Completely below or above viewport: hidden (`None`).
+        assert!(compute_view_frames([672.0, 760.0, 736.0, 500.0], clip).is_none());
+        assert!(compute_view_frames([672.0, -520.0, 736.0, 500.0], clip).is_none());
+        assert!(compute_view_frames([672.0, 220.0, 736.0, 400.0], [0.0; 4]).is_none());
+        assert!(compute_view_frames([f32::NAN, 0.0, 100.0, 100.0], clip).is_none());
+    }
+
+    #[test]
+    fn wheel_forwarding_avoids_double_scroll_trap() {
+        // Normal full-height email fits inside slot: vertical scroll goes to outer scroll view.
+        let fit = ScrollMetrics { content_height: 820.0, slot_height: 820.0, content_width: 736.0, client_width: 736.0, scroll_y: 0.0 };
+        assert!(should_forward_wheel(0.0, -12.0, fit));
+        assert!(should_forward_wheel(0.0, 12.0, fit));
+        assert!(should_forward_wheel(10.0, 0.0, fit));
+
+        // Wide HTML table keeps horizontal wheel, forwards vertical wheel.
+        let wide = ScrollMetrics { content_width: 1100.0, ..fit };
+        assert!(!should_forward_wheel(-14.0, 0.0, wide));
+        assert!(should_forward_wheel(0.0, -14.0, wide));
+
+        // Capped ultra-tall email hands off to outer scroll at top and bottom boundaries.
+        let capped_top =
+            ScrollMetrics { content_height: 9000.0, slot_height: 6000.0, content_width: 736.0, client_width: 736.0, scroll_y: 0.0 };
+        assert!(should_forward_wheel(0.0, 10.0, capped_top)); // up at top -> outer scroll
+        assert!(!should_forward_wheel(0.0, -10.0, capped_top)); // down at top -> inner scroll
+
+        let capped_mid = ScrollMetrics { scroll_y: 1200.0, ..capped_top };
+        assert!(!should_forward_wheel(0.0, 10.0, capped_mid));
+        assert!(!should_forward_wheel(0.0, -10.0, capped_mid));
+
+        let capped_bottom = ScrollMetrics { scroll_y: 3000.0, ..capped_top };
+        assert!(!should_forward_wheel(0.0, 10.0, capped_bottom)); // up at bottom -> inner scroll
+        assert!(should_forward_wheel(0.0, -10.0, capped_bottom)); // down at bottom -> outer scroll
+    }
+
+    #[test]
+    fn parses_layout_metrics_probe() {
+        assert_eq!(parse_content_metrics("842,736,736,0"), Some((842.0, 736.0, 736.0, 0.0)));
+        assert_eq!(parse_content_metrics(" 1420, 900, 734, 120 \n"), Some((1420.0, 900.0, 734.0, 120.0)));
+        assert_eq!(parse_content_metrics("bad"), None);
+        assert_eq!(parse_content_metrics("-1,736,736,0"), None);
     }
 }

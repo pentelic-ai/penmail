@@ -406,16 +406,23 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
     } else if let Some(preview) = &s.reader.html_preview {
         html_canvas_preview(i, preview, !s.remote_images_allowed())
     } else if s.body.html.is_some() && !rune::is_headless() {
-        // HTML mail: the sandboxed WKWebView (themed to match) is laid over this slot (see `main.rs`).
-        el().key("reader-slot")
-            .role("document")
-            .label("Message body")
+        // HTML mail: the sandboxed WKWebView (themed to match, clipped to `reader-scroll`) sits
+        // inside this 1 pt bordered canvas frame (`reading-06-html-email`, see `main.rs`).
+        let mut slot = el().key("reader-slot").role("document").label("Message body").w_full().fill(i.surface);
+        if let Some(h) = s.reader.html_content_height {
+            slot = slot.h(h.clamp(crate::reader_state::HTML_SLOT_MIN_H, crate::reader_state::HTML_SLOT_MAX_H));
+        } else {
+            slot = slot.grow(1.0).min_h(260.0);
+        }
+        col()
+            .key("reader-slot-frame")
             .w_full()
-            .grow(1.0)
-            .min_h(260.0)
+            .mt(4.0)
+            .padding(1.0)
             .fill(i.surface)
             .border(1.0, i.border_strong)
             .shadow(12.0, 32.0, i.shadow)
+            .child(slot)
     } else if let Some(t) = &s.body.text {
         plain_body(s, i, &m.id, t)
     } else {

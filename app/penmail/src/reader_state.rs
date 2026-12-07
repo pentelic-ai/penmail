@@ -286,6 +286,8 @@ pub struct ReaderState {
     pub loading_attachments: HashSet<String>,
     /// Tracks whether the currently loaded WKWebView document had remote images allowed.
     pub shown_allow_remote: bool,
+    /// Measured natural content height (pt) of the live HTML email loaded in WKWebView.
+    pub html_content_height: Option<f32>,
 
     /// Hook for Package I (`reading-07` on-device summary card).
     pub summary_slot: Option<SummarySlot>,
@@ -322,6 +324,7 @@ impl ReaderState {
         self.overflow_open = false;
         self.loading_attachments.clear();
         self.shown_allow_remote = false;
+        self.html_content_height = None;
         self.summary_slot = None;
     }
 
@@ -346,6 +349,163 @@ impl ReaderState {
     pub fn total_attachment_size(&self) -> u64 {
         self.file_attachments().iter().map(|a| a.size).sum()
     }
+}
+
+/// Minimum height (pt) for a measured live HTML reader slot.
+pub const HTML_SLOT_MIN_H: f32 = 160.0;
+/// Maximum height (pt) for a live HTML reader slot, keeping CoreAnimation layers safely below
+/// the 16384 px (8192 pt @ 2x) Retina limit while letting normal emails render at full height.
+pub const HTML_SLOT_MAX_H: f32 = 6000.0;
+
+/// Intersects two `[x, y, w, h]` rects, returning `[0.0; 4]` when empty or non-finite.
+pub fn intersect_rect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    if !a.iter().all(|v| v.is_finite()) || !b.iter().all(|v| v.is_finite()) {
+        return [0.0; 4];
+    }
+    let x0 = a[0].max(b[0]);
+    let y0 = a[1].max(b[1]);
+    let x1 = (a[0] + a[2]).min(b[0] + b[2]);
+    let y1 = (a[1] + a[3]).min(b[1] + b[3]);
+    let w = x1 - x0;
+    let h = y1 - y0;
+    if w < 1.0 || h < 1.0 { [0.0; 4] } else { [x0, y0, w, h] }
+}
+
+/// Computes the visible clip rect `[x, y, w, h]` for the native HTML reader webview from the
+/// last presented Rune frame. Starts from `"reader-scroll"`'s drawn viewport rect, intersects
+/// with `"reader"`, and defensively excludes the toolbar, offline banner, sidebar, message list,
+/// AI quick-reply bar, docked reply/compose stack, status bar, minimized draft pills, and any
+/// visible floating toasts or drag-copy progress pills.
+pub fn compute_reader_clip<F>(mut presented: F) -> [f32; 4]
+where
+    F: FnMut(&str) -> Option<([f32; 4], f32)>,
+{
+    let Some((scroll, op)) = presented("reader-scroll") else {
+        return [0.0; 4];
+    };
+    if op <= 0.01 || !scroll.iter().all(|v| v.is_finite()) || scroll[2] < 1.0 || scroll[3] < 1.0 {
+        return [0.0; 4];
+    }
+    let mut x0 = scroll[0];
+    let mut y0 = scroll[1];
+    let mut x1 = scroll[0] + scroll[2];
+    let mut y1 = scroll[1] + scroll[3];
+
+    if let Some((reader, rop)) = presented("reader")
+        && rop > 0.01
+        && reader.iter().all(|v| v.is_finite())
+        && reader[2] >= 1.0
+        && reader[3] >= 1.0
+    {
+        x0 = x0.max(reader[0]);
+        y0 = y0.max(reader[1]);
+        x1 = x1.min(reader[0] + reader[2]);
+        y1 = y1.min(reader[1] + reader[3]);
+    }
+
+    // Never cover top window chrome (toolbar, offline banner).
+    for top_key in ["toolbar", "offline-banner"] {
+        if let Some((r, rop)) = presented(top_key)
+            && rop > 0.01
+            && r.iter().all(|v| v.is_finite())
+            && r[2] >= 1.0
+            && r[3] >= 1.0
+            && r[0] + r[2] > x0 + 0.5
+            && r[0] < x1 - 0.5
+        {
+            y0 = y0.max(r[1] + r[3]);
+        }
+    }
+
+    // Never cover left panes (sidebar, message list).
+    for left_key in ["sidebar", "list"] {
+        if let Some((r, rop)) = presented(left_key)
+            && rop > 0.01
+            && r.iter().all(|v| v.is_finite())
+            && r[2] >= 1.0
+            && r[3] >= 1.0
+            && r[1] + r[3] > y0 + 0.5
+            && r[1] < y1 - 0.5
+        {
+            x0 = x0.max(r[0] + r[2]);
+        }
+    }
+
+    // Never cover bottom docked bars, status bar, minimized draft pills, or floating bottom toasts.
+    for bottom_key in [
+        "ai-quick-replies",
+        "reader-docked-stack",
+        "reader-docked-row",
+        "reader-docked-slot",
+        "inline-slot-expanded",
+        "inline-slot-resting",
+        "inline-sending",
+        "status",
+        "compose-drafts-dock",
+        "triage-toast-layer",
+        "copy-progress-layer",
+        "copy-progress",
+        "undo-toast",
+        "sent-toast",
+        "failed-toast",
+        "offline-toast-wrap",
+        "offline-toast",
+    ] {
+        if let Some((r, rop)) = presented(bottom_key)
+            && rop > 0.01
+            && r.iter().all(|v| v.is_finite())
+            && r[2] >= 1.0
+            && r[3] >= 1.0
+            && r[0] + r[2] > x0 + 0.5
+            && r[0] < x1 - 0.5
+        {
+            y1 = y1.min(r[1]);
+        }
+    }
+
+    let w = x1 - x0;
+    let h = y1 - y0;
+    if w < 1.0 || h < 1.0 { [0.0; 4] } else { [x0, y0, w, h] }
+}
+
+/// Whether the native HTML reader webview should be visible for the current app state.
+///
+/// Modal sheets, palettes, menus, full-screen modes, and floating inline-composer popovers hide
+/// the webview; docked bottom bars (quick replies, resting/expanded inline composer, status bar)
+/// and bottom toasts/pills stay above it via [`compute_reader_clip`].
+pub fn reader_webview_should_show(s: &crate::state::AppState) -> bool {
+    let compose_blocks_reader = s.compose.as_ref().is_some_and(|c| {
+        if c.surface == crate::compose::ComposeSurface::Inline {
+            c.from_open || c.later_open || c.sig_open || c.templates.open || c.autocomplete.is_some()
+        } else {
+            !c.window_detached
+        }
+    });
+    s.phase == crate::state::Phase::Inbox
+        && s.settings.is_none()
+        && s.sys.board.is_none()
+        && !crate::onboarding::covers_reader(s)
+        && s.sheet.is_none()
+        && !compose_blocks_reader
+        && s.limit.is_none()
+        && !s.confirm_sign_out
+        && !s.vault.needs_screen()
+        && s.approval.is_none()
+        && s.reader.reading_mode.is_none()
+        && s.reader.quick_look.is_none()
+        && !s.reader.overflow_open
+        && s.sys.reauth.is_none()
+        && s.sys.cert_inspect.is_none()
+        && s.triage.is_none()
+        && !s.search_ui.open
+        && s.account_hud.is_none()
+        && s.palette.is_none()
+        && !s.shortcuts
+        && s.macos.context_menu.is_none()
+        && s.macos.drag.row.is_none()
+        && !s.macos.menubar.preview
+        && s.reader.html_preview.is_none()
+        && s.body.html.is_some()
 }
 
 /// Extracts the sender's domain (e.g. `"stripe.com"` from `"notifications@stripe.com"`).
