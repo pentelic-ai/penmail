@@ -16,6 +16,18 @@ fn main() {
 
     let macos = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "macos");
     let aarch64 = std::env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|arch| arch == "aarch64");
+    if macos {
+        // Drop system frameworks linked transitively by dependencies that no code path calls
+        // (AudioToolbox, CoreAudio, ServiceManagement, ApplicationServices, etc.). Frameworks
+        // whose Objective-C classes are resolved dynamically via `objc_getClass` (`class!`) must
+        // be marked needed explicitly so dyld still loads them.
+        println!("cargo:rustc-link-arg-bins=-Wl,-dead_strip_dylibs");
+        // An app executable exports no dynamic symbols; under thin LTO ld64 otherwise writes ~30k
+        // internal Rust symbols into LC_DYLD_EXPORTS_TRIE (~1-3 MB in __LINKEDIT).
+        println!("cargo:rustc-link-arg-bins=-Wl,-no_exported_symbols");
+        println!("cargo:rustc-link-arg-bins=-Wl,-needed_framework,WebKit");
+        println!("cargo:rustc-link-arg-bins=-Wl,-needed_framework,UserNotifications");
+    }
     if macos && aarch64 {
         // Allows dev/test binaries built without MACOSX_DEPLOYMENT_TARGET=15.0 to resolve
         // `@rpath/libswift_Concurrency.dylib` from macOS's system Swift runtime cache.

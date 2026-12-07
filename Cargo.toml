@@ -34,7 +34,7 @@ pm-ai = { path = "crates/pm-ai" }
 
 # Rune is pre-release: pinned to one `dev` rev. Every Rune line, and every patch below, uses the
 # same URL and rev (Rune's crates/rune/README.md, "Depending on Rune"). Bump all of them together.
-rune = { git = "https://github.com/anomalyco/rune", rev = "05dcf2b7eb50ba58de38ce3c6d6462442411fa37" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "05dcf2b7eb50ba58de38ce3c6d6462442411fa37", default-features = false }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "05dcf2b7eb50ba58de38ce3c6d6462442411fa37", default-features = false }
 rune-notify = { git = "https://github.com/anomalyco/rune", rev = "05dcf2b7eb50ba58de38ce3c6d6462442411fa37" }
 
@@ -71,10 +71,10 @@ zeroize = { version = "1.9", features = ["derive"] }
 
 objc2 = "0.6"
 block2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSString", "NSURL", "NSURLRequest", "NSArray", "NSError", "NSGeometry", "NSObject", "NSData", "NSDictionary", "NSValue", "NSProcessInfo", "NSNotification", "block2"] }
-objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSView", "NSWindow", "NSEvent", "NSResponder", "NSWorkspace", "NSColor", "NSPasteboard", "NSMenu", "NSMenuItem", "NSDockTile", "NSSound", "NSImage", "objc2-core-foundation"] }
-objc2-web-kit = { version = "0.3", features = ["WKWebView", "WKWebViewConfiguration", "WKPreferences", "WKWebpagePreferences", "WKWebsiteDataStore", "WKNavigationDelegate", "WKNavigationAction", "WKNavigation", "WKContentRuleList", "WKContentRuleListStore", "WKUserContentController", "WKFrameInfo", "WKUIDelegate", "WKWindowFeatures", "objc2-app-kit", "block2"] }
-objc2-core-foundation = { version = "0.3", features = ["CFCGTypes"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL", "NSURLRequest", "NSArray", "NSBundle", "NSError", "NSGeometry", "NSObject", "NSData", "NSDictionary", "NSValue", "NSProcessInfo", "NSNotification", "NSUserDefaults", "block2"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "bitflags", "NSApplication", "NSView", "NSWindow", "NSEvent", "NSResponder", "NSWorkspace", "NSColor", "NSPasteboard", "NSMenu", "NSMenuItem", "NSDockTile", "NSSound", "NSImage", "objc2-core-foundation"] }
+objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "WKWebView", "WKWebViewConfiguration", "WKPreferences", "WKWebpagePreferences", "WKWebsiteDataStore", "WKNavigationDelegate", "WKNavigationAction", "WKNavigation", "WKContentRuleList", "WKContentRuleListStore", "WKUserContentController", "WKFrameInfo", "WKUIDelegate", "WKWindowFeatures", "objc2-app-kit", "block2"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes"] }
 
 # Copied from Rune's root Cargo.toml at the same rev: Cargo doesn't inherit a dependency's patches.
 [patch.crates-io]
@@ -99,13 +99,57 @@ opt-level = 2
 # Shipping build. Rune's agent tooling (`--snap`, `--tree`, `--script`) is always present in
 # debug builds and is deliberately not enabled here (no `tooling` feature).
 [profile.release]
+opt-level = "z"
 lto = "thin"
 codegen-units = 16
 strip = true
 panic = "abort"
 
+# Keep hot frame, text shaping/rasterization, layout, crypto and SQLite crates speed-optimised
+# while cold UI, network, parser and fallback GPU crates compile for size.
+[profile.release.package.rune]
+opt-level = "s"
+[profile.release.package.rune-text]
+opt-level = 3
+[profile.release.package.rune-gpu]
+opt-level = 3
+[profile.release.package.rune-taffy]
+opt-level = 3
+[profile.release.package.rune-motion]
+opt-level = 3
+[profile.release.package.parley_engine]
+opt-level = 3
+[profile.release.package.harfrust]
+opt-level = 3
+[profile.release.package.skrifa]
+opt-level = 3
+[profile.release.package.zeno]
+opt-level = 3
+[profile.release.package.taffy]
+opt-level = 3
+[profile.release.package.libsqlite3-sys]
+opt-level = 3
+[profile.release.package.chacha20poly1305]
+opt-level = 3
+[profile.release.package.chacha20]
+opt-level = 3
+[profile.release.package.poly1305]
+opt-level = 3
+[profile.release.package.argon2]
+opt-level = 3
+[profile.release.package.sha2]
+opt-level = 3
+[profile.release.package.blake3]
+opt-level = 3
+[profile.release.package.png]
+opt-level = 3
+[profile.release.package.fdeflate]
+opt-level = 3
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
 # Size-optimised distribution build (`--dist` in scripts/bundle.sh and scripts/release.sh):
-# fat LTO shrinks the universal binary by ~15% at the cost of a slower link.
+# fat LTO shrinks the universal binary further at the cost of a slower link.
 [profile.dist]
 inherits = "release"
 lto = "fat"

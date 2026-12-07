@@ -2,17 +2,18 @@
 # Fetches the official Sparkle 2 release into a local cache (never into git) and prints the
 # directory holding Sparkle.framework and bin/ (generate_keys, sign_update, generate_appcast).
 #
-#   scripts/fetch-sparkle.sh            # prints e.g. ~/Library/Caches/penmail/sparkle/2.10.1
+#   scripts/fetch-sparkle.sh            # prints e.g. build/cache/sparkle/2.10.1
 #
 # The tarball comes from the sparkle-project GitHub release and must match the pinned SHA-256
 # (the same digest GitHub publishes for the asset). Bump SPARKLE_VERSION and SPARKLE_SHA256
-# together, in a PR of their own. PENMAIL_CACHE moves the cache (default ~/Library/Caches/penmail).
+# together, in a PR of their own. PENMAIL_CACHE moves the cache (default build/cache in the repo).
 set -euo pipefail
 
+ROOT="${0:A:h:h}"
 SPARKLE_VERSION=2.10.1
 SPARKLE_SHA256=1a856d2a9edb8e628de88121d7be04cf0e2167f8641650b78fca00b14244cf27
 
-CACHE="${PENMAIL_CACHE:-$HOME/Library/Caches/penmail}/sparkle"
+CACHE="${PENMAIL_CACHE:-$ROOT/build/cache}/sparkle"
 DIR="$CACHE/$SPARKLE_VERSION"
 TARBALL="$CACHE/Sparkle-$SPARKLE_VERSION.tar.xz"
 URL="https://github.com/sparkle-project/Sparkle/releases/download/$SPARKLE_VERSION/Sparkle-$SPARKLE_VERSION.tar.xz"
