@@ -267,6 +267,13 @@ impl Store {
         self.migrate()
     }
 
+    /// Applies long-lived read-cache pragmas once on a persistent store service connection
+    /// (16 MiB decrypted page cache + in-memory temp tables).
+    pub fn configure_service_connection(&self) -> Result<()> {
+        self.conn.execute_batch("PRAGMA cache_size = -16000; PRAGMA temp_store = MEMORY;")?;
+        Ok(())
+    }
+
     /// The schema version this database is at.
     pub fn schema_version(&self) -> Result<usize> {
         Ok(self.conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? as usize)

@@ -31,6 +31,7 @@ mod settings;
 mod shared;
 mod snooze;
 mod state;
+mod store_service;
 mod sync;
 mod system;
 mod theme;
@@ -813,6 +814,9 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         s.run_search();
         changed = true;
     }
+    if s.poll_search_results() {
+        changed = true;
+    }
     // The undo countdown ticks once a second while a send is pending.
     if let Some(p) = &s.pending {
         let left = p.send_at - s.now_secs();
@@ -984,6 +988,9 @@ fn main() -> std::process::ExitCode {
         fonts: theme::FONTS,
         families: theme::FAMILIES,
         min_size: Some((1080.0, 640.0)),
+        setup: Some(|s: &mut AppState, waker| {
+            s.search_latest.set_waker(waker);
+        }),
         poll: Some(poll),
         on_key: Some(on_key),
         scenes: scenes(),
@@ -1001,6 +1008,7 @@ fn main() -> std::process::ExitCode {
         .on_power(|_, ev, _| worker::power(ev))
         .on_close(|s, tx| {
             if !s.macos.notify.keep_menu_bar_running {
+                s.search_latest.cancel();
                 tx.quit();
             }
         })
