@@ -433,6 +433,8 @@ pulse!(PULSE_CHECK, 2.2, 0.45);
 pulse!(PULSE_QUEUE, 2.2, 0.3);
 // command-08 `progpulse`, MoSpecHeader `mshpulse`.
 pulse!(PULSE_PROGRESS, 1.8, 0.45);
+// reading-03 `sendpulse`: the sending hairline pulses softly to 0.72 over 2.2 s.
+pulse!(PULSE_SEND, 2.2, 0.72);
 
 /// `sync-glow` (motion-05): the syncing dot breathes, opacity 1 ↔ .30 and scale 1 ↔ .85 over
 /// 1.2 s. The only idle loop the principles allow.

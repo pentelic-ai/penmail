@@ -1099,7 +1099,7 @@ impl AppState {
         it.meta.id = MessageId::imap(&it.meta.mailbox, 9, n);
         it.meta.thread = pm_core::ThreadId::new(it.meta.id.as_str());
         it.meta.date = crate::sample::now();
-        it.meta.from = Some(pm_core::Address::new(Some("Priya Shah"), "priya@harbor.example"));
+        it.meta.from = Some(pm_core::Address::new(Some("Nina Okoro"), "nina@lakeside.example"));
         it.meta.subject = "Signed contract attached".into();
         it.meta.snippet = "Countersigned copy attached. Kick-off on the 14th works for us.".into();
         it.meta.flags.seen = false;

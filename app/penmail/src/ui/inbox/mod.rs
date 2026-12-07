@@ -13,6 +13,7 @@ mod toolbar;
 use rune::{Cx, El, col, el, icon, row as hrow, text};
 
 use crate::icons;
+use crate::motion;
 use crate::state::AppState;
 use crate::theme::{Ink, sans, size};
 use crate::ui::parts::icon_button;
@@ -36,35 +37,93 @@ pub(crate) const COMPACT_HEADER_H: f32 = 22.0;
 pub(crate) const SNOOZE_HEADER_H: f32 = 26.0;
 
 pub fn inbox(s: &AppState, _cx: &mut Cx<AppState>, i: &Ink) -> El {
+    let reading = s.reader.reading_mode.is_some();
+    let focus_c = if reading { None } else { s.compose.as_ref().filter(|c| c.surface == crate::compose::ComposeSurface::Focus) };
+    let focused = reading || focus_c.is_some();
+
+    let top_bar = if reading {
+        crate::ui::reading_mode::titlebar(s, i)
+    } else if let Some(c) = focus_c {
+        crate::ui::compose::focus_titlebar(s, i, c)
+    } else {
+        toolbar::toolbar(s, i)
+    };
+
+    // `fm-sb`: keep the sidebar mounted at width 0 in Reading / Focus mode so entering and
+    // exiting tuck it out and glide it back in on `spring(PAGE)`.
+    let sb = if focused {
+        col()
+            .key("sidebar")
+            .w(0.0)
+            .h_full()
+            .min_h(0.0)
+            .opacity(0.0)
+            .clip_soft(0.0)
+            .frame_motion(motion::spring(motion::PAGE))
+            .width_leads()
+            .opacity_motion(motion::in_out(motion::PAGE))
+            .inert()
+    } else {
+        sidebar::sidebar(s, i)
+    };
+
+    let bottom_bar = if reading {
+        crate::ui::reading_mode::status(s, i)
+    } else if let Some(c) = focus_c {
+        crate::ui::compose::focus_status(s, i, c)
+    } else {
+        status::status(s, i)
+    };
+
     let mut shell = col()
         .w_full()
         .h_full()
         .fill(i.bg)
-        .child(toolbar::toolbar(s, i))
-        .child(offline_banner(s, i).unwrap_or_else(el))
-        .child(hrow().w_full().grow(1.0).min_h(0.0).child(sidebar::sidebar(s, i)).child(panes(s, i)))
-        .child(status::status(s, i));
-    if let Some(tip) = sidebar::rail_tooltip(s, i) {
+        .child(top_bar)
+        .child(if focused { el() } else { offline_banner(s, i).unwrap_or_else(el) })
+        .child(hrow().w_full().grow(1.0).min_h(0.0).child(sb).child(panes(s, i, reading, focus_c)))
+        .child(bottom_bar);
+    if !focused && let Some(tip) = sidebar::rail_tooltip(s, i) {
         shell = shell.child(tip);
     }
     shell
 }
 
-/// The list and reader, or what takes their place: inbox zero (states-01) and the first-sync
-/// queue in the reader's place (states-02).
-fn panes(s: &AppState, i: &Ink) -> El {
+/// The list and reader, or what takes their place: inbox zero (states-01), the first-sync queue
+/// (states-02), and Reading / Focus mode (with the list tucked to width 0 on `spring(PAGE)`).
+fn panes(s: &AppState, i: &Ink, reading: bool, focus_c: Option<&crate::compose::Compose>) -> El {
     use crate::ui::onboarding::first_inbox;
-    if crate::onboarding::zero_visible(s) {
+    let focused = reading || focus_c.is_some();
+    if !focused && crate::onboarding::zero_visible(s) {
         return first_inbox::zero(s, i);
     }
-    let right = if crate::onboarding::sync_panel_visible(s) {
+    let list_el = if focused {
+        col()
+            .key("list")
+            .w(0.0)
+            .h_full()
+            .min_h(0.0)
+            .opacity(0.0)
+            .clip_soft(0.0)
+            .frame_motion(motion::spring(motion::PAGE))
+            .width_leads()
+            .opacity_motion(motion::in_out(motion::PAGE))
+            .inert()
+    } else {
+        list::list(s, i)
+    };
+    let right = if reading {
+        crate::ui::reading_mode::canvas(s, i)
+    } else if let Some(c) = focus_c {
+        crate::ui::compose::focus_canvas(s, i, c)
+    } else if crate::onboarding::sync_panel_visible(s) {
         first_inbox::sync_panel(s, i)
     } else if s.searching() && s.items.is_empty() {
         crate::ui::search::no_results_pane(s, i)
     } else {
         reader::reader(s, i)
     };
-    hrow().grow(1.0).min_w(0.0).h_full().child(list::list(s, i)).child(right)
+    hrow().grow(1.0).min_w(0.0).h_full().child(list_el).child(right)
 }
 
 /// "Account · 10 Offline grace notice" (`2VtDJMxUw-`): Penmail can't reach Pentelic and works

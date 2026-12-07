@@ -13,7 +13,7 @@ use crate::state::AppState;
 use crate::theme::{Ink, mono, sans, size};
 use crate::ui::parts::{Size, Tone, button, toggle};
 
-use super::{SegmentedItem, page_header, sec_head, sec_head_tight, segmented, set_row_dense};
+use super::{SegmentedItem, page_header, sec_head_sm, sec_head_tight, segmented, set_row_compact, set_row_styled};
 
 fn persist_privacy(s: &AppState) {
     if !s.sample {
@@ -130,10 +130,10 @@ pub(super) fn privacy(s: &AppState, i: &Ink) -> El {
     let accts = s.accounts.len().max(1);
 
     let assurance = row()
-        .mt(16.0)
+        .mt(12.0)
         .w_full()
         .px(14.0)
-        .py(11.0)
+        .py(10.0)
         .gap(14.0)
         .center_y()
         .fill(i.subtle)
@@ -177,7 +177,7 @@ pub(super) fn privacy(s: &AppState, i: &Ink) -> El {
     let privacy_sec = col()
         .w_full()
         .child(sec_head_tight(i, "Privacy", &format!("Enforced on all {accts} accounts")))
-        .child(set_row_dense(
+        .child(set_row_compact(
             i,
             "Block remote images",
             "Load external images only when you click.",
@@ -186,7 +186,7 @@ pub(super) fn privacy(s: &AppState, i: &Ink) -> El {
                 persist_privacy(s);
             }),
         ))
-        .child(set_row_dense(
+        .child(set_row_compact(
             i,
             "Tracker & UTM blocking",
             "Strip open-tracking pixels and UTM parameters.",
@@ -195,14 +195,14 @@ pub(super) fn privacy(s: &AppState, i: &Ink) -> El {
                 persist_privacy(s);
             }),
         ))
-        .child(set_row_dense(i, "Read receipts", "Ignore MDN headers and never confirm opens.", read_receipts))
+        .child(set_row_compact(i, "Read receipts", "Ignore MDN headers and never confirm opens.", read_receipts))
         // On-device AI (I): Apple FoundationModels only. Hidden entirely where this Mac can't run
         // it (macOS < 26, Intel, or Apple Intelligence off): no nag.
         .children(s.ai.availability.is_available().then(|| {
-            set_row_dense(
+            set_row_compact(
                 i,
                 "On-device AI summaries",
-                "Summarize threads, suggest quick replies and write a morning briefing on this Mac with Apple FoundationModels. Mail never leaves your Mac and is never used for training.",
+                "Summarize threads, quick replies and morning briefings on-device with Apple FoundationModels. Never leaves your Mac.",
                 toggle(i, "ai-summaries-toggle", "On-device AI summaries", priv_prefs.ai_summaries).on_press(AppState::toggle_ai_enabled),
             )
         }));
@@ -227,7 +227,7 @@ pub(super) fn privacy(s: &AppState, i: &Ink) -> El {
         row().gap(5.0).center_y().child(el().size(8.0, 8.0).fill(colr)).child(text(lbl).font(mono(size::XS)).color(i.muted))
     };
     let compact_label = if st.loaded.storage_compacting { "Compacting…" } else { "Compact" };
-    let storage_sec = col().w_full().mt(16.0).child(sec_head_tight(i, "Local storage", "SQLite · 10 GB cap")).child(
+    let storage_sec = col().w_full().mt(10.0).child(sec_head_tight(i, "Local storage", "SQLite · 10 GB cap")).child(
         col()
             .w_full()
             .pt(12.0)
@@ -387,35 +387,55 @@ pub(super) fn privacy(s: &AppState, i: &Ink) -> El {
         })
         .collect();
 
+    let never_collected = row()
+        .gap(6.0)
+        .center_y()
+        .child(icon(&icons::LOCK, 12.0).color(i.muted))
+        .child(text("Never").font(mono(size::XS)).color(i.emphasis));
+
+    let crash_control = row().gap(8.0).center_y().child(text("Off by default").font(mono(size::XS)).color(i.muted)).child(
+        toggle(i, "crash-toggle", "Send crash reports", s.crash_reports).on_press(|s: &mut AppState| {
+            s.crash_reports = !s.crash_reports;
+            if !s.sample {
+                crate::worker::set_pref(crate::account::keys::CRASH_REPORTS, if s.crash_reports { "true" } else { "false" });
+            }
+        }),
+    );
+
     let bottom_sec = col()
         .w_full()
-        .child(sec_head(i, "Composing & diagnostics", "Local preferences · no mail ever leaves your Mac"))
-        .child(set_row_dense(
+        .mt(4.0)
+        .child(sec_head_sm(i, "Diagnostics", "Nothing personal · no mail, addresses or IP"))
+        .child(set_row_compact(
             i,
             "Undo send window",
             "Hold outgoing mail briefly so you can cancel before it leaves your Mac. Default is 10s.",
             segmented(i, "undo-send-seg", undo_items, true),
         ))
-        .child(set_row_dense(
+        .child(set_row_compact(
             i,
             "Send crash reports",
-            "Stack trace, app version, macOS version and Mac model only. No mail, addresses, account or IP. Kept 90 days.",
-            toggle(i, "crash-toggle", "Send crash reports", s.crash_reports).on_press(|s: &mut AppState| {
-                s.crash_reports = !s.crash_reports;
-                if !s.sample {
-                    crate::worker::set_pref(
-                        crate::account::keys::CRASH_REPORTS,
-                        if s.crash_reports { "true" } else { "false" },
-                    );
-                }
-            }),
+            "If Penmail crashes, send the stack trace, app version, macOS version and Mac model to Pentelic. Kept 90 days.",
+            crash_control,
         ))
-        .child(set_row_dense(
+        .child(set_row_compact(
             i,
             "Active-today flag",
-            "Once a day Penmail counts this Mac as active, carrying only the app version. Mail, contacts, tokens and rules are never collected.",
+            "Once a day Penmail tells Pentelic this account was active, for user counts. It carries only the app version.",
             text("Always on").font(mono(size::XS)).color(i.muted),
-        ));
+        ))
+        .child(
+            set_row_styled(
+                i,
+                "Never collected",
+                "Mail, subjects, addresses, contacts, connected mailboxes, provider tokens, rules or folder names.",
+                never_collected,
+                7.0,
+                i.emphasis,
+                false,
+            )
+            .key("priv-never-collected"),
+        );
 
     col()
         .w_full()
@@ -423,7 +443,7 @@ pub(super) fn privacy(s: &AppState, i: &Ink) -> El {
             i,
             "",
             "Privacy & advanced",
-            "Direct server connections, local SQLite cache, and portable JSON configuration.",
+            "Direct server connections, local SQLite cache, portable JSON configuration, and what Penmail sends.",
             button(i, "open-data-folder", "Open data folder", None, Tone::Ghost, Size::Sm).on_press(|s: &mut AppState| {
                 if !s.sample {
                     crate::worker::open_data_folder();
@@ -433,6 +453,6 @@ pub(super) fn privacy(s: &AppState, i: &Ink) -> El {
             }),
         ))
         .child(assurance)
-        .child(row().mt(16.0).w_full().items_stretch().child(left_col).child(right_col))
+        .child(row().mt(12.0).w_full().items_stretch().child(left_col).child(right_col))
         .child(bottom_sec)
 }

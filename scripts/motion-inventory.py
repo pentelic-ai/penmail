@@ -58,22 +58,22 @@ s("drag-lift dragfloat dropglow", "done", "drag to folder", "row drag lifts with
 
 # ── Reply and send (motion-03) ───────────────────────────────────────
 s("winin", "done", "c / r / a / f", "`motion::window_in`: compose rises 8 pt from .985 over 240 ms as the scrim fades 200 ms")
-s("cmp-grow cmp-extra", "todo", "quick reply, Cc", "package C: the docked quick reply grows 50 → 126 pt from its bottom edge (a growth row with `fold_glide(spring(PANE))`); Cc/Bcc rows enter with `.enter(rise(4.0), ROW)`")
+s("cmp-grow cmp-extra", "done", "quick reply, Cc", "reader docked slot wraps resting bar and inline composer in a growth stack with `fold_glide(spring(PANE))` so quick reply expands upward from its bottom edge; Cc/Bcc rows in compose, inline reply and focus mode enter with `.enter(rise(4.0), ROW)`")
 s("popin popup", "done", "From / send later", "`motion::menu_in` (−4 pt) on the From menu, `motion::menu_up` (+6 pt) on send-later")
-s("subin", "todo", "palette submenu", "palette submenus are package D's; `lift` from −8 pt x over 200 ms, 60 ms after the palette")
+s("subin", "done", "palette submenu", "`ui::palette::submenu_panel`: slides from −8 pt X at scale 0.98 (origin 0% 20%) over 200 ms on `--ease-out`, 60 ms after the palette (`enter_delay(0.06)`)")
 s("slot-roll dot-crossfade acct-hi-1 acct-hi-2 acct-hi-3", "done", "picking From", "the From address rolls through a clipped slot (`Transition::roll`, up for a later identity, down for an earlier), the account dot's colour cross-fades, the option highlight eases; one trackpad detent per step")
-s("sig-roll", "later", "picking From", "signatures are package E/C's; roll the signature block in step with the From slot using the same `Transition::roll`")
+s("sig-roll", "done", "picking From", "signature block, auto chip, forward footer chip, compose bottom-bar signature button and focus-mode signature roll through clipped slots (`Transition::roll`) in step with the From slot")
 s("send-lift", "done", "send", "the compose window lifts 8 pt and fades as it sends (`motion::window_in`'s exit), its scrim fading with it")
 s("send-toast-rise undo-toast-out", "done", "send / undo", "the undo-send toast rises 8 pt in as the window lifts away, and drops 8 pt as it goes")
 s("ring-drain drain", "done", "undo window", "`motion::ring`: the arc round the count drains clockwise from 12 o'clock with the undo window; the count rolls each second")
 s("undo-composer-in undo-chip-in", "done", "undo send", "`motion::window_rewind`: the composer comes back down from −8 pt; the DRAFT RESTORED chip rises 4 pt and stays until the draft is edited")
 s("chk", "done", "sent", "`motion::draw_on`: the tick in the sent toast draws on")
-s("sendpulse", "todo", "sending", "package C's send-state machine: pulse the sending bar with `motion::looped(.., PULSE_CHECK)`")
+s("sendpulse", "done", "sending", "`ui::compose::inline::sending_inline_slot`: pulses the accent sending hairline with `motion::looped(..., motion::PULSE_SEND)` (2.2 s ease-in-out opacity to 0.72)")
 
 # ── Panes and navigation (motion-04) ─────────────────────────────────
 s("thread-in thread-prev", "done", "open / j / k", "the reader's article is keyed by message: the new one rises 6 pt and fades in over 240 ms while the old one fades out in 120 ms; the HTML webview follows the slot")
 s("sb-width sb-inner", "done", "toggle sidebar", "⌘\\ collapses the sidebar to the 56 pt icon rail (package A, `inbox-08`): the column's width springs 240→56 (`spring(PAGE)`, `width_leads`) and the list and reader take the room")
-s("fm-sb fm-list fm-badge", "later", "focus mode", "distraction-free reading (sidebar and list slide out, 680 pt column) is package B's reading mode; wire it with the same `spring(PAGE)` width springs")
+s("fm-sb fm-list fm-badge", "done", "focus / reading mode", "Reading mode (`⌘⇧R`) and Focus mode keep sidebar and message list mounted inside the inbox shell at width 0 (`spring(PAGE)`, `width_leads`, opacity `--ease-in-out`) so both panes tuck out and glide back around the centered 680 pt column; the mode badge enters with `motion::rise(-4.0)` over `--dur-pane`")
 s("pal-scrim scrimin", "done", "⌘K, sheets", "scrim opacity 0→1 over 200 ms, out 120 ms")
 s("pal-dialog palin", "done", "⌘K", "palette `motion::lift(-6, .98)` over 160 ms from the top third, out 120 ms")
 s("sheetin", "done", "?, sheets", "`motion::lift(-8, .985)` over 240 ms")
@@ -84,7 +84,8 @@ s("tipin", "done", "tooltips", "Rune tooltips (`help`) fade and slide 4 pt")
 s("mpop", "done", "menus", "anchored menus `motion::menu_in`; native macOS context menus animate themselves (package G)")
 s("treein chipin", "done", "filter chips", "chip fill/border cross-fade; account rows rise 3 pt")
 s("dockin", "done", "bulk select / minimized drafts", "the floating bulk action bar rises 8 pt and fades in over `--dur-row` (`motion::rise(8)`); minimized draft pills (`ui::compose::docked_pills`) rise 10 pt and fade over 220 ms")
-s("warnin bnrin qin progin coachin panelin", "done", "banners", "banners and notices rise in (`rise(±3–6)`, 220–280 ms); offline banner uses `bnrin`")
+s("warnin bnrin qin coachin panelin", "done", "banners", "banners and notices rise in (`rise(±3–6)`, 220–280 ms); offline banner uses `bnrin`")
+s("progin", "done", "reading mode", "`ui::reading_mode::titlebar`: 2 pt accent progress hairline draws 0 → scroll_pct over 500 ms on `--ease-out` (`Transition::draw`) on enter and springs on scroll (`spring(HERO)`)")
 s("sumin", "done", "thread summary", "`ui::ai::summary_card` (I, on-device): drops 3 pt and fades over `--dur-pane` (`motion::rise(-3.0)`)")
 s("heroin bargrow", "done", "morning briefing", "`ui::inbox::briefing::card` (A): the card drops in from −6 pt over 280 ms; each account's bar springs to its width; I's on-device paragraph rises 4 pt into its slot")
 
@@ -141,6 +142,7 @@ recpulse
 sumin
 drag-lift dragfloat dropglow
 qin bnrin
+subin sig-roll fm-sb fm-list fm-badge progin
 """.split())
 
 

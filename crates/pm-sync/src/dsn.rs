@@ -6,7 +6,7 @@ use crate::parse;
 /// Parsed details of a bounced email (RFC 3464 DSN or Mailer-Daemon notice).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BounceReport {
-    /// The address that bounced (e.g. `priya.p@lakeside.example`).
+    /// The address that bounced (e.g. `m.santos@lakeside.example`).
     pub recipient: String,
     /// Domain of the bounced recipient (e.g. `lakeside.example`).
     pub domain: String,
@@ -337,23 +337,23 @@ Content-Type: multipart/report; report-type=delivery-status; boundary=\"b1\"\r\n
 --b1\r\n\
 Content-Type: text/plain; charset=utf-8\r\n\
 \r\n\
-Your message could not be delivered to priya.p@lakeside.example.\r\n\
+Your message could not be delivered to m.santos@lakeside.example.\r\n\
 \r\n\
 --b1\r\n\
 Content-Type: message/delivery-status\r\n\
 \r\n\
 Reporting-MTA: dns; mx.fernhill.example\r\n\
 \r\n\
-Final-Recipient: rfc822; priya.p@lakeside.example\r\n\
+Final-Recipient: rfc822; m.santos@lakeside.example\r\n\
 Action: failed\r\n\
 Status: 5.1.1\r\n\
-Diagnostic-Code: smtp; 550 5.1.1 <priya.p@lakeside.example>: Recipient address rejected: User unknown\r\n\
+Diagnostic-Code: smtp; 550 5.1.1 <m.santos@lakeside.example>: Recipient address rejected: User unknown\r\n\
 \r\n\
 --b1\r\n\
 Content-Type: text/rfc822-headers\r\n\
 \r\n\
 From: support@fernhill.example\r\n\
-To: priya.p@lakeside.example\r\n\
+To: m.santos@lakeside.example\r\n\
 Subject: Can't export case to PDF\r\n\
 \r\n\
 --b1--\r\n";
@@ -361,7 +361,7 @@ Subject: Can't export case to PDF\r\n\
     #[test]
     fn parses_rfc3464_dsn() {
         let r = parse_bounce(RFC3464_DSN).expect("should parse DSN");
-        assert_eq!(r.recipient, "priya.p@lakeside.example");
+        assert_eq!(r.recipient, "m.santos@lakeside.example");
         assert_eq!(r.domain, "lakeside.example");
         assert_eq!(r.status_code, "550 5.1.1");
         assert_eq!(r.title, "Address not found at lakeside.example");
@@ -404,7 +404,7 @@ Hi Alex, every time I click Export it spins.\r\n";
             "nina@lakeside.example".into(),
             "noreply@lakeside.example".into(),
         ];
-        assert_eq!(suggest_contact("priya.p@lakeside.example", &known).as_deref(), Some("mira@lakeside.example"));
+        assert_eq!(suggest_contact("m.santos@lakeside.example", &known).as_deref(), Some("mira@lakeside.example"));
         assert_eq!(suggest_contact("mir@lakeside.example", &known).as_deref(), Some("mira@lakeside.example"));
         assert_eq!(suggest_contact("jordan@brightwatr.example", &known).as_deref(), Some("jordan@brightwater.example"));
     }

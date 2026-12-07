@@ -220,6 +220,7 @@ fn on_row_click(id: pm_core::MessageId, vis_pos: usize) -> impl Fn(&mut AppState
             return;
         }
         if let Some(n) = s.items.iter().position(|it| it.meta.id == id) {
+            s.onboarding.sync_panel = false;
             s.select(n);
         }
     }
@@ -257,13 +258,15 @@ fn compact_row(s: &AppState, i: &Ink, vis_pos: usize, idx: usize) -> El {
             .grow(1.0)
             .truncate(),
     );
-    if it.thread_count > 1 {
+    let has_queued = s.sys.queued_reply_for(&m.id).is_some();
+    let msg_count = it.thread_count + u32::from(has_queued);
+    if msg_count > 1 {
         top = top.child(
             row()
                 .px(3.0)
                 .fill(if on { i.bg } else { Color::TRANSPARENT })
                 .border(1.0, if on { i.border_strong } else { i.border })
-                .child(text(it.thread_count.to_string()).font(mono(size::XS)).color(if on { i.emphasis } else { i.muted })),
+                .child(text(msg_count.to_string()).font(mono(size::XS)).color(if on { i.emphasis } else { i.muted })),
         );
     }
     top = top.child(text(short_time(m.date, now_ts)).font(mono(size::XS)).color(i.muted));
@@ -287,7 +290,10 @@ fn compact_row(s: &AppState, i: &Ink, vis_pos: usize, idx: usize) -> El {
         .children(on.then(|| selection_plane(i)))
         .child(el().size(6.0, 6.0).radius(3.0).fill(if unread { i.accent } else { Color::TRANSPARENT }))
         .child(top)
-        .child(text(subject).font(sans(size::XS, 400.0)).color(if unread || on { i.emphasis } else { i.muted }).grow(1.0).truncate());
+        .child(text(subject).font(sans(size::XS, 400.0)).color(if unread || on { i.emphasis } else { i.muted }).grow(1.0).truncate())
+        .children(
+            s.sys.queued_reply_for(&m.id).is_some().then(|| crate::ui::banners::queued_badge(i, &format!("row-queued-{}", m.id), "queued")),
+        );
     if on {
         r = r.child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(2.0).fill(i.accent));
     }
@@ -401,7 +407,7 @@ fn bulk_row(s: &AppState, i: &Ink, vis: &[usize], vis_pos: usize, idx: usize) ->
     if matches!(range, BulkRangePos::End | BulkRangePos::Single) {
         r = r.child(el().pin(Some(2.0), None, Some(0.0), Some(0.0)).h(1.0).fill(i.accent));
     }
-    r
+    with_row_gestures(r, &m.id)
 }
 
 /// Standard / Merged / Snoozed / Labelled message row.
@@ -425,13 +431,15 @@ fn standard_row(s: &AppState, i: &Ink, vis_pos: usize, idx: usize) -> El {
             .grow(1.0)
             .truncate(),
     );
-    if it.thread_count > 1 {
+    let has_queued = s.sys.queued_reply_for(&m.id).is_some();
+    let msg_count = it.thread_count + u32::from(has_queued);
+    if msg_count > 1 {
         top = top.child(
             row()
                 .px(4.0)
                 .fill(if on { i.bg } else { Color::TRANSPARENT })
                 .border(1.0, if on { i.border_strong } else { i.border })
-                .child(text(it.thread_count.to_string()).font(mono(size::XS)).color(if on { i.emphasis } else { i.muted })),
+                .child(text(msg_count.to_string()).font(mono(size::XS)).color(if on { i.emphasis } else { i.muted })),
         );
     }
     // `star-pop`: the star the action just set pops in, with its rays (rows show stars in Starred).
@@ -455,6 +463,10 @@ fn standard_row(s: &AppState, i: &Ink, vis_pos: usize, idx: usize) -> El {
             .child(text(format!("Merged across {} mailboxes", conv.accounts.len())).font(mono(size::XS)).color(i.muted).truncate());
     } else {
         meta = meta.child(text(format!("→ {}", it.account_email)).font(mono(size::XS)).color(i.icon).grow(1.0).truncate());
+        // Package F (`states-03`): amber queued tag whenever the outbox holds a draft for this thread.
+        if s.sys.queued_reply_for(&m.id).is_some() {
+            meta = meta.child(crate::ui::banners::queued_badge(i, &format!("row-queued-{}", m.id), "queued"));
+        }
         // Package C: threads answered here or elsewhere carry a "Replied" tag.
         if m.flags.answered || s.replied_ids.contains(&m.id) {
             meta = meta.child(
@@ -552,6 +564,12 @@ fn standard_row(s: &AppState, i: &Ink, vis_pos: usize, idx: usize) -> El {
         r = r.child(el().key("rule").pin(Some(0.0), Some(0.0), None, Some(0.0)).w(2.0).fill(account_hue(it.account_color)));
     }
     with_row_gestures(r, &m.id)
+}
+
+/// Arriving message row shown above the backfill skeletons during initial sync (`states-02`).
+pub(super) fn arriving_row(s: &AppState, i: &Ink, vis_pos: usize, idx: usize) -> El {
+    let id = s.items[idx].meta.id.clone();
+    standard_row(s, i, vis_pos, idx).key(format!("arriving-{}", id.as_str())).enter(motion::rise(4.0), motion::PANE)
 }
 
 /// One message row in the list: the group header slot (`day`, zero-height when this row opens

@@ -736,7 +736,25 @@ pub(super) fn bottom_bar(s: &AppState, i: &Ink, c: &Compose, focus_mode: bool) -
                         }
                     })
                     .child(icon(&icons::PEN, 13.0).color(i.icon))
-                    .child(text(sig_label.clone()).font(mono(size::XS)).color(i.text))
+                    // `sig-roll`: signature name rolls through a clipped slot with From changes.
+                    .child(
+                        row()
+                            .key("compose-sig-slot")
+                            .h(16.0)
+                            .center_y()
+                            .clip_soft(0.0)
+                            .animate_layout()
+                            .frame_motion(motion::spring(motion::ROW))
+                            .child_exit(rune::Transition::roll(if c.from_dir < 0 { rune::Edge::Bottom } else { rune::Edge::Top }))
+                            .child(
+                                text(sig_label.clone())
+                                    .key(format!("compose-sig-{}-{}", c.from, c.sig_enabled))
+                                    .font(mono(size::XS))
+                                    .color(i.text)
+                                    .transition(rune::Transition::roll(if c.from_dir < 0 { rune::Edge::Top } else { rune::Edge::Bottom }))
+                                    .transition_motion(motion::out(motion::ROW), motion::out(motion::ROW)),
+                            ),
+                    )
                     .child(icon(&icons::CHEVRON_DOWN, 12.0).color(i.icon)),
             );
         if dimmed {

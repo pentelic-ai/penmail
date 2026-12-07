@@ -1,7 +1,7 @@
 //! Loading states, skeleton rows (comfortable & compact), 180ms reading-pane skeleton,
 //! ⌘R "Checking N accounts…" drawer, and the `states-06` Loading & Skeleton spec board.
 
-use rune::{Color, El, col, el, row, text};
+use rune::{Color, El, ScrollSpec, col, el, row, text};
 
 use crate::motion::{self, Enter};
 use crate::state::AppState;
@@ -609,33 +609,32 @@ pub fn loading_board(_s: &AppState, i: &Ink) -> El {
         )
         .child(spec_annot(i, "Locks width on click · Replaces Kbd hint · aria-busy true"));
 
-    let row1 = row().w_full().gap(32.0).child(cell_01).child(cell_03);
+    let row1 = row().w_full().items_stretch().gap(32.0).child(cell_01).child(cell_03);
     let row2 = row()
         .w_full()
-        .grow(1.0)
-        .min_h(0.0)
+        .items_stretch()
         .gap(32.0)
         .child(cell_02)
-        .child(row().grow(1.0).min_w(0.0).gap(20.0).child(cell_04).child(cell_05).child(cell_06));
+        .child(row().grow(1.0).min_w(0.0).items_stretch().gap(20.0).child(cell_04).child(cell_05).child(cell_06));
 
     let footer = row()
+        .key("loading-board-footer")
         .w_full()
-        .pt(12.0)
-        .mt(8.0)
+        .pt(14.0)
+        .mt(12.0)
         .justify_between()
         .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
         .child(label("Easing · --ease-out cubic-bezier(0.32,0.72,0,1) · --ease-in-out cubic-bezier(0.65,0,0.35,1)", i.muted))
         .child(label("Reduced motion · pauses shimmer sweep & locks spinner to static quadrant", i.muted));
 
-    col()
-        .key("loading-board")
+    let board = col()
         .w_full()
-        .h_full()
-        .fill(i.bg)
-        .pt(22.0)
-        .px(40.0)
-        .pb(18.0)
+        .pt(28.0)
+        .px(44.0)
+        .pb(24.0)
         .child(header)
-        .child(col().w_full().grow(1.0).min_h(0.0).pt(16.0).gap(16.0).child(row1).child(row2))
-        .child(footer)
+        .child(col().key("loading-board-grid").w_full().pt(20.0).gap(18.0).child(row1).child(row2))
+        .child(footer);
+
+    col().key("loading-board").w_full().h_full().fill(i.bg).scroll(ScrollSpec { stick_bottom: false }).child(board)
 }

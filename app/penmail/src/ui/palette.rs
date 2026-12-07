@@ -336,7 +336,9 @@ fn submenu_panel(s: &AppState, i: &Ink, sub: &Submenu) -> El {
         .border(1.0, i.border_strong)
         .border_layout()
         .shadow(28.0, 56.0, i.shadow)
-        .enter(motion::lift(-4.0, 0.985), 0.20)
+        // `subin` (`command-02`): slides from -8 pt X at scale 0.98 (origin 0% 20%) over 200 ms, 60 ms after palette.
+        .enter(rune::Transition::offset(-8.0, 0.0).combined(rune::Transition::scale_anchor(0.98, rune::Vec2::new(0.0, 0.2))), 0.20)
+        .enter_delay(0.06)
         .child(header)
         .child(list)
         .child(foot)

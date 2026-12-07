@@ -13,7 +13,9 @@ use crate::state::AppState;
 use crate::theme::{Ink, leading, mono, read, read_italic, sans, size};
 use crate::ui::parts::{ProviderBadgeSize, account_dot, avatar, icon_button, icon_button_active, kbd, label, provider_badge};
 
-pub fn view(s: &AppState, i: &Ink) -> El {
+/// 38 pt focus-mode titlebar with centered Reading Mode pill (`fm-badge`), A-/size/A+ stepper,
+/// and animated accent progress hairline (`progin`).
+pub fn titlebar(s: &AppState, i: &Ink) -> El {
     let Some(rm) = &s.reader.reading_mode else {
         return el();
     };
@@ -30,9 +32,7 @@ pub fn view(s: &AppState, i: &Ink) -> El {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| from.display())
         .to_owned();
-    let provider_choice = s.account(&m.account).map(|a| s.provider_choice(a)).unwrap_or(crate::state::ProviderChoice::OtherImap);
     let pct = rm.scroll_pct.clamp(0.02, 1.0);
-    let pct_int = (rm.scroll_pct * 100.0).round() as u32;
     let starred = m.flags.flagged;
 
     // 38 pt focus-mode titlebar with centered Reading Mode pill, A-/size/A+ stepper, and progress hairline.
@@ -98,6 +98,7 @@ pub fn view(s: &AppState, i: &Ink) -> El {
         .fill(i.subtle)
         .hover_fill(i.hover)
         .border(1.0, i.border)
+        .enter(motion::rise(-4.0), motion::PANE)
         .on_press(AppState::exit_reading_mode)
         .child(text("Reading mode").font(mono(size::XS)).color(i.emphasis))
         .child(text("·").font(mono(size::XS)).color(i.icon))
@@ -114,14 +115,27 @@ pub fn view(s: &AppState, i: &Ink) -> El {
         .on_press(AppState::toggle_star)
         .child(icon(&icons::STAR, 16.0).color(if starred { i.warning } else { i.muted }));
 
+    // `progin` (`reading-05`): draws 0 -> scroll_pct over 500 ms on `--ease-out` on enter,
+    // then springs to each new scroll position on `spring(HERO)`.
+    let accent = i.accent;
     let progress_bar = row()
         .key("reading-progress")
         .pin(Some(0.0), None, Some(0.0), Some(0.0))
         .h(2.0)
-        .child(el().key("reading-progress-fill").h_full().grow(pct).fill(i.accent).frame_motion(motion::spring(motion::HERO)))
+        .clip_soft(0.0)
+        .child(
+            el().key("reading-progress-fill")
+                .h_full()
+                .grow(pct)
+                .clip_soft(0.0)
+                .shape_with(move |[w, h], _| rune::Shape::new().line([0.0, h * 0.5], [w, h * 0.5], h, rune::LineCap::Butt, accent))
+                .transition(rune::Transition::draw())
+                .transition_motion(motion::out(0.5), motion::out(motion::FAST))
+                .frame_motion(motion::spring(motion::HERO)),
+        )
         .child(el().h_full().grow((1.0 - pct).max(0.0)));
 
-    let titlebar = row()
+    row()
         .key("reading-titlebar")
         .w_full()
         .h(38.0)
@@ -169,7 +183,20 @@ pub fn view(s: &AppState, i: &Ink) -> El {
                     s.open_answer(pm_core::DraftKind::Reply);
                 })),
         )
-        .child(progress_bar);
+        .child(progress_bar)
+}
+
+/// Centered 680 pt editorial column mounted inside the inbox shell while sidebar and list tuck out.
+pub fn canvas(s: &AppState, i: &Ink) -> El {
+    let Some(rm) = &s.reader.reading_mode else {
+        return el();
+    };
+    let Some(it) = s.selected_item() else {
+        return el();
+    };
+    let m = &it.meta;
+    let from = m.from.clone().unwrap_or_else(|| pm_core::Address::new(None, ""));
+    let provider_choice = s.account(&m.account).map(|a| s.provider_choice(a)).unwrap_or(crate::state::ProviderChoice::OtherImap);
 
     // Editorial eyebrow + read time.
     let eyebrow = row()
@@ -298,12 +325,28 @@ pub fn view(s: &AppState, i: &Ink) -> El {
         .child(scroll_body)
         .child(footer);
 
-    let canvas =
-        col().key("reading-canvas").w_full().grow(1.0).min_h(0.0).fill(i.surface).items_center().pt(30.0).px(40.0).pb(18.0).child(article);
+    col()
+        .key("reading-mode")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .fill(i.surface)
+        .items_center()
+        .pt(30.0)
+        .px(40.0)
+        .pb(18.0)
+        .child(article)
+}
 
-    // 24 pt status bar.
+/// 24 pt status bar for Reading Mode.
+pub fn status(s: &AppState, i: &Ink) -> El {
+    let Some(rm) = &s.reader.reading_mode else {
+        return el();
+    };
+    let pct_int = (rm.scroll_pct * 100.0).round() as u32;
     let accts = format!("{} account{}", s.accounts.len(), if s.accounts.len() == 1 { "" } else { "s" });
-    let status = row()
+    row()
         .key("reading-status")
         .h(24.0)
         .w_full()
@@ -322,9 +365,7 @@ pub fn view(s: &AppState, i: &Ink) -> El {
                 .child(text(format!("synced just now · {accts}")).font(mono(size::XS)).color(i.muted).truncate()),
         )
         .child(text(format!("Reading mode · {} · {pct_int}%", rm.short_title)).font(mono(size::XS)).color(i.muted).truncate())
-        .child(row().grow(1.0).min_w(0.0).justify_end().child(text("⌘K commands · ? shortcuts").font(mono(size::XS)).color(i.muted)));
-
-    col().key("reading-mode").w_full().h_full().fill(i.bg).child(titlebar).child(canvas).child(status)
+        .child(row().grow(1.0).min_w(0.0).justify_end().child(text("⌘K commands · ? shortcuts").font(mono(size::XS)).color(i.muted)))
 }
 
 fn short_date_label(ts: i64) -> String {

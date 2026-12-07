@@ -298,9 +298,13 @@ mod tests {
         assert!(rt.state.onboarding.tried.contains(&crate::keys::Command::PrevMessage));
         click(&mut rt, "onb-open");
         assert_eq!(rt.state.onboarding.flow, Some(Step::FirstInbox));
-        // Mail is still arriving: the first-sync panel first.
+        // Mail is still arriving: the first-sync panel first, with Pause backfill + Esc dismissal.
         assert!(rt.find("sync-panel").is_some());
-        click(&mut rt, "sync-go-inbox");
+        click(&mut rt, "sync-pause-backfill");
+        assert!(rt.state.onboarding.backfill_paused);
+        click(&mut rt, "sync-pause-backfill");
+        assert!(!rt.state.onboarding.backfill_paused);
+        press(&mut rt, Key::Escape);
         rt.state.select(0);
         for _ in 0..3 {
             rt.frame(1.0 / 60.0);

@@ -12,6 +12,7 @@ pub mod drag;
 pub mod encryption;
 pub mod inbox;
 pub mod limit_sheet;
+pub mod markdown_raw;
 pub mod menubar;
 pub mod move_sheet;
 pub mod onboarding;
@@ -70,7 +71,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             Phase::Inbox if matches!(s.vault, crate::encryption::Vault::Unlock(_)) => encryption::unlock(s, &i),
             Phase::Inbox if s.onboarding.screen() => onboarding::view(s, &i),
             Phase::Inbox if s.settings.is_some() => settings::view(s, &i),
-            Phase::Inbox if s.reader.reading_mode.is_some() => reading_mode::view(s, &i),
+            Phase::Inbox if s.reader.reading_mode.is_some() => inbox::inbox(s, cx, &i),
             Phase::Inbox if s.triage.is_some() => triage::view(s, &i),
             Phase::Inbox if s.search_ui.open && (!s.searching() || !s.items.is_empty()) => search::workspace(s, &i),
             Phase::Inbox => inbox::inbox(s, cx, &i),
@@ -96,7 +97,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         if !s.docked_drafts.is_empty() && s.compose.as_ref().is_none_or(|c| c.surface != crate::compose::ComposeSurface::Focus) {
             root = root.child(compose::docked_pills(s, &i));
         }
-        root = root.children(compose::window(s, &i));
+        let focus_inline =
+            s.reader.reading_mode.is_none() && s.triage.is_none() && !(s.search_ui.open && (!s.searching() || !s.items.is_empty()));
+        root = root.children(compose::window(s, &i, focus_inline));
         if let Some(menu) = compose::inline_from_menu(s, &i) {
             root = root.child(menu);
         }

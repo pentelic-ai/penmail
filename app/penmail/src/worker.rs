@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -38,6 +39,10 @@ pub struct Ctx {
     pub live: crate::sync::Shared,
     /// Abort handles for each account's sync/IDLE and backfill tasks (cancelled on remove).
     pub account_tasks: Mutex<HashMap<AccountId, Vec<tokio::task::AbortHandle>>>,
+    /// When true, background backfill workers pause between batches until resumed.
+    pub backfill_paused: AtomicBool,
+    /// Wakes paused backfill workers when resumed.
+    pub backfill_resume: tokio::sync::Notify,
 }
 
 static CTX: OnceLock<Arc<Ctx>> = OnceLock::new();
@@ -90,6 +95,8 @@ pub fn start(handle: AppHandle<AppState>) {
         vault_kick: tokio::sync::Notify::new(),
         live: Default::default(),
         account_tasks: Mutex::new(HashMap::new()),
+        backfill_paused: AtomicBool::new(false),
+        backfill_resume: tokio::sync::Notify::new(),
     });
     if CTX.set(ctx.clone()).is_err() {
         return;
@@ -2085,11 +2092,23 @@ async fn sync_once(c: &Arc<Ctx>, account: &Account) -> Result<(), pm_sync::Error
 /// Messages fetched per backfill step.
 const BACKFILL_BATCH: u32 = 100;
 
+/// Pauses or resumes all background backfill workers between batches (`states-02`).
+pub fn set_backfill_paused(paused: bool) {
+    let Some(c) = ctx() else { return };
+    c.backfill_paused.store(paused, Ordering::Relaxed);
+    if !paused {
+        c.backfill_resume.notify_waiters();
+    }
+}
+
 /// Fetches older mail in the background, a batch at a time with a pause between, until every
 /// synced folder reaches its oldest message. Stops at the first error (the next launch resumes).
 async fn backfill(c: &Arc<Ctx>, account: &Account) {
     let Ok(provider) = pm_sync::provider_for(account, &c.secrets) else { return };
     loop {
+        while c.backfill_paused.load(Ordering::Relaxed) {
+            c.backfill_resume.notified().await;
+        }
         let (c2, a2) = (c.clone(), account.clone());
         let next = tokio::task::spawn_blocking(move || {
             let store = open_store(&c2)?;

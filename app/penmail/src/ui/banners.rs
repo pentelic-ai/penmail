@@ -4,7 +4,7 @@
 
 use pm_core::{AccountId, Draft, ProviderKind};
 use pm_sync::disk::{DiskStatus, format_bytes};
-use rune::{El, Key, KeyEvent, Tx, col, el, icon, row, text};
+use rune::{El, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, row, text};
 
 use crate::icons;
 use crate::motion::{self, Enter};
@@ -860,7 +860,7 @@ pub fn errors_board(s: &AppState, i: &Ink) -> El {
     let c2 = BounceCard {
         message_id: pm_core::MessageId::new("bounce-sample"),
         report: pm_sync::dsn::BounceReport {
-            recipient: "priya.p@lakeside.example".into(),
+            recipient: "m.santos@lakeside.example".into(),
             domain: "lakeside.example".into(),
             status_code: "550 5.1.1".into(),
             title: "Address not found at lakeside.example".into(),
@@ -951,15 +951,14 @@ pub fn errors_board(s: &AppState, i: &Ink) -> El {
         );
 
     let grid = col()
+        .key("errors-board-grid")
         .w_full()
-        .grow(1.0)
-        .min_h(0.0)
         .pt(24.0)
         .gap(22.0)
         .child(
             row()
                 .w_full()
-                .grow(1.0)
+                .items_stretch()
                 .gap(40.0)
                 .child(spec_cell(
                     i,
@@ -979,7 +978,7 @@ pub fn errors_board(s: &AppState, i: &Ink) -> El {
         .child(
             row()
                 .w_full()
-                .grow(1.0)
+                .items_stretch()
                 .gap(40.0)
                 .child(spec_cell(
                     i,
@@ -999,7 +998,7 @@ pub fn errors_board(s: &AppState, i: &Ink) -> El {
         .child(
             row()
                 .w_full()
-                .grow(1.0)
+                .items_stretch()
                 .gap(40.0)
                 .child(spec_cell(
                     i,
@@ -1018,15 +1017,17 @@ pub fn errors_board(s: &AppState, i: &Ink) -> El {
         );
 
     let footer = row()
+        .key("errors-board-footer")
         .w_full()
         .pt(14.0)
-        .mt(10.0)
+        .mt(12.0)
         .justify_between()
         .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
         .child(label("Anatomy · 2px semantic rule · 6% wash · mono code · single primary CTA", i.muted))
         .child(label("Motion · 240ms ease-out enter · reduced-motion crossfade", i.muted));
 
-    col().key("errors-board").w_full().h_full().fill(i.bg).pt(32.0).px(44.0).pb(28.0).child(header).child(grid).child(footer)
+    let board = col().w_full().pt(32.0).px(44.0).pb(28.0).child(header).child(grid).child(footer);
+    col().key("errors-board").w_full().h_full().fill(i.bg).scroll(ScrollSpec { stick_bottom: false }).child(board)
 }
 
 // ───────────────────────────── compose-06 Send States Board ─────────────────────────────

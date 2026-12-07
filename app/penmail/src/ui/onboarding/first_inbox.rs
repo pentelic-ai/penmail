@@ -20,141 +20,177 @@ use crate::ui::parts::{self, Size, Tone, account_dot, button, kbd, label};
 
 // ───────────────────────────── first sync ─────────────────────────────
 
-/// The reading pane while the first sync runs (states-02).
+/// The reading pane while the first sync runs (`states-02`).
 pub fn sync_panel(s: &AppState, i: &Ink) -> El {
-    let states: Vec<(usize, Sync)> = s.accounts.iter().enumerate().map(|(n, a)| (n, onboarding::sync_state(s, a))).collect();
-    let count = |f: fn(&Sync) -> bool| states.iter().filter(|(_, x)| f(x)).count();
-    let ready = count(|x| matches!(x, Sync::Synced { .. }));
-    let syncing = count(|x| matches!(x, Sync::Syncing { .. }));
-    let queued = count(|x| matches!(x, Sync::Queued | Sync::NeedsCredentials | Sync::Failed));
-    let total: u32 = s.onboarding.progress.iter().filter_map(|p| p.server).sum();
-    let indexed = s.onboarding.indexed;
-    let frac = if total > 0 { (indexed as f32 / total as f32).clamp(0.02, 1.0) } else { 0.0 };
+    let paused = s.onboarding.backfill_paused;
+    let sum = onboarding::sync_summary(s);
+    let mut states: Vec<(usize, Sync)> = s.accounts.iter().enumerate().map(|(n, a)| (n, onboarding::sync_state(s, a))).collect();
+    // Order matching Doop `states-02`: syncing first, then synced, then queued, then errors.
+    states.sort_by_key(|(n, st)| {
+        let bucket = match st {
+            Sync::Syncing { .. } => 0u8,
+            Sync::Synced { .. } => 1,
+            Sync::Queued => 2,
+            Sync::NeedsCredentials | Sync::Failed => 3,
+        };
+        (bucket, *n)
+    });
+
+    let right_meta = if paused {
+        format!("paused · {} of {} ready", sum.ready, sum.total_accounts)
+    } else if let Some(eta) = &sum.eta_label {
+        format!("{eta} · {} of {} active", sum.syncing, sum.total_accounts)
+    } else {
+        format!("{} of {} active", sum.syncing, sum.total_accounts)
+    };
+
     let overall = col()
         .w_full()
-        .mt(28.0)
-        .py(16.0)
-        .px(18.0)
-        .gap(12.0)
-        .fill(i.surface)
+        .mt(24.0)
+        .py(14.0)
+        .px(16.0)
+        .gap(10.0)
+        .fill(i.subtle)
         .border(1.0, i.border)
         .child(
             row()
                 .w_full()
+                .center_y()
                 .child(
-                    text(format!("{} messages on this Mac", onboarding::thousands(indexed)))
+                    text(format!("{} messages indexed", onboarding::thousands(sum.indexed)))
                         .key("sync-indexed")
                         .font(mono(size::SM))
                         .color(i.ink)
                         .grow(1.0),
                 )
-                .child(text(format!("{} of {} mailboxes active", syncing, s.accounts.len())).font(mono(size::XS)).color(i.muted)),
+                .child(text(right_meta).font(mono(size::XS)).color(if paused { i.warning } else { i.muted })),
         )
-        .child(if total > 0 {
-            row()
-                .w_full()
-                .h(4.0)
-                .fill(i.border)
-                .child(el().key("sync-overall").h_full().w_frac(frac).fill(i.accent).frame_motion(motion::spring(motion::PAGE)))
+        .child(if sum.server_total > 0 && sum.indexed > 0 {
+            row().w_full().h(4.0).fill(i.border).child(
+                el().key("sync-overall")
+                    .h_full()
+                    .w_frac(sum.overall_frac)
+                    .fill(if paused { i.warning } else { i.accent })
+                    .frame_motion(motion::spring(motion::PAGE)),
+            )
+        } else if paused {
+            row().w_full().h(4.0).fill(i.border)
         } else {
-            parts::progress_sweep(i, "sync-overall-sweep", 560.0)
+            parts::progress_sweep(i, "sync-overall-sweep", 548.0)
         });
-    let mut queue = col().key("sync-queue").w_full().mt(16.0).fill(i.surface).border(1.0, i.border).child(
+
+    let mut queue = col().key("sync-queue").w_full().mt(20.0).fill(i.bg).border(1.0, i.border).child(
         row()
-            .h(36.0)
             .w_full()
-            .px(16.0)
+            .py(9.0)
+            .px(14.0)
             .center_y()
             .justify_between()
+            .fill(i.subtle)
             .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
             .child(label("Account sync queue", i.muted))
-            .child(text(format!("{ready} ready · {syncing} syncing · {queued} queued")).font(mono(size::XS)).color(i.muted)),
+            .child(
+                text(format!("{} ready · {} syncing · {} queued", sum.ready, sum.syncing, sum.queued)).font(mono(size::XS)).color(i.muted),
+            ),
     );
     for (k, (n, st)) in states.iter().enumerate() {
         let a = &s.accounts[*n];
-        let right: El = match st {
-            Sync::Synced { stored } => row()
-                .gap(16.0)
-                .center_y()
-                .child(
-                    row()
-                        .w(120.0)
-                        .gap(6.0)
-                        .center_y()
-                        .child(icon(&icons::CHECK, 12.0).color(i.success))
-                        .child(text("synced").font(mono(size::XS)).color(i.success)),
-                )
-                .child(text(onboarding::thousands(*stored)).font(mono(size::XS)).color(i.emphasis).w(64.0).align(Align::End)),
+        let email_color = if matches!(st, Sync::Syncing { .. }) { i.emphasis } else { i.text };
+        let (mid_el, count_el): (El, El) = match st {
+            Sync::Synced { stored } => (
+                row()
+                    .w(84.0)
+                    .gap(5.0)
+                    .center_y()
+                    .child(icon(&icons::CHECK, 12.0).color(i.success))
+                    .child(text("synced").font(mono(size::XS)).color(i.success)),
+                text(onboarding::thousands(*stored)).font(mono(size::XS)).color(i.muted).w(62.0).align(Align::End),
+            ),
             Sync::Syncing { stored, server } => {
                 let f = server.filter(|n| *n > 0).map(|n| *stored as f32 / n as f32).unwrap_or(0.0);
-                row()
-                    .gap(16.0)
-                    .center_y()
-                    .child(
-                        row().w(120.0).h(2.0).fill(i.border).child(
-                            el().key(format!("q-bar-{k}"))
-                                .h_full()
-                                .w_frac(f.clamp(0.02, 1.0))
-                                .fill(account_hue(a.color))
-                                .frame_motion(motion::spring(motion::PAGE)),
-                        ),
+                let bar = if server.is_some_and(|n| n > 0) {
+                    row().w(84.0).h(2.0).fill(i.border).child(
+                        el().key(format!("q-bar-{k}"))
+                            .h_full()
+                            .w_frac(f.clamp(0.04, 1.0))
+                            .fill(account_hue(a.color))
+                            .frame_motion(motion::spring(motion::PAGE)),
                     )
-                    .child(text(onboarding::thousands(*stored)).font(mono(size::XS)).color(i.emphasis).w(64.0).align(Align::End))
+                } else {
+                    parts::progress_indeterminate(i, &format!("q-bar-ind-{k}"), 0.0, account_hue(a.color), parts::ProgressSize::Xs).w(84.0)
+                };
+                (bar, text(onboarding::thousands(*stored)).font(mono(size::XS)).color(i.emphasis).w(62.0).align(Align::End))
             }
-            Sync::Queued => row()
-                .gap(16.0)
-                .center_y()
-                .child(text("queued").font(mono(size::XS)).color(i.muted).w(120.0))
-                .child(text("–").font(mono(size::XS)).color(i.muted).w(64.0).align(Align::End)),
+            Sync::Queued => (
+                text("queued").font(mono(size::XS)).color(i.muted).w(84.0),
+                text("-").font(mono(size::XS)).color(i.muted).w(62.0).align(Align::End),
+            ),
             Sync::NeedsCredentials | Sync::Failed => {
                 let id = a.id.clone();
-                row().gap(16.0).center_y().child(row().w(200.0).justify_end().child(
-                    button(i, &format!("q-fix-{k}"), "Fix", None, Tone::Ghost, Size::Sm).on_press(move |s: &mut AppState| {
-                        onboarding::reconnect(s, &id);
-                        s.onboarding.flow = Some(onboarding::Step::Providers);
-                    }),
-                ))
+                (
+                    row().w(84.0).justify_end().child(button(i, &format!("q-fix-{k}"), "Fix", None, Tone::Ghost, Size::Sm).on_press(
+                        move |s: &mut AppState| {
+                            onboarding::reconnect(s, &id);
+                            s.onboarding.flow = Some(onboarding::Step::Providers);
+                        },
+                    )),
+                    text("-").font(mono(size::XS)).color(i.muted).w(62.0).align(Align::End),
+                )
             }
         };
         queue = queue.child(
             row()
                 .h(36.0)
                 .w_full()
-                .px(16.0)
+                .px(14.0)
                 .gap(12.0)
                 .center_y()
                 .border_sides([if k > 0 { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0], i.border)
                 .child(account_dot(a.color, 6.0))
-                .child(text(a.email.clone()).font(mono(size::XS)).color(i.ink).w(240.0).truncate())
-                .child(text(s.provider_name(a)).font(sans(size::SM, 400.0)).color(i.muted).grow(1.0).truncate())
-                .child(right)
+                .child(text(a.email.clone()).font(mono(size::XS)).color(email_color).grow(1.0).min_w(0.0).truncate())
+                .child(text(s.provider_name(a)).font(sans(size::XS, 400.0)).color(i.muted).w(128.0).truncate())
+                .child(mid_el)
+                .child(count_el)
                 .enter(motion::rise(4.0), motion::PANE)
-                .enter_delay(k as f32 * 0.05),
+                .enter_delay(k as f32 * 0.04),
         );
     }
-    let mut foot = row()
+
+    let pause_lbl = if paused { "Resume backfill" } else { "Pause backfill" };
+    let foot = row()
         .w_full()
         .mt(20.0)
+        .gap(16.0)
         .center_y()
         .justify_between()
-        .child(text("Local encrypted index · resumes by itself after sleep or a restart").font(mono(size::XS)).color(i.muted));
-    if s.onboarding.first_inbox() && s.onboarding.sync_panel {
-        foot = foot
-            .child(button(i, "sync-go-inbox", "Go to inbox", Some("esc"), Tone::Ghost, Size::Sm).on_press(onboarding::close_sync_panel));
-    }
+        .child(
+            text(format!("Local index · {} · resumes automatically after sleep", sum.index_size_label))
+                .font(mono(size::XS))
+                .color(i.muted)
+                .truncate(),
+        )
+        .child(
+            button(i, "sync-pause-backfill", pause_lbl, None, if paused { Tone::Accent } else { Tone::Ghost }, Size::Sm)
+                .on_press(onboarding::toggle_backfill_paused),
+        );
+
+    let eyebrow = if paused {
+        row().gap(10.0).center_y().child(el().size(8.0, 8.0).radius(4.0).fill(i.warning)).child(label("Backfill paused", i.warning))
+    } else {
+        row()
+            .gap(10.0)
+            .center_y()
+            .child(parts::spinner("sync-spin", parts::Spin::Sm, i.accent))
+            .child(label("Initial sync in progress", i.accent))
+    };
+
     let body = col()
         .w_full()
-        .max_w(600.0)
-        .child(
-            row()
-                .gap(10.0)
-                .center_y()
-                .child(parts::spinner("sync-spin", parts::Spin::Sm, i.accent))
-                .child(label("Initial sync in progress", i.accent)),
-        )
+        .max_w(580.0)
+        .child(eyebrow)
         .child(text("Your newest mail appears first").font(mono(size::XXL).tracking(-0.48)).color(i.ink).mt(14.0))
         .child(
-            text("Penmail fetches your latest conversations first, so you can read and reply right away, while older threads and the search index fill in behind them.")
+            text("Penmail streams your latest conversations first so you can read and reply right away while older threads, folders and full-text search index in the background.")
                 .font(sans(size::MD, 400.0).lh(21.0))
                 .color(i.muted)
                 .wrap()
@@ -173,7 +209,8 @@ pub fn sync_panel(s: &AppState, i: &Ink) -> El {
         .fill(i.surface)
         .items_center()
         .justify_center()
-        .px(40.0)
+        .px(48.0)
+        .py(32.0)
         .child(body.enter(motion::rise(6.0), motion::PAGE))
 }
 

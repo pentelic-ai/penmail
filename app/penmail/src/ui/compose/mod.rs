@@ -16,17 +16,19 @@ use crate::theme::{Ink, mono, sans, size};
 use crate::ui::parts::{self as ui_parts, Size, Tone};
 
 pub use inline::inline_reply_slot;
-pub use window::{docked_pills, send_states_board};
+pub use window::{docked_pills, focus_canvas, focus_status, focus_titlebar, send_states_board};
 
-/// Renders the compose overlay (floating window or fullscreen Focus mode) inside the primary
-/// window when compose is active and not hosted in a detached native window. Two root children
-/// (scrim and layer, see [`motion::overlay`]) so each plays its own exit; empty when hidden.
-pub fn window(s: &AppState, i: &Ink) -> Vec<El> {
+/// Renders the compose overlay (floating window or fallback fullscreen Focus mode) inside the
+/// primary window when compose is active and not hosted in a detached native window or inline in
+/// the inbox shell. Two root children (scrim and layer, see [`motion::overlay`]) so each plays
+/// its own exit; empty when hidden.
+pub fn window(s: &AppState, i: &Ink, focus_inline: bool) -> Vec<El> {
     let Some(c) = s.compose.as_ref() else { return Vec::new() };
     if !window::should_render_overlay(c) {
         return Vec::new();
     }
     match c.surface {
+        ComposeSurface::Focus if focus_inline => Vec::new(),
         ComposeSurface::Focus => vec![window::focus_window(s, i, c)],
         ComposeSurface::Window => window::floating_window(s, i, c).into(),
         ComposeSurface::Inline => Vec::new(),

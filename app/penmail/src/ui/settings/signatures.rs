@@ -410,7 +410,7 @@ pub(super) fn signatures(s: &AppState, i: &Ink) -> El {
                     .child(text(format!("MARKDOWN · {line_count} LINES · {char_count} CHARS")).font(mono(size::XS)).color(i.muted)),
             )
             .child(
-                row().w_full().items_start().child(ln_col).child(
+                row().w_full().items_start().child(ln_col).child(crate::ui::markdown_raw::apply_to_input(
                     text_input(&st.sig_body, mono(size::XS).lh(20.0))
                         .key("sig-markdown-input")
                         .label("Signature markdown")
@@ -433,7 +433,11 @@ pub(super) fn signatures(s: &AppState, i: &Ink) -> El {
                             }
                             edit_sig_body(s)
                         }),
-                ),
+                    &st.sig_body.text,
+                    i,
+                    20.0,
+                    "sig-md",
+                )),
             );
 
         // Build live rendered signature lines
