@@ -618,6 +618,8 @@ where
         "status",
         "compose-drafts-dock",
         "triage-toast-layer",
+        "bulk-progress-layer",
+        "bulk-progress",
         "copy-progress-layer",
         "copy-progress",
         "undo-toast",
@@ -679,6 +681,7 @@ pub fn reader_webview_should_show(s: &crate::state::AppState) -> bool {
         && s.macos.context_menu.is_none()
         && s.macos.drag.row.is_none()
         && !s.macos.menubar.preview
+        && !s.has_bulk_selection()
         && s.reader.html_preview.is_none()
         && s.body.html.is_some()
 }

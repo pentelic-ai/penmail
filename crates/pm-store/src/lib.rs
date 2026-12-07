@@ -220,6 +220,14 @@ pub enum ListFilter {
     Role(MailboxRole),
 }
 
+/// Optional list-level refinement chips active on top of a [`ListFilter`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListSubfilter {
+    pub unread_only: bool,
+    pub attachments_only: bool,
+    pub accounts: Vec<AccountId>,
+}
+
 #[derive(Debug)]
 pub struct Store {
     conn: Connection,
@@ -779,6 +787,141 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    fn list_subfilter_sql(filter: &ListFilter, sub: &ListSubfilter, first_param: usize, args: &mut Vec<String>) -> (String, &'static str) {
+        const AWAKE: &str =
+            "NOT EXISTS (SELECT 1 FROM snoozes z WHERE z.key = coalesce(m.message_id, m.id) AND z.account_id = m.account_id)";
+        let mut conds: Vec<String> = vec!["(m.flags & 16) = 0".into(), "m.hidden_by IS NULL".into()];
+        let push_arg = |v: String, args: &mut Vec<String>| {
+            args.push(v);
+            format!("?{}", first_param + args.len() - 1)
+        };
+        match filter {
+            ListFilter::AllInboxes => {
+                conds.push(format!("mb.role = 'inbox' AND {AWAKE}"));
+            }
+            ListFilter::Starred => {
+                conds.push("(m.flags & 2) != 0".into());
+            }
+            ListFilter::Snoozed => {
+                conds.push(
+                    "EXISTS (SELECT 1 FROM snoozes z WHERE z.key = coalesce(m.message_id, m.id) AND z.account_id = m.account_id)".into(),
+                );
+            }
+            ListFilter::AccountInbox(a) => {
+                let p = push_arg(a.to_string(), args);
+                conds.push(format!("mb.role = 'inbox' AND {AWAKE} AND m.account_id = {p}"));
+            }
+            ListFilter::Mailbox(id) => {
+                let p = push_arg(id.to_string(), args);
+                conds.push(format!("m.mailbox_id = {p}"));
+            }
+            ListFilter::Role(r) => {
+                let p = push_arg(r.as_str().to_owned(), args);
+                conds.push(format!("mb.role = {p}"));
+            }
+            ListFilter::NeedsReply | ListFilter::SmartView(_) => {}
+        }
+        if sub.unread_only {
+            conds.push("(m.flags & 1) = 0".into());
+        }
+        if sub.attachments_only {
+            conds.push("m.has_attachments = 1".into());
+        }
+        if !sub.accounts.is_empty() {
+            let mut placeholders = Vec::with_capacity(sub.accounts.len());
+            for a in &sub.accounts {
+                placeholders.push(push_arg(a.to_string(), args));
+            }
+            conds.push(format!("m.account_id IN ({})", placeholders.join(", ")));
+        }
+        let order = match filter {
+            ListFilter::Snoozed => {
+                "(SELECT until FROM snoozes z WHERE z.key = coalesce(m.message_id, m.id) AND z.account_id = m.account_id)"
+            }
+            _ => "m.date DESC",
+        };
+        (conds.join(" AND "), order)
+    }
+
+    fn matches_subfilter(it: &ListItem, sub: &ListSubfilter) -> bool {
+        if sub.unread_only && !it.meta.unread() {
+            return false;
+        }
+        if sub.attachments_only && !it.meta.has_attachments {
+            return false;
+        }
+        if !sub.accounts.is_empty() && !sub.accounts.contains(&it.meta.account) {
+            return false;
+        }
+        true
+    }
+
+    /// Total messages matching `filter` and `sub` without materialising rows (for query-based
+    /// select-all and "Select all N in this folder").
+    pub fn count_list(&self, filter: &ListFilter, sub: &ListSubfilter) -> Result<usize> {
+        if matches!(filter, ListFilter::NeedsReply) {
+            let items = self.list_needs_reply(10_000)?;
+            return Ok(items.into_iter().filter(|it| Self::matches_subfilter(it, sub)).count());
+        }
+        if let ListFilter::SmartView(sv) = filter {
+            let items = self.list_smart_view(*sv, 10_000)?;
+            return Ok(items.into_iter().filter(|it| Self::matches_subfilter(it, sub)).count());
+        }
+        let mut args = Vec::new();
+        let (where_sql, _) = Self::list_subfilter_sql(filter, sub, 1, &mut args);
+        let sql = format!(
+            "SELECT COUNT(*) FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id JOIN accounts a ON a.id = m.account_id
+             WHERE {where_sql}"
+        );
+        let params: Vec<&dyn rusqlite::ToSql> = args.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+        let n: i64 = self.conn.query_row(&sql, params.as_slice(), |r| r.get(0))?;
+        Ok(n.max(0) as usize)
+    }
+
+    /// Fetches one page of message IDs matching `filter` and `sub`, for chunked bulk actions
+    /// over large selections.
+    pub fn list_ids(&self, filter: &ListFilter, sub: &ListSubfilter, offset: usize, limit: usize) -> Result<Vec<MessageId>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        if matches!(filter, ListFilter::NeedsReply) {
+            let items = self.list_needs_reply(offset.saturating_add(limit))?;
+            return Ok(items
+                .into_iter()
+                .filter(|it| Self::matches_subfilter(it, sub))
+                .skip(offset)
+                .take(limit)
+                .map(|it| it.meta.id)
+                .collect());
+        }
+        if let ListFilter::SmartView(sv) = filter {
+            let items = self.list_smart_view(*sv, offset.saturating_add(limit))?;
+            return Ok(items
+                .into_iter()
+                .filter(|it| Self::matches_subfilter(it, sub))
+                .skip(offset)
+                .take(limit)
+                .map(|it| it.meta.id)
+                .collect());
+        }
+        let mut args = Vec::new();
+        let (where_sql, order) = Self::list_subfilter_sql(filter, sub, 3, &mut args);
+        let sql = format!(
+            "SELECT m.id FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id JOIN accounts a ON a.id = m.account_id
+             WHERE {where_sql}
+             ORDER BY {order} LIMIT ?1 OFFSET ?2"
+        );
+        let lim = limit as i64;
+        let off = offset as i64;
+        let mut params: Vec<&dyn rusqlite::ToSql> = vec![&lim, &off];
+        for a in &args {
+            params.push(a);
+        }
+        let mut st = self.conn.prepare(&sql)?;
+        let rows = st.query_map(params.as_slice(), |r| Ok(MessageId::new(r.get::<_, String>(0)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Every stored message of a thread, oldest first.
     pub fn thread(&self, thread: &ThreadId) -> Result<Vec<MessageMeta>> {
         let mut st = self.conn.prepare(&format!("SELECT {MSG_COLS} FROM messages m WHERE m.thread_id = ?1 ORDER BY m.date"))?;
@@ -884,6 +1027,71 @@ impl Store {
                 thread_count: r.get(MSG_N + 2)?,
             })
         })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Total messages matching search query `q` (optionally scoped to `accounts`).
+    pub fn count_search_at(&self, q: &query::Query, now: i64, accounts: &[AccountId]) -> Result<usize> {
+        if q.is_empty() {
+            return Ok(0);
+        }
+        let mut args: Vec<String> = Vec::new();
+        let predicate = build_query_where(q, now, &mut args);
+        let acct_sql = if accounts.is_empty() {
+            String::new()
+        } else {
+            let mut ph = Vec::with_capacity(accounts.len());
+            for a in accounts {
+                args.push(a.to_string());
+                ph.push(format!("?{}", args.len() + 1));
+            }
+            format!(" AND m.account_id IN ({})", ph.join(", "))
+        };
+        let sql = format!(
+            "SELECT COUNT(*) FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id JOIN accounts a ON a.id = m.account_id
+             WHERE (?1 >= 0) AND (m.flags & 16) = 0 AND m.hidden_by IS NULL AND ({predicate}){acct_sql}"
+        );
+        let dummy = 0_i64;
+        let mut params: Vec<&dyn rusqlite::ToSql> = vec![&dummy];
+        for a in &args {
+            params.push(a);
+        }
+        let n: i64 = self.conn.query_row(&sql, params.as_slice(), |r| r.get(0))?;
+        Ok(n.max(0) as usize)
+    }
+
+    /// Fetches one page of message IDs matching search query `q` (optionally scoped to `accounts`).
+    pub fn search_ids_at(&self, q: &query::Query, now: i64, accounts: &[AccountId], offset: usize, limit: usize) -> Result<Vec<MessageId>> {
+        if q.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut args: Vec<String> = Vec::new();
+        let predicate = build_query_where(q, now, &mut args);
+        let acct_sql = if accounts.is_empty() {
+            String::new()
+        } else {
+            let mut ph = Vec::with_capacity(accounts.len());
+            for a in accounts {
+                args.push(a.to_string());
+                ph.push(format!("?{}", args.len() + 1));
+            }
+            format!(" AND m.account_id IN ({})", ph.join(", "))
+        };
+        let off_idx = args.len() + 2;
+        let sql = format!(
+            "SELECT m.id FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id JOIN accounts a ON a.id = m.account_id
+             WHERE (m.flags & 16) = 0 AND m.hidden_by IS NULL AND ({predicate}){acct_sql}
+             ORDER BY m.date DESC LIMIT ?1 OFFSET ?{off_idx}"
+        );
+        let lim = limit as i64;
+        let off = offset as i64;
+        let mut params: Vec<&dyn rusqlite::ToSql> = vec![&lim];
+        for a in &args {
+            params.push(a);
+        }
+        params.push(&off);
+        let mut st = self.conn.prepare(&sql)?;
+        let rows = st.query_map(params.as_slice(), |r| Ok(MessageId::new(r.get::<_, String>(0)?)))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 

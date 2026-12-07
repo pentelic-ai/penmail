@@ -123,6 +123,38 @@ pub(super) fn total_row_height(s: &AppState, vis: &[usize], vis_pos: usize) -> f
     if has_header_at(s, vis, vis_pos) { base + header_height_for(s) } else { base }
 }
 
+/// Counts `(in_group, checked_in_group)` for the contiguous group starting at `vis_pos`, using
+/// O(log N) binary search on large date-ordered lists and O(1) checked counts for query select-all.
+fn date_group_counts(s: &AppState, vis: &[usize], vis_pos: usize, group: &RowGroup) -> (usize, usize) {
+    let tail = &vis[vis_pos..];
+    let len = if tail.len() > crate::inbox_view::QUERY_SELECT_THRESHOLD {
+        tail.partition_point(|&idx| group_for(s, idx) == *group)
+    } else {
+        tail.iter().take_while(|&&idx| group_for(s, idx) == *group).count()
+    };
+    let slice = &tail[..len];
+    let checked = if let Some(q) = &s.inbox.bulk_query {
+        if q.excluded.is_empty() {
+            len
+        } else if q.excluded.len() < len {
+            let ex = q
+                .excluded
+                .iter()
+                .filter(|id| {
+                    // Check if excluded item lies in this slice by checking date group only for small excluded sets.
+                    slice.iter().any(|&idx| &s.items[idx].meta.id == *id)
+                })
+                .count();
+            len.saturating_sub(ex)
+        } else {
+            slice.iter().filter(|&&idx| s.inbox.is_checked(&s.items[idx].meta.id)).count()
+        }
+    } else {
+        slice.iter().filter(|&&idx| s.inbox.is_checked(&s.items[idx].meta.id)).count()
+    };
+    (len, checked)
+}
+
 fn render_group_header(s: &AppState, i: &Ink, vis: &[usize], vis_pos: usize, group: &RowGroup) -> El {
     let h = header_height_for(s);
     match group {
@@ -163,11 +195,17 @@ fn render_group_header(s: &AppState, i: &Ink, vis: &[usize], vis_pos: usize, gro
         RowGroup::Date(title) => {
             let mut r = row().w_full().h(h).px(16.0).pt(10.0).pb(4.0).center_y().justify_between().fill(i.surface);
             r = r.child(label(*title, i.muted));
-            if s.inbox.bulk_mode || !s.inbox.bulk_selected.is_empty() {
-                let in_group: Vec<usize> = vis.iter().copied().filter(|&idx| group_for(s, idx) == *group).collect();
-                let checked = in_group.iter().filter(|&&idx| s.inbox.is_checked(&s.items[idx].meta.id)).count();
+            if s.inbox.is_bulk_active() {
+                let (total, checked) = date_group_counts(s, vis, vis_pos, group);
                 if checked > 0 {
-                    r = r.child(label(format!("{checked} of {} checked", in_group.len()), i.accent));
+                    r = r.child(label(
+                        format!(
+                            "{} of {} checked",
+                            crate::inbox_view::format_thousands(checked),
+                            crate::inbox_view::format_thousands(total)
+                        ),
+                        i.accent,
+                    ));
                 }
             } else if vis_pos == 0 && s.folder == Folder::AllInboxes && s.inbox.show_briefing && !s.inbox.briefing_dismissed {
                 let total = s.unread.max(vis.len() as u32);
@@ -185,9 +223,9 @@ fn header_sig(s: &AppState, vis: &[usize], vis_pos: usize, group: &RowGroup) -> 
         RowGroup::Account(acct_id) => (vis.iter().filter(|&&idx| &s.items[idx].meta.account == acct_id).count(), 0, 0),
         RowGroup::SnoozeDate(_) => (vis.iter().filter(|&&idx| group_for(s, idx) == *group).count(), 0, 0),
         RowGroup::Date(_) => {
-            if s.inbox.bulk_mode || !s.inbox.bulk_selected.is_empty() {
-                let in_group: Vec<usize> = vis.iter().copied().filter(|&idx| group_for(s, idx) == *group).collect();
-                (in_group.len(), in_group.iter().filter(|&&idx| s.inbox.is_checked(&s.items[idx].meta.id)).count(), 0)
+            if s.inbox.is_bulk_active() {
+                let (total, checked) = date_group_counts(s, vis, vis_pos, group);
+                (total, checked, 0)
             } else if vis_pos == 0 && s.folder == Folder::AllInboxes && s.inbox.show_briefing && !s.inbox.briefing_dismissed {
                 (vis.len(), 0, s.unread)
             } else {
@@ -216,8 +254,11 @@ fn on_row_click(id: pm_core::MessageId, vis_pos: usize) -> impl Fn(&mut AppState
             return;
         }
         if mods.cmd {
-            s.toggle_bulk_select(id.clone(), vis_pos);
+            s.cmd_click_bulk_select(id.clone(), vis_pos);
             return;
+        }
+        if s.inbox.is_bulk_active() {
+            s.inbox.clear_bulk();
         }
         if let Some(n) = s.items.iter().position(|it| it.meta.id == id) {
             s.onboarding.sync_panel = false;
@@ -386,8 +427,18 @@ fn bulk_row(s: &AppState, i: &Ink, vis: &[usize], vis_pos: usize, idx: usize) ->
         .hover_fill(if checked { i.accent_soft } else { i.hover })
         .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
         .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
-            if tx.mods().shift {
+            let mods = tx.mods();
+            if mods.shift {
                 s.range_bulk_select(vis_pos);
+            } else if mods.cmd {
+                s.cmd_click_bulk_select(click_id.clone(), vis_pos);
+            } else if s.has_bulk_selection() {
+                // Plain click on the row body clears multi-selection and opens the clicked row (Mail.app);
+                // clicking the row checkbox directly toggles individual rows.
+                s.inbox.clear_bulk();
+                if let Some(n) = s.items.iter().position(|it| it.meta.id == click_id) {
+                    s.select(n);
+                }
             } else {
                 s.toggle_bulk_select(click_id.clone(), vis_pos);
             }
@@ -582,7 +633,7 @@ pub(super) fn msg_row(s: &AppState, i: &Ink, vis: &[usize], vis_pos: usize, idx:
     let m = &it.meta;
     let group = group_for(s, idx);
     let header = has_header_at(s, vis, vis_pos).then(|| header_sig(s, vis, vis_pos, &group));
-    let bulk = s.inbox.bulk_mode || !s.inbox.bulk_selected.is_empty();
+    let bulk = s.inbox.is_bulk_active();
     let checked = s.inbox.is_checked(&m.id);
     let range = bulk.then(|| {
         let prev = vis_pos > 0 && s.inbox.is_checked(&s.items[vis[vis_pos - 1]].meta.id);

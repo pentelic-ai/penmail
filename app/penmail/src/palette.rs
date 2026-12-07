@@ -74,6 +74,8 @@ pub enum Cmd {
     TogglePreview,
     ToggleMerged,
     ToggleBulk,
+    SelectAll,
+    DeselectAll,
     OpenSettings(settings::Section),
     ToggleUnreadFilter,
     ToggleAttachmentsFilter,
@@ -760,6 +762,28 @@ pub fn commands(s: &AppState) -> Vec<Item> {
         Cmd::ToggleBulk,
     );
     add(
+        "Triage",
+        Command::SelectAll.label(),
+        Command::SelectAll.description().into(),
+        String::new(),
+        key_for(Command::SelectAll),
+        RowIcon::Mail,
+        false,
+        Cmd::SelectAll,
+    );
+    if s.has_bulk_selection() {
+        add(
+            "Triage",
+            Command::DeselectAll.label(),
+            Command::DeselectAll.description().into(),
+            String::new(),
+            key_for(Command::DeselectAll),
+            RowIcon::Mail,
+            false,
+            Cmd::DeselectAll,
+        );
+    }
+    add(
         "Penmail",
         Command::ToggleTheme.label(),
         if s.is_dark() { "Switch to light theme".into() } else { "Switch to dark theme".into() },
@@ -1151,6 +1175,8 @@ pub fn run(s: &mut AppState, cmd: Cmd, tx: &mut Tx) {
         Cmd::TogglePreview => s.toggle_preview(),
         Cmd::ToggleMerged => s.toggle_merged_mode(),
         Cmd::ToggleBulk => s.toggle_bulk_mode(),
+        Cmd::SelectAll => s.select_all_visible(),
+        Cmd::DeselectAll => s.deselect_all(),
         Cmd::ToggleSummary => {
             s.toggle_ai_summary();
         }

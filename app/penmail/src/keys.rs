@@ -115,11 +115,16 @@ pub enum Command {
     NextThreadMessage,
     PrevThreadMessage,
     ToggleThreadMessage,
+    // Package T additions (appended, never reordered):
+    SelectAll,
+    DeselectAll,
+    ExtendSelectionDown,
+    ExtendSelectionUp,
 }
 
 impl Command {
     /// Every command, for Settings > Keyboard and saved overrides (keyed by [`Command::id`]).
-    pub const ALL: [Command; 57] = [
+    pub const ALL: [Command; 61] = [
         Command::Archive,
         Command::Reply,
         Command::ReplyAll,
@@ -177,6 +182,10 @@ impl Command {
         Command::NextThreadMessage,
         Command::PrevThreadMessage,
         Command::ToggleThreadMessage,
+        Command::SelectAll,
+        Command::DeselectAll,
+        Command::ExtendSelectionDown,
+        Command::ExtendSelectionUp,
     ];
 
     pub fn from_id(id: &str) -> Option<Self> {
@@ -242,6 +251,10 @@ impl Command {
             Command::NextThreadMessage => "next-thread-message",
             Command::PrevThreadMessage => "prev-thread-message",
             Command::ToggleThreadMessage => "toggle-thread-message",
+            Command::SelectAll => "select-all",
+            Command::DeselectAll => "deselect-all",
+            Command::ExtendSelectionDown => "extend-selection-down",
+            Command::ExtendSelectionUp => "extend-selection-up",
         }
     }
 
@@ -297,6 +310,10 @@ impl Command {
             Command::NextThreadMessage => "Next message in thread",
             Command::PrevThreadMessage => "Previous message in thread",
             Command::ToggleThreadMessage => "Expand or collapse message",
+            Command::SelectAll => "Select all messages",
+            Command::DeselectAll => "Deselect all",
+            Command::ExtendSelectionDown => "Extend selection down",
+            Command::ExtendSelectionUp => "Extend selection up",
         }
     }
 
@@ -352,6 +369,10 @@ impl Command {
             Command::NextThreadMessage => "Jump to the next message within the open thread",
             Command::PrevThreadMessage => "Jump to the previous message within the open thread",
             Command::ToggleThreadMessage => "Expand or collapse the focused message in the thread",
+            Command::SelectAll => "Select every visible conversation in the current list",
+            Command::DeselectAll => "Clear the active multi-selection",
+            Command::ExtendSelectionDown => "Extend or shrink multi-select toward the next conversation",
+            Command::ExtendSelectionUp => "Extend or shrink multi-select toward the previous conversation",
         }
     }
 
@@ -393,7 +414,11 @@ impl Command {
             | Command::ToggleSelect
             | Command::StartTriage
             | Command::Unsnooze
-            | Command::Unsubscribe => Category::Triage,
+            | Command::Unsubscribe
+            | Command::SelectAll
+            | Command::DeselectAll
+            | Command::ExtendSelectionDown
+            | Command::ExtendSelectionUp => Category::Triage,
             Command::Compose | Command::Reply | Command::ReplyAll | Command::Forward => Category::Compose,
             Command::OpenAccountHud | Command::JumpAllInboxes | Command::JumpAccount(_) => Category::Accounts,
             Command::OpenSettings
@@ -423,6 +448,10 @@ pub enum KeyMatch {
     Cmd { ch: char, shift: bool },
     /// Escape key.
     Escape,
+    /// Down arrow key (with exact Shift state, no Cmd/Ctrl/Alt).
+    Down { shift: bool },
+    /// Up arrow key (with exact Shift state, no Cmd/Ctrl/Alt).
+    Up { shift: bool },
 }
 
 impl KeyMatch {
@@ -432,10 +461,23 @@ impl KeyMatch {
                 if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
                     return false;
                 }
-                matches!(&ev.key, Key::Text(t) if t.len() == ch.len_utf8() && t.starts_with(ch))
+                match &ev.key {
+                    Key::Text(t) if t.len() == ch.len_utf8() => {
+                        if ch.is_ascii_lowercase() {
+                            !ev.mods.shift && t.starts_with(ch)
+                        } else if ch.is_ascii_uppercase() {
+                            t.starts_with(ch) || (ev.mods.shift && t.eq_ignore_ascii_case(&ch.to_string()))
+                        } else {
+                            t.starts_with(ch)
+                        }
+                    }
+                    _ => false,
+                }
             }
             KeyMatch::Cmd { ch, shift } => ev.is_command(ch) && ev.mods.shift == shift,
             KeyMatch::Escape => ev.key == Key::Escape,
+            KeyMatch::Down { shift } => !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && ev.mods.shift == shift && ev.key == Key::Down,
+            KeyMatch::Up { shift } => !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && ev.mods.shift == shift && ev.key == Key::Up,
         }
     }
 }
@@ -465,6 +507,22 @@ impl Binding {
         Self::Single { key: KeyMatch::Escape }
     }
 
+    pub const fn down() -> Self {
+        Self::Single { key: KeyMatch::Down { shift: false } }
+    }
+
+    pub const fn up() -> Self {
+        Self::Single { key: KeyMatch::Up { shift: false } }
+    }
+
+    pub const fn shift_down() -> Self {
+        Self::Single { key: KeyMatch::Down { shift: true } }
+    }
+
+    pub const fn shift_up() -> Self {
+        Self::Single { key: KeyMatch::Up { shift: true } }
+    }
+
     pub const fn chord(first: char, second: char) -> Self {
         Self::Chord { first, second }
     }
@@ -474,10 +532,15 @@ impl Binding {
         let cap = |ch: char| ch.to_ascii_uppercase().to_string();
         match self {
             Binding::Single { key: KeyMatch::Plain { ch: ' ' } } => vec!["Space".into()],
+            Binding::Single { key: KeyMatch::Plain { ch } } if ch.is_ascii_uppercase() => vec!["⇧".into(), ch.to_string()],
             Binding::Single { key: KeyMatch::Plain { ch } } => vec![cap(ch)],
             Binding::Single { key: KeyMatch::Cmd { ch, shift: false } } => vec!["⌘".into(), cap(ch)],
             Binding::Single { key: KeyMatch::Cmd { ch, shift: true } } => vec!["⌘".into(), "⇧".into(), cap(ch)],
             Binding::Single { key: KeyMatch::Escape } => vec!["Esc".into()],
+            Binding::Single { key: KeyMatch::Down { shift: false } } => vec!["↓".into()],
+            Binding::Single { key: KeyMatch::Down { shift: true } } => vec!["⇧".into(), "↓".into()],
+            Binding::Single { key: KeyMatch::Up { shift: false } } => vec!["↑".into()],
+            Binding::Single { key: KeyMatch::Up { shift: true } } => vec!["⇧".into(), "↑".into()],
             Binding::Chord { first, second } => vec![cap(first), cap(second)],
         }
     }
@@ -593,6 +656,15 @@ pub const DEFAULT_BINDINGS: &[Entry] = &[
     Entry::new(Command::Unsubscribe, Binding::plain('X')),
     Entry::new(Command::SaveSearch, Binding::cmd('s')),
     Entry::new(Command::ToggleSummary, Binding::plain('S')),
+    // Package T additions (appended, never reordered):
+    Entry::new(Command::NextMessage, Binding::down()),
+    Entry::new(Command::PrevMessage, Binding::up()),
+    Entry::new(Command::SelectAll, Binding::cmd('a')),
+    Entry::new(Command::DeselectAll, Binding::cmd_shift('a')),
+    Entry::new(Command::ExtendSelectionDown, Binding::shift_down()),
+    Entry::new(Command::ExtendSelectionDown, Binding::plain('J')),
+    Entry::new(Command::ExtendSelectionUp, Binding::shift_up()),
+    Entry::new(Command::ExtendSelectionUp, Binding::plain('K')),
 ];
 
 /// Superhuman-style preset: identical core triage with `h` snooze, `s` star, `g e` archive.
@@ -658,6 +730,15 @@ pub const SUPERHUMAN_BINDINGS: &[Entry] = &[
     Entry::new(Command::Unsubscribe, Binding::plain('X')),
     Entry::new(Command::SaveSearch, Binding::cmd('s')),
     Entry::new(Command::ToggleSummary, Binding::plain('S')),
+    // Package T additions (appended, never reordered):
+    Entry::new(Command::NextMessage, Binding::down()),
+    Entry::new(Command::PrevMessage, Binding::up()),
+    Entry::new(Command::SelectAll, Binding::cmd('a')),
+    Entry::new(Command::DeselectAll, Binding::cmd_shift('a')),
+    Entry::new(Command::ExtendSelectionDown, Binding::shift_down()),
+    Entry::new(Command::ExtendSelectionDown, Binding::plain('J')),
+    Entry::new(Command::ExtendSelectionUp, Binding::shift_up()),
+    Entry::new(Command::ExtendSelectionUp, Binding::plain('K')),
 ];
 
 /// Gmail-style preset: `b` snoozes, `g b` goes to Snoozed, `g a` goes to Archive.
@@ -723,6 +804,15 @@ pub const GMAIL_BINDINGS: &[Entry] = &[
     Entry::new(Command::Unsubscribe, Binding::plain('X')),
     Entry::new(Command::SaveSearch, Binding::cmd('s')),
     Entry::new(Command::ToggleSummary, Binding::plain('S')),
+    // Package T additions (appended, never reordered):
+    Entry::new(Command::NextMessage, Binding::down()),
+    Entry::new(Command::PrevMessage, Binding::up()),
+    Entry::new(Command::SelectAll, Binding::cmd('a')),
+    Entry::new(Command::DeselectAll, Binding::cmd_shift('a')),
+    Entry::new(Command::ExtendSelectionDown, Binding::shift_down()),
+    Entry::new(Command::ExtendSelectionDown, Binding::plain('J')),
+    Entry::new(Command::ExtendSelectionUp, Binding::shift_up()),
+    Entry::new(Command::ExtendSelectionUp, Binding::plain('K')),
 ];
 
 pub fn preset_entries(preset: Preset) -> &'static [Entry] {
@@ -797,7 +887,10 @@ impl Keymap {
     /// plain key so hints stay compact; a custom single binding is returned verbatim.
     pub fn primary_binding(&self, command: Command) -> Option<Binding> {
         let all = self.bindings_for(command);
-        all.iter().copied().find(|b| matches!(b, Binding::Single { key: KeyMatch::Plain { .. } })).or_else(|| all.into_iter().next())
+        all.iter()
+            .copied()
+            .find(|b| matches!(b, Binding::Single { key: KeyMatch::Plain { .. } | KeyMatch::Down { .. } | KeyMatch::Up { .. } }))
+            .or_else(|| all.into_iter().next())
     }
 
     /// Keycap tokens for tooltips and menus, honouring the active preset and custom overrides
@@ -813,6 +906,10 @@ impl Keymap {
             Binding::Single { key: KeyMatch::Cmd { ch, shift: false } } => vec![format!("⌘{}", ch.to_ascii_uppercase())],
             Binding::Single { key: KeyMatch::Cmd { ch, shift: true } } => vec![format!("⌘⇧{}", ch.to_ascii_uppercase())],
             Binding::Single { key: KeyMatch::Escape } => vec!["Esc".into()],
+            Binding::Single { key: KeyMatch::Down { shift: false } } => vec!["↓".into()],
+            Binding::Single { key: KeyMatch::Down { shift: true } } => vec!["⇧↓".into()],
+            Binding::Single { key: KeyMatch::Up { shift: false } } => vec!["↑".into()],
+            Binding::Single { key: KeyMatch::Up { shift: true } } => vec!["⇧↑".into()],
             Binding::Chord { first, second } => {
                 vec![first.to_ascii_uppercase().to_string(), second.to_ascii_uppercase().to_string()]
             }
@@ -954,6 +1051,10 @@ pub fn execute(cmd: Command, s: &mut AppState, tx: &mut Tx) -> bool {
             tx.focus("search", true);
         }
         Command::CloseSearch => {
+            if s.inbox.is_bulk_active() {
+                s.deselect_all();
+                return true;
+            }
             if s.search_ui.open && !s.searching() {
                 s.close_search();
                 return true;
@@ -965,17 +1066,11 @@ pub fn execute(cmd: Command, s: &mut AppState, tx: &mut Tx) -> bool {
         Command::ReplyAll => s.open_answer(DraftKind::ReplyAll),
         Command::Forward => s.open_answer(DraftKind::Forward),
         Command::Undo => return s.undo_last(),
-        Command::NextMessage | Command::PrevMessage => {
-            let vis = s.visible();
-            let pos = s.selected.and_then(|sel| vis.iter().position(|&v| v == sel));
-            let next = match (cmd, pos) {
-                (Command::NextMessage, Some(p)) => vis.get(p + 1).or(vis.last()),
-                (Command::PrevMessage, Some(p)) => vis.get(p.saturating_sub(1)),
-                _ => vis.first(),
-            };
-            if let Some(&n) = next {
-                s.select(n);
-            }
+        Command::NextMessage => {
+            s.move_focus(1);
+        }
+        Command::PrevMessage => {
+            s.move_focus(-1);
         }
         Command::Archive => s.archive(),
         Command::Delete => s.delete(),
@@ -1051,6 +1146,30 @@ pub fn execute(cmd: Command, s: &mut AppState, tx: &mut Tx) -> bool {
             s.save_current_search();
         }
         Command::ToggleSummary => return s.toggle_ai_summary(),
+        Command::SelectAll => {
+            if tx.text_focused() || (s.search_ui.open && !s.searching()) {
+                return false;
+            }
+            s.select_all_visible();
+        }
+        Command::DeselectAll => {
+            if tx.text_focused() || !s.inbox.is_bulk_active() {
+                return false;
+            }
+            s.deselect_all();
+        }
+        Command::ExtendSelectionDown => {
+            if tx.text_focused() || (s.search_ui.open && !s.searching()) {
+                return false;
+            }
+            s.extend_bulk_select(1);
+        }
+        Command::ExtendSelectionUp => {
+            if tx.text_focused() || (s.search_ui.open && !s.searching()) {
+                return false;
+            }
+            s.extend_bulk_select(-1);
+        }
     }
     true
 }
@@ -1494,5 +1613,29 @@ mod tests {
         assert_eq!(Binding::cmd('k').caps(), vec!["⌘", "K"]);
         assert_eq!(Binding::chord('g', 'i').caps(), vec!["G", "I"]);
         assert_eq!(Binding::escape().caps(), vec!["Esc"]);
+        assert_eq!(Binding::cmd('a').caps(), vec!["⌘", "A"]);
+        assert_eq!(Binding::cmd_shift('a').caps(), vec!["⌘", "⇧", "A"]);
+        assert_eq!(Binding::shift_down().caps(), vec!["⇧", "↓"]);
+        assert_eq!(Binding::shift_up().caps(), vec!["⇧", "↑"]);
+    }
+
+    #[test]
+    fn multi_select_commands_present_in_all_three_presets() {
+        let down = |shift| KeyEvent { key: Key::Down, mods: Mods { shift, ..Mods::default() } };
+        let up = |shift| KeyEvent { key: Key::Up, mods: Mods { shift, ..Mods::default() } };
+        let shift_j = KeyEvent { key: Key::Text("J".into()), mods: Mods { shift: true, ..Mods::default() } };
+        let shift_k = KeyEvent { key: Key::Text("K".into()), mods: Mods { shift: true, ..Mods::default() } };
+        for preset in Preset::ALL {
+            let km = Keymap::for_preset(preset);
+            assert!(km.conflicts().is_empty(), "{preset:?} conflicts");
+            assert_eq!(km.lookup(&cmd_ev('a', false), Scope::Inbox), Some(Command::SelectAll));
+            assert_eq!(km.lookup(&cmd_ev('a', true), Scope::Inbox), Some(Command::DeselectAll));
+            assert_eq!(km.lookup(&down(true), Scope::Inbox), Some(Command::ExtendSelectionDown));
+            assert_eq!(km.lookup(&up(true), Scope::Inbox), Some(Command::ExtendSelectionUp));
+            assert_eq!(km.lookup(&shift_j, Scope::Inbox), Some(Command::ExtendSelectionDown));
+            assert_eq!(km.lookup(&shift_k, Scope::Inbox), Some(Command::ExtendSelectionUp));
+            assert_eq!(km.lookup(&down(false), Scope::Inbox), Some(Command::NextMessage));
+            assert_eq!(km.lookup(&up(false), Scope::Inbox), Some(Command::PrevMessage));
+        }
     }
 }

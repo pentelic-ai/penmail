@@ -227,11 +227,11 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
         let files = s.reader.file_attachments();
         let name = files.get(ql.index).map(|a| a.filename.as_str()).unwrap_or("Attachment");
         format!("Quick Look · {name} ({} of {})", ql.index + 1, files.len().max(1))
-    } else if !s.inbox.bulk_selected.is_empty() {
-        let n = s.inbox.bulk_selected.len();
-        let accts: std::collections::HashSet<&pm_core::AccountId> =
-            s.items.iter().filter(|it| s.inbox.is_checked(&it.meta.id)).map(|it| &it.meta.account).collect();
-        format!("{} · {n} selected · {} account{}", s.folder_title(), accts.len(), if accts.len() == 1 { "" } else { "s" })
+    } else if s.has_bulk_selection() {
+        let stats = s.bulk_summary_stats();
+        let n = crate::inbox_view::format_thousands(stats.total);
+        let accts = stats.accounts.len();
+        format!("{} · {n} selected · {accts} account{}", s.folder_title(), if accts == 1 { "" } else { "s" })
     } else if !s.inbox.account_filter.is_empty() {
         let k = s.inbox.account_filter.len();
         match s.selected_item() {
@@ -314,7 +314,7 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
         if p.submenu.is_some() { "⌘K commands · ⌫ back · esc close" } else { "⌘K commands · esc close" }
     } else if s.reader.quick_look.is_some() {
         "Space close · ← → next file · ⌘K commands"
-    } else if !s.inbox.bulk_selected.is_empty() {
+    } else if s.has_bulk_selection() {
         "E archive · H snooze · Esc clear"
     } else if !s.inbox.account_filter.is_empty() {
         "⌘K commands · Esc clear filter"

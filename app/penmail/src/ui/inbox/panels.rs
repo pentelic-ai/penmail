@@ -4,45 +4,47 @@
 //! - Cross-account merged dual-mailbox route bar & timeline (`inbox-06`)
 //! - Follow-up reminder reader & banner (Plus, lead decision 6)
 
-use std::collections::BTreeMap;
-
 use pm_store::{ListItem, MergedConversation};
 use rune::{El, ScrollSpec, col, el, icon, row, text};
 
 use crate::icons;
-use crate::inbox_view::{RowTag, RowTagTone, follow_up_pill, snooze_banner_when};
+use crate::inbox_view::{RowTag, RowTagTone, follow_up_pill, format_thousands, snooze_banner_when};
+use crate::keys::Command;
+use crate::motion::{self, Enter};
 use crate::state::AppState;
 use crate::theme::{Ink, account_hue, mono, sans, size};
 use crate::ui::parts::{self, ProviderBadgeSize, Size, TagTone, Tone, account_dot, avatar, button, kbd, label, provider_badge};
+use crate::ui::tooltip;
 
 use super::row::{now, short_time};
 
 /// Reader pane in Bulk Select mode (`inbox-04-bulk-select.html`).
-pub(super) fn bulk_summary(s: &AppState, i: &Ink) -> El {
-    let selected: Vec<&ListItem> = s.items.iter().filter(|it| s.inbox.is_checked(&it.meta.id)).collect();
-    let n = selected.len();
-
-    // Group selected items by account preserving account order.
-    let mut by_acct: BTreeMap<usize, (&pm_core::Account, Vec<String>)> = BTreeMap::new();
-    for it in &selected {
-        if let Some((pos, acct)) = s.accounts.iter().enumerate().find(|(_, a)| a.id == it.meta.account) {
-            let sender = it
-                .meta
-                .from
-                .as_ref()
-                .map(|f| f.display().split(" · ").next().unwrap_or(f.display()).to_owned())
-                .unwrap_or_else(|| "(sender)".into());
-            by_acct.entry(pos).or_insert_with(|| (acct, Vec::new())).1.push(sender);
-        }
-    }
-    let n_accts = by_acct.len();
+pub(crate) fn bulk_summary(s: &AppState, i: &Ink) -> El {
+    let stats = s.bulk_summary_stats();
+    let n = stats.total;
+    let n_accts = stats.accounts.len();
     let total_accts = s.accounts.len();
+    let vis_len = s.inbox.bulk_query.as_ref().map(|q| q.visible_count).unwrap_or_else(|| s.items.len());
+    let can_expand_folder = s.can_select_all_in_folder(vis_len);
+    let folder_total = s.effective_folder_total(vis_len);
 
-    let mut subtitle = "Batch actions sync natively to each provider.".to_owned();
-    if let Some(note) = &s.inbox.bulk_range_note {
-        subtitle.push(' ');
-        subtitle.push_str(note);
-    }
+    let subtitle = if s.inbox.entire_folder_selected() {
+        format!(
+            "All {} threads in {} selected. Batch actions run in background chunks and sync natively to each provider.",
+            format_thousands(n),
+            s.folder_title()
+        )
+    } else if let Some(note) = &s.inbox.bulk_range_note {
+        format!("Batch actions sync natively to each provider. {note}")
+    } else if s.inbox.bulk_query.is_some() {
+        format!(
+            "All {} visible threads in {} selected. Batch actions sync natively to each provider.",
+            format_thousands(n),
+            s.folder_title()
+        )
+    } else {
+        "Batch actions sync natively to each provider.".to_owned()
+    };
 
     let mut acct_card = col().w_full().mt(24.0).fill(i.bg).border(1.0, i.border).child(
         row()
@@ -56,12 +58,17 @@ pub(super) fn bulk_summary(s: &AppState, i: &Ink) -> El {
             .child(label("Mailboxes affected", i.muted))
             .child(text(format!("{n_accts} of {total_accts} accounts")).font(mono(size::XS)).color(i.muted)),
     );
-    let mut acct_rows: Vec<(usize, &pm_core::Account, Vec<String>)> =
-        by_acct.into_iter().map(|(pos, (acct, senders))| (pos, acct, senders)).collect();
-    acct_rows.sort_by(|a, b| b.2.len().cmp(&a.2.len()).then(a.0.cmp(&b.0)));
-    let rows_len = acct_rows.len();
-    for (idx, (_, acct, senders)) in acct_rows.into_iter().enumerate() {
-        let count = senders.len();
+    let total_rows = stats.accounts.len();
+    let max_shown = if total_rows > 4 { 4 } else { total_rows };
+    let hidden_accts = total_rows.saturating_sub(max_shown);
+    let visible_acct_rows = max_shown + usize::from(hidden_accts > 0);
+    for (idx, stat) in stats.accounts.iter().take(max_shown).enumerate() {
+        let Some(acct) = s.account(&stat.account) else { continue };
+        let senders_text = if stat.extra_senders > 0 {
+            format!("{} +{}", stat.senders.join(", "), format_thousands(stat.extra_senders))
+        } else {
+            stat.senders.join(", ")
+        };
         let mut r = row()
             .w_full()
             .py(10.0)
@@ -78,20 +85,51 @@ pub(super) fn bulk_summary(s: &AppState, i: &Ink) -> El {
                     .child(account_dot(acct.color, 6.0))
                     .child(text(acct.email.clone()).font(mono(size::XS)).color(i.ink).truncate()),
             )
+            .child(text(senders_text).font(sans(size::XS, 400.0)).color(i.muted).grow(1.0).min_w(48.0).truncate().align(rune::Align::End))
             .child(
-                text(senders.join(", "))
-                    .font(sans(size::XS, 400.0))
-                    .color(i.muted)
-                    .grow(1.0)
-                    .min_w(48.0)
-                    .truncate()
+                text(format_thousands(stat.count))
+                    .font(mono(size::XS))
+                    .color(i.emphasis)
+                    .min_w(20.0)
+                    .shrink_by(0.0)
                     .align(rune::Align::End),
-            )
-            .child(text(count.to_string()).font(mono(size::XS)).color(i.emphasis).w(20.0).shrink_by(0.0).align(rune::Align::End));
-        if idx + 1 < rows_len {
+            );
+        if idx + 1 < visible_acct_rows {
             r = r.border_sides([0.0, 0.0, 1.0, 0.0], i.border);
         }
         acct_card = acct_card.child(r);
+    }
+    if hidden_accts > 0 {
+        let rest_count: usize = stats.accounts.iter().skip(max_shown).map(|a| a.count).sum();
+        let mut dots = row().gap(4.0).center_y();
+        for stat in stats.accounts.iter().skip(max_shown).take(4) {
+            dots = dots.child(account_dot(stat.color, 6.0));
+        }
+        acct_card = acct_card.child(
+            row()
+                .w_full()
+                .py(9.0)
+                .px(14.0)
+                .gap(10.0)
+                .center_y()
+                .child(dots)
+                .child(
+                    text(format!("+{hidden_accts} more account{}", if hidden_accts == 1 { "" } else { "s" }))
+                        .font(mono(size::XS))
+                        .color(i.muted)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(
+                    text(format_thousands(rest_count))
+                        .font(mono(size::XS))
+                        .color(i.emphasis)
+                        .min_w(20.0)
+                        .shrink_by(0.0)
+                        .align(rune::Align::End),
+                ),
+        );
     }
 
     let act_row = |key: &str, ic: &'static rune::Icon, title: String, shortcut: &str, last: bool| {
@@ -115,7 +153,13 @@ pub(super) fn bulk_summary(s: &AppState, i: &Ink) -> El {
         r
     };
 
-    let archive_lbl = format!("Archive {n} thread{}", if n == 1 { "" } else { "s" });
+    let n_str = format_thousands(n);
+    let archive_lbl = format!("Archive {n_str} thread{}", if n == 1 { "" } else { "s" });
+    let read_lbl = if stats.any_unread { "Mark all as read" } else { "Mark all as unread" };
+    let arch_k = s.keymap.shortcut_string(Command::Archive);
+    let snz_k = s.keymap.shortcut_string(Command::Snooze);
+    let move_k = s.keymap.shortcut_string(Command::Move);
+    let read_k = s.keymap.shortcut_string(Command::ToggleRead);
     let actions_card = col()
         .w_full()
         .mt(20.0)
@@ -133,11 +177,11 @@ pub(super) fn bulk_summary(s: &AppState, i: &Ink) -> El {
                 .child(label("Batch actions", i.muted))
                 .child(text("Keyboard").font(mono(size::XS)).color(i.muted)),
         )
-        .child(act_row("bulk-act-archive", &icons::ARCHIVE, archive_lbl.clone(), "E", false).on_press(AppState::archive))
-        .child(act_row("bulk-act-snooze", &icons::CLOCK, "Snooze until later".into(), "H", false).on_press(AppState::open_snooze))
-        .child(act_row("bulk-act-move", &icons::FOLDER, "Move to folder".into(), "V", false).on_press(AppState::open_move))
+        .child(act_row("bulk-act-archive", &icons::ARCHIVE, archive_lbl.clone(), &arch_k, false).on_press(AppState::archive))
+        .child(act_row("bulk-act-snooze", &icons::CLOCK, "Snooze until later".into(), &snz_k, false).on_press(AppState::open_snooze))
+        .child(act_row("bulk-act-move", &icons::FOLDER, "Move to folder".into(), &move_k, false).on_press(AppState::open_move))
         .child(act_row("bulk-act-label", &icons::TAG, "Apply label across providers".into(), "L", false).on_press(AppState::open_move))
-        .child(act_row("bulk-act-read", &icons::MAIL_CHECK, "Mark all as read".into(), "U", true).on_press(AppState::toggle_read));
+        .child(act_row("bulk-act-read", &icons::MAIL_CHECK, read_lbl.into(), &read_k, true).on_press(AppState::toggle_read));
 
     let ctas = row()
         .w_full()
@@ -145,10 +189,10 @@ pub(super) fn bulk_summary(s: &AppState, i: &Ink) -> El {
         .gaps(8.0, 10.0)
         .center_y()
         .flex_wrap()
-        .child(button(i, "bulk-cta-archive", &archive_lbl, Some("E"), Tone::Ink, Size::Md).on_press(AppState::archive))
-        .child(button(i, "bulk-cta-snooze", "Snooze", Some("H"), Tone::Ghost, Size::Md).on_press(AppState::open_snooze))
+        .child(button(i, "bulk-cta-archive", &archive_lbl, Some(&arch_k), Tone::Ink, Size::Md).on_press(AppState::archive))
+        .child(button(i, "bulk-cta-snooze", "Snooze", Some(&snz_k), Tone::Ghost, Size::Md).on_press(AppState::open_snooze))
         .child(el().grow(1.0).min_w(0.0))
-        .child(
+        .child(tooltip::keys(
             row()
                 .key("bulk-cta-clear")
                 .role("button")
@@ -156,22 +200,110 @@ pub(super) fn bulk_summary(s: &AppState, i: &Ink) -> El {
                 .gap(6.0)
                 .shrink_by(0.0)
                 .center_y()
-                .on_press(|s: &mut AppState| s.inbox.clear_bulk())
+                .on_press(AppState::deselect_all)
                 .child(text("Clear selection").font(mono(size::XS)).color(i.muted))
                 .child(kbd(i, "Esc")),
-        );
+            "Clear selection",
+            ["Esc"],
+        ));
 
-    let panel = col()
+    let mut panel = col()
         .w_full()
         .max_w(500.0)
         .child(label("Bulk selection", i.accent).mb(8.0))
-        .child(text(format!("{n} thread{} selected", if n == 1 { "" } else { "s" })).font(mono(size::XXL).tracking(-0.48)).color(i.ink))
-        .child(text(subtitle).font(sans(size::SM, 400.0)).color(i.muted).mt(6.0).wrap())
-        .child(acct_card)
-        .child(actions_card)
-        .child(ctas);
+        .child(text(format!("{n_str} thread{} selected", if n == 1 { "" } else { "s" })).font(mono(size::XXL).tracking(-0.48)).color(i.ink))
+        .child(text(subtitle).font(sans(size::SM, 400.0)).color(i.muted).mt(6.0).wrap());
+    if can_expand_folder {
+        let expand_lbl = format!("Select all {} in this folder", format_thousands(folder_total));
+        panel = panel.child(
+            row()
+                .key("bulk-summary-folder-banner")
+                .w_full()
+                .mt(14.0)
+                .py(8.0)
+                .px(12.0)
+                .gap(10.0)
+                .center_y()
+                .justify_between()
+                .fill(i.accent_soft)
+                .border(1.0, i.border)
+                .child(
+                    text(format!("All {} loaded threads are selected.", format_thousands(vis_len)))
+                        .font(sans(size::XS, 400.0))
+                        .color(i.emphasis)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(
+                    row()
+                        .key("bulk-summary-select-all-folder")
+                        .role("button")
+                        .label(expand_lbl.clone())
+                        .focusable(true)
+                        .px(6.0)
+                        .py(3.0)
+                        .shrink_by(0.0)
+                        .hover_fill(i.hover)
+                        .on_press(AppState::select_all_in_folder)
+                        .child(text(expand_lbl).font(mono(size::XS)).color(i.accent)),
+                ),
+        );
+    }
+    panel = panel.child(acct_card).child(actions_card).child(ctas);
 
-    col().key("reader").grow(1.0).min_w(0.0).h_full().center().px(40.0).pb(40.0).fill(i.surface).child(panel)
+    if visible_acct_rows > 3 || can_expand_folder {
+        col()
+            .key("reader")
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .min_h(0.0)
+            .fill(i.surface)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .items_center()
+            .px(40.0)
+            .py(28.0)
+            .child(panel)
+    } else {
+        col().key("reader").grow(1.0).min_w(0.0).h_full().min_h(0.0).center().px(40.0).pb(40.0).fill(i.surface).child(panel)
+    }
+}
+
+/// Floating bottom-centre progress pill for large batched bulk actions (10k+ selections).
+pub fn bulk_progress_pill(s: &AppState, i: &Ink) -> Option<El> {
+    let p = s.inbox.bulk_progress.as_ref()?;
+    let total = p.total.max(1);
+    let frac = (p.done as f32 / total as f32).clamp(0.02, 1.0);
+    let label_text = format!("{} {} of {} threads", p.verb, format_thousands(p.done), format_thousands(p.total));
+    let bar = parts::progress(i, "bulk-progress-bar", &label_text, frac, i.accent, parts::ProgressSize::Xs);
+    let body = col()
+        .key("bulk-progress")
+        .role("status")
+        .label(label_text)
+        .w(400.0)
+        .fill(i.surface)
+        .border(1.0, i.border)
+        .shadow(12.0, 32.0, i.shadow)
+        .child(
+            row()
+                .h(40.0)
+                .pl(14.0)
+                .pr(14.0)
+                .gap(10.0)
+                .center_y()
+                .child(parts::spinner("bulk-progress-spin", parts::Spin::Sm, i.accent))
+                .child(text(format!("{} threads…", p.verb)).font(sans(size::SM, 400.0)).color(i.emphasis).grow(1.0).truncate())
+                .child(
+                    text(format!("{} / {}", format_thousands(p.done), format_thousands(p.total)))
+                        .font(mono(size::XS))
+                        .color(i.muted)
+                        .shrink_by(0.0),
+                ),
+        )
+        .child(bar)
+        .enter(motion::rise(8.0), motion::PANE);
+    Some(el().key("bulk-progress-layer").pin(Some(0.0), None, Some(0.0), Some(40.0)).child(row().w_full().justify_center().child(body)))
 }
 
 /// Snooze schedule banner inside the reader pane (`inbox-05-snoozed-scheduled.html`).

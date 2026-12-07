@@ -23,29 +23,96 @@ use super::row::{arriving_row, msg_row, now, row_height_for, total_row_height};
 use super::status::coverage_bar;
 use super::{LIST_W, ROW_H};
 
-fn list_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+pub(crate) fn list_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if tx.text_focused() {
+        return false;
+    }
     let plain = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt;
-    let vis = s.visible();
-    let pos = s.selected.and_then(|sel| vis.iter().position(|&v| v == sel));
-    let go = |s: &mut AppState, tx: &mut Tx, p: usize| {
-        if let Some(&n) = vis.get(p) {
-            s.select(n);
-            tx.focus(s.items[n].meta.id.to_string(), true);
+    let focus_idx = |s: &AppState, tx: &mut Tx, item_idx: Option<usize>| {
+        if let Some(n) = item_idx
+            && let Some(it) = s.items.get(n)
+        {
+            tx.focus(it.meta.id.to_string(), true);
         }
     };
+    if ev.is_command('a') && !ev.mods.ctrl && !ev.mods.alt {
+        if ev.mods.shift {
+            if s.inbox.is_bulk_active() {
+                s.deselect_all();
+                return true;
+            }
+            return false;
+        }
+        s.select_all_visible();
+        return true;
+    }
     match &ev.key {
-        Key::Down => go(s, tx, pos.map_or(0, |p| p + 1)),
-        Key::Up => go(s, tx, pos.map_or(0, |p| p.saturating_sub(1))),
-        Key::Text(t) if plain && t == "j" => go(s, tx, pos.map_or(0, |p| p + 1)),
-        Key::Text(t) if plain && t == "k" => go(s, tx, pos.map_or(0, |p| p.saturating_sub(1))),
-        Key::Text(t) if plain && t == "x" => {
-            if let Some(p) = pos {
+        Key::Down if plain && ev.mods.shift => {
+            let n = s.extend_bulk_select(1);
+            focus_idx(s, tx, n);
+        }
+        Key::Up if plain && ev.mods.shift => {
+            let n = s.extend_bulk_select(-1);
+            focus_idx(s, tx, n);
+        }
+        Key::Text(t) if plain && (t == "J" || (ev.mods.shift && t == "j")) => {
+            let n = s.extend_bulk_select(1);
+            focus_idx(s, tx, n);
+        }
+        Key::Text(t) if plain && (t == "K" || (ev.mods.shift && t == "k")) => {
+            let n = s.extend_bulk_select(-1);
+            focus_idx(s, tx, n);
+        }
+        Key::Down if plain => {
+            let n = s.move_focus(1);
+            focus_idx(s, tx, n);
+        }
+        Key::Up if plain => {
+            let n = s.move_focus(-1);
+            focus_idx(s, tx, n);
+        }
+        Key::Text(t) if plain && !ev.mods.shift && t == "j" => {
+            let n = s.move_focus(1);
+            focus_idx(s, tx, n);
+        }
+        Key::Text(t) if plain && !ev.mods.shift && t == "k" => {
+            let n = s.move_focus(-1);
+            focus_idx(s, tx, n);
+        }
+        Key::Text(t) if plain && !ev.mods.shift && t == "x" => {
+            let vis = s.visible();
+            if let Some(p) = s.selected.and_then(|sel| vis.iter().position(|&v| v == sel)) {
                 let id = s.items[vis[p]].meta.id.clone();
                 s.toggle_bulk_select(id, p);
             }
         }
-        Key::Home => go(s, tx, 0),
-        Key::End => go(s, tx, vis.len().saturating_sub(1)),
+        Key::Escape if plain && !ev.mods.shift && s.inbox.is_bulk_active() => {
+            s.deselect_all();
+        }
+        Key::Home if plain => {
+            let vis = s.visible();
+            if let Some(&n) = vis.first() {
+                if ev.mods.shift {
+                    s.range_bulk_select(0);
+                } else {
+                    s.inbox.clear_bulk();
+                    s.select(n);
+                }
+                focus_idx(s, tx, Some(n));
+            }
+        }
+        Key::End if plain => {
+            let vis = s.visible();
+            if let Some(&n) = vis.last() {
+                if ev.mods.shift {
+                    s.range_bulk_select(vis.len() - 1);
+                } else {
+                    s.inbox.clear_bulk();
+                    s.select(n);
+                }
+                focus_idx(s, tx, Some(n));
+            }
+        }
         #[cfg(target_os = "macos")]
         Key::Tab if !ev.mods.shift && pm_render::reader::focus() => {
             s.reader_focused = true;
@@ -254,12 +321,65 @@ fn account_filter_footer(s: &AppState, i: &Ink) -> El {
 }
 
 /// Bulk multi-select range bar (`inbox-04-bulk-select.html`).
-fn bulk_mode_strip(s: &AppState, i: &Ink) -> El {
-    let range_text = match s.inbox.bulk_range {
-        Some((lo, hi)) => format!("Range {}-{}", lo + 1, hi + 1),
-        None => format!("{} selected", s.inbox.bulk_selected.len()),
+fn bulk_mode_strip(s: &AppState, i: &Ink, vis_len: usize) -> El {
+    let selected_n = s.bulk_count();
+    let all_checked = s.inbox.all_visible_selected(vis_len);
+    let entire_folder = s.inbox.entire_folder_selected();
+    let sel_all_k = s.keymap.shortcut_string(Command::SelectAll);
+    let (range_text, hint_tag) = if entire_folder {
+        (format!("All {} in folder", crate::inbox_view::format_thousands(selected_n)), sel_all_k.as_str())
+    } else if s.inbox.bulk_query.is_some() && all_checked {
+        (format!("All {} visible", crate::inbox_view::format_thousands(selected_n)), sel_all_k.as_str())
+    } else if let Some((lo, hi)) = s.inbox.bulk_range {
+        (format!("Range {}-{}", lo + 1, hi + 1), "⇧ Shift-click")
+    } else {
+        (format!("{} selected", crate::inbox_view::format_thousands(selected_n)), "⇧ Shift-click")
     };
-    let all_checked = !s.visible().is_empty() && s.inbox.bulk_selected.len() == s.visible().len();
+    let right_btn = if all_checked {
+        tooltip::cmd(
+            row()
+                .key("bulk-deselect-all")
+                .role("button")
+                .label("Deselect all")
+                .on_press(AppState::deselect_all)
+                .child(text("Deselect all").font(mono(size::XS)).color(i.muted)),
+            &s.keymap,
+            Command::DeselectAll,
+        )
+    } else {
+        tooltip::cmd(
+            row()
+                .key("bulk-select-all")
+                .role("button")
+                .label("Select all")
+                .on_press(AppState::select_all_visible)
+                .child(text("Select all").font(mono(size::XS)).color(i.muted)),
+            &s.keymap,
+            Command::SelectAll,
+        )
+    };
+    let master_check = row()
+        .key("bulk-master-check")
+        .role("checkbox")
+        .label("Toggle select all")
+        .size(14.0, 14.0)
+        .radius(3.0)
+        .center()
+        .fill(if selected_n == 0 { i.surface } else { i.accent })
+        .border(1.0, if selected_n == 0 { i.border_strong } else { i.accent })
+        .on_press(|s: &mut AppState| {
+            if s.has_bulk_selection() {
+                s.deselect_all();
+            } else {
+                s.select_all_visible();
+            }
+        })
+        .children((selected_n > 0).then(|| icon(if all_checked { &icons::CHECK } else { &icons::MINUS }, 10.0).color(i.on_accent)));
+    let master_check = if s.has_bulk_selection() {
+        tooltip::cmd_label(master_check, &s.keymap, "Clear selection", Command::DeselectAll)
+    } else {
+        tooltip::cmd_label(master_check, &s.keymap, "Select all visible conversations", Command::SelectAll)
+    };
     row()
         .key("bulk-strip")
         .w_full()
@@ -270,52 +390,21 @@ fn bulk_mode_strip(s: &AppState, i: &Ink) -> El {
         .center_y()
         .fill(i.bg)
         .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
-        .child(
-            row()
-                .key("bulk-master-check")
-                .role("checkbox")
-                .label("Toggle select all")
-                .help(if s.inbox.bulk_selected.is_empty() { "Select all visible conversations" } else { "Clear selection" })
-                .size(14.0, 14.0)
-                .radius(3.0)
-                .center()
-                .fill(if s.inbox.bulk_selected.is_empty() { i.surface } else { i.accent })
-                .border(1.0, if s.inbox.bulk_selected.is_empty() { i.border_strong } else { i.accent })
-                .on_press(|s: &mut AppState| {
-                    if s.inbox.bulk_selected.is_empty() {
-                        s.select_all_visible();
-                    } else {
-                        s.inbox.clear_bulk();
-                    }
-                })
-                .child(icon(if all_checked { &icons::CHECK } else { &icons::MINUS }, 10.0).color(i.on_accent)),
-        )
+        .child(master_check)
         .child(text(range_text).font(mono(size::XS)).color(i.emphasis))
-        .child(parts::tag(i, "⇧ Shift-click", TagTone::Accent, false, false))
+        .child(parts::tag(i, hint_tag, TagTone::Accent, false, false))
         .child(el().grow(1.0))
-        .child(
-            row()
-                .key("bulk-select-all")
-                .role("button")
-                .label("Select all")
-                .on_press(AppState::select_all_visible)
-                .child(text("Select all").font(mono(size::XS)).color(i.muted)),
-        )
+        .child(right_btn)
 }
 
 /// Floating bulk action dock pinned at bottom of the message list (`inbox-04-bulk-select.html`).
-fn bulk_floating_bar(s: &AppState, i: &Ink) -> El {
-    let n = s.inbox.bulk_selected.len();
-    let mut acct_colors: Vec<(pm_core::AccountId, u8)> = Vec::new();
-    for it in &s.items {
-        if s.inbox.is_checked(&it.meta.id) && !acct_colors.iter().any(|(a, _)| a == &it.meta.account) {
-            acct_colors.push((it.meta.account.clone(), it.account_color));
-        }
-    }
-    let n_accts = acct_colors.len();
+pub(crate) fn bulk_floating_bar(s: &AppState, i: &Ink, vis_len: usize) -> El {
+    let stats = s.bulk_summary_stats();
+    let n = stats.total;
+    let n_accts = stats.accounts.len();
     let mut dots = row().gap(4.0).center_y();
-    for (_, hue) in acct_colors.iter().take(4) {
-        dots = dots.child(account_dot(*hue, 6.0));
+    for acct in stats.accounts.iter().take(4) {
+        dots = dots.child(account_dot(acct.color, 6.0));
     }
 
     let dock_btn = |key: &str, lbl: &str, hint: Option<&str>, primary: bool| {
@@ -339,9 +428,15 @@ fn bulk_floating_bar(s: &AppState, i: &Ink) -> El {
         r
     };
 
-    col()
+    let status_text = if n_accts > 0 {
+        format!("{} selected · {} account{}", crate::inbox_view::format_thousands(n), n_accts, if n_accts == 1 { "" } else { "s" })
+    } else {
+        format!("{} selected", crate::inbox_view::format_thousands(n))
+    };
+
+    let mut dock = col()
         .key("bulk-dock")
-        .pin(Some(10.0), None, Some(10.0), Some(12.0))
+        .w_full()
         .fill(i.bg)
         .border(1.0, i.border_strong)
         .shadow(12.0, 32.0, i.shadow)
@@ -356,62 +451,117 @@ fn bulk_floating_bar(s: &AppState, i: &Ink) -> El {
                 .fill(i.subtle)
                 .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
                 .child(dots)
-                .child(
-                    text(format!("{n} selected · {n_accts} account{}", if n_accts == 1 { "" } else { "s" }))
-                        .font(mono(size::XS))
-                        .color(i.ink)
-                        .truncate(),
-                )
-                .child(el().grow(1.0))
+                .child(text(status_text).font(mono(size::XS)).color(i.ink).shrink().min_w(0.0).truncate())
+                .child(el().grow(1.0).min_w(0.0))
                 .child(tooltip::keys(
                     row()
                         .key("bulk-dock-clear")
                         .role("button")
                         .label("Clear selection")
                         .gap(5.0)
+                        .shrink_by(0.0)
                         .center_y()
-                        .on_press(|s: &mut AppState| s.inbox.clear_bulk())
+                        .on_press(AppState::deselect_all)
                         .child(text("Clear").font(mono(size::XS)).color(i.muted))
                         .child(kbd(i, "Esc")),
                     "Clear selection",
                     ["Esc"],
                 )),
-        )
-        .child({
-            let arch_k = s.keymap.shortcut_string(Command::Archive);
-            let snz_k = s.keymap.shortcut_string(Command::Snooze);
+        );
+
+    if s.can_select_all_in_folder(vis_len) {
+        let folder_total = s.effective_folder_total(vis_len);
+        let action_label = format!("Select all {} in this folder", crate::inbox_view::format_thousands(folder_total));
+        dock = dock.child(
             row()
+                .key("bulk-folder-banner")
                 .w_full()
-                .h(38.0)
-                .px(5.0)
-                .gap(2.0)
+                .h(28.0)
+                .px(12.0)
+                .gap(8.0)
                 .center_y()
                 .justify_between()
-                .child(tooltip::cmd(
-                    dock_btn("bulk-archive", "Archive", Some(&arch_k), true).on_press(AppState::archive),
-                    &s.keymap,
-                    Command::Archive,
-                ))
-                .child(tooltip::cmd(
-                    dock_btn("bulk-snooze", "Snooze", Some(&snz_k), false).on_press(AppState::open_snooze),
-                    &s.keymap,
-                    Command::Snooze,
-                ))
-                .child(el().w(1.0).h(16.0).fill(i.border))
-                .child(tooltip::cmd(dock_btn("bulk-move", "Move", None, false).on_press(AppState::open_move), &s.keymap, Command::Move))
-                .child(tooltip::cmd_label(
-                    dock_btn("bulk-label", "Label", None, false).on_press(AppState::open_move),
-                    &s.keymap,
-                    "Label or move",
-                    Command::Move,
-                ))
-                .child(tooltip::cmd_label(
-                    dock_btn("bulk-mark-read", "Mark read", None, false).on_press(AppState::toggle_read),
-                    &s.keymap,
-                    "Mark read or unread",
-                    Command::ToggleRead,
-                ))
-        })
+                .fill(i.accent_soft)
+                .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+                .child(
+                    text(format!("All {} loaded", crate::inbox_view::format_thousands(vis_len)))
+                        .font(mono(size::XS))
+                        .color(i.muted)
+                        .shrink_by(0.0),
+                )
+                .child(
+                    row()
+                        .key("bulk-select-all-folder")
+                        .role("button")
+                        .label(action_label.clone())
+                        .focusable(true)
+                        .px(4.0)
+                        .py(2.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .hover_fill(i.hover)
+                        .on_press(AppState::select_all_in_folder)
+                        .child(text(action_label).font(mono(size::XS)).color(i.accent).truncate()),
+                ),
+        );
+    } else if s.inbox.entire_folder_selected() {
+        dock = dock.child(
+            row()
+                .key("bulk-folder-banner")
+                .w_full()
+                .h(26.0)
+                .px(12.0)
+                .gap(8.0)
+                .center_y()
+                .justify_between()
+                .fill(i.accent_soft)
+                .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+                .child(
+                    text(format!("All {} in this folder selected", crate::inbox_view::format_thousands(n)))
+                        .font(mono(size::XS))
+                        .color(i.accent)
+                        .truncate(),
+                ),
+        );
+    }
+
+    let arch_k = s.keymap.shortcut_string(Command::Archive);
+    let snz_k = s.keymap.shortcut_string(Command::Snooze);
+    let read_lbl = if stats.any_unread { "Mark read" } else { "Mark unread" };
+    let dock = dock.child(
+        row()
+            .w_full()
+            .h(38.0)
+            .px(5.0)
+            .gap(2.0)
+            .center_y()
+            .justify_between()
+            .child(tooltip::cmd(
+                dock_btn("bulk-archive", "Archive", Some(&arch_k), true).on_press(AppState::archive),
+                &s.keymap,
+                Command::Archive,
+            ))
+            .child(tooltip::cmd(
+                dock_btn("bulk-snooze", "Snooze", Some(&snz_k), false).on_press(AppState::open_snooze),
+                &s.keymap,
+                Command::Snooze,
+            ))
+            .child(el().w(1.0).h(16.0).fill(i.border))
+            .child(tooltip::cmd(dock_btn("bulk-move", "Move", None, false).on_press(AppState::open_move), &s.keymap, Command::Move))
+            .child(tooltip::cmd_label(
+                dock_btn("bulk-label", "Label", None, false).on_press(AppState::open_move),
+                &s.keymap,
+                "Label or move",
+                Command::Move,
+            ))
+            .child(tooltip::cmd_label(
+                dock_btn("bulk-mark-read", read_lbl, None, false).on_press(AppState::toggle_read),
+                &s.keymap,
+                read_lbl,
+                Command::ToggleRead,
+            )),
+    );
+    col().key("bulk-dock-wrap").w_full().px(10.0).pt(8.0).pb(12.0).fill(i.surface).child(dock)
 }
 
 /// Header for Needs reply (`inbox-02-compact-needs-reply.html`): compact rhythm, By account /
@@ -887,8 +1037,9 @@ pub(super) fn list(s: &AppState, i: &Ink) -> El {
         return outbox_list(s, i);
     }
     let vis = s.visible();
+    let vis_len = vis.len();
     let filtering_accts = !s.inbox.account_filter.is_empty();
-    let bulk_active = s.inbox.bulk_mode || !s.inbox.bulk_selected.is_empty();
+    let bulk_active = s.inbox.is_bulk_active();
     let briefing_visible =
         s.folder == Folder::AllInboxes && s.inbox.show_briefing && !s.inbox.briefing_dismissed && !bulk_active && !filtering_accts;
 
@@ -911,30 +1062,43 @@ pub(super) fn list(s: &AppState, i: &Ink) -> El {
     };
 
     let n_nr: u32 = if filtering_accts {
-        s.items.iter().filter(|it| s.inbox.account_filter.contains(&it.meta.account) && s.item_needs_reply(it)).count() as u32
+        let own = s.own_emails();
+        s.items
+            .iter()
+            .filter(|it| s.inbox.account_filter.contains(&it.meta.account) && pm_store::is_needs_reply(&it.meta, &own, false))
+            .count() as u32
     } else if s.folder == Folder::AllInboxes && s.inbox.needs_reply_count > 0 {
         s.inbox.needs_reply_count
     } else {
-        s.items.iter().filter(|it| s.item_needs_reply(it)).count() as u32
+        let own = s.own_emails();
+        s.items.iter().filter(|it| pm_store::is_needs_reply(&it.meta, &own, false)).count() as u32
     };
 
     let head = match &s.folder {
-        Folder::NeedsReply => needs_reply_header(s, i, vis.len()),
-        Folder::Snoozed => snoozed_header(s, i),
-        Folder::Mailbox { account, name, breadcrumb, .. } => mailbox_folder_header(s, i, account, name, breadcrumb),
+        Folder::NeedsReply => {
+            let h = needs_reply_header(s, i, vis_len);
+            if bulk_active { col().w_full().child(h).child(bulk_mode_strip(s, i, vis_len)) } else { h }
+        }
+        Folder::Snoozed => {
+            let h = snoozed_header(s, i);
+            if bulk_active { col().w_full().child(h).child(bulk_mode_strip(s, i, vis_len)) } else { h }
+        }
+        Folder::Mailbox { account, name, breadcrumb, .. } => {
+            let h = mailbox_folder_header(s, i, account, name, breadcrumb);
+            if bulk_active { col().w_full().child(h).child(bulk_mode_strip(s, i, vis_len)) } else { h }
+        }
         Folder::Account(acct_id) if !filtering_accts && !bulk_active && s.accounts.iter().any(|a| &a.id == acct_id) => {
             account_header(s, i, acct_id)
         }
         _ => {
             let n_acc = if filtering_accts { s.inbox.account_filter.len() } else { s.accounts.len() };
-            let title_right: El = if bulk_active && !s.inbox.bulk_selected.is_empty() {
-                let distinct: HashSet<&pm_core::AccountId> =
-                    s.items.iter().filter(|it| s.inbox.is_checked(&it.meta.id)).map(|it| &it.meta.account).collect();
+            let title_right: El = if bulk_active && s.has_bulk_selection() {
+                let stats = s.bulk_summary_stats();
                 text(format!(
                     "{} selected · {} account{}",
-                    s.inbox.bulk_selected.len(),
-                    distinct.len(),
-                    if distinct.len() == 1 { "" } else { "s" }
+                    crate::inbox_view::format_thousands(stats.total),
+                    stats.accounts.len(),
+                    if stats.accounts.len() == 1 { "" } else { "s" }
                 ))
                 .font(mono(size::XS))
                 .color(i.accent)
@@ -1082,7 +1246,7 @@ pub(super) fn list(s: &AppState, i: &Ink) -> El {
             let mut hdr =
                 col().key("list-head-std").w_full().border_sides([0.0, 0.0, 1.0, 0.0], i.border).child(hdr_inner.key("list-hdr-inner"));
             if bulk_active {
-                hdr = hdr.child(bulk_mode_strip(s, i).mt(12.0));
+                hdr = hdr.child(bulk_mode_strip(s, i, vis_len).mt(12.0));
             } else if filtering_accts {
                 hdr = hdr.child(account_filter_strip(s, i));
             }
@@ -1105,14 +1269,7 @@ pub(super) fn list(s: &AppState, i: &Ink) -> El {
             Some((t, curve)) => rows.child_exit(t).child_exit_motion(curve),
             None => rows,
         };
-        col()
-            .key("list-scroll")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .pb(if !s.inbox.bulk_selected.is_empty() { 84.0 } else { 0.0 })
-            .scroll(ScrollSpec { stick_bottom: false })
-            .child(rows)
+        col().key("list-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(rows)
     };
 
     let mut pane = col()
@@ -1166,8 +1323,8 @@ pub(super) fn list(s: &AppState, i: &Ink) -> El {
     if filtering_accts {
         pane = pane.child(account_filter_footer(s, i));
     }
-    if !s.inbox.bulk_selected.is_empty() {
-        pane = pane.child(bulk_floating_bar(s, i));
+    if s.has_bulk_selection() {
+        pane = pane.child(bulk_floating_bar(s, i, vis_len));
     }
     pane
 }
@@ -1236,12 +1393,12 @@ fn search_list(s: &AppState, i: &Ink, q: &str) -> El {
     let n = s.items.len();
     let scope =
         if s.inbox.account_filter.is_empty() { "local index".to_owned() } else { format!("{} filtered", s.inbox.account_filter.len()) };
-    let head = col()
+    let mut head = col()
         .key("search-list-head")
         .w_full()
         .pt(16.0)
         .px(16.0)
-        .pb(12.0)
+        .pb(if s.inbox.is_bulk_active() { 0.0 } else { 12.0 })
         .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
         .child(
             row().w_full().justify_between().items_end().child(text("Search").font(mono(size::XL).tracking(-0.4)).color(i.ink)).child(
@@ -1251,6 +1408,9 @@ fn search_list(s: &AppState, i: &Ink, q: &str) -> El {
             ),
         )
         .child(chips);
+    if s.inbox.is_bulk_active() {
+        head = head.child(bulk_mode_strip(s, i, n).mt(12.0));
+    }
     let body = if s.items.is_empty() {
         col().w_full().grow(1.0).center().gap(8.0).px(32.0).child(text("No matches").font(mono(size::MD)).color(i.emphasis)).child(
             text("Try fewer words, or an operator: from: to: subject: has:attachment is:unread in:")
@@ -1262,7 +1422,7 @@ fn search_list(s: &AppState, i: &Ink, q: &str) -> El {
     } else {
         col().key("list-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(result_rows(s, i))
     };
-    col()
+    let mut pane = col()
         .key("list")
         .w(LIST_W)
         .h_full()
@@ -1274,7 +1434,11 @@ fn search_list(s: &AppState, i: &Ink, q: &str) -> El {
         .width_leads()
         .opacity_motion(motion::in_out(motion::PAGE))
         .child(head)
-        .child(body)
+        .child(body);
+    if s.has_bulk_selection() {
+        pane = pane.child(bulk_floating_bar(s, i, n));
+    }
+    pane
 }
 
 /// Initial sync list body (`states-02`): newest arriving rows on top, skeleton backfill rows

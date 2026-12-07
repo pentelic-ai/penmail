@@ -21,7 +21,7 @@ pub fn toolbar_button(s: &AppState, i: &Ink) -> Option<El> {
     if !s.ai.active() {
         return None;
     }
-    let has_msg = !s.inbox.bulk_selected.is_empty() || s.selected_item().is_some();
+    let has_msg = s.has_bulk_selection() || s.selected_item().is_some();
     let tip_lbl = if s.ai.summary_open { "Hide on-device summary" } else { Command::ToggleSummary.label() };
     let mut btn = icon_button_active(i, "toggle-summary", "Toggle on-device summary", &icons::ALIGN_LEFT, s.ai.summary_open).on_press(
         |s: &mut AppState| {

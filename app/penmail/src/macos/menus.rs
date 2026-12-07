@@ -17,6 +17,8 @@ pub const DEFAULT_LABELS: &[&str] = &["Clients", "Invoices", "Legal", "Follow-up
 pub struct MenuSignature {
     pub in_inbox: bool,
     pub has_selection: bool,
+    pub has_bulk_selection: bool,
+    pub bulk_count: usize,
     pub selected_unread: bool,
     pub selected_starred: bool,
     pub selected_muted: bool,
@@ -33,16 +35,29 @@ pub struct MenuSignature {
 impl MenuSignature {
     pub fn from_state(s: &AppState) -> Self {
         let sel = s.selected_item();
-        let selected_unread = sel.is_some_and(|it| it.meta.unread());
-        let selected_starred = sel.is_some_and(|it| it.meta.flags.flagged);
-        let selected_muted = sel.is_some_and(|it| s.macos.muted_threads.contains(&it.meta.thread));
+        let bulk_count = s.bulk_count();
+        let has_bulk_selection = bulk_count > 0;
+        let (selected_unread, selected_starred, selected_muted) = if has_bulk_selection {
+            let stats = s.bulk_summary_stats();
+            let all_muted = !s.macos.muted_threads.is_empty()
+                && s.items.iter().filter(|it| s.inbox.is_checked(&it.meta.id)).all(|it| s.macos.muted_threads.contains(&it.meta.thread));
+            (stats.any_unread, !stats.any_unstarred, all_muted)
+        } else {
+            (
+                sel.is_some_and(|it| it.meta.unread()),
+                sel.is_some_and(|it| it.meta.flags.flagged),
+                sel.is_some_and(|it| s.macos.muted_threads.contains(&it.meta.thread)),
+            )
+        };
         #[cfg(target_os = "macos")]
         let updater_linked = crate::updater::linked();
         #[cfg(not(target_os = "macos"))]
         let updater_linked = false;
         Self {
             in_inbox: s.phase == Phase::Inbox && s.settings.is_none() && !s.vault.needs_screen(),
-            has_selection: sel.is_some(),
+            has_selection: sel.is_some() || has_bulk_selection,
+            has_bulk_selection,
+            bulk_count,
             selected_unread,
             selected_starred,
             selected_muted,
@@ -86,6 +101,9 @@ fn with_key(item: MenuItem<AppState>, sc: Option<Shortcut>) -> MenuItem<AppState
 
 fn run_cmd(cmd: Command) -> impl Fn(&mut AppState, &mut Tx) + Send + Sync + 'static {
     move |s: &mut AppState, tx: &mut Tx| {
+        if matches!(cmd, Command::SelectAll | Command::DeselectAll) && tx.text_focused() {
+            return;
+        }
         if s.phase == Phase::Inbox {
             if s.settings.is_some() && cmd.scope() == keys::Scope::Inbox {
                 s.settings = None;
@@ -96,10 +114,13 @@ fn run_cmd(cmd: Command) -> impl Fn(&mut AppState, &mut Tx) + Send + Sync + 'sta
 }
 
 /// Builds the full macOS application menu bar + Dock menu for `sig` using shortcuts from `keymap`.
-/// Assumes `App::standard_menus()` provides standard `Edit` and `Window` menus.
+/// Assumes `App::standard_menus()` provides standard `Edit` (including `Select All` ⌘A routing
+/// through the first responder to focused text fields, reader webview, or the message list) and
+/// `Window` menus.
 pub fn build_app_menus(keymap: &Keymap, sig: &MenuSignature) -> Vec<MenuItem<AppState>> {
     let inbox = sig.in_inbox;
     let msg = inbox && sig.has_selection;
+    let single_msg = msg && sig.bulk_count <= 1;
     let sc = |cmd: Command| cmd_shortcut_for(keymap, cmd);
 
     let mut items: Vec<MenuItem<AppState>> = Vec::with_capacity(64);
@@ -157,7 +178,15 @@ pub fn build_app_menus(keymap: &Keymap, sig: &MenuSignature) -> Vec<MenuItem<App
         .checked(sig.is_default_mail),
     );
 
-    // ── Edit (appended after standard macOS Edit items) ──
+    // ── Edit (standard macOS Select All ⌘A routes through the first responder; Deselect All sits right after it) ──
+    items.push(with_key(
+        MenuItem::with_action("Deselect All", run_cmd(Command::DeselectAll))
+            .id("edit-deselect-all")
+            .menu("Edit")
+            .after("selectAll:")
+            .enabled(inbox && sig.has_bulk_selection),
+        sc(Command::DeselectAll).or_else(|| accel("cmd+shift+a")),
+    ));
     items.push(MenuItem::separator().menu("Edit"));
     items.push(with_key(
         MenuItem::with_action("Find in Mailboxes…", run_cmd(Command::FocusSearch)).id("edit-find-mailboxes").menu("Edit").enabled(inbox),
@@ -182,10 +211,10 @@ pub fn build_app_menus(keymap: &Keymap, sig: &MenuSignature) -> Vec<MenuItem<App
             .enabled(inbox),
     );
 
-    // ── Message ──
-    items.push(MenuItem::with_action("Reply", run_cmd(Command::Reply)).id("msg-reply").menu("Message").enabled(msg));
-    items.push(MenuItem::with_action("Reply All", run_cmd(Command::ReplyAll)).id("msg-reply-all").menu("Message").enabled(msg));
-    items.push(MenuItem::with_action("Forward", run_cmd(Command::Forward)).id("msg-forward").menu("Message").enabled(msg));
+    // ── Message (actions apply to the focused message or the active multi-selection) ──
+    items.push(MenuItem::with_action("Reply", run_cmd(Command::Reply)).id("msg-reply").menu("Message").enabled(single_msg));
+    items.push(MenuItem::with_action("Reply All", run_cmd(Command::ReplyAll)).id("msg-reply-all").menu("Message").enabled(single_msg));
+    items.push(MenuItem::with_action("Forward", run_cmd(Command::Forward)).id("msg-forward").menu("Message").enabled(single_msg));
     items.push(MenuItem::separator().menu("Message"));
     items.push(MenuItem::with_action("Archive", run_cmd(Command::Archive)).id("msg-archive").menu("Message").enabled(msg));
     items.push(MenuItem::with_action("Snooze…", run_cmd(Command::Snooze)).id("msg-snooze").menu("Message").enabled(msg));
@@ -204,12 +233,14 @@ pub fn build_app_menus(keymap: &Keymap, sig: &MenuSignature) -> Vec<MenuItem<App
             .menu("Message")
             .enabled(msg),
     );
-    items.push(
-        MenuItem::new(if sig.selected_muted { "Unmute Thread" } else { "Mute Thread" }, |s: &mut AppState, _| s.toggle_mute_selected())
-            .id("msg-mute")
-            .menu("Message")
-            .enabled(msg),
-    );
+    let mute_label = if sig.bulk_count > 1 {
+        if sig.selected_muted { "Unmute Threads" } else { "Mute Threads" }
+    } else if sig.selected_muted {
+        "Unmute Thread"
+    } else {
+        "Mute Thread"
+    };
+    items.push(MenuItem::new(mute_label, |s: &mut AppState, _| s.toggle_mute_selected()).id("msg-mute").menu("Message").enabled(msg));
     items.push(with_key(
         MenuItem::new("Copy Message Link", |s: &mut AppState, tx: &mut Tx| {
             if let Some(it) = s.selected_item() {
@@ -220,12 +251,13 @@ pub fn build_app_menus(keymap: &Keymap, sig: &MenuSignature) -> Vec<MenuItem<App
         })
         .id("msg-copy-link")
         .menu("Message")
-        .enabled(msg),
+        .enabled(single_msg),
         accel("cmd+shift+c"),
     ));
     items.push(MenuItem::separator().menu("Message"));
+    let block_label = if sig.bulk_count > 1 { "Block Senders" } else { "Block Sender" };
     items.push(
-        MenuItem::new("Block Sender", |s: &mut AppState, _| s.block_selected_sender()).id("msg-block-sender").menu("Message").enabled(msg),
+        MenuItem::new(block_label, |s: &mut AppState, _| s.block_selected_sender()).id("msg-block-sender").menu("Message").enabled(msg),
     );
 
     // ── View ──
@@ -498,7 +530,27 @@ mod tests {
     fn app_menu_builds_all_top_level_menus_with_keys_rs_shortcuts() {
         let sig = MenuSignature { in_inbox: true, has_selection: true, ..Default::default() };
         let items = build_app_menus(&Keymap::default(), &sig);
-        assert!(items.len() >= 35, "expected complete macOS menu bar, got {}", items.len());
+        assert!(items.len() >= 36, "expected complete macOS menu bar, got {}", items.len());
+    }
+
+    #[test]
+    fn menu_signature_tracks_bulk_selection_state() {
+        let mut s = AppState::new();
+        crate::sample::inbox(&mut s);
+        let single = MenuSignature::from_state(&s);
+        assert!(single.has_selection);
+        assert!(!single.has_bulk_selection);
+        assert_eq!(single.bulk_count, 0);
+
+        s.select_all_visible();
+        let bulk = MenuSignature::from_state(&s);
+        assert!(bulk.has_selection);
+        assert!(bulk.has_bulk_selection);
+        assert_eq!(bulk.bulk_count, s.items.len());
+        assert!(bulk.selected_unread);
+
+        let items = build_app_menus(&Keymap::default(), &bulk);
+        assert!(items.len() >= 36);
     }
 
     #[test]
