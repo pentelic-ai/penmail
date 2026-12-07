@@ -120,6 +120,16 @@ pub fn parse_message_link(raw: &str, scheme: &str) -> Option<MessageId> {
     (!decoded.is_empty()).then(|| MessageId::new(decoded))
 }
 
+/// Returns true for `{scheme}://billing/refresh` (with optional trailing `/`, `?query`, or `#fragment`).
+pub fn is_billing_refresh_link(raw: &str, scheme: &str) -> bool {
+    let trimmed = raw.trim();
+    let prefix = format!("{scheme}://billing/refresh");
+    let Some(rest) = trimmed.strip_prefix(&prefix) else {
+        return false;
+    };
+    rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#')
+}
+
 /// Classifies text received from macOS Services ("Send with Penmail"): if it is a single email
 /// address, treat it as `To:`; otherwise place it in the draft body.
 pub fn draft_from_service_text(text: &str) -> MailtoDraft {
@@ -330,6 +340,17 @@ mod tests {
         let scheme = pm_cloud::Flavor::current().url_scheme();
         assert!(url.starts_with(&format!("{scheme}://message/")));
         assert_eq!(parse_message_link(&url, scheme), Some(id));
+    }
+
+    #[test]
+    fn billing_refresh_links_match_exact_path() {
+        assert!(is_billing_refresh_link("penmail://billing/refresh", "penmail"));
+        assert!(is_billing_refresh_link("penmail://billing/refresh/", "penmail"));
+        assert!(is_billing_refresh_link("penmail://billing/refresh?checkout=success", "penmail"));
+        assert!(is_billing_refresh_link("  penmail-dev://billing/refresh  ", "penmail-dev"));
+        assert!(!is_billing_refresh_link("penmail://billing/refresh-other", "penmail"));
+        assert!(!is_billing_refresh_link("penmail-dev://billing/refresh", "penmail"));
+        assert!(!is_billing_refresh_link("https://pentelic.ai/pricing", "penmail"));
     }
 
     #[test]

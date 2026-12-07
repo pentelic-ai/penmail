@@ -3828,6 +3828,11 @@ fn long_strings_no_text_or_badge_overlap_1100x700_and_1440x900() {
             crate::sample::settings(s, Section::Account);
             apply_long_strings(s);
         }),
+        ("settings-account-refreshing", |s| {
+            crate::sample::settings(s, Section::Account);
+            s.plan_refresh.set_refreshing_for_scene();
+            apply_long_strings(s);
+        }),
         ("settings-devices", |s| {
             crate::sample::settings(s, Section::Devices);
             apply_long_strings(s);
@@ -4587,6 +4592,562 @@ fn three_consecutive_failures_show_per_account_banner_and_clear_on_success() {
             click(&mut r, "unreachable-retry");
             assert!(r.find("account-unreachable-banner").is_none());
             assert!(r.state.sys.account_unreachable.is_empty());
+        }
+    }
+}
+
+// ───────────────────────────── Package V: live plan & account refresh ─────────────────────────────
+
+#[derive(Clone, Copy)]
+enum StubMeMode {
+    Free,
+    Plus,
+    Unavailable,
+    SignedOut,
+}
+
+struct StubCloud {
+    rt: tokio::runtime::Runtime,
+    client: pm_cloud::Client,
+    tokens: pm_cloud::TokenStore,
+    mode: std::sync::Arc<std::sync::Mutex<StubMeMode>>,
+    me_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    _server: tokio::task::AbortHandle,
+}
+
+impl Drop for StubCloud {
+    fn drop(&mut self) {
+        self._server.abort();
+    }
+}
+
+impl StubCloud {
+    fn start(initial: StubMeMode) -> Self {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let mode = std::sync::Arc::new(std::sync::Mutex::new(initial));
+        let me_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (addr, abort) = rt.block_on({
+            let mode = mode.clone();
+            let me_calls = me_calls.clone();
+            async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let handle = tokio::spawn(async move {
+                    loop {
+                        let Ok((mut sock, _)) = listener.accept().await else { break };
+                        let mode = mode.clone();
+                        let me_calls = me_calls.clone();
+                        tokio::spawn(async move {
+                            let mut buf = vec![0u8; 8192];
+                            let n = sock.read(&mut buf).await.unwrap_or(0);
+                            if n == 0 {
+                                return;
+                            }
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let first = req.lines().next().unwrap_or("");
+                            let (status, body) = if first.starts_with("POST /v1/auth/app/exchange ") {
+                                (
+                                    "200 OK",
+                                    r#"{"access_token":"stub-access","refresh_token":"stub-refresh","device_id":"dev-stub","expires_in":900}"#,
+                                )
+                            } else if first.starts_with("POST /v1/auth/refresh ") {
+                                let m = *mode.lock().unwrap();
+                                if matches!(m, StubMeMode::SignedOut) {
+                                    ("401 Unauthorized", r#"{"error":"token_revoked"}"#)
+                                } else {
+                                    (
+                                        "200 OK",
+                                        r#"{"access_token":"stub-access-2","refresh_token":"stub-refresh-2","device_id":"dev-stub","expires_in":900}"#,
+                                    )
+                                }
+                            } else if first.starts_with("GET /v1/me ") {
+                                me_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                match *mode.lock().unwrap() {
+                                    StubMeMode::Free => (
+                                        "200 OK",
+                                        r#"{"user":{"id":"u-stub","email":"me@alexrivera.example","name":"Alex Rivera","created_at":"2026-12-01T00:00:00Z"},"plan":"free","plan_limits":{"devices":2,"mailboxes":3,"provider_rules":10},"founder":false,"devices_used":2}"#,
+                                    ),
+                                    StubMeMode::Plus => (
+                                        "200 OK",
+                                        r#"{"user":{"id":"u-stub","email":"me@alexrivera.example","name":"Alex Rivera","created_at":"2026-12-01T00:00:00Z"},"plan":"plus","plan_limits":{"devices":null,"mailboxes":null,"provider_rules":null},"founder":false,"devices_used":2}"#,
+                                    ),
+                                    StubMeMode::Unavailable => ("503 Service Unavailable", r#"{"error":"unavailable"}"#),
+                                    StubMeMode::SignedOut => ("401 Unauthorized", r#"{"error":"token_revoked"}"#),
+                                }
+                            } else {
+                                ("404 Not Found", r#"{"error":"not_found"}"#)
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        });
+                    }
+                });
+                (addr, handle.abort_handle())
+            }
+        });
+        let base = format!("http://{addr}");
+        let tokens = pm_cloud::TokenStore::memory(pm_cloud::Flavor::Staging);
+        let client = pm_cloud::Client::with_base(base, tokens.clone()).unwrap();
+        let attempt = pm_cloud::SignIn::start(pm_cloud::Flavor::Staging, "Test Mac").unwrap();
+        let cb = attempt.accept_callback(&format!("penmail-dev://auth/callback?code=stub-code&state={}", attempt.state)).unwrap();
+        let dev =
+            pm_cloud::DeviceInfo { name: "Test Mac".into(), model: "Mac16,1".into(), os: "macOS 26.0".into(), app_version: "0.1.0".into() };
+        rt.block_on(client.exchange(&attempt, &cb, &dev)).unwrap();
+        Self { rt, client, tokens, mode, me_calls, _server: abort }
+    }
+
+    fn set_mode(&self, next: StubMeMode) {
+        *self.mode.lock().unwrap() = next;
+    }
+
+    fn me_calls(&self) -> usize {
+        self.me_calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn drive_pending(&self, ui: &mut Runtime<AppState>, store: &pm_store::Store, now: i64) -> bool {
+        let Some((seq, _)) = ui.state.plan_refresh.take_pending_request() else {
+            return false;
+        };
+        let outcome = self.rt.block_on(crate::worker::fetch_me_with_store(&self.client, store, now));
+        ui.update(|s, _| s.finish_me_refresh(seq, outcome, now));
+        ui.frame(1.0 / 60.0);
+        true
+    }
+}
+
+fn stub_me(plan: &str) -> pm_cloud::Me {
+    if plan == "plus" {
+        serde_json::from_value(serde_json::json!({
+            "user": {"id": "u-stub", "email": "me@alexrivera.example", "name": "Alex Rivera", "created_at": "2026-12-01T00:00:00Z"},
+            "plan": "plus", "plan_limits": {"devices": null, "mailboxes": null, "provider_rules": null},
+            "founder": false, "devices_used": 2
+        }))
+        .unwrap()
+    } else {
+        serde_json::from_value(serde_json::json!({
+            "user": {"id": "u-stub", "email": "me@alexrivera.example", "name": "Alex Rivera", "created_at": "2026-12-01T00:00:00Z"},
+            "plan": "free", "plan_limits": {"devices": 2, "mailboxes": 3, "provider_rules": 10},
+            "founder": false, "devices_used": 2
+        }))
+        .unwrap()
+    }
+}
+
+fn live_account_rt(now: i64, plan: &str) -> Runtime<AppState> {
+    let mut s = AppState::new();
+    crate::sample::settings(&mut s, crate::settings::Section::Account);
+    s.sample = false;
+    s.clock_now = Some(now);
+    s.plan_refresh.tz_offset = Some(time::UtcOffset::UTC);
+    s.set_me_at(stub_me(plan), now);
+    let mut ui = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
+    ui.on_key = Some(crate::on_key);
+    ui.poll = Some(crate::poll);
+    ui.frame(0.0);
+    ui
+}
+
+#[test]
+fn plan_refresh_focus_return_after_upgrade_flips_free_to_plus_live() {
+    let now = 1_796_380_920; // 2026-12-04 10:42:00 UTC
+    let store = pm_store::Store::open_in_memory().unwrap();
+    let stub = StubCloud::start(StubMeMode::Free);
+    let mut ui = live_account_rt(now, "free");
+
+    // Verify Free starting state: FREE badge, Upgrade + Manage buttons, blocking limit sheet.
+    assert!(ui.find("upgrade").is_some());
+    assert!(ui.find("manage-sub").is_some());
+    assert!(find_text(&ui, "Penmail Free"));
+    assert!(find_text(&ui, "Both open pentelic.ai in your browser"));
+
+    // Click Upgrade to Plus -> marks billing pending.
+    click(&mut ui, "upgrade");
+    assert!(ui.state.plan_refresh.is_billing_pending());
+
+    // Simulate a blocking limit sheet also being open when returning from checkout.
+    ui.update(|s, _| {
+        s.limit = Some(crate::account::Limit::Mailboxes { used: 3, limit: 3, adding: None });
+    });
+    ui.frame(1.0 / 60.0);
+    assert!(ui.find("limit-sheet").is_some());
+
+    // User switches to browser, upgrades to Plus on pentelic.ai, then returns focus to Penmail.
+    ui.window_focus(false);
+    ui.frame(0.1);
+    stub.set_mode(StubMeMode::Plus);
+    ui.window_focus(true);
+    ui.frame(0.05);
+
+    assert!(ui.state.plan_refresh.is_spinning(), "returning from checkout should immediately fetch /me");
+    assert!(stub.drive_pending(&mut ui, &store, now + 15));
+    assert_eq!(stub.me_calls(), 1);
+
+    // Everywhere updates live without restart:
+    assert!(ui.state.me.as_ref().is_some_and(pm_cloud::Me::is_plus));
+    assert!(ui.state.limit.is_none(), "blocking limit sheet must disappear once Plus unlocks it");
+    assert!(ui.find("limit-sheet").is_none());
+    assert!(ui.find("upgrade").is_none(), "Upgrade button disappears on Plus");
+    assert!(ui.find("manage-sub").is_some(), "Manage subscription remains on Plus");
+    assert!(find_text(&ui, "Penmail Plus"));
+    assert!(find_text(&ui, "$4.99/mo"));
+    assert!(find_text(&ui, "2 · unlimited"));
+    assert!(find_text(&ui, "3 · unlimited"));
+    assert!(find_text(&ui, "Opens pentelic.ai in your browser"));
+    assert!(find_text(&ui, "You're on Penmail Plus. Thanks!"));
+    assert!(ui.find("toast-undo").is_none(), "plan change toast must be calm without Undo");
+
+    // Sidebar footer badge flipped to PLUS live.
+    let footer_badge_texts: Vec<String> =
+        ui.elements().into_iter().filter(|e| e.text.as_deref() == Some("Plus")).filter_map(|e| e.text).collect();
+    assert!(footer_badge_texts.len() >= 2, "both profile and sidebar footer badges show Plus");
+
+    // Offline cache (`remember_me`) was updated to Plus.
+    let cached: crate::account::CachedMe = store.kv_json(crate::account::keys::ME).unwrap().expect("cached me written");
+    assert!(cached.me.is_plus());
+    assert_eq!(cached.at, now + 15);
+
+    // Plus-gated features unlock immediately without restart (e.g. saved search & templates).
+    ui.update(|s, _| {
+        s.search = rune::TextEdit::new("from:mira");
+        s.save_current_search();
+        assert!(s.limit.is_none(), "saved search should unlock immediately on Plus");
+        s.open_new_message();
+        s.open_templates(None);
+        assert!(s.limit.is_none(), "templates should unlock immediately on Plus");
+    });
+
+    // Settings -> Plan also reflects Plus live (Manage subscription only, no Upgrade).
+    click(&mut ui, "set-plan");
+    assert!(ui.find("plan-upgrade").is_none());
+    assert!(ui.find("plan-manage").is_some());
+
+    // Polling stopped immediately once the plan changed.
+    assert!(!ui.state.plan_refresh.is_billing_pending());
+    for _ in 0..6 {
+        ui.frame(5.0);
+        assert!(!stub.drive_pending(&mut ui, &store, now + 60), "no polling after plan changed");
+    }
+    assert_eq!(stub.me_calls(), 1);
+}
+
+#[test]
+fn plan_refresh_manual_button_and_palette_fetch_once_and_show_checked_state() {
+    let now = 1_796_380_920;
+    let store = pm_store::Store::open_in_memory().unwrap();
+    let stub = StubCloud::start(StubMeMode::Free);
+    let mut ui = live_account_rt(now, "free");
+
+    // Account page Refresh button shows the required tooltip on hover.
+    settle(&mut ui);
+    let (rx, ry) = ui.find("account-plan-refresh").expect("account refresh button");
+    ui.pointer_move(rx, ry);
+    ui.frame(1.0 / 60.0);
+    ui.frame(ui.help_delay + 0.2);
+    assert_eq!(ui.help_tooltip().map(|(t, _)| t), Some("Check your plan now"), "Refresh button must show 'Check your plan now' tooltip");
+
+    // Click Refresh -> spins, shows "Checking…", and deduplicates a second click while in flight.
+    click(&mut ui, "account-plan-refresh");
+    assert!(ui.state.plan_refresh.is_spinning());
+    assert!(ui.find("account-plan-refresh-spin").is_some());
+    assert!(find_text(&ui, "Checking…"));
+    let seq_first = ui.state.plan_refresh.seq;
+    ui.update(|s, _| s.refresh_plan_manual());
+    assert_eq!(ui.state.plan_refresh.seq, seq_first, "in-flight refresh must not double-fetch");
+
+    // Deliver stub response -> stops spinning and shows "Checked just now" muted next to it.
+    assert!(stub.drive_pending(&mut ui, &store, now + 2));
+    assert_eq!(stub.me_calls(), 1);
+    assert!(!ui.state.plan_refresh.is_spinning());
+    assert!(find_text(&ui, "Checked just now"));
+
+    // Settings -> Plan also has Refresh button with tooltip, spins while fetching, shows Checked just now.
+    click(&mut ui, "set-plan");
+    settle(&mut ui);
+    let (px, py) = ui.find("plan-page-refresh").expect("plan refresh button");
+    ui.pointer_move(px, py);
+    ui.frame(1.0 / 60.0);
+    ui.frame(ui.help_delay + 0.2);
+    assert_eq!(
+        ui.help_tooltip().map(|(t, _)| t),
+        Some("Check your plan now"),
+        "Settings -> Plan Refresh button must show 'Check your plan now' tooltip"
+    );
+    ui.update(|s, _| s.plan_refresh.checked_note_at = None);
+    ui.frame(1.0 / 60.0);
+    click(&mut ui, "plan-page-refresh");
+    assert!(ui.state.plan_refresh.is_spinning());
+    assert!(find_text(&ui, "Checking…"));
+    assert!(stub.drive_pending(&mut ui, &store, now + 4));
+    assert_eq!(stub.me_calls(), 2);
+    assert!(find_text(&ui, "Checked just now"));
+
+    // Palette command "Refresh account & plan" triggers a manual refresh and updates plan live.
+    stub.set_mode(StubMeMode::Plus);
+    ui.update(|s, tx| {
+        s.settings = None;
+        s.palette = Some(crate::palette::Palette::new());
+        let rows = crate::palette::rows(s, "Refresh account");
+        let cmd =
+            rows.iter().find(|r| r.title == "Refresh account & plan").expect("palette must list 'Refresh account & plan'").cmd.clone();
+        crate::palette::run(s, cmd, tx);
+    });
+    ui.frame(1.0 / 60.0);
+    assert!(stub.drive_pending(&mut ui, &store, now + 6));
+    assert_eq!(stub.me_calls(), 3);
+    assert!(ui.state.me.as_ref().is_some_and(pm_cloud::Me::is_plus));
+    assert!(find_text(&ui, "You're on Penmail Plus. Thanks!"));
+
+    // Downgrade via Manage subscription -> focus return shows "Plan changed to Free".
+    ui.update(|s, _| s.open_settings(crate::settings::Section::Account));
+    ui.frame(1.0 / 60.0);
+    click(&mut ui, "manage-sub");
+    stub.set_mode(StubMeMode::Free);
+    ui.window_focus(false);
+    ui.frame(0.1);
+    ui.window_focus(true);
+    ui.frame(0.05);
+    assert!(stub.drive_pending(&mut ui, &store, now + 10));
+    assert!(!ui.state.me.as_ref().is_some_and(pm_cloud::Me::is_plus));
+    assert!(find_text(&ui, "Plan changed to Free"));
+    assert!(ui.find("upgrade").is_some());
+}
+
+#[test]
+fn plan_refresh_polling_stops_after_plan_change_or_two_minutes() {
+    let now = 1_796_380_920;
+    let store = pm_store::Store::open_in_memory().unwrap();
+
+    // Case A: plan changes on the 3rd poll (t = 10 s); polling stops immediately after.
+    let stub = StubCloud::start(StubMeMode::Free);
+    let mut ui = live_account_rt(now, "free");
+    click(&mut ui, "upgrade");
+    ui.window_focus(false);
+    ui.frame(0.1);
+    ui.window_focus(true);
+    ui.frame(0.05);
+    // Poll 1 at t = 0 s -> still Free.
+    assert!(stub.drive_pending(&mut ui, &store, now + 1));
+    assert!(ui.state.plan_refresh.is_billing_pending());
+    // Poll 2 at t = 5 s -> still Free.
+    ui.frame(5.0);
+    assert!(stub.drive_pending(&mut ui, &store, now + 6));
+    assert!(ui.state.plan_refresh.is_billing_pending());
+    // Polar webhook lands before poll 3 at t = 10 s -> Plus!
+    stub.set_mode(StubMeMode::Plus);
+    ui.frame(5.0);
+    assert!(stub.drive_pending(&mut ui, &store, now + 11));
+    assert!(ui.state.me.as_ref().is_some_and(pm_cloud::Me::is_plus));
+    assert!(!ui.state.plan_refresh.is_billing_pending(), "polling must stop immediately after plan changes");
+    assert_eq!(stub.me_calls(), 3);
+    // Further ticks do nothing.
+    for step in 1..=10 {
+        ui.frame(5.0);
+        assert!(!stub.drive_pending(&mut ui, &store, now + 11 + step * 5));
+    }
+    assert_eq!(stub.me_calls(), 3);
+
+    // Case B: plan never changes -> polling stops at 2 minutes (120 s).
+    let stub_b = StubCloud::start(StubMeMode::Free);
+    let mut ui_b = live_account_rt(now, "free");
+    click(&mut ui_b, "upgrade");
+    ui_b.window_focus(false);
+    ui_b.frame(0.1);
+    ui_b.window_focus(true);
+    ui_b.frame(0.05);
+    assert!(stub_b.drive_pending(&mut ui_b, &store, now + 1));
+    let mut polls_within_2m = 1usize;
+    for step in 1..=24 {
+        ui_b.frame(5.0);
+        if stub_b.drive_pending(&mut ui_b, &store, now + 1 + step * 5) {
+            polls_within_2m += 1;
+        }
+    }
+    assert!(!ui_b.state.plan_refresh.is_billing_pending(), "billing polling must stop after 2 minutes");
+    assert!((20..=25).contains(&polls_within_2m), "expected ~5 s polling over 2 min, got {polls_within_2m}");
+    let calls_at_stop = stub_b.me_calls();
+    // Advance another 60 seconds: zero additional fetches.
+    for step in 1..=12 {
+        ui_b.frame(5.0);
+        assert!(!stub_b.drive_pending(&mut ui_b, &store, now + 130 + step * 5));
+    }
+    assert_eq!(stub_b.me_calls(), calls_at_stop);
+    assert!(ui_b.state.fx.toast.is_none(), "no toast when plan did not change");
+}
+
+#[test]
+fn plan_refresh_focus_staleness_and_deep_link() {
+    let now = 1_796_380_920;
+    let store = pm_store::Store::open_in_memory().unwrap();
+    let stub = StubCloud::start(StubMeMode::Plus);
+    let mut ui = live_account_rt(now, "free");
+
+    // Recent check (< 5 min): focus return does NOT fetch.
+    ui.update(|s, _| s.clock_now = Some(now + 120));
+    ui.window_focus(false);
+    ui.frame(0.1);
+    ui.window_focus(true);
+    ui.frame(0.05);
+    assert!(ui.state.plan_refresh.take_pending_request().is_none(), "fresh /me (< 5 min) should not trigger focus fetch");
+
+    // Stale check (> 5 min): focus return quietly triggers a Focus fetch (no button spin).
+    ui.update(|s, _| s.clock_now = Some(now + 305));
+    ui.window_focus(false);
+    ui.frame(0.1);
+    ui.window_focus(true);
+    ui.frame(0.05);
+    assert!(!ui.state.plan_refresh.is_spinning(), "quiet focus refresh should not spin the manual button");
+    assert!(stub.drive_pending(&mut ui, &store, now + 305));
+    assert_eq!(stub.me_calls(), 1);
+    assert!(ui.state.me.as_ref().is_some_and(pm_cloud::Me::is_plus));
+
+    // Deep link `penmail://billing/refresh` (or staging scheme) fetches /me immediately.
+    stub.set_mode(StubMeMode::Free);
+    let scheme = pm_cloud::Flavor::current().url_scheme();
+    let url = format!("{scheme}://billing/refresh");
+    ui.update(move |s, tx| crate::on_open_url(s, &url, tx));
+    ui.frame(1.0 / 60.0);
+    assert!(ui.state.plan_refresh.is_spinning());
+    assert!(stub.drive_pending(&mut ui, &store, now + 310));
+    assert_eq!(stub.me_calls(), 2);
+    assert!(!ui.state.me.as_ref().is_some_and(pm_cloud::Me::is_plus));
+    assert!(find_text(&ui, "Plan changed to Free"));
+
+    // Device removed elsewhere (401 SignedOut on stale focus check) returns to Welcome with message.
+    stub.set_mode(StubMeMode::SignedOut);
+    ui.update(|s, _| s.clock_now = Some(now + 700));
+    ui.window_focus(false);
+    ui.frame(0.1);
+    ui.window_focus(true);
+    ui.frame(0.05);
+    assert!(stub.drive_pending(&mut ui, &store, now + 700));
+    assert_eq!(ui.state.phase, Phase::Welcome);
+    assert!(ui.state.me.is_none());
+    assert!(ui.state.sign_in_error.as_deref().is_some_and(|e| e.contains("signed out")));
+}
+
+#[test]
+fn plan_refresh_offline_shows_cached_plan_and_exact_inline_reason() {
+    // 2026-12-04 10:42:00 UTC -> formats as "10:42" with UTC offset.
+    let cached_at = 1_796_380_920;
+    let now = cached_at + 600;
+    let store = pm_store::Store::open_in_memory().unwrap();
+    let cached = crate::account::CachedMe { me: stub_me("free"), at: cached_at };
+    store.set_kv_json(crate::account::keys::ME, &cached).unwrap();
+
+    // Closed port client -> genuine network failure when offline.
+    let offline_rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let dead_base = offline_rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        format!("http://{addr}")
+    });
+    // Point at closed port using a StubCloud whose server returns 503 AND test connection-refused client.
+    let stub = StubCloud::start(StubMeMode::Unavailable);
+    let mut ui = live_account_rt(cached_at, "free");
+    ui.update(|s, _| s.clock_now = Some(now));
+
+    // Manual refresh while cloud returns 503 keeps cached plan and shows exact inline reason.
+    click(&mut ui, "account-plan-refresh");
+    assert!(stub.drive_pending(&mut ui, &store, now));
+    assert!(!ui.state.plan_refresh.is_spinning());
+    assert!(find_text(&ui, "Penmail Free"), "cached plan stays visible offline");
+    assert!(
+        find_text(&ui, "Couldn't reach pentelic.ai. Using your plan from 10:42."),
+        "Account page must show exact inline offline reason"
+    );
+    assert!(ui.find("account-plan-refresh-error").is_some());
+
+    // Settings -> Plan shows the exact same inline offline reason and cached plan.
+    click(&mut ui, "set-plan");
+    assert!(ui.find("plan-page-refresh-error").is_some());
+    assert!(find_text(&ui, "Couldn't reach pentelic.ai. Using your plan from 10:42."));
+
+    // Also verify real network connection-refused produces Offline with the cached plan.
+    let dead_client = pm_cloud::Client::with_base(dead_base, stub.tokens.clone()).unwrap();
+    let net_outcome = offline_rt.block_on(crate::worker::fetch_me_with_store(&dead_client, &store, now));
+    assert!(matches!(net_outcome, crate::account::MeRefreshOutcome::Offline { cached: Some(c) } if c.at == cached_at));
+
+    // Reconnecting clears the inline error and updates plan live.
+    stub.set_mode(StubMeMode::Plus);
+    click(&mut ui, "plan-page-refresh");
+    assert!(stub.drive_pending(&mut ui, &store, now + 10));
+    assert!(ui.find("plan-page-refresh-error").is_none());
+    assert!(find_text(&ui, "Checked just now"));
+    assert!(ui.state.me.as_ref().is_some_and(pm_cloud::Me::is_plus));
+}
+
+#[test]
+fn plan_refresh_states_have_zero_layout_violations_at_1100_and_1440() {
+    use crate::settings::Section;
+    type PlanLayoutCase = (&'static str, Box<dyn Fn(&mut AppState)>);
+    let now = 1_796_380_920;
+    let cases: Vec<PlanLayoutCase> = vec![
+        ("account-idle", Box::new(|s| crate::sample::settings(s, Section::Account))),
+        (
+            "account-refreshing",
+            Box::new(|s| {
+                crate::sample::settings(s, Section::Account);
+                s.plan_refresh.set_refreshing_for_scene();
+            }),
+        ),
+        (
+            "account-checked",
+            Box::new(move |s| {
+                crate::sample::settings(s, Section::Account);
+                s.clock_now = Some(now);
+                s.plan_refresh.checked_note_at = Some(now);
+            }),
+        ),
+        (
+            "account-offline",
+            Box::new(move |s| {
+                crate::sample::settings(s, Section::Account);
+                s.clock_now = Some(now + 600);
+                s.plan_refresh.tz_offset = Some(time::UtcOffset::UTC);
+                s.working_offline(Some(crate::account::CachedMe { me: stub_me("free"), at: now }), now + 600);
+            }),
+        ),
+        (
+            "account-plus",
+            Box::new(move |s| {
+                crate::sample::settings(s, Section::Account);
+                s.set_me_at(stub_me("plus"), now);
+                s.info_toast("You're on Penmail Plus. Thanks!");
+            }),
+        ),
+        (
+            "plan-offline",
+            Box::new(move |s| {
+                crate::sample::settings(s, Section::Plan);
+                s.clock_now = Some(now + 600);
+                s.plan_refresh.tz_offset = Some(time::UtcOffset::UTC);
+                s.working_offline(Some(crate::account::CachedMe { me: stub_me("free"), at: now }), now + 600);
+            }),
+        ),
+        (
+            "plan-refreshing",
+            Box::new(|s| {
+                crate::sample::settings(s, Section::Plan);
+                s.plan_refresh.set_refreshing_for_scene();
+            }),
+        ),
+    ];
+
+    for (w, h) in [(1100.0_f32, 700.0_f32), (1440.0_f32, 900.0_f32)] {
+        for (name, setup) in &cases {
+            let mut s = AppState::new();
+            setup(&mut s);
+            let mut rt = Runtime::new(s, crate::ui::view, (w, h), Env { system_dark: true, scale: 2.0 });
+            rt.on_key = Some(crate::on_key);
+            rt.poll = Some(crate::poll);
+            settle(&mut rt);
+            let v = layout_violations(&rt);
+            assert!(v.is_empty(), "{name} @ {}x{} violations: {v:?}", w as u32, h as u32);
         }
     }
 }

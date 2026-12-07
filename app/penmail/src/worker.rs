@@ -557,7 +557,8 @@ async fn launch(ctx: Arc<Ctx>) {
                 remember_me(&ctx, &me).await;
                 let (c, user) = (ctx.clone(), me.user.id.clone());
                 ctx.rt.spawn(async move { crate::sync::start(c, user).await });
-                ctx.handle.update(move |s, _| s.set_me(me));
+                let now = crate::compose::now();
+                ctx.handle.update(move |s, _| s.set_me_at(me, now));
                 true
             }
             // Offline with a stored session: carry on with local data and the cached plan.
@@ -584,7 +585,7 @@ async fn launch(ctx: Arc<Ctx>) {
                 spawn_account(&ctx, a);
             }
             let c = ctx.clone();
-            ctx.rt.spawn(async move { daily(c).await });
+            ctx.rt.spawn(async move { daily(c, true).await });
             return;
         }
     }
@@ -603,10 +604,88 @@ async fn cached_me(ctx: &Arc<Ctx>) -> Option<crate::account::CachedMe> {
     tokio::task::spawn_blocking(move || open_store(&c)?.kv_json(crate::account::keys::ME).ok().flatten()).await.ok().flatten()
 }
 
-/// Once a day while open: the activity ping (one "active today" flag; nothing else) and a fresh
-/// `/me`, which also clears the offline banner when the cloud is back.
-async fn daily(ctx: Arc<Ctx>) {
+/// Fetches `/v1/me`, refreshes the offline cache on success, and classifies the outcome.
+async fn fetch_me_outcome(ctx: &Arc<Ctx>) -> crate::account::MeRefreshOutcome {
+    match ctx.cloud.me().await {
+        Ok(me) => {
+            remember_me(ctx, &me).await;
+            crate::account::MeRefreshOutcome::Ok(me)
+        }
+        Err(pm_cloud::Error::SignedOut) => crate::account::MeRefreshOutcome::SignedOut,
+        Err(_) => {
+            let cached = cached_me(ctx).await;
+            crate::account::MeRefreshOutcome::Offline { cached }
+        }
+    }
+}
+
+/// Same `/v1/me` fetch + offline cache update against an explicit `Client` and `Store`, for tests.
+#[cfg(test)]
+pub(crate) async fn fetch_me_with_store(cloud: &Client, store: &Store, now: i64) -> crate::account::MeRefreshOutcome {
+    match cloud.me().await {
+        Ok(me) => {
+            let cached = crate::account::CachedMe { me: me.clone(), at: now };
+            let _ = store.set_kv_json(crate::account::keys::ME, &cached);
+            crate::account::MeRefreshOutcome::Ok(me)
+        }
+        Err(pm_cloud::Error::SignedOut) => crate::account::MeRefreshOutcome::SignedOut,
+        Err(_) => {
+            let cached = store.kv_json(crate::account::keys::ME).ok().flatten();
+            crate::account::MeRefreshOutcome::Offline { cached }
+        }
+    }
+}
+
+fn next_background_refresh_delay() -> Duration {
+    static STEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let nanos =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| (d.subsec_nanos() as u64) ^ d.as_secs()).unwrap_or(0);
+    let mix = STEP.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    Duration::from_secs(crate::account::background_refresh_delay_secs(nanos ^ mix))
+}
+
+/// Fetches `/v1/me` on demand (manual Refresh, focus return, billing poll, deep link) and updates
+/// the UI and offline cache without restarting.
+pub fn refresh_me(seq: u64, _trigger: crate::account::RefreshTrigger) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let now = crate::compose::now();
+        if !c.cloud.has_session() {
+            let cached = cached_me(&c).await;
+            c.handle.update(move |s, _| {
+                s.finish_me_refresh(seq, crate::account::MeRefreshOutcome::Offline { cached }, now);
+            });
+            return;
+        }
+        let outcome = fetch_me_outcome(&c).await;
+        let ok = matches!(&outcome, crate::account::MeRefreshOutcome::Ok(_));
+        let signed_out = matches!(&outcome, crate::account::MeRefreshOutcome::SignedOut);
+        c.handle.update(move |s, _| {
+            if signed_out {
+                s.plan_refresh.finish_signed_out(seq);
+                signed_out_elsewhere(s);
+                return;
+            }
+            let prev_devices = s.me.as_ref().map(|m| m.devices_used);
+            s.finish_me_refresh(seq, outcome, now);
+            if ok
+                && s.settings.as_ref().is_some_and(|st| st.section == crate::settings::Section::Devices)
+                && s.me.as_ref().map(|m| m.devices_used) != prev_devices
+            {
+                settings_opened(crate::settings::Section::Devices);
+            }
+        });
+    });
+}
+
+/// Periodic background account check: once-a-day activity ping plus a fresh `/me` every ~15 minutes
+/// (with jitter), which also clears the offline banner when the cloud is back.
+async fn daily(ctx: Arc<Ctx>, mut skip_initial_me: bool) {
     loop {
+        if !ctx.cloud.has_session() {
+            return;
+        }
         let now = crate::compose::now();
         let today = crate::account::day(now);
         let c = ctx.clone();
@@ -619,28 +698,31 @@ async fn daily(ctx: Arc<Ctx>) {
             let _ =
                 tokio::task::spawn_blocking(move || open_store(&c).map(|s| s.set_kv(crate::account::keys::LAST_PING_DAY, &today))).await;
         }
-        match ctx.cloud.me().await {
-            Ok(me) => {
-                remember_me(&ctx, &me).await;
-                ctx.handle.update(move |s, _| s.set_me(me));
-            }
-            Err(pm_cloud::Error::SignedOut) => {
-                ctx.handle.update(|s, _| signed_out_elsewhere(s));
-                return;
-            }
-            Err(_) => {
-                let cached = cached_me(&ctx).await;
-                ctx.handle.update(move |s, _| s.working_offline(cached, now));
+        if skip_initial_me {
+            skip_initial_me = false;
+        } else {
+            match fetch_me_outcome(&ctx).await {
+                crate::account::MeRefreshOutcome::Ok(me) => {
+                    ctx.handle.update(move |s, _| s.apply_me_refresh(me, crate::account::RefreshTrigger::Background, now));
+                }
+                crate::account::MeRefreshOutcome::SignedOut => {
+                    ctx.handle.update(|s, _| signed_out_elsewhere(s));
+                    return;
+                }
+                crate::account::MeRefreshOutcome::Offline { cached } => {
+                    ctx.handle.update(move |s, _| s.working_offline(cached, now));
+                }
             }
         }
-        // Hourly checks; the ping itself only goes once per UTC day.
-        tokio::time::sleep(Duration::from_secs(3600)).await;
+        // Check `/me` roughly every 15 minutes with jitter; the ping itself only goes once per UTC day.
+        tokio::time::sleep(next_background_refresh_delay()).await;
     }
 }
 
 /// The cloud refused this device (signed out from another device or the website).
 fn signed_out_elsewhere(s: &mut AppState) {
     s.me = None;
+    s.plan_refresh = Default::default();
     s.phase = Phase::Welcome;
     s.sign_in_error = Some("This Mac was signed out of your Pentelic account. Sign in again to keep your setup in sync.".into());
 }
@@ -718,14 +800,16 @@ pub fn finish_sign_in(seq: u64, attempt: SignIn, url: String) {
                     c.rt.spawn(async move { crate::sync::start(c2, user).await });
                 }
                 let c2 = c.clone();
-                c.rt.spawn(async move { daily(c2).await });
+                let fetched_me = me.is_some();
+                c.rt.spawn(async move { daily(c2, fetched_me).await });
                 c.sign_in_oauth.clear_if(seq);
+                let now = crate::compose::now();
                 c.handle.update(move |s, _| {
                     if s.sign_in_seq != seq {
                         return;
                     }
                     if let Some(me) = me {
-                        s.set_me(me);
+                        s.set_me_at(me, now);
                     }
                     s.sign_in = None;
                     s.sign_in_seq = 0;
@@ -987,12 +1071,12 @@ pub fn settings_opened(section: crate::settings::Section) {
             let c = ctx.clone();
             ctx.rt.spawn(async move {
                 let res = c.cloud.devices().await;
+                let now = crate::compose::now();
                 if let Ok(me) = c.cloud.me().await {
                     remember_me(&c, &me).await;
-                    c.handle.update(move |s, _| s.set_me(me));
+                    c.handle.update(move |s, _| s.apply_me_refresh(me, crate::account::RefreshTrigger::Focus, now));
                 }
                 let c2 = c.clone();
-                let now = crate::compose::now();
                 let local_signed_out =
                     tokio::task::spawn_blocking(move || open_store(&c2).map(|s| load_signed_out_local(&s, now)).unwrap_or_default())
                         .await
@@ -1491,6 +1575,7 @@ pub fn sign_out() {
         c.handle.update(|s, _| {
             s.me = None;
             s.offline = None;
+            s.plan_refresh = Default::default();
             s.vault = crate::encryption::Vault::Unknown;
             s.approval = None;
             s.phase = Phase::Welcome;
@@ -2748,6 +2833,16 @@ async fn flush_on_reconnect(ctx: &Arc<Ctx>) {
     ctx.outbox.notify_one();
     ctx.ops.notify_one();
     check_all_accounts();
+    // Back online: re-check the plan quietly (package V).
+    if ctx.cloud.has_session() {
+        let c = ctx.clone();
+        ctx.rt.spawn(async move {
+            let now = crate::compose::now();
+            if let crate::account::MeRefreshOutcome::Ok(me) = fetch_me_outcome(&c).await {
+                c.handle.update(move |s, _| s.apply_me_refresh(me, crate::account::RefreshTrigger::Background, now));
+            }
+        });
+    }
 }
 
 /// Observes macOS reachability via `NWPathMonitor` and reconciles `sys.network_online` on every

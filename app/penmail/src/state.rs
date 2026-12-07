@@ -659,6 +659,8 @@ pub struct AppState {
     pub sys: crate::system::SystemState,
     /// Optional version string override for headless layout tests (defaults to `PENMAIL_VERSION`).
     pub version_override: Option<String>,
+    /// Live plan and account refresh state (manual Refresh, focus refresh, billing polling).
+    pub plan_refresh: crate::account::PlanRefreshState,
 }
 
 impl AppState {
@@ -742,6 +744,7 @@ impl AppState {
             keymap: crate::keys::Keymap::default(),
             macos: crate::macos::MacosState::default(),
             version_override: None,
+            plan_refresh: crate::account::PlanRefreshState::default(),
         }
     }
 
@@ -750,9 +753,247 @@ impl AppState {
         self.version_override.as_deref().unwrap_or(env!("PENMAIL_VERSION"))
     }
 
-    pub fn set_me(&mut self, me: Me) {
+    /// Applies `/v1/me` fetched at `now`, clears offline state, and dismisses any limit sheet
+    /// that is no longer blocking under the new plan.
+    pub fn set_me_at(&mut self, me: Me, now: i64) {
+        let used_rules = self
+            .settings
+            .as_ref()
+            .map(|st| st.loaded.rules.iter().filter(|r| r.rule.enabled && r.placement.at_provider()).count() as u32)
+            .unwrap_or(0);
+        if let Some(lim) = &self.limit
+            && !lim.is_still_blocking(&me, self.accounts.len() as u32, used_rules)
+        {
+            self.limit = None;
+        }
+        if me.plan_limits.mailboxes.is_none_or(|l| (self.accounts.len() as u32) < l)
+            && self.add.error.as_deref().is_some_and(|e| e.contains("mailboxes") && e.contains("Plus"))
+        {
+            self.add.error = None;
+        }
         self.me = Some(me);
         self.offline = None;
+        self.plan_refresh.last_live_check_at = Some(now);
+        self.plan_refresh.cached_at = Some(now);
+        self.plan_refresh.error = None;
+    }
+
+    /// Opens Polar checkout in the browser and marks billing pending so focus return refreshes `/me`.
+    pub fn open_billing_checkout(&mut self) {
+        if self.me.is_some() || self.phase == Phase::Inbox {
+            self.plan_refresh.mark_billing_pending(self.now_secs());
+        }
+        if !self.sample {
+            crate::worker::open_checkout(self.me.is_some());
+        }
+    }
+
+    /// Opens the Polar customer portal in the browser and marks billing pending so focus return
+    /// refreshes `/me`.
+    pub fn open_billing_portal(&mut self) {
+        if self.me.is_some() || self.phase == Phase::Inbox {
+            self.plan_refresh.mark_billing_pending(self.now_secs());
+        }
+        if !self.sample {
+            crate::worker::open_portal();
+        }
+    }
+
+    /// Triggers a manual `/me` check from Settings -> Account, Settings -> Plan, or the palette.
+    pub fn refresh_plan_manual(&mut self) {
+        self.request_me_refresh(crate::account::RefreshTrigger::Manual);
+    }
+
+    /// Starts a `/me` refresh if one is not already in flight.
+    pub fn request_me_refresh(&mut self, trigger: crate::account::RefreshTrigger) {
+        if self.plan_refresh.fetching {
+            if trigger == crate::account::RefreshTrigger::Manual
+                || (trigger == crate::account::RefreshTrigger::Billing
+                    && !matches!(self.plan_refresh.in_flight_trigger, Some(crate::account::RefreshTrigger::Manual)))
+            {
+                self.plan_refresh.in_flight_trigger = Some(trigger);
+            }
+            return;
+        }
+        let now = self.now_secs();
+        self.plan_refresh.last_attempt_at = Some(now);
+        if self.sample {
+            self.plan_refresh.error = None;
+            if matches!(trigger, crate::account::RefreshTrigger::Manual | crate::account::RefreshTrigger::Billing) {
+                self.plan_refresh.checked_note_at = Some(now);
+            }
+            return;
+        }
+        self.plan_refresh.seq += 1;
+        let seq = self.plan_refresh.seq;
+        self.plan_refresh.fetching = true;
+        self.plan_refresh.in_flight_trigger = Some(trigger);
+        if trigger == crate::account::RefreshTrigger::Manual {
+            self.plan_refresh.error = None;
+        }
+        self.plan_refresh.pending_request = Some((seq, trigger));
+        crate::worker::refresh_me(seq, trigger);
+    }
+
+    /// Applies a refreshed `/me` response, updating limits and showing a calm toast if the plan
+    /// changed.
+    pub fn apply_me_refresh(&mut self, me: Me, trigger: crate::account::RefreshTrigger, now: i64) {
+        let prev_plus = self.me.as_ref().map(Me::is_plus);
+        let next_plus = me.is_plus();
+        let plan_changed = prev_plus.is_some_and(|was| was != next_plus);
+
+        self.set_me_at(me, now);
+
+        if matches!(trigger, crate::account::RefreshTrigger::Manual | crate::account::RefreshTrigger::Billing) {
+            self.plan_refresh.checked_note_at = Some(now);
+        }
+        if plan_changed {
+            self.plan_refresh.billing_pending = None;
+            if next_plus {
+                self.info_toast("You're on Penmail Plus. Thanks!");
+            } else {
+                self.info_toast("Plan changed to Free");
+            }
+        } else if trigger == crate::account::RefreshTrigger::Manual && self.settings.is_none() {
+            let plan_name = self.me.as_ref().map(Me::plan_name).unwrap_or("Free");
+            self.notice = Some((format!("Account & plan checked · Penmail {plan_name}"), false));
+        }
+    }
+
+    /// Completes an in-flight `/me` fetch started by [`Self::request_me_refresh`].
+    pub fn finish_me_refresh(&mut self, seq: u64, outcome: crate::account::MeRefreshOutcome, now: i64) {
+        let trigger = if self.plan_refresh.seq == seq || seq == 0 {
+            self.plan_refresh.fetching = false;
+            self.plan_refresh.in_flight_trigger.take().unwrap_or(crate::account::RefreshTrigger::Manual)
+        } else {
+            return;
+        };
+        match outcome {
+            crate::account::MeRefreshOutcome::Ok(me) => {
+                self.apply_me_refresh(me, trigger, now);
+            }
+            crate::account::MeRefreshOutcome::Offline { cached } => {
+                self.working_offline(cached, now);
+                if trigger == crate::account::RefreshTrigger::Manual
+                    && self.settings.is_none()
+                    && let Some(err) = self.plan_refresh.error.clone()
+                {
+                    self.notice = Some((err, true));
+                }
+            }
+            crate::account::MeRefreshOutcome::SignedOut => {
+                self.plan_refresh.finish_signed_out(seq);
+                self.me = None;
+                self.phase = Phase::Welcome;
+                self.sign_in_error =
+                    Some("This Mac was signed out of your Pentelic account. Sign in again to keep your setup in sync.".into());
+            }
+        }
+    }
+
+    /// Handles window focus regaining: triggers immediate `/me` refresh + 5 s polling after
+    /// Upgrade / Manage subscription, or a quiet refresh if `/me` is older than 5 minutes.
+    pub fn on_window_focus_plan_refresh(&mut self, tx: &mut rune::Tx) {
+        if self.sample || (self.phase != Phase::Inbox && self.me.is_none()) {
+            return;
+        }
+        let now_clock = tx.clock();
+        let now_unix = self.now_secs();
+        match self.plan_refresh.billing_pending {
+            Some(crate::account::BillingPending::WaitingForFocus { marked_at }) => {
+                if now_unix - marked_at <= crate::account::BILLING_WAIT_FOCUS_MAX_SECS {
+                    self.plan_refresh.billing_pending = Some(crate::account::BillingPending::Polling {
+                        started_at: now_clock,
+                        next_poll_at: now_clock + crate::account::BILLING_POLL_INTERVAL_SECS,
+                    });
+                    self.request_me_refresh(crate::account::RefreshTrigger::Billing);
+                    tx.wake_after_key(
+                        rune::WakeKey::new(47),
+                        std::time::Duration::from_secs_f64(crate::account::BILLING_POLL_INTERVAL_SECS),
+                    );
+                    return;
+                }
+                self.plan_refresh.billing_pending = None;
+            }
+            Some(crate::account::BillingPending::Polling { started_at, .. }) => {
+                if now_clock - started_at >= crate::account::BILLING_POLL_MAX_SECS {
+                    self.plan_refresh.billing_pending = None;
+                } else {
+                    self.plan_refresh.billing_pending = Some(crate::account::BillingPending::Polling {
+                        started_at,
+                        next_poll_at: now_clock + crate::account::BILLING_POLL_INTERVAL_SECS,
+                    });
+                    self.request_me_refresh(crate::account::RefreshTrigger::Billing);
+                    let remaining = (crate::account::BILLING_POLL_MAX_SECS - (now_clock - started_at)).max(0.05);
+                    tx.wake_after_key(
+                        rune::WakeKey::new(47),
+                        std::time::Duration::from_secs_f64(crate::account::BILLING_POLL_INTERVAL_SECS.min(remaining)),
+                    );
+                    return;
+                }
+            }
+            None => {}
+        }
+        if self.plan_refresh.is_stale_for_focus(now_unix) {
+            self.request_me_refresh(crate::account::RefreshTrigger::Focus);
+        }
+    }
+
+    /// Handles `penmail://billing/refresh` (or `penmail-dev://billing/refresh`) deep links from
+    /// checkout success pages by fetching `/me` immediately and polling briefly if needed.
+    pub fn on_billing_refresh_link(&mut self, tx: &mut rune::Tx) {
+        if self.phase != Phase::Inbox && self.me.is_none() {
+            return;
+        }
+        let now_clock = tx.clock();
+        if !matches!(self.plan_refresh.billing_pending, Some(crate::account::BillingPending::Polling { .. })) {
+            self.plan_refresh.billing_pending = Some(crate::account::BillingPending::Polling {
+                started_at: now_clock,
+                next_poll_at: now_clock + crate::account::BILLING_POLL_INTERVAL_SECS,
+            });
+        }
+        self.request_me_refresh(crate::account::RefreshTrigger::Billing);
+        tx.wake_after_key(rune::WakeKey::new(47), std::time::Duration::from_secs_f64(crate::account::BILLING_POLL_INTERVAL_SECS));
+    }
+
+    /// Drives the 5 s billing poll (up to 2 minutes) and "Checked just now" label aging from `poll`.
+    pub fn tick_plan_refresh(&mut self, now_clock: f64, tx: &mut rune::Tx) -> bool {
+        let mut changed = false;
+        if let Some(crate::account::BillingPending::Polling { started_at, next_poll_at }) = self.plan_refresh.billing_pending {
+            let elapsed = now_clock - started_at;
+            if elapsed >= crate::account::BILLING_POLL_MAX_SECS {
+                self.plan_refresh.billing_pending = None;
+                changed = true;
+            } else if now_clock >= next_poll_at {
+                let next = now_clock + crate::account::BILLING_POLL_INTERVAL_SECS;
+                self.plan_refresh.billing_pending = Some(crate::account::BillingPending::Polling { started_at, next_poll_at: next });
+                if !self.plan_refresh.fetching {
+                    self.request_me_refresh(crate::account::RefreshTrigger::Billing);
+                }
+                let remaining = (crate::account::BILLING_POLL_MAX_SECS - elapsed).max(0.05);
+                let wait = crate::account::BILLING_POLL_INTERVAL_SECS.min(remaining);
+                tx.wake_after_key(rune::WakeKey::new(47), std::time::Duration::from_secs_f64(wait));
+                changed = true;
+            } else {
+                let until_next = (next_poll_at - now_clock).max(0.05);
+                let until_max = (crate::account::BILLING_POLL_MAX_SECS - elapsed).max(0.05);
+                tx.wake_after_key(rune::WakeKey::new(47), std::time::Duration::from_secs_f64(until_next.min(until_max)));
+            }
+        }
+        if let Some(checked_at) = self.plan_refresh.checked_note_at
+            && !self.sample
+            && self
+                .settings
+                .as_ref()
+                .is_some_and(|st| matches!(st.section, crate::settings::Section::Account | crate::settings::Section::Plan))
+        {
+            let age = (self.now_secs() - checked_at).max(0);
+            if age < 60 {
+                let rem = (60 - age).max(1) as u64;
+                tx.wake_after_key(rune::WakeKey::new(48), std::time::Duration::from_secs(rem));
+            }
+        }
+        changed
     }
 
     /// Records the latest OS/Rune `system_dark` value seen during `ui::view`.
@@ -907,6 +1148,9 @@ impl AppState {
 
     /// The cloud can't be reached: carry on with the cached plan and say so.
     pub fn working_offline(&mut self, cached: Option<crate::account::CachedMe>, now: i64) {
+        let cached_at = cached.as_ref().map(|c| c.at).or(self.plan_refresh.cached_at).or(self.plan_refresh.last_live_check_at);
+        self.plan_refresh.cached_at = cached_at;
+        self.plan_refresh.error = Some(crate::account::offline_plan_error(cached_at, now, self.plan_refresh.effective_offset()));
         if let Some(c) = cached {
             self.offline = Some((c.days_offline(now), c.grace_days_left(now)));
             if self.me.is_none() {
@@ -1753,6 +1997,19 @@ impl AppState {
             until: self.now_secs() + crate::motion::TOAST_SECS,
             shown: crate::motion::TOAST_SECS,
             seq: self.fx.seq,
+            undoable: true,
+        });
+    }
+
+    /// Shows a calm non-undoable status toast (e.g. after a live plan change).
+    pub fn info_toast(&mut self, what: &str) {
+        let seq = self.fx.next();
+        self.fx.toast = Some(crate::motion::Toast {
+            text: what.to_owned(),
+            until: self.now_secs() + crate::motion::TOAST_SECS,
+            shown: crate::motion::TOAST_SECS,
+            seq,
+            undoable: false,
         });
     }
 
