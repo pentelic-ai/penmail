@@ -1347,6 +1347,7 @@ impl AppState {
     }
 
     /// Whether `it` matches the deterministic Needs-reply heuristic (not AI).
+    #[allow(dead_code)]
     pub fn item_needs_reply(&self, it: &ListItem) -> bool {
         let own = self.own_emails();
         pm_store::is_needs_reply(&it.meta, &own, false)
@@ -1354,7 +1355,12 @@ impl AppState {
 
     /// Indices of `items` the list shows under the active chip, account, snooze and folder filters.
     pub fn visible(&self) -> Vec<usize> {
-        let own = self.own_emails();
+        if self.searching() {
+            return (0..self.items.len())
+                .filter(|&n| self.inbox.account_filter.is_empty() || self.inbox.account_filter.contains(&self.items[n].meta.account))
+                .collect();
+        }
+        let own = self.inbox.needs_reply_only.then(|| self.own_emails());
         let now = self.now_secs();
         (0..self.items.len())
             .filter(|&n| {
@@ -1366,7 +1372,9 @@ impl AppState {
                 if self.attachments_only && !m.has_attachments {
                     return false;
                 }
-                if self.inbox.needs_reply_only && !pm_store::is_needs_reply(m, &own, false) {
+                if let Some(own) = own.as_deref()
+                    && !pm_store::is_needs_reply(m, own, false)
+                {
                     return false;
                 }
                 if self.inbox.merged_only && !self.inbox.merged_info.get(&m.id).is_some_and(pm_store::MergedConversation::is_cross_account)
@@ -1424,6 +1432,7 @@ impl AppState {
         self.selected = None;
         self.body = Body::default();
         self.inbox.clear_bulk();
+        self.inbox.folder_total = None;
         self.inbox.folder_subfilter = None;
         self.inbox.needs_reply_only = false;
         self.inbox.merged_only = false;
@@ -1575,6 +1584,14 @@ impl AppState {
             }
             f => store.list(&f.filter(), 500).unwrap_or_default(),
         };
+        self.inbox.folder_total = match &self.folder {
+            Folder::Search(q) => {
+                let parsed = pm_store::query::parse(q);
+                store.count_search_at(&parsed, now, &self.inbox.account_filter).ok()
+            }
+            Folder::SmartView(pm_store::SmartView::FollowUps) | Folder::Outbox => None,
+            f => store.count_list(&f.filter(), &pm_store::ListSubfilter::default()).ok(),
+        };
         if self.folder == Folder::NeedsReply {
             self.sort_items_for_grouping();
         }
@@ -1711,7 +1728,7 @@ impl AppState {
 
     /// Opens the snooze popover anchored to a toolbar button or a row's return-time pill.
     pub fn open_snooze_anchored(&mut self, anchor: String) {
-        if self.selected_item().is_some() || !self.inbox.bulk_selected.is_empty() {
+        if self.selected_item().is_some() || self.has_bulk_selection() {
             self.inbox.snooze_anchor = Some(anchor);
             self.inbox.snooze_custom_open = false;
             self.sheet = Some(Sheet::Snooze);
@@ -1732,7 +1749,7 @@ impl AppState {
     pub fn snooze_selected(&mut self, until: i64) {
         self.sheet = None;
         self.inbox.snooze_custom_open = false;
-        if !self.inbox.bulk_selected.is_empty() {
+        if self.has_bulk_selection() {
             self.bulk_snooze(until);
             return;
         }
@@ -1792,6 +1809,44 @@ impl AppState {
     /// Unsnoozes the selected snoozed message (or bulk selection) immediately back to Inbox.
     pub fn unsnooze_selected(&mut self) {
         self.sheet = None;
+        if self.has_bulk_selection() {
+            let ids = self.collect_selected_loaded_ids();
+            if ids.is_empty() {
+                return;
+            }
+            let n = ids.len();
+            let what = format!("Unsnoozed {} thread{}", crate::inbox_view::format_thousands(n), if n == 1 { "" } else { "s" });
+            self.fx.next();
+            self.fx.exit = crate::motion::RowExit::Slide;
+            if self.sample {
+                let id_set: std::collections::HashSet<&MessageId> = ids.iter().collect();
+                for id in &ids {
+                    self.inbox.snoozed_until.remove(id);
+                }
+                self.inbox.snoozed_count = self.inbox.snoozed_count.saturating_sub(n as u32);
+                self.snoozed_items.retain(|(it, _)| !id_set.contains(&it.meta.id));
+                if self.folder == Folder::Snoozed {
+                    self.items.retain(|it| !id_set.contains(&it.meta.id));
+                    self.after_remove(0);
+                }
+                self.inbox.clear_bulk();
+                self.toast(&what);
+                self.notice = Some((what, false));
+                return;
+            }
+            let Some(store) = crate::worker::ctx().and_then(|c| crate::worker::open_store(&c)) else { return };
+            match store.unsnooze_batch(&ids) {
+                Ok(_) => {
+                    self.inbox.clear_bulk();
+                    self.toast(&what);
+                    self.notice = Some((what, false));
+                    self.reload_from_store();
+                    crate::sync::kick();
+                }
+                Err(e) => self.notice = Some((format!("Couldn't unsnooze selection: {e}"), true)),
+            }
+            return;
+        }
         let Some(idx) = self.selected else { return };
         let Some(item) = self.items.get(idx).cloned() else { return };
         if self.sample {
@@ -1882,6 +1937,8 @@ impl AppState {
         self.folder = Folder::Search(q.clone());
         self.selected = None;
         self.body = Body::default();
+        self.inbox.clear_bulk();
+        self.inbox.folder_total = None;
         if self.sample {
             let t0 = std::time::Instant::now();
             let now = self.now_secs();
@@ -2049,7 +2106,7 @@ impl AppState {
     /// Applies `action` to the selected message (or bulk selection / merged conversation): the
     /// store changes at once, the op log carries it to the server, and `z` can take it back.
     pub fn act(&mut self, action: pm_core::MailAction) {
-        if !self.inbox.bulk_selected.is_empty() {
+        if self.has_bulk_selection() {
             self.bulk_act(action);
             return;
         }
@@ -2188,6 +2245,12 @@ impl AppState {
     }
 
     pub fn toggle_star(&mut self) {
+        if self.has_bulk_selection() {
+            let stats = self.bulk_summary_stats();
+            let on = stats.any_unstarred;
+            self.bulk_act(pm_core::MailAction::Flagged { on });
+            return;
+        }
         if let Some(it) = self.selected_item() {
             let on = !it.meta.flags.flagged;
             self.act(pm_core::MailAction::Flagged { on });
@@ -2195,9 +2258,9 @@ impl AppState {
     }
 
     pub fn toggle_read(&mut self) {
-        if !self.inbox.bulk_selected.is_empty() {
-            let any_unread = self.items.iter().any(|it| self.inbox.is_checked(&it.meta.id) && it.meta.unread());
-            self.bulk_act(pm_core::MailAction::Seen { on: any_unread });
+        if self.has_bulk_selection() {
+            let stats = self.bulk_summary_stats();
+            self.bulk_act(pm_core::MailAction::Seen { on: stats.any_unread });
             return;
         }
         if self.folder == Folder::Snoozed {
@@ -2211,7 +2274,12 @@ impl AppState {
     }
 
     fn selected_mailbox_role(&self) -> Option<MailboxRole> {
-        let it = self.selected_item()?;
+        if let Folder::Role(role) = self.folder {
+            return Some(role);
+        }
+        let it = self
+            .selected_item()
+            .or_else(|| self.has_bulk_selection().then(|| self.items.iter().find(|it| self.inbox.is_checked(&it.meta.id))).flatten())?;
         if self.sample {
             return Some(MailboxRole::Inbox);
         }
@@ -2221,10 +2289,8 @@ impl AppState {
 
     /// `v`: the folder picker for the selected message (or bulk selection).
     pub fn open_move(&mut self) {
-        let target_item = self
-            .selected_item()
-            .cloned()
-            .or_else(|| self.inbox.bulk_selected.first().and_then(|id| self.items.iter().find(|it| &it.meta.id == id).cloned()));
+        let target_item =
+            self.selected_item().cloned().or_else(|| self.items.iter().find(|it| self.inbox.is_checked(&it.meta.id)).cloned());
         let Some(it) = target_item else { return };
         self.move_targets = if self.sample {
             ["Archive", "Receipts", "Projects/Fernhill", "Junk", "Trash"]
@@ -2277,18 +2343,29 @@ impl AppState {
                 items.sort_by_key(|(idx, _)| *idx);
                 for (index, item) in items {
                     let pos = index.min(self.items.len());
-                    if !moved && self.items.get(pos).is_some_and(|i| i.meta.id == item.meta.id) {
-                        self.items[pos] = item;
+                    let id = item.meta.id.clone();
+                    if !moved && self.items.get(pos).is_some_and(|i| i.meta.id == id) {
+                        self.items[pos] = item.clone();
                     } else if moved {
-                        self.items.insert(pos, item);
-                    } else if let Some(slot) = self.items.iter_mut().find(|i| i.meta.id == item.meta.id) {
+                        self.items.insert(pos, item.clone());
+                    } else if let Some(slot) = self.items.iter_mut().find(|i| i.meta.id == id) {
+                        *slot = item.clone();
+                    }
+                    if let Some(slot) = self.sample_items.iter_mut().find(|i| i.meta.id == id) {
                         *slot = item;
+                    } else if moved {
+                        let sp = index.min(self.sample_items.len());
+                        self.sample_items.insert(sp, item);
                     }
                 }
                 if !self.items.is_empty() && self.selected.is_none() {
                     self.selected = Some(0);
                 }
+                if let Some(n) = self.selected.filter(|&n| n < self.items.len()) {
+                    self.body = crate::sample::body(&self.items[n]);
+                }
                 self.unread = self.items.iter().filter(|i| i.meta.unread()).count() as u32;
+                self.inbox.starred_count = self.sample_items.iter().filter(|i| i.meta.flags.flagged).count() as u32;
                 self.notice = Some((format!("Undid: {what}"), false));
             }
             Undo::Snooze { message } => {
@@ -3090,29 +3167,269 @@ impl AppState {
         }
     }
 
+    /// Current list-level subfilter matching active chips and account filter.
+    pub fn current_subfilter(&self) -> pm_store::ListSubfilter {
+        let searching = self.searching();
+        pm_store::ListSubfilter {
+            unread_only: !searching && self.unread_only,
+            attachments_only: !searching && self.attachments_only,
+            accounts: self.inbox.account_filter.clone(),
+        }
+    }
+
+    /// Total messages matching the current folder/filter/search query (may exceed the loaded window).
+    pub fn effective_folder_total(&self, vis_len: usize) -> usize {
+        let no_extra_chips = !self.unread_only
+            && !self.attachments_only
+            && !self.inbox.needs_reply_only
+            && !self.inbox.merged_only
+            && self.inbox.account_filter.is_empty()
+            && self.inbox.folder_subfilter.is_none();
+        if no_extra_chips || matches!(self.folder, Folder::Search(_)) {
+            self.inbox.folder_total.unwrap_or(vis_len).max(vis_len)
+        } else if self.unread_only
+            && self.folder == Folder::AllInboxes
+            && !self.attachments_only
+            && !self.inbox.needs_reply_only
+            && !self.inbox.merged_only
+            && self.inbox.account_filter.is_empty()
+            && self.inbox.folder_subfilter.is_none()
+        {
+            (self.unread as usize).max(vis_len)
+        } else {
+            vis_len
+        }
+    }
+
+    pub fn bulk_count(&self) -> usize {
+        self.inbox.bulk_count()
+    }
+
+    pub fn has_bulk_selection(&self) -> bool {
+        self.inbox.has_bulk_selection()
+    }
+
+    /// True when all currently loaded visible rows are selected and more messages exist in the folder.
+    pub fn can_select_all_in_folder(&self, vis_len: usize) -> bool {
+        self.inbox.all_visible_selected(vis_len) && !self.inbox.entire_folder_selected() && self.effective_folder_total(vis_len) > vis_len
+    }
+
+    /// Computes (or returns cached) compact per-account stats for the active bulk selection.
+    pub fn bulk_summary_stats(&self) -> crate::inbox_view::BulkSummaryStats {
+        let expected = self.inbox.bulk_count();
+        if let Some(cached) = &self.inbox.bulk_stats
+            && cached.total == expected
+        {
+            return cached.clone();
+        }
+        self.compute_bulk_stats(&self.visible())
+    }
+
+    fn compute_bulk_stats(&self, vis: &[usize]) -> crate::inbox_view::BulkSummaryStats {
+        use crate::inbox_view::{BulkAccountStat, BulkSummaryStats};
+        use std::collections::BTreeMap;
+
+        let total = self.inbox.bulk_count();
+        if total == 0 {
+            return BulkSummaryStats::default();
+        }
+        let acct_pos: std::collections::HashMap<&AccountId, usize> =
+            self.accounts.iter().enumerate().map(|(pos, a)| (&a.id, pos)).collect();
+        let mut by_acct: BTreeMap<usize, BulkAccountStat> = BTreeMap::new();
+        let mut any_unread = false;
+        let mut any_unstarred = false;
+
+        let all_vis_checked = self.inbox.bulk_query.as_ref().is_some_and(|q| q.excluded.is_empty());
+        let iter_indices: Box<dyn Iterator<Item = usize> + '_> =
+            if self.inbox.bulk_query.is_some() { Box::new(vis.iter().copied()) } else { Box::new(0..self.items.len()) };
+        for idx in iter_indices {
+            let it = &self.items[idx];
+            if !all_vis_checked && !self.inbox.is_checked(&it.meta.id) {
+                continue;
+            }
+            if it.meta.unread() {
+                any_unread = true;
+            }
+            if !it.meta.flags.flagged {
+                any_unstarred = true;
+            }
+            let pos = acct_pos.get(&it.meta.account).copied().unwrap_or(usize::MAX);
+            let entry = by_acct.entry(pos).or_insert_with(|| BulkAccountStat {
+                account_pos: pos,
+                account: it.meta.account.clone(),
+                color: it.account_color,
+                count: 0,
+                senders: Vec::new(),
+                extra_senders: 0,
+            });
+            entry.count += 1;
+            if entry.senders.len() < 3 {
+                let sender = it
+                    .meta
+                    .from
+                    .as_ref()
+                    .map(|f| f.display().split(" · ").next().unwrap_or(f.display()).to_owned())
+                    .unwrap_or_else(|| "(sender)".into());
+                if !entry.senders.contains(&sender) {
+                    entry.senders.push(sender);
+                }
+            } else {
+                entry.extra_senders += 1;
+            }
+        }
+        let mut accounts: Vec<BulkAccountStat> = by_acct.into_values().collect();
+        accounts.sort_by(|a, b| b.count.cmp(&a.count).then(a.account_pos.cmp(&b.account_pos)));
+        BulkSummaryStats { total, accounts, any_unread, any_unstarred }
+    }
+
+    fn refresh_bulk_stats(&mut self, vis: &[usize]) {
+        if self.inbox.has_bulk_selection() {
+            self.inbox.bulk_stats = Some(self.compute_bulk_stats(vis));
+        } else {
+            self.inbox.bulk_stats = None;
+        }
+    }
+
+    /// Plain `↓`/`↑` or `J`/`K`: moves focus and clears any active multi-selection (Mail.app).
+    pub fn move_focus(&mut self, delta: isize) -> Option<usize> {
+        let vis = self.visible();
+        if vis.is_empty() {
+            return None;
+        }
+        let pos = self.inbox.bulk_focus.or_else(|| self.selected.and_then(|sel| vis.iter().position(|&v| v == sel)));
+        if self.inbox.is_bulk_active() {
+            self.inbox.clear_bulk();
+        }
+        let next_pos = match pos {
+            Some(p) if delta > 0 => (p + 1).min(vis.len() - 1),
+            Some(p) if delta < 0 => p.saturating_sub(1),
+            Some(p) => p,
+            None => 0,
+        };
+        let item_idx = vis[next_pos];
+        self.select(item_idx);
+        Some(item_idx)
+    }
+
     /// Toggles checkbox multi-select mode (`inbox-04`).
     pub fn toggle_bulk_mode(&mut self) {
-        if self.inbox.bulk_mode || !self.inbox.bulk_selected.is_empty() {
+        if self.inbox.is_bulk_active() {
             self.inbox.clear_bulk();
         } else {
             self.inbox.bulk_mode = true;
         }
     }
 
-    /// Toggles selection of a single row (`x` key, checkbox click, or ⌘-click).
+    /// Toggles selection of a single row (`x` key or checkbox click).
     pub fn toggle_bulk_select(&mut self, id: MessageId, vis_pos: usize) {
+        if let Some(q) = &mut self.inbox.bulk_query {
+            self.inbox.bulk_range = None;
+            self.inbox.bulk_range_note = None;
+            if q.excluded.remove(&id) {
+                self.inbox.bulk_anchor = Some(vis_pos);
+                self.inbox.bulk_focus = Some(vis_pos);
+                if !self.inbox.bulk_selected.is_empty() && !self.inbox.bulk_selected_set.contains(&id) {
+                    self.inbox.bulk_selected.push(id.clone());
+                    self.inbox.bulk_selected_set.insert(id);
+                }
+            } else {
+                q.excluded.insert(id.clone());
+                if self.inbox.bulk_selected_set.remove(&id) {
+                    self.inbox.bulk_selected.retain(|x| x != &id);
+                }
+            }
+            if self.inbox.bulk_count() == 0 {
+                self.inbox.clear_bulk();
+            } else {
+                let vis = self.visible();
+                self.refresh_bulk_stats(&vis);
+            }
+            return;
+        }
         self.inbox.bulk_mode = true;
         self.inbox.bulk_range = None;
         self.inbox.bulk_range_note = None;
-        if let Some(pos) = self.inbox.bulk_selected.iter().position(|x| x == &id) {
-            self.inbox.bulk_selected.remove(pos);
+        if self.inbox.bulk_selected_set.len() != self.inbox.bulk_selected.len() {
+            self.inbox.bulk_selected_set = self.inbox.bulk_selected.iter().cloned().collect();
+        }
+        if self.inbox.bulk_selected_set.remove(&id) {
+            self.inbox.bulk_selected.retain(|x| x != &id);
             if self.inbox.bulk_selected.is_empty() {
                 self.inbox.bulk_anchor = None;
+                self.inbox.bulk_focus = None;
+                self.inbox.bulk_stats = None;
+            } else {
+                let vis = self.visible();
+                self.refresh_bulk_stats(&vis);
             }
         } else {
-            self.inbox.bulk_selected.push(id);
+            self.inbox.bulk_selected.push(id.clone());
+            self.inbox.bulk_selected_set.insert(id);
             self.inbox.bulk_anchor = Some(vis_pos);
+            self.inbox.bulk_focus = Some(vis_pos);
+            let vis = self.visible();
+            self.refresh_bulk_stats(&vis);
         }
+    }
+
+    /// `⌘-click` on a row: Mail.app / Finder style toggle. When starting from a single focused
+    /// message and ⌘-clicking a different row, includes the focused message so both stay selected.
+    pub fn cmd_click_bulk_select(&mut self, id: MessageId, vis_pos: usize) {
+        let clicked_idx = self.items.iter().position(|it| it.meta.id == id);
+        if !self.inbox.is_bulk_active()
+            && let Some(prev_idx) = self.selected
+            && Some(prev_idx) != clicked_idx
+            && let Some(prev_item) = self.items.get(prev_idx)
+        {
+            let prev_id = prev_item.meta.id.clone();
+            self.inbox.bulk_selected.push(prev_id.clone());
+            self.inbox.bulk_selected_set.insert(prev_id);
+        }
+        self.toggle_bulk_select(id, vis_pos);
+        if !self.inbox.has_bulk_selection() {
+            self.inbox.clear_bulk();
+        }
+        if let Some(idx) = clicked_idx {
+            self.selected = Some(idx);
+        }
+    }
+
+    fn apply_bulk_range(&mut self, vis: &[usize], anchor: usize, head: usize, gesture: &str) {
+        let last = vis.len().saturating_sub(1);
+        let anchor = anchor.min(last);
+        let head = head.min(last);
+        let (lo, hi) = (anchor.min(head), anchor.max(head));
+        let span = hi - lo + 1;
+        self.inbox.bulk_mode = true;
+        self.inbox.bulk_anchor = Some(anchor);
+        self.inbox.bulk_focus = Some(head);
+        self.inbox.bulk_range = Some((lo, hi));
+        self.inbox.bulk_query = None;
+        self.inbox.bulk_selected.clear();
+        self.inbox.bulk_selected_set.clear();
+        if span == vis.len() && vis.len() > crate::inbox_view::QUERY_SELECT_THRESHOLD {
+            let folder_total = self.effective_folder_total(vis.len());
+            self.inbox.bulk_query = Some(crate::inbox_view::BulkQuerySelection {
+                entire_folder: false,
+                folder_total,
+                visible_count: vis.len(),
+                excluded: std::collections::HashSet::new(),
+            });
+        } else {
+            self.inbox.bulk_selected.reserve(span);
+            self.inbox.bulk_selected_set.reserve(span);
+            for &item_idx in &vis[lo..=hi] {
+                let id = self.items[item_idx].meta.id.clone();
+                self.inbox.bulk_selected_set.insert(id.clone());
+                self.inbox.bulk_selected.push(id);
+            }
+        }
+        let start_name = self.items[vis[lo]].meta.from.as_ref().map(|f| f.display().to_owned()).unwrap_or_default();
+        let end_name = self.items[vis[hi]].meta.from.as_ref().map(|f| f.display().to_owned()).unwrap_or_default();
+        self.inbox.bulk_range_note =
+            if lo != hi { Some(format!("{gesture} extended the range from {start_name} to {end_name}.")) } else { None };
+        self.selected = Some(vis[head]);
+        self.refresh_bulk_stats(vis);
     }
 
     /// Shift-click range selection from `bulk_anchor` (or `selected`) through `vis_pos`.
@@ -3121,63 +3438,283 @@ impl AppState {
         if vis.is_empty() {
             return;
         }
-        let anchor = self.inbox.bulk_anchor.or_else(|| self.selected.and_then(|s| vis.iter().position(|&v| v == s))).unwrap_or(vis_pos);
-        let (lo, hi) = (anchor.min(vis_pos), anchor.max(vis_pos));
-        self.inbox.bulk_mode = true;
-        self.inbox.bulk_anchor = Some(anchor);
-        self.inbox.bulk_range = Some((lo, hi));
-        self.inbox.bulk_selected.clear();
-        for &item_idx in &vis[lo..=hi.min(vis.len() - 1)] {
-            self.inbox.bulk_selected.push(self.items[item_idx].meta.id.clone());
-        }
-        let start_name = self.items[vis[lo]].meta.from.as_ref().map(|f| f.display().to_owned()).unwrap_or_default();
-        let end_name = self.items[vis[hi.min(vis.len() - 1)]].meta.from.as_ref().map(|f| f.display().to_owned()).unwrap_or_default();
-        self.inbox.bulk_range_note =
-            if lo != hi { Some(format!("Shift-click extended the range from {start_name} to {end_name}.")) } else { None };
+        let target = vis_pos.min(vis.len() - 1);
+        let anchor = self.inbox.bulk_anchor.or_else(|| self.selected.and_then(|s| vis.iter().position(|&v| v == s))).unwrap_or(target);
+        self.apply_bulk_range(&vis, anchor, target, "Shift-click");
     }
 
-    /// Selects every currently visible row into the bulk selection.
+    /// `Shift+↓/↑` and `Shift+J/K`: extends or shrinks the selection from the anchor (Finder / Mail.app).
+    pub fn extend_bulk_select(&mut self, delta: isize) -> Option<usize> {
+        let vis = self.visible();
+        if vis.is_empty() {
+            return None;
+        }
+        let last = vis.len() - 1;
+        let (anchor, cur_head) = if self.inbox.has_bulk_selection() {
+            let a = self.inbox.bulk_anchor.or_else(|| self.selected.and_then(|s| vis.iter().position(|&v| v == s))).unwrap_or(0).min(last);
+            let h = self.inbox.bulk_focus.or_else(|| self.selected.and_then(|s| vis.iter().position(|&v| v == s))).unwrap_or(a).min(last);
+            (a, h)
+        } else {
+            let a = self.selected.and_then(|s| vis.iter().position(|&v| v == s)).unwrap_or(0).min(last);
+            (a, a)
+        };
+        let next_head = (cur_head as isize + delta).clamp(0, last as isize) as usize;
+        // O(1) shrink/extend when a 10k+ query select-all is active from the top anchor.
+        if self.inbox.bulk_query.is_some() && vis.len() > crate::inbox_view::QUERY_SELECT_THRESHOLD && anchor == 0 {
+            if let Some(q) = &mut self.inbox.bulk_query {
+                q.entire_folder = false;
+                if next_head < cur_head {
+                    for &item_idx in &vis[(next_head + 1)..=cur_head] {
+                        q.excluded.insert(self.items[item_idx].meta.id.clone());
+                    }
+                } else if next_head > cur_head {
+                    for &item_idx in &vis[(cur_head + 1)..=next_head] {
+                        q.excluded.remove(&self.items[item_idx].meta.id);
+                    }
+                }
+            }
+            self.inbox.bulk_focus = Some(next_head);
+            self.inbox.bulk_range = Some((0, next_head));
+            self.selected = Some(vis[next_head]);
+            self.refresh_bulk_stats(&vis);
+            return self.selected;
+        }
+        self.apply_bulk_range(&vis, anchor, next_head, "Shift+arrows");
+        self.selected
+    }
+
+    /// Selects every currently visible row by query (avoids materialising 10k+ row IDs).
     pub fn select_all_visible(&mut self) {
         let vis = self.visible();
         if vis.is_empty() {
             return;
         }
+        let folder_total = self.effective_folder_total(vis.len());
         self.inbox.bulk_mode = true;
-        self.inbox.bulk_selected = vis.iter().map(|&idx| self.items[idx].meta.id.clone()).collect();
         self.inbox.bulk_anchor = Some(0);
+        self.inbox.bulk_focus = Some(vis.len() - 1);
         self.inbox.bulk_range = Some((0, vis.len() - 1));
         self.inbox.bulk_range_note = None;
+        self.inbox.bulk_query = Some(crate::inbox_view::BulkQuerySelection {
+            entire_folder: false,
+            folder_total,
+            visible_count: vis.len(),
+            excluded: std::collections::HashSet::new(),
+        });
+        self.inbox.bulk_selected.clear();
+        self.inbox.bulk_selected_set.clear();
+        if vis.len() <= crate::inbox_view::QUERY_SELECT_THRESHOLD {
+            self.inbox.bulk_selected.reserve(vis.len());
+            self.inbox.bulk_selected_set.reserve(vis.len());
+            for &idx in &vis {
+                let id = self.items[idx].meta.id.clone();
+                self.inbox.bulk_selected_set.insert(id.clone());
+                self.inbox.bulk_selected.push(id);
+            }
+        }
+        self.refresh_bulk_stats(&vis);
     }
 
-    /// Applies `action` to every row in `bulk_selected` through the op log (per provider).
-    pub fn bulk_act(&mut self, action: pm_core::MailAction) {
-        let ids: Vec<MessageId> = self.inbox.bulk_selected.clone();
-        if ids.is_empty() {
+    /// Expands an active select-all to every matching message in the current folder/search query
+    /// ("Select all N in this folder") without materialising every row.
+    pub fn select_all_in_folder(&mut self) {
+        let vis = self.visible();
+        let folder_total = self.effective_folder_total(vis.len());
+        if folder_total == 0 {
             return;
         }
-        let n = ids.len();
-        let what = format!("{} {n} thread{}", action.describe(), if n == 1 { "" } else { "s" });
+        self.inbox.bulk_mode = true;
+        self.inbox.bulk_selected.clear();
+        self.inbox.bulk_selected_set.clear();
+        self.inbox.bulk_range_note = None;
+        self.inbox.bulk_query = Some(crate::inbox_view::BulkQuerySelection {
+            entire_folder: true,
+            folder_total,
+            visible_count: vis.len(),
+            excluded: std::collections::HashSet::new(),
+        });
+        self.refresh_bulk_stats(&vis);
+    }
+
+    /// `⌘⇧A`: deselects all messages and leaves bulk mode.
+    pub fn deselect_all(&mut self) {
+        self.inbox.clear_bulk();
+    }
+
+    fn collect_selected_loaded_ids(&self) -> Vec<MessageId> {
+        if let Some(q) = &self.inbox.bulk_query {
+            self.visible().into_iter().map(|idx| self.items[idx].meta.id.clone()).filter(|id| !q.excluded.contains(id)).collect()
+        } else {
+            self.inbox.bulk_selected.clone()
+        }
+    }
+
+    fn build_worker_bulk_target(&self) -> crate::worker::BulkTarget {
+        if let Some(q) = &self.inbox.bulk_query
+            && q.entire_folder
+        {
+            return crate::worker::BulkTarget::Query {
+                filter: self.folder.filter(),
+                sub: self.current_subfilter(),
+                search_query: match &self.folder {
+                    Folder::Search(s) => Some(s.clone()),
+                    _ => None,
+                },
+                search_now: self.now_secs(),
+                excluded: q.excluded.clone(),
+            };
+        }
+        crate::worker::BulkTarget::Ids(self.collect_selected_loaded_ids())
+    }
+
+    /// Advances an in-flight sample-mode batched bulk job by one chunk per frame so 10k+ bulk
+    /// operations keep the UI responsive with a live progress pill and one atomic undo step.
+    pub fn tick_bulk_job(&mut self, tx: &mut rune::Tx) -> bool {
+        use crate::inbox_view::{BULK_BATCH_SIZE, SampleBulkKind};
+        let Some(mut job) = self.inbox.bulk_job.take() else {
+            return false;
+        };
+        let end = (job.cursor + BULK_BATCH_SIZE).min(job.ids.len());
+        let chunk: std::collections::HashSet<&MessageId> = job.ids[job.cursor..end].iter().collect();
+        match &job.kind {
+            SampleBulkKind::Action(action) => {
+                for (idx, it) in self.items.iter().enumerate() {
+                    if chunk.contains(&it.meta.id) {
+                        job.snapshot.push((idx, it.clone()));
+                    }
+                }
+                if action.moves() {
+                    self.items.retain(|it| !chunk.contains(&it.meta.id));
+                    self.sample_items.retain(|it| !chunk.contains(&it.meta.id));
+                } else {
+                    for it in &mut self.items {
+                        if chunk.contains(&it.meta.id) {
+                            it.meta.flags = action.apply_flags(it.meta.flags);
+                        }
+                    }
+                    for it in &mut self.sample_items {
+                        if chunk.contains(&it.meta.id) {
+                            it.meta.flags = action.apply_flags(it.meta.flags);
+                        }
+                    }
+                }
+            }
+            SampleBulkKind::Snooze { until, .. } => {
+                for (idx, it) in self.items.iter().enumerate() {
+                    if chunk.contains(&it.meta.id) {
+                        job.snapshot.push((idx, it.clone()));
+                        self.inbox.snoozed_until.insert(it.meta.id.clone(), *until);
+                    }
+                }
+                self.inbox.snoozed_count += (end - job.cursor) as u32;
+                self.items.retain(|it| !chunk.contains(&it.meta.id));
+                self.sample_items.retain(|it| !chunk.contains(&it.meta.id));
+            }
+        }
+        job.cursor = end;
+        if job.cursor < job.total {
+            if let Some(p) = self.inbox.bulk_progress.as_mut() {
+                p.done = job.cursor;
+            }
+            self.inbox.bulk_job = Some(job);
+            tx.wake_after_key(rune::WakeKey::new(47), std::time::Duration::from_millis(16));
+        } else {
+            self.inbox.bulk_progress = None;
+            if job.moved {
+                self.after_remove(0);
+            }
+            self.unread = self.items.iter().filter(|i| i.meta.unread()).count() as u32;
+            self.inbox.starred_count = self.sample_items.iter().filter(|i| i.meta.flags.flagged).count() as u32;
+            self.fx.next();
+            self.toast(&job.what);
+            let notice = match &job.kind {
+                SampleBulkKind::Snooze { when, .. } => format!("{} until {when} · ⌘Z to undo", job.what),
+                SampleBulkKind::Action(_) => format!("{} · ⌘Z to undo", job.what),
+            };
+            self.notice = Some((notice, false));
+            self.undo.push(Undo::BatchSample { items: job.snapshot, what: job.what, moved: job.moved });
+        }
+        true
+    }
+
+    /// Applies `action` to every selected row through the op log (batched with progress pill for
+    /// large selections; single undo toast + atomic `⌘Z` undo).
+    pub fn bulk_act(&mut self, action: pm_core::MailAction) {
+        let count = self.inbox.bulk_count();
+        if count == 0 {
+            return;
+        }
+        let what = crate::inbox_view::bulk_action_label(&action, count);
+        let verb = crate::inbox_view::bulk_action_verb(&action).to_owned();
+        let moves = action.moves();
+        self.fx.next();
+        self.fx.unread_rose = matches!(action, pm_core::MailAction::Seen { on: false });
+        self.fx.exit = if moves { crate::motion::RowExit::Slide } else { crate::motion::RowExit::Fade };
+
         if self.sample {
-            let mut snapshot = Vec::new();
+            let ids = self.collect_selected_loaded_ids();
+            if ids.is_empty() {
+                self.inbox.clear_bulk();
+                return;
+            }
+            self.inbox.clear_bulk();
+            if ids.len() > crate::inbox_view::BULK_BATCH_SIZE {
+                let total = ids.len();
+                self.inbox.bulk_progress = Some(crate::inbox_view::BulkProgress { verb, done: 0, total });
+                self.inbox.bulk_job = Some(crate::inbox_view::SampleBulkJob {
+                    kind: crate::inbox_view::SampleBulkKind::Action(action),
+                    ids,
+                    cursor: 0,
+                    total,
+                    what,
+                    moved: moves,
+                    snapshot: Vec::with_capacity(total),
+                });
+                return;
+            }
+            let id_set: std::collections::HashSet<&MessageId> = ids.iter().collect();
+            let mut snapshot = Vec::with_capacity(ids.len());
             for (idx, it) in self.items.iter().enumerate() {
-                if ids.contains(&it.meta.id) {
+                if id_set.contains(&it.meta.id) {
                     snapshot.push((idx, it.clone()));
                 }
             }
-            if action.moves() {
-                self.items.retain(|it| !ids.contains(&it.meta.id));
+            if moves {
+                self.items.retain(|it| !id_set.contains(&it.meta.id));
+                self.sample_items.retain(|it| !id_set.contains(&it.meta.id));
                 self.after_remove(0);
             } else {
                 for it in &mut self.items {
-                    if ids.contains(&it.meta.id) {
+                    if id_set.contains(&it.meta.id) {
+                        it.meta.flags = action.apply_flags(it.meta.flags);
+                    }
+                }
+                for it in &mut self.sample_items {
+                    if id_set.contains(&it.meta.id) {
                         it.meta.flags = action.apply_flags(it.meta.flags);
                     }
                 }
             }
-            self.undo.push(Undo::BatchSample { items: snapshot, what: what.clone(), moved: action.moves() });
+            self.undo.push(Undo::BatchSample { items: snapshot, what: what.clone(), moved: moves });
             self.unread = self.items.iter().filter(|i| i.meta.unread()).count() as u32;
+            self.inbox.starred_count = self.sample_items.iter().filter(|i| i.meta.flags.flagged).count() as u32;
+            self.toast(&what);
+            self.notice = Some((format!("{what} · ⌘Z to undo"), false));
+            return;
+        }
+
+        let entire = self.inbox.bulk_query.as_ref().is_some_and(|q| q.entire_folder);
+        if entire || count > crate::inbox_view::BULK_BATCH_SIZE {
+            let target = self.build_worker_bulk_target();
             self.inbox.clear_bulk();
-            self.notice = Some((format!("{what} · z to undo"), false));
+            self.inbox.bulk_progress = Some(crate::inbox_view::BulkProgress { verb: verb.clone(), done: 0, total: count });
+            crate::worker::run_bulk_action(target, action, verb, count);
+            return;
+        }
+
+        let ids = self.collect_selected_loaded_ids();
+        if ids.is_empty() {
+            self.inbox.clear_bulk();
             return;
         }
         let Some(ctx) = crate::worker::ctx() else { return };
@@ -3188,7 +3725,8 @@ impl AppState {
                 self.undo.truncate_front(50);
                 self.inbox.clear_bulk();
                 self.body = Body::default();
-                self.notice = Some((format!("{what} · z to undo"), false));
+                self.toast(&what);
+                self.notice = Some((format!("{what} · ⌘Z to undo"), false));
                 self.reload_from_store();
                 crate::worker::kick_ops();
             }
@@ -3196,26 +3734,70 @@ impl AppState {
         }
     }
 
-    /// Snoozes every message in `bulk_selected` until `until`.
+    /// Snoozes every selected message until `until` (batched with progress pill for large selections).
     pub fn bulk_snooze(&mut self, until: i64) {
-        let ids: Vec<MessageId> = self.inbox.bulk_selected.clone();
-        if ids.is_empty() {
+        let count = self.inbox.bulk_count();
+        if count == 0 {
             return;
         }
-        let n = ids.len();
         let when = crate::snooze::until_label(until, self.now_secs(), self.snooze_offset());
+        let what = format!("Snoozed {} thread{}", crate::inbox_view::format_thousands(count), if count == 1 { "" } else { "s" });
+        let n_fx = self.fx.next();
+        self.fx.exit = crate::motion::RowExit::Fold;
+        self.fx.snooze = n_fx;
+        self.fx.haptics.push(crate::motion::haptic::SNOOZE);
+
         if self.sample {
+            let ids = self.collect_selected_loaded_ids();
+            if ids.is_empty() {
+                self.inbox.clear_bulk();
+                return;
+            }
+            self.inbox.clear_bulk();
+            if ids.len() > crate::inbox_view::BULK_BATCH_SIZE {
+                let total = ids.len();
+                self.inbox.bulk_progress = Some(crate::inbox_view::BulkProgress { verb: "Snoozing".into(), done: 0, total });
+                self.inbox.bulk_job = Some(crate::inbox_view::SampleBulkJob {
+                    kind: crate::inbox_view::SampleBulkKind::Snooze { until, when },
+                    ids,
+                    cursor: 0,
+                    total,
+                    what,
+                    moved: true,
+                    snapshot: Vec::with_capacity(total),
+                });
+                return;
+            }
+            let id_set: std::collections::HashSet<&MessageId> = ids.iter().collect();
             let snapshot: Vec<(usize, ListItem)> =
-                self.items.iter().enumerate().filter(|(_, it)| ids.contains(&it.meta.id)).map(|(i, it)| (i, it.clone())).collect();
+                self.items.iter().enumerate().filter(|(_, it)| id_set.contains(&it.meta.id)).map(|(i, it)| (i, it.clone())).collect();
             for id in &ids {
                 self.inbox.snoozed_until.insert(id.clone(), until);
             }
-            self.inbox.snoozed_count += n as u32;
-            self.items.retain(|it| !ids.contains(&it.meta.id));
+            self.inbox.snoozed_count += ids.len() as u32;
+            self.items.retain(|it| !id_set.contains(&it.meta.id));
+            self.sample_items.retain(|it| !id_set.contains(&it.meta.id));
             self.after_remove(0);
-            self.undo.push(Undo::BatchSample { items: snapshot, what: format!("Snoozed {n} threads"), moved: true });
+            self.undo.push(Undo::BatchSample { items: snapshot, what: what.clone(), moved: true });
+            self.toast(&what);
+            self.notice = Some((format!("{what} until {when} · ⌘Z to undo"), false));
+            return;
+        }
+
+        let entire = self.inbox.bulk_query.as_ref().is_some_and(|q| q.entire_folder);
+        if entire || count > crate::inbox_view::BULK_BATCH_SIZE {
+            let target = self.build_worker_bulk_target();
+            let now = self.now_secs();
+            let off = self.snooze_offset();
             self.inbox.clear_bulk();
-            self.notice = Some((format!("Snoozed {n} threads until {when} · z to undo"), false));
+            self.inbox.bulk_progress = Some(crate::inbox_view::BulkProgress { verb: "Snoozing".into(), done: 0, total: count });
+            crate::worker::run_bulk_snooze(target, until, now, off, count);
+            return;
+        }
+
+        let ids = self.collect_selected_loaded_ids();
+        if ids.is_empty() {
+            self.inbox.clear_bulk();
             return;
         }
         let Some(store) = crate::worker::ctx().and_then(|c| crate::worker::open_store(&c)) else { return };
@@ -3223,7 +3805,8 @@ impl AppState {
             Ok(_) => {
                 self.undo.push(Undo::BatchSnooze { messages: ids });
                 self.inbox.clear_bulk();
-                self.notice = Some((format!("Snoozed {n} threads until {when} · z to undo"), false));
+                self.toast(&what);
+                self.notice = Some((format!("{what} until {when} · ⌘Z to undo"), false));
                 self.reload_from_store();
                 crate::worker::kick_snoozes();
                 crate::sync::kick();
@@ -3240,7 +3823,7 @@ impl AppState {
 
     /// `Esc` in inbox: clears bulk select first, then account filter, then active search.
     pub fn handle_escape(&mut self) -> bool {
-        if self.inbox.bulk_mode || !self.inbox.bulk_selected.is_empty() {
+        if self.inbox.is_bulk_active() {
             self.inbox.clear_bulk();
             return true;
         }
@@ -3797,8 +4380,37 @@ impl AppState {
         }
     }
 
-    /// Toggles mute on the currently selected thread.
+    /// Toggles mute on the currently selected thread (or every thread in the bulk selection).
     pub fn toggle_mute_selected(&mut self) {
+        if self.has_bulk_selection() {
+            let threads: Vec<pm_core::ThreadId> =
+                self.items.iter().filter(|it| self.inbox.is_checked(&it.meta.id)).map(|it| it.meta.thread.clone()).collect();
+            if threads.is_empty() {
+                return;
+            }
+            let any_unmuted = threads.iter().any(|t| !self.macos.muted_threads.contains(t));
+            for t in &threads {
+                if any_unmuted {
+                    self.macos.muted_threads.insert(t.clone());
+                } else {
+                    self.macos.muted_threads.remove(t);
+                }
+            }
+            let n = threads.len();
+            let what = if any_unmuted {
+                format!("Muted {n} thread{}", if n == 1 { "" } else { "s" })
+            } else {
+                format!("Unmuted {n} thread{}", if n == 1 { "" } else { "s" })
+            };
+            self.toast(&what);
+            if !self.sample {
+                let list: Vec<String> = self.macos.muted_threads.iter().map(|t| t.as_str().to_owned()).collect();
+                if let Ok(json) = serde_json::to_string(&list) {
+                    crate::worker::set_pref_owned(crate::macos::notify::pref_keys::MUTED_THREADS, json);
+                }
+            }
+            return;
+        }
         if let Some(id) = self.selected_item().map(|it| it.meta.id.clone()) {
             self.toggle_mute_message(&id);
         }
@@ -3823,8 +4435,30 @@ impl AppState {
         }
     }
 
-    /// Blocks the sender of the selected message.
+    /// Blocks the sender of the selected message (or every sender in the bulk selection).
     pub fn block_selected_sender(&mut self) {
+        if self.has_bulk_selection() {
+            let senders: Vec<String> = self
+                .items
+                .iter()
+                .filter(|it| self.inbox.is_checked(&it.meta.id))
+                .filter_map(|it| it.meta.from.as_ref().map(|a| a.email.trim().to_ascii_lowercase()))
+                .collect();
+            if senders.is_empty() {
+                return;
+            }
+            for addr in &senders {
+                self.macos.blocked_senders.insert(addr.clone());
+            }
+            if !self.sample {
+                let list: Vec<String> = self.macos.blocked_senders.iter().cloned().collect();
+                if let Ok(json) = serde_json::to_string(&list) {
+                    crate::worker::set_pref_owned(crate::macos::notify::pref_keys::BLOCKED_SENDERS, json);
+                }
+            }
+            self.bulk_act(pm_core::MailAction::MoveToRole { role: MailboxRole::Trash });
+            return;
+        }
         if let Some(id) = self.selected_item().map(|it| it.meta.id.clone()) {
             self.block_message_sender(&id);
         }
@@ -3999,5 +4633,11 @@ impl AppState {
     pub fn needs_reply_items(&self) -> Vec<ListItem> {
         let own: Vec<String> = self.accounts.iter().map(|a| a.email.clone()).collect();
         self.items.iter().filter(|it| crate::macos::notify::looks_needs_reply(&it.meta, &own)).cloned().collect()
+    }
+
+    /// Allocation-free count of messages awaiting a human reply (used by `poll` chrome sync).
+    pub fn needs_reply_count_live(&self) -> u32 {
+        let own: Vec<String> = self.accounts.iter().map(|a| a.email.clone()).collect();
+        self.items.iter().filter(|it| crate::macos::notify::looks_needs_reply(&it.meta, &own)).count() as u32
     }
 }

@@ -128,7 +128,7 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
     if s.folder == crate::state::Folder::Outbox {
         return outbox_reader(s, i);
     }
-    if !s.inbox.bulk_selected.is_empty() {
+    if s.has_bulk_selection() {
         return super::panels::bulk_summary(s, i);
     }
     if s.folder == crate::state::Folder::SmartView(pm_store::SmartView::FollowUps) {

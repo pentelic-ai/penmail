@@ -445,10 +445,11 @@ fn every_triage_key_on_the_shortcuts_sheet_works() {
     key(&mut rt, "g");
     key(&mut rt, "i");
     assert_eq!(rt.state.folder, crate::state::Folder::AllInboxes);
-    // The sheet lists every key it promises (the canvas's 37 plus Starred, Follow-ups, merged threads and thread navigation, across 5 groups).
-    assert_eq!(crate::ui::shortcuts::count(), 43);
+    // The sheet lists every key it promises (the canvas's 37 plus Starred, Follow-ups, merged threads, thread navigation, and multi-select, across 5 groups).
+    assert_eq!(crate::ui::shortcuts::count(), 47);
     let all: Vec<&str> = crate::ui::shortcuts::SECTIONS.iter().flat_map(|(_, r)| r.iter().map(|(_, k)| *k)).collect();
-    for k in ["J", "K", "N", "P", "O", ";", "E", "#", "R", "A", "F", "S", "U", "Z", "H", "⌘K", "/", "⇧T", "⌘0"] {
+    for k in ["J", "K", "N", "P", "O", ";", "E", "#", "R", "A", "F", "S", "U", "Z", "H", "⌘K", "/", "⇧T", "⌘0", "⌘A", "⌘⇧A", "⇧↓", "⇧↑"]
+    {
         assert!(all.contains(&k), "{k} missing from the shortcuts sheet");
     }
 }
@@ -3879,6 +3880,10 @@ fn long_strings_no_text_or_badge_overlap_1100x700_and_1440x900() {
             crate::sample_inbox::inbox_bulk_select(s);
             apply_long_strings(s);
         }),
+        ("inbox-select-all", |s| {
+            crate::sample_inbox::inbox_select_all(s);
+            apply_long_strings(s);
+        }),
         ("inbox-snoozed", |s| {
             crate::sample_inbox::inbox_snoozed(s);
             apply_long_strings(s);
@@ -5246,7 +5251,14 @@ fn icon_only_buttons_always_have_tooltips() {
             }
         }
     }
-    for required in ["reading-long-thread-real", "account-unreachable", "settings-account-refreshing", "tooltip-toolbar"] {
+    for required in [
+        "reading-long-thread-real",
+        "account-unreachable",
+        "settings-account-refreshing",
+        "tooltip-toolbar",
+        "inbox-bulk-select",
+        "inbox-select-all",
+    ] {
         assert!(audited.contains(required), "expected scene {required:?} to be audited by icon_only_buttons_always_have_tooltips");
     }
     assert!(missing.is_empty(), "icon-only buttons without tooltips:\n{}", missing.join("\n"));
@@ -5984,4 +5996,429 @@ fn u_x_integration_account_detail_precedence_and_overlap_self_heal() {
     drt.invalidate();
     drt.frame(1.0 / 60.0);
     assert!(all_texts(&drt).iter().any(|t| t == "Re-authentication required"));
+}
+
+// ───────────────────────────── Package T: Standard multi-select tests ─────────────────────────────
+
+fn press_mods(rt: &mut Runtime<AppState>, key: Key, mods: Mods) {
+    rt.key(KeyEvent { key, mods });
+    rt.frame(1.0 / 60.0);
+}
+
+fn click_with_mods(rt: &mut Runtime<AppState>, key: &str, mods: Mods) {
+    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("no element {key}"));
+    rt.physical_input(rune::PhysicalInput::Modifiers(mods));
+    rt.frame(1.0 / 60.0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    rt.physical_input(rune::PhysicalInput::Modifiers(Mods::default()));
+    rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn cmd_a_selects_all_visible_rows_and_respects_filters() {
+    let mut rt = rt(crate::sample::inbox);
+    let total = rt.state.visible().len();
+    assert!(total >= 5);
+    assert!(!rt.state.has_bulk_selection());
+
+    // ⌘A selects all visible messages, showing checkboxes, floating bulk bar, and reader summary.
+    press_mods(&mut rt, Key::Command('a'), Mods { cmd: true, ..Mods::default() });
+    assert_eq!(rt.state.bulk_count(), total);
+    assert!(rt.find("bulk-dock").is_some());
+    assert!(rt.find("bulk-cta-clear").is_some());
+    assert!(!crate::reader_state::reader_webview_should_show(&rt.state));
+
+    // Esc clears selection; applying the Unread filter then pressing ⌘A selects only visible unread rows.
+    press(&mut rt, Key::Escape);
+    assert!(!rt.state.has_bulk_selection());
+    click(&mut rt, "chip-unread");
+    let unread_n = rt.state.visible().len();
+    assert!(unread_n > 0 && unread_n < total);
+    press_mods(&mut rt, Key::Command('a'), Mods { cmd: true, ..Mods::default() });
+    assert_eq!(rt.state.bulk_count(), unread_n);
+
+    // Search results (when focus is on the result list, not the search input): ⌘A selects all search hits.
+    press(&mut rt, Key::Escape);
+    key(&mut rt, "/");
+    for ch in "lakeside".chars() {
+        press(&mut rt, Key::Text(ch.to_string()));
+    }
+    rt.frame(1.0 / 60.0);
+    press(&mut rt, Key::Enter);
+    let hits = rt.state.items.len();
+    assert!(hits >= 1);
+    press_mods(&mut rt, Key::Command('a'), Mods { cmd: true, ..Mods::default() });
+    assert_eq!(rt.state.bulk_count(), hits);
+    assert!(rt.find("bulk-dock").is_some());
+    assert!(rt.find("bulk-cta-clear").is_some());
+    // First Esc clears the bulk selection while staying on search results.
+    press(&mut rt, Key::Escape);
+    assert!(!rt.state.has_bulk_selection());
+    assert!(rt.state.searching());
+}
+
+#[test]
+fn cmd_a_in_search_compose_and_palette_selects_text_not_rows() {
+    // 1. Search field focused: ⌘A selects text inside the search field, not inbox rows.
+    let mut r = rt(crate::sample::inbox);
+    key(&mut r, "/");
+    for ch in "export".chars() {
+        press(&mut r, Key::Text(ch.to_string()));
+    }
+    r.frame(1.0 / 60.0);
+    assert_eq!(r.state.search.text, "export");
+    press_mods(&mut r, Key::Command('a'), Mods { cmd: true, ..Mods::default() });
+    assert!(!r.state.has_bulk_selection(), "⌘A in focused search input must not select rows");
+    assert_eq!(r.state.search.selected(), "export", "⌘A in focused search input must select all text");
+
+    // 2. Command palette focused: ⌘A selects palette text, not inbox rows.
+    let mut r = rt(crate::sample::inbox);
+    press_mods(&mut r, Key::Command('k'), Mods { cmd: true, ..Mods::default() });
+    for ch in "archive".chars() {
+        press(&mut r, Key::Text(ch.to_string()));
+    }
+    press_mods(&mut r, Key::Command('a'), Mods { cmd: true, ..Mods::default() });
+    assert!(!r.state.has_bulk_selection(), "⌘A in command palette must not select rows");
+    assert_eq!(r.state.palette.as_ref().unwrap().input.selected(), "archive");
+
+    // 3. Compose focused: ⌘A selects compose field text, not inbox rows.
+    let mut r = rt(crate::sample::inbox);
+    key(&mut r, "c");
+    click(&mut r, "compose-subject");
+    for ch in "Quarterly review".chars() {
+        press(&mut r, Key::Text(ch.to_string()));
+    }
+    press_mods(&mut r, Key::Command('a'), Mods { cmd: true, ..Mods::default() });
+    assert!(!r.state.has_bulk_selection(), "⌘A in compose must not select rows");
+    assert_eq!(r.state.compose.as_ref().unwrap().subject.selected(), "Quarterly review");
+}
+
+#[test]
+fn shift_arrows_and_shift_jk_extend_and_shrink_and_plain_arrows_clear() {
+    let mut rt = rt(crate::sample::inbox);
+    assert_eq!(rt.state.selected, Some(0));
+
+    // Shift+↓ extends from anchor 0 -> {0,1} -> {0,1,2}.
+    let shift = Mods { shift: true, ..Mods::default() };
+    press_mods(&mut rt, Key::Down, shift);
+    assert_eq!(rt.state.bulk_count(), 2);
+    assert!(rt.state.inbox.is_checked(&rt.state.items[0].meta.id));
+    assert!(rt.state.inbox.is_checked(&rt.state.items[1].meta.id));
+    assert!(!rt.state.inbox.is_checked(&rt.state.items[2].meta.id));
+
+    press_mods(&mut rt, Key::Down, shift);
+    assert_eq!(rt.state.bulk_count(), 3);
+    assert!(rt.state.inbox.is_checked(&rt.state.items[2].meta.id));
+
+    // Shift+↑ shrinks back toward anchor -> {0,1}.
+    press_mods(&mut rt, Key::Up, shift);
+    assert_eq!(rt.state.bulk_count(), 2);
+    assert!(!rt.state.inbox.is_checked(&rt.state.items[2].meta.id));
+
+    // Shift+J extends again -> {0,1,2}, Shift+K shrinks -> {0,1}.
+    press_mods(&mut rt, Key::Text("J".into()), shift);
+    assert_eq!(rt.state.bulk_count(), 3);
+    press_mods(&mut rt, Key::Text("K".into()), shift);
+    assert_eq!(rt.state.bulk_count(), 2);
+    assert_eq!(rt.state.selected, Some(1));
+
+    // Plain ↓ clears selection and moves focus to row 2.
+    press(&mut rt, Key::Down);
+    assert!(!rt.state.has_bulk_selection());
+    assert!(!rt.state.inbox.bulk_mode);
+    assert_eq!(rt.state.selected, Some(2));
+
+    // Same for plain k after Shift+J.
+    press_mods(&mut rt, Key::Text("J".into()), shift);
+    assert_eq!(rt.state.bulk_count(), 2);
+    key(&mut rt, "k");
+    assert!(!rt.state.has_bulk_selection());
+    assert_eq!(rt.state.selected, Some(2));
+}
+
+#[test]
+fn cmd_click_toggles_rows_and_shift_click_selects_range() {
+    let mut rt = rt(crate::sample::inbox);
+    assert_eq!(rt.state.selected, Some(0));
+    let id0 = rt.state.items[0].meta.id.clone();
+    let id2 = rt.state.items[2].meta.id.clone();
+    let id3 = rt.state.items[3].meta.id.clone();
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    let shift = Mods { shift: true, ..Mods::default() };
+
+    // ⌘-click row 2 while row 0 is focused selects {0, 2} (Mail.app behavior).
+    click_with_mods(&mut rt, &id2.to_string(), cmd);
+    assert_eq!(rt.state.bulk_count(), 2);
+    assert!(rt.state.inbox.is_checked(&id0));
+    assert!(rt.state.inbox.is_checked(&id2));
+
+    // ⌘-click row 3 adds row 3 -> {0, 2, 3}.
+    click_with_mods(&mut rt, &id3.to_string(), cmd);
+    assert_eq!(rt.state.bulk_count(), 3);
+    assert!(rt.state.inbox.is_checked(&id3));
+
+    // ⌘-click row 2 again toggles row 2 OFF -> {0, 3}.
+    click_with_mods(&mut rt, &id2.to_string(), cmd);
+    assert_eq!(rt.state.bulk_count(), 2);
+    assert!(!rt.state.inbox.is_checked(&id2));
+    assert!(rt.state.inbox.is_checked(&id0));
+    assert!(rt.state.inbox.is_checked(&id3));
+
+    // Plain click on row 0 clears multi-selection and opens row 0.
+    click(&mut rt, &id0.to_string());
+    assert!(!rt.state.has_bulk_selection());
+    assert_eq!(rt.state.selected, Some(0));
+
+    // Shift-click row 3 selects contiguous range 0..=3 (4 rows).
+    click_with_mods(&mut rt, &id3.to_string(), shift);
+    assert_eq!(rt.state.bulk_count(), 4);
+    assert!(rt.state.inbox.is_checked(&id0));
+    assert!(rt.state.inbox.is_checked(&id2));
+    assert!(rt.state.inbox.is_checked(&id3));
+}
+
+#[test]
+fn esc_and_cmd_shift_a_clear_selection() {
+    let mut rt = rt(crate::sample::inbox);
+    let total = rt.state.items.len();
+
+    // ⌘A then Esc clears selection.
+    press_mods(&mut rt, Key::Command('a'), Mods { cmd: true, ..Mods::default() });
+    assert_eq!(rt.state.bulk_count(), total);
+    press(&mut rt, Key::Escape);
+    assert!(!rt.state.has_bulk_selection());
+    assert!(!rt.state.inbox.bulk_mode);
+
+    // ⌘A then ⌘⇧A clears selection.
+    press_mods(&mut rt, Key::Command('a'), Mods { cmd: true, ..Mods::default() });
+    assert_eq!(rt.state.bulk_count(), total);
+    press_mods(&mut rt, Key::Command('a'), Mods { cmd: true, shift: true, ..Mods::default() });
+    assert!(!rt.state.has_bulk_selection());
+    assert!(!rt.state.inbox.bulk_mode);
+}
+
+#[test]
+fn archive_five_selected_shows_single_toast_and_cmd_z_restores_all_five() {
+    let mut rt = rt(crate::sample::inbox);
+    let initial = rt.state.items.len();
+    assert!(initial >= 5);
+    let first_five: Vec<pm_core::MessageId> = rt.state.items[..5].iter().map(|it| it.meta.id.clone()).collect();
+
+    // Select 5 rows via Shift+↓ four times from row 0.
+    let shift = Mods { shift: true, ..Mods::default() };
+    for _ in 0..4 {
+        press_mods(&mut rt, Key::Down, shift);
+    }
+    assert_eq!(rt.state.bulk_count(), 5);
+
+    // Press E to archive all 5 with a single undo toast.
+    key(&mut rt, "e");
+    assert_eq!(rt.state.items.len(), initial - 5);
+    assert!(!rt.state.has_bulk_selection());
+    let toast = rt.state.fx.toast.as_ref().expect("single undo toast shown after bulk archive");
+    assert_eq!(toast.text, "Archived 5 threads");
+    assert!(rt.find("toast-undo").is_some());
+
+    // ⌘Z undoes the whole batch and restores all 5 messages in order.
+    press_mods(&mut rt, Key::Command('z'), Mods { cmd: true, ..Mods::default() });
+    assert_eq!(rt.state.items.len(), initial);
+    let restored_five: Vec<pm_core::MessageId> = rt.state.items[..5].iter().map(|it| it.meta.id.clone()).collect();
+    assert_eq!(restored_five, first_five);
+}
+
+#[test]
+fn bulk_triage_star_read_delete_snooze_and_select_all_in_folder() {
+    let mut r = rt(crate::sample_inbox::inbox_select_all);
+    // Scene starts with 37 visible selected and 142 in folder.
+    assert_eq!(r.state.bulk_count(), 37);
+    assert!(r.find("bulk-select-all-folder").is_some());
+
+    // Clicking "Select all 142 in this folder" expands query selection without materialising 142 IDs.
+    click(&mut r, "bulk-select-all-folder");
+    assert_eq!(r.state.bulk_count(), 142);
+    assert!(r.state.inbox.entire_folder_selected());
+    assert!(r.state.inbox.bulk_selected.is_empty());
+
+    // Test S (star), U (read/unread), # (delete), H (snooze), V (move) on 3 selected rows.
+    let mut r = rt(crate::sample::inbox);
+    let shift = Mods { shift: true, ..Mods::default() };
+    press_mods(&mut r, Key::Down, shift);
+    press_mods(&mut r, Key::Down, shift);
+    assert_eq!(r.state.bulk_count(), 3);
+
+    // S stars all 3 with single toast and ⌘Z unstars all 3.
+    key(&mut r, "s");
+    assert!(r.state.items[..3].iter().all(|it| it.meta.flags.flagged));
+    assert_eq!(r.state.fx.toast.as_ref().unwrap().text, "Starred 3 threads");
+    press_mods(&mut r, Key::Command('z'), Mods { cmd: true, ..Mods::default() });
+    assert!(r.state.items[..3].iter().all(|it| !it.meta.flags.flagged));
+
+    // U marks all 3 read with single toast.
+    r.state.select(0);
+    r.frame(1.0 / 60.0);
+    press_mods(&mut r, Key::Down, shift);
+    press_mods(&mut r, Key::Down, shift);
+    key(&mut r, "u");
+    assert!(r.state.items[..3].iter().all(|it| !it.meta.unread()));
+    assert_eq!(r.state.fx.toast.as_ref().unwrap().text, "Marked 3 threads read");
+
+    // # moves all 3 to Trash and ⌘Z restores them.
+    let before = r.state.items.len();
+    r.state.select(0);
+    r.frame(1.0 / 60.0);
+    press_mods(&mut r, Key::Down, shift);
+    press_mods(&mut r, Key::Down, shift);
+    key(&mut r, "#");
+    assert_eq!(r.state.items.len(), before - 3);
+    assert_eq!(r.state.fx.toast.as_ref().unwrap().text, "Moved 3 threads to Trash");
+    press_mods(&mut r, Key::Command('z'), Mods { cmd: true, ..Mods::default() });
+    assert_eq!(r.state.items.len(), before);
+
+    // H opens snooze picker and snoozes all 3 with a single undo toast.
+    r.state.select(0);
+    r.frame(1.0 / 60.0);
+    press_mods(&mut r, Key::Down, shift);
+    press_mods(&mut r, Key::Down, shift);
+    key(&mut r, "h");
+    assert_eq!(r.state.sheet, Some(Sheet::Snooze));
+    let until = r.state.snooze_presets()[0].until;
+    r.state.snooze_selected(until);
+    r.frame(1.0 / 60.0);
+    assert_eq!(r.state.items.len(), before - 3);
+    assert_eq!(r.state.fx.toast.as_ref().unwrap().text, "Snoozed 3 threads");
+    press_mods(&mut r, Key::Command('z'), Mods { cmd: true, ..Mods::default() });
+    assert_eq!(r.state.items.len(), before);
+
+    // V opens move picker and moves all 3 with a single undo toast.
+    r.state.select(0);
+    r.frame(1.0 / 60.0);
+    press_mods(&mut r, Key::Down, shift);
+    press_mods(&mut r, Key::Down, shift);
+    key(&mut r, "v");
+    assert_eq!(r.state.sheet, Some(Sheet::Move));
+    r.state.move_to(1);
+    r.frame(1.0 / 60.0);
+    assert_eq!(r.state.items.len(), before - 3);
+    assert_eq!(r.state.fx.toast.as_ref().unwrap().text, "Moved 3 threads");
+    press_mods(&mut r, Key::Command('z'), Mods { cmd: true, ..Mods::default() });
+    assert_eq!(r.state.items.len(), before);
+}
+
+#[test]
+fn select_all_over_10k_rows_stays_within_frame_budget_and_batches_with_progress_pill() {
+    let mut rt = rt(|s| {
+        crate::sample::inbox(s);
+        let template = s.items.clone();
+        let mut big = Vec::with_capacity(10_000);
+        for k in 0..10_000_usize {
+            let mut it = template[k % template.len()].clone();
+            it.meta.id = pm_core::MessageId::new(format!("bulk-10k-{k:05}"));
+            it.meta.thread = pm_core::ThreadId::new(format!("t-10k-{k:05}"));
+            it.meta.uid = (k + 1) as u32;
+            it.meta.date = crate::sample::now() - (k as i64) * 30;
+            big.push(it);
+        }
+        s.items = big;
+        s.sample_items = s.items.clone();
+        s.selected = Some(0);
+    });
+    assert_eq!(rt.state.items.len(), 10_000);
+
+    // ⌘A selects all 10,000 rows by query without materialising 10,000 IDs.
+    let t0 = std::time::Instant::now();
+    press_mods(&mut rt, Key::Command('a'), Mods { cmd: true, ..Mods::default() });
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert_eq!(rt.state.bulk_count(), 10_000);
+    assert!(rt.state.inbox.bulk_selected.is_empty(), "10k select-all must select by query, not materialise every row");
+    assert!(rt.state.inbox.bulk_query.is_some());
+    assert!(rt.find("bulk-dock").is_some());
+
+    // Measure a settled steady-state frame over 10k selected rows; debug builds allow headroom
+    // while catching any O(N^2) regression (which would take seconds).
+    let t_frame = std::time::Instant::now();
+    rt.frame(1.0 / 60.0);
+    let frame_ms = t_frame.elapsed().as_millis();
+    assert!(
+        elapsed_ms < 250 && frame_ms < 250,
+        "10k select-all ({elapsed_ms}ms) and frame ({frame_ms}ms) must stay responsive without O(N^2) blowup"
+    );
+
+    // Archiving 10k rows starts a batched job with the progress pill visible immediately.
+    key(&mut rt, "e");
+    assert!(rt.state.inbox.bulk_progress.is_some(), "large bulk action must show progress pill");
+    assert!(rt.find("bulk-progress").is_some(), "progress pill must render in view tree");
+    assert!(!rt.state.items.is_empty(), "batched execution must not freeze by draining all 10k synchronously in one tick");
+
+    // Step frames until the batched job completes.
+    for _ in 0..80 {
+        if rt.state.inbox.bulk_progress.is_none() {
+            break;
+        }
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.state.inbox.bulk_progress.is_none());
+    assert!(rt.state.items.is_empty());
+    assert_eq!(rt.state.fx.toast.as_ref().unwrap().text, "Archived 10,000 threads");
+
+    // One ⌘Z restores all 10,000 rows.
+    press_mods(&mut rt, Key::Command('z'), Mods { cmd: true, ..Mods::default() });
+    assert_eq!(rt.state.items.len(), 10_000);
+}
+
+#[test]
+fn bulk_select_tooltips_labels_palette_and_shortcuts_follow_keymap() {
+    let help_of = |r: &Runtime<AppState>, key: &str| -> String {
+        r.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .and_then(|e| e.help)
+            .unwrap_or_else(|| panic!("missing help on {key:?}"))
+    };
+
+    let mut r = rt(crate::sample_inbox::inbox_select_all);
+    assert!(help_of(&r, "toggle-bulk").contains("Exit bulk select") && help_of(&r, "toggle-bulk").contains('X'));
+    assert!(help_of(&r, "bulk-master-check").contains("Clear selection") && help_of(&r, "bulk-master-check").contains("⌘⇧A"));
+    assert!(help_of(&r, "bulk-deselect-all").contains("Deselect all") && help_of(&r, "bulk-deselect-all").contains("⌘⇧A"));
+    assert!(help_of(&r, "bulk-dock-clear").contains("Clear selection") && help_of(&r, "bulk-dock-clear").contains("Esc"));
+    assert!(help_of(&r, "bulk-archive").contains("Archive") && help_of(&r, "bulk-archive").contains('E'));
+    assert!(help_of(&r, "bulk-snooze").contains("Snooze") && help_of(&r, "bulk-snooze").contains('H'));
+    assert!(help_of(&r, "bulk-move").contains("Move to folder") && help_of(&r, "bulk-move").contains('V'));
+    assert!(help_of(&r, "bulk-label").contains("Label or move") && help_of(&r, "bulk-label").contains('V'));
+    assert!(help_of(&r, "bulk-mark-read").contains("Mark read") && help_of(&r, "bulk-mark-read").contains('U'));
+
+    // Switching to Gmail preset updates Snooze tooltip on the bulk dock live.
+    r.update(|s, _| s.set_keymap_preset(crate::keys::Preset::Gmail));
+    r.frame(1.0 / 60.0);
+    let gmail_snz = help_of(&r, "bulk-snooze");
+    assert!(gmail_snz.contains("Snooze") && gmail_snz.contains('B'), "bulk-snooze gmail: {gmail_snz}");
+
+    // Palette and shortcuts sheet use Command::*.label() and live keymap bindings for T's selection commands.
+    let km = crate::keys::Keymap::default();
+    for cmd in [
+        crate::keys::Command::SelectAll,
+        crate::keys::Command::DeselectAll,
+        crate::keys::Command::ExtendSelectionDown,
+        crate::keys::Command::ExtendSelectionUp,
+    ] {
+        let row = crate::ui::shortcuts::SECTIONS
+            .iter()
+            .flat_map(|(_, rows)| rows.iter())
+            .find(|(title, _)| *title == cmd.label())
+            .unwrap_or_else(|| panic!("{cmd:?} missing from shortcuts::SECTIONS"));
+        assert_eq!(row.1, km.shortcut_string(cmd), "shortcuts sheet key mismatch for {cmd:?}");
+    }
+
+    r.update(|s, _| s.keymap.rebind(crate::keys::Command::SelectAll, crate::keys::Binding::cmd_shift('s')));
+    r.frame(1.0 / 60.0);
+    let pal = crate::palette::commands(&r.state);
+    let sel_all = pal.iter().find(|it| it.cmd == crate::palette::Cmd::SelectAll).expect("SelectAll in palette");
+    assert_eq!(sel_all.title, crate::keys::Command::SelectAll.label());
+    assert_eq!(sel_all.keys, "⌘⇧S");
+    let desel_all = pal.iter().find(|it| it.cmd == crate::palette::Cmd::DeselectAll).expect("DeselectAll in palette");
+    assert_eq!(desel_all.title, crate::keys::Command::DeselectAll.label());
+    assert_eq!(desel_all.keys, "⌘⇧A");
 }

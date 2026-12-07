@@ -107,7 +107,7 @@ pub fn search_input_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             } else {
                 s.commit_recent_search();
                 if let Some(it) = s.selected_item().or(s.items.first()) {
-                    let id = it.meta.id.to_string();
+                    let id = format!("srow-{}", it.meta.id);
                     if s.selected.is_none() {
                         s.select(0);
                     }
@@ -918,16 +918,61 @@ fn grouped_results_col(s: &AppState, i: &Ink, terms: &[String], now: i64) -> El 
                 .child(text(format!("{grp_count} result{}", if grp_count == 1 { "" } else { "s" })).font(mono(size::XS)).color(i.muted)),
         );
 
+        let bulk_active = s.inbox.is_bulk_active();
         for (idx, it) in items {
             let on = s.selected == Some(idx);
             let m = &it.meta;
+            let checked = s.inbox.is_checked(&m.id);
             let unread = m.unread();
             let from = m.from.as_ref().map(|f| f.display().to_owned()).unwrap_or_else(|| "(no sender)".into());
             let from_ranges = term_highlight_ranges(&from, terms);
             let subj_text = if m.subject.is_empty() { "(no subject)".to_owned() } else { m.subject.clone() };
             let subj_ranges = term_highlight_ranges(&subj_text, terms);
             let snip_ranges = term_highlight_ranges(&m.snippet, terms);
-            let hl_bg = if on { i.hover } else { i.accent_soft };
+            let active_fill = checked || (!bulk_active && on);
+            let hl_bg = if active_fill { i.hover } else { i.accent_soft };
+            let click_id = m.id.clone();
+
+            let chk_id = m.id.clone();
+            let mut sender_row = row().w_full().justify_between().gap(8.0).center_y();
+            if bulk_active {
+                let mut cb = el()
+                    .key(format!("schk-{}", m.id))
+                    .role("checkbox")
+                    .label(format!("Select {}", m.subject))
+                    .size(14.0, 14.0)
+                    .shrink_by(0.0)
+                    .center()
+                    .fill(if checked { i.accent } else { i.bg })
+                    .border(1.0, if checked { i.accent } else { i.border_strong })
+                    .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                        if tx.mods().shift {
+                            s.range_bulk_select(idx);
+                        } else {
+                            s.toggle_bulk_select(chk_id.clone(), idx);
+                        }
+                    });
+                if checked {
+                    cb = cb.child(icon(&icons::CHECK, 10.0).color(i.on_accent));
+                }
+                sender_row = sender_row.child(cb);
+            }
+            sender_row = sender_row
+                .child(
+                    highlighted_text(
+                        from.clone(),
+                        &from_ranges,
+                        sans(size::MD, if unread { 600.0 } else { 500.0 }),
+                        if unread || on { i.ink } else { i.emphasis },
+                        i.ink,
+                        None,
+                        Some(hl_bg),
+                    )
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+                )
+                .child(text(full_short_time(m.date, now)).font(mono(size::XS)).color(i.muted).shrink_by(0.0));
 
             let mut card = col()
                 .key(format!("srow-{}", m.id))
@@ -940,30 +985,23 @@ fn grouped_results_col(s: &AppState, i: &Ink, terms: &[String], now: i64) -> El 
                 .pl(14.0)
                 .pr(16.0)
                 .gap(3.0)
-                .fill(if on { i.accent_soft } else { i.surface })
-                .hover_fill(if on { i.accent_soft } else { i.hover })
+                .fill(if active_fill { i.accent_soft } else { i.surface })
+                .hover_fill(if active_fill { i.accent_soft } else { i.hover })
                 .border_sides([0.0, 0.0, 1.0, 2.0], i.border)
-                .on_press(move |s: &mut AppState| s.select(idx))
-                .child(
-                    row()
-                        .w_full()
-                        .justify_between()
-                        .gap(8.0)
-                        .center_y()
-                        .child(
-                            highlighted_text(
-                                from,
-                                &from_ranges,
-                                sans(size::MD, if unread { 600.0 } else { 500.0 }),
-                                if unread || on { i.ink } else { i.emphasis },
-                                i.ink,
-                                None,
-                                Some(hl_bg),
-                            )
-                            .truncate(),
-                        )
-                        .child(text(full_short_time(m.date, now)).font(mono(size::XS)).color(i.muted)),
-                )
+                .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                    let mods = tx.mods();
+                    if mods.shift {
+                        s.range_bulk_select(idx);
+                    } else if mods.cmd {
+                        s.cmd_click_bulk_select(click_id.clone(), idx);
+                    } else {
+                        if s.inbox.is_bulk_active() {
+                            s.inbox.clear_bulk();
+                        }
+                        s.select(idx);
+                    }
+                })
+                .child(sender_row)
                 .child(
                     highlighted_text(
                         subj_text,
@@ -1014,12 +1052,13 @@ fn grouped_results_col(s: &AppState, i: &Ink, terms: &[String], now: i64) -> El 
         }
     }
 
-    col()
+    let mut pane = col()
         .key("list")
         .w(440.0)
         .h_full()
         .fill(i.surface)
         .border_sides([0.0, 1.0, 0.0, 0.0], i.border)
+        .on_key(crate::ui::inbox::list_key)
         .child(
             row()
                 .w_full()
@@ -1044,10 +1083,17 @@ fn grouped_results_col(s: &AppState, i: &Ink, terms: &[String], now: i64) -> El 
                         .child(icon(&icons::CHEVRON_DOWN, 12.0).color(i.muted)),
                 ),
         )
-        .child(col().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(content))
+        .child(col().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(content));
+    if s.has_bulk_selection() {
+        pane = pane.child(crate::ui::inbox::bulk_floating_bar(s, i, s.items.len()));
+    }
+    pane
 }
 
 fn preview_pane(s: &AppState, i: &Ink, terms: &[String], chip_count: usize, now: i64) -> El {
+    if s.has_bulk_selection() {
+        return crate::ui::inbox::bulk_summary(s, i);
+    }
     let Some(it) = s.selected_item() else {
         return col().grow(1.0).h_full().center().fill(i.surface).child(text("Select a result").font(mono(size::SM)).color(i.muted));
     };

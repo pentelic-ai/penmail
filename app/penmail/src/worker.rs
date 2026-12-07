@@ -3318,3 +3318,143 @@ pub fn unsubscribe_one_click(url: String, sender: String) {
         });
     });
 }
+
+/// Target set for a background batched bulk action or snooze.
+pub enum BulkTarget {
+    Ids(Vec<pm_core::MessageId>),
+    Query {
+        filter: pm_store::ListFilter,
+        sub: pm_store::ListSubfilter,
+        search_query: Option<String>,
+        search_now: i64,
+        excluded: std::collections::HashSet<pm_core::MessageId>,
+    },
+}
+
+fn resolve_bulk_target_ids(store: &Store, target: BulkTarget) -> Vec<pm_core::MessageId> {
+    match target {
+        BulkTarget::Ids(ids) => ids,
+        BulkTarget::Query { filter, sub, search_query, search_now, excluded } => {
+            let mut out = Vec::new();
+            let mut offset = 0usize;
+            const PAGE: usize = 1000;
+            loop {
+                let page = match &search_query {
+                    Some(q) => {
+                        let parsed = pm_store::query::parse(q);
+                        store.search_ids_at(&parsed, search_now, &sub.accounts, offset, PAGE).unwrap_or_default()
+                    }
+                    None => store.list_ids(&filter, &sub, offset, PAGE).unwrap_or_default(),
+                };
+                let got = page.len();
+                for id in page {
+                    if !excluded.contains(&id) {
+                        out.push(id);
+                    }
+                }
+                if got < PAGE {
+                    break;
+                }
+                offset += got;
+            }
+            out
+        }
+    }
+}
+
+/// Executes a large or query-based bulk mail action in chunks on the background blocking pool,
+/// reporting live progress to the UI pill and committing one atomic undo batch on completion.
+pub fn run_bulk_action(target: BulkTarget, action: pm_core::MailAction, verb: String, expected_total: usize) {
+    let Some(c) = ctx() else { return };
+    let c2 = c.clone();
+    c.rt.spawn(async move {
+        let c3 = c2.clone();
+        let action_bg = action.clone();
+        let now = crate::compose::now();
+        let res = tokio::task::spawn_blocking(move || -> std::result::Result<(Vec<i64>, usize), String> {
+            let mut store = open_store(&c3).ok_or_else(|| "Store unavailable".to_owned())?;
+            let ids = resolve_bulk_target_ids(&store, target);
+            let total = ids.len().max(expected_total.min(ids.len()));
+            let mut ops = Vec::with_capacity(ids.len());
+            let mut done = 0usize;
+            for chunk in ids.chunks(crate::inbox_view::BULK_BATCH_SIZE) {
+                let chunk_ops = store.apply_batch_action(chunk, &action_bg, now).map_err(|e| e.to_string())?;
+                ops.extend(chunk_ops);
+                done += chunk.len();
+                let h = c3.handle.clone();
+                let v = verb.clone();
+                h.update(move |s, _| {
+                    s.inbox.bulk_progress = Some(crate::inbox_view::BulkProgress { verb: v, done, total });
+                });
+            }
+            Ok((ops, done))
+        })
+        .await;
+        c2.handle.update(move |s, _| {
+            s.inbox.bulk_progress = None;
+            match res {
+                Ok(Ok((ops, done))) => {
+                    let what = crate::inbox_view::bulk_action_label(&action, done);
+                    s.undo.push(crate::state::Undo::BatchOps { ops, what: what.clone() });
+                    if s.undo.len() > 50 {
+                        let drop_n = s.undo.len() - 50;
+                        s.undo.drain(..drop_n);
+                    }
+                    s.body = crate::state::Body::default();
+                    s.fx.next();
+                    s.toast(&what);
+                    s.notice = Some((format!("{what} · ⌘Z to undo"), false));
+                    s.reload_from_store();
+                    kick_ops();
+                }
+                Ok(Err(e)) => s.notice = Some((format!("Couldn't apply batch action: {e}"), true)),
+                Err(e) => s.notice = Some((format!("Batch task interrupted: {e}"), true)),
+            }
+        });
+    });
+}
+
+/// Executes a large or query-based bulk snooze in chunks on the background blocking pool,
+/// reporting live progress to the UI pill and committing one atomic undo batch on completion.
+pub fn run_bulk_snooze(target: BulkTarget, until: i64, now: i64, offset: time::UtcOffset, expected_total: usize) {
+    let Some(c) = ctx() else { return };
+    let c2 = c.clone();
+    c.rt.spawn(async move {
+        let c3 = c2.clone();
+        let res = tokio::task::spawn_blocking(move || -> std::result::Result<Vec<pm_core::MessageId>, String> {
+            let store = open_store(&c3).ok_or_else(|| "Store unavailable".to_owned())?;
+            let ids = resolve_bulk_target_ids(&store, target);
+            let total = ids.len().max(expected_total.min(ids.len()));
+            let mut done = 0usize;
+            for chunk in ids.chunks(crate::inbox_view::BULK_BATCH_SIZE) {
+                store.snooze_batch(chunk, until, now).map_err(|e| e.to_string())?;
+                done += chunk.len();
+                let h = c3.handle.clone();
+                h.update(move |s, _| {
+                    s.inbox.bulk_progress = Some(crate::inbox_view::BulkProgress { verb: "Snoozing".into(), done, total });
+                });
+            }
+            Ok(ids)
+        })
+        .await;
+        c2.handle.update(move |s, _| {
+            s.inbox.bulk_progress = None;
+            match res {
+                Ok(Ok(ids)) => {
+                    let n = ids.len();
+                    let what = format!("Snoozed {} thread{}", crate::inbox_view::format_thousands(n), if n == 1 { "" } else { "s" });
+                    let when = crate::snooze::until_label(until, now, offset);
+                    s.undo.push(crate::state::Undo::BatchSnooze { messages: ids });
+                    s.fx.next();
+                    s.toast(&what);
+                    s.notice = Some((format!("{what} until {when} · ⌘Z to undo"), false));
+                    s.reload_from_store();
+                    kick_snoozes();
+                    crate::sync::kick();
+                }
+                Ok(Err(e)) => s.notice = Some((format!("Couldn't snooze selection: {e}"), true)),
+                Err(e) => s.notice = Some((format!("Batch snooze interrupted: {e}"), true)),
+            }
+        });
+    });
+}

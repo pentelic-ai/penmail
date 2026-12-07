@@ -163,6 +163,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         }
         if let Some(t) = toast::toast(s, &i) {
             root = root.child(t);
+        } else if let Some(p) = inbox::bulk_progress_pill(s, &i) {
+            root = root.child(p);
         } else if let Some(p) = drag::copy_progress(s, &i) {
             root = root.child(p);
         }

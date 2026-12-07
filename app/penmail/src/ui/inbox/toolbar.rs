@@ -1,8 +1,6 @@
 //! The 38 pt inbox toolbar: working sidebar toggle (`⌘\`), scoped search field, context mode /
 //! compose button, and message actions.
 
-use std::collections::HashSet;
-
 use rune::{El, el, icon, row};
 
 use crate::icons;
@@ -51,15 +49,16 @@ fn reader_context_label(s: &AppState) -> String {
     {
         return format!("Thread · {} messages (1 queued)", it.thread_count + 1);
     }
-    if !s.inbox.bulk_selected.is_empty() {
-        let n = s.inbox.bulk_selected.len();
-        let accts: HashSet<&pm_core::AccountId> =
-            s.items.iter().filter(|it| s.inbox.is_checked(&it.meta.id)).map(|it| &it.meta.account).collect();
+    if s.has_bulk_selection() {
+        let stats = s.bulk_summary_stats();
+        let n = stats.total;
+        let accts = stats.accounts.len();
         return format!(
-            "Selection · {n} thread{} · {} account{}",
+            "Selection · {} thread{} · {} account{}",
+            crate::inbox_view::format_thousands(n),
             if n == 1 { "" } else { "s" },
-            accts.len(),
-            if accts.len() == 1 { "" } else { "s" }
+            accts,
+            if accts == 1 { "" } else { "s" }
         );
     }
     if let Some(l) = &s.reader.toolbar_label_override {
@@ -175,7 +174,7 @@ pub(super) fn toolbar(s: &AppState, i: &Ink) -> El {
         Command::ToggleSidebar,
     );
 
-    let list_action_btn = if s.inbox.bulk_mode || !s.inbox.bulk_selected.is_empty() {
+    let list_action_btn = if s.inbox.is_bulk_active() {
         tooltip::cmd_label(
             icon_button_active(i, "toggle-bulk", "Exit bulk select", &icons::CHECK_SQUARE, true).on_press(AppState::toggle_bulk_mode),
             &s.keymap,
@@ -249,7 +248,7 @@ pub(super) fn toolbar(s: &AppState, i: &Ink) -> El {
         reader_context_label(s)
     };
 
-    let bulk_on = !s.inbox.bulk_selected.is_empty();
+    let bulk_on = s.has_bulk_selection();
     let mut ctx_lbl = label(thread_label, i.muted).key("tb-ctx-label").grow(1.0).truncate();
     if !sync_mode && !zero_mode && !bulk_on && s.selected_item().is_some_and(|it| it.thread_count > 1) {
         ctx_lbl = tooltip::cmd(ctx_lbl, &s.keymap, Command::ToggleExpandThread);
@@ -318,7 +317,7 @@ pub(super) fn toolbar(s: &AppState, i: &Ink) -> El {
         if s.inbox.forced_tooltip == Some("archive") {
             archive_btn = archive_btn.fill(i.hover).help_open(true);
         }
-        let is_unread = s.selected_item().is_some_and(|it| !it.meta.flags.seen);
+        let is_unread = if bulk_on { s.bulk_summary_stats().any_unread } else { s.selected_item().is_some_and(|it| !it.meta.flags.seen) };
         let unread_tip = if is_unread { "Mark read" } else { "Mark unread" };
         let reading_tip = if s.reader.reading_mode.is_some() { "Exit reading mode" } else { Command::ToggleReadingMode.label() };
         right_bar = right_bar
@@ -358,7 +357,11 @@ pub(super) fn toolbar(s: &AppState, i: &Ink) -> El {
 }
 
 fn star_button(s: &AppState, i: &Ink, has_msg: bool) -> El {
-    let on = s.selected_item().is_some_and(|it| it.meta.flags.flagged);
+    let on = if s.has_bulk_selection() {
+        !s.bulk_summary_stats().any_unstarred
+    } else {
+        s.selected_item().is_some_and(|it| it.meta.flags.flagged)
+    };
     let lbl = if on { "Unstar" } else { "Star" };
     let b = row()
         .key("star")

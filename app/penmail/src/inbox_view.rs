@@ -390,6 +390,124 @@ pub fn bulk_range_pos(
     }
 }
 
+/// Threshold above which select-all uses a query selection instead of materialising every row ID.
+pub const QUERY_SELECT_THRESHOLD: usize = 500;
+/// Chunk size for batched bulk actions so 10k+ operations run smoothly with a live progress pill.
+pub const BULK_BATCH_SIZE: usize = 200;
+
+/// Formats a non-negative count with thousands separators (e.g. `10,000`).
+pub fn format_thousands(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (k, ch) in s.chars().enumerate() {
+        if k > 0 && (s.len() - k).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Human-readable single-toast summary for a bulk action (e.g. `"Archived 37 threads"`).
+pub fn bulk_action_label(action: &pm_core::MailAction, n: usize) -> String {
+    let count = format_thousands(n);
+    let threads = if n == 1 { "thread" } else { "threads" };
+    match action {
+        pm_core::MailAction::MoveToRole { role: pm_core::MailboxRole::Archive } => format!("Archived {count} {threads}"),
+        pm_core::MailAction::MoveToRole { role: pm_core::MailboxRole::Trash } => format!("Moved {count} {threads} to Trash"),
+        pm_core::MailAction::MoveToRole { role: pm_core::MailboxRole::Inbox } => format!("Moved {count} {threads} to Inbox"),
+        pm_core::MailAction::MoveToRole { .. } | pm_core::MailAction::MoveTo { .. } | pm_core::MailAction::CopyThenArchive { .. } => {
+            format!("Moved {count} {threads}")
+        }
+        pm_core::MailAction::Seen { on: true } => format!("Marked {count} {threads} read"),
+        pm_core::MailAction::Seen { on: false } => format!("Marked {count} {threads} unread"),
+        pm_core::MailAction::Flagged { on: true } => format!("Starred {count} {threads}"),
+        pm_core::MailAction::Flagged { on: false } => format!("Unstarred {count} {threads}"),
+        pm_core::MailAction::Expunge => format!("Deleted {count} {threads}"),
+        pm_core::MailAction::Restore { .. } => format!("Restored {count} {threads}"),
+    }
+}
+
+/// Present-participle verb shown inside the live batch progress pill.
+pub fn bulk_action_verb(action: &pm_core::MailAction) -> &'static str {
+    match action {
+        pm_core::MailAction::MoveToRole { role: pm_core::MailboxRole::Archive } => "Archiving",
+        pm_core::MailAction::MoveToRole { role: pm_core::MailboxRole::Trash } => "Moving to Trash",
+        pm_core::MailAction::MoveToRole { .. } | pm_core::MailAction::MoveTo { .. } | pm_core::MailAction::CopyThenArchive { .. } => {
+            "Moving"
+        }
+        pm_core::MailAction::Seen { on: true } => "Marking read",
+        pm_core::MailAction::Seen { on: false } => "Marking unread",
+        pm_core::MailAction::Flagged { on: true } => "Starring",
+        pm_core::MailAction::Flagged { on: false } => "Unstarring",
+        pm_core::MailAction::Expunge => "Deleting",
+        pm_core::MailAction::Restore { .. } => "Restoring",
+    }
+}
+
+/// Query-backed selection used when selecting all visible rows (over large lists) or expanding to
+/// "Select all N in this folder" without materialising 10k+ row IDs in memory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BulkQuerySelection {
+    /// True once the user expands beyond the loaded window to select every matching row in the folder.
+    pub entire_folder: bool,
+    /// Total matching messages in the folder/filter/search query.
+    pub folder_total: usize,
+    /// Count of loaded visible rows covered by this query selection.
+    pub visible_count: usize,
+    /// Individual messages unchecked while in query-selection mode (O(1) toggle off).
+    pub excluded: HashSet<MessageId>,
+}
+
+/// Live progress pill state for batched bulk operations over large selections.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BulkProgress {
+    pub verb: String,
+    pub done: usize,
+    pub total: usize,
+}
+
+/// Kind of in-flight sample-mode batched bulk job.
+#[derive(Clone, Debug)]
+pub enum SampleBulkKind {
+    Action(pm_core::MailAction),
+    Snooze { until: i64, when: String },
+}
+
+/// In-flight sample-mode batched bulk operation, advanced in chunks by `poll` so 10k+ bulk
+/// actions stay responsive with a live progress pill and a single undo step.
+#[derive(Clone, Debug)]
+pub struct SampleBulkJob {
+    pub kind: SampleBulkKind,
+    pub ids: Vec<MessageId>,
+    pub cursor: usize,
+    pub total: usize,
+    pub what: String,
+    pub moved: bool,
+    pub snapshot: Vec<(usize, ListItem)>,
+}
+
+/// Per-account summary row for the floating bulk bar and reader summary pane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BulkAccountStat {
+    pub account_pos: usize,
+    pub account: AccountId,
+    pub color: u8,
+    pub count: usize,
+    /// Up to 3 distinct sender preview names for the reader breakdown table.
+    pub senders: Vec<String>,
+    pub extra_senders: usize,
+}
+
+/// Cached O(1)-read summary of the active bulk selection so 10k+ selections render inside the frame budget.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BulkSummaryStats {
+    pub total: usize,
+    pub accounts: Vec<BulkAccountStat>,
+    pub any_unread: bool,
+    pub any_unstarred: bool,
+}
+
 /// Groups all Package A inbox view state so `AppState` stays clean and merge-friendly.
 #[derive(Clone, Debug, Default)]
 pub struct InboxExtra {
@@ -423,9 +541,23 @@ pub struct InboxExtra {
     pub drop_target_folder: Option<MailboxId>,
     pub bulk_mode: bool,
     pub bulk_selected: Vec<MessageId>,
+    /// O(1) lookup set kept in sync with `bulk_selected`.
+    pub bulk_selected_set: HashSet<MessageId>,
+    /// Query-backed select-all state (avoids materialising 10k+ row IDs).
+    pub bulk_query: Option<BulkQuerySelection>,
     pub bulk_anchor: Option<usize>,
+    /// Moving head of Shift+arrow / Shift+J/K range selection.
+    pub bulk_focus: Option<usize>,
     pub bulk_range: Option<(usize, usize)>,
     pub bulk_range_note: Option<String>,
+    /// Precomputed summary for O(1) rendering of floating bar, toolbar, status bar, and reader.
+    pub bulk_stats: Option<BulkSummaryStats>,
+    /// Live batch progress pill while a large bulk operation runs.
+    pub bulk_progress: Option<BulkProgress>,
+    /// Chunked sample-mode bulk job stepped by `poll`.
+    pub bulk_job: Option<SampleBulkJob>,
+    /// Total matching messages in the current folder/search query beyond the loaded window.
+    pub folder_total: Option<usize>,
     pub snoozed_until: HashMap<MessageId, i64>,
     pub scheduled_drafts: Vec<pm_core::Draft>,
     pub snooze_anchor: Option<String>,
@@ -456,14 +588,54 @@ impl InboxExtra {
     }
 
     pub fn is_checked(&self, id: &MessageId) -> bool {
-        self.bulk_selected.contains(id)
+        if let Some(q) = &self.bulk_query {
+            return !q.excluded.contains(id);
+        }
+        if self.bulk_selected_set.len() == self.bulk_selected.len() {
+            self.bulk_selected_set.contains(id)
+        } else {
+            self.bulk_selected.contains(id)
+        }
+    }
+
+    pub fn bulk_count(&self) -> usize {
+        if let Some(q) = &self.bulk_query {
+            let base = if q.entire_folder { q.folder_total } else { q.visible_count };
+            base.saturating_sub(q.excluded.len())
+        } else {
+            self.bulk_selected.len()
+        }
+    }
+
+    pub fn has_bulk_selection(&self) -> bool {
+        self.bulk_count() > 0
+    }
+
+    pub fn is_bulk_active(&self) -> bool {
+        self.bulk_mode || self.has_bulk_selection()
+    }
+
+    pub fn all_visible_selected(&self, vis_len: usize) -> bool {
+        vis_len > 0
+            && match &self.bulk_query {
+                Some(q) => q.excluded.is_empty(),
+                None => self.bulk_selected.len() >= vis_len,
+            }
+    }
+
+    pub fn entire_folder_selected(&self) -> bool {
+        self.bulk_query.as_ref().is_some_and(|q| q.entire_folder && q.excluded.is_empty())
     }
 
     pub fn clear_bulk(&mut self) {
         self.bulk_selected.clear();
+        self.bulk_selected_set.clear();
+        self.bulk_query = None;
         self.bulk_anchor = None;
+        self.bulk_focus = None;
         self.bulk_range = None;
         self.bulk_range_note = None;
+        self.bulk_stats = None;
         self.bulk_mode = false;
     }
 

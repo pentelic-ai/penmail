@@ -58,6 +58,7 @@ fn scenes() -> &'static [Scene] {
         ("inbox-needs-reply", sample_inbox::inbox_needs_reply),
         ("inbox-account-filter", sample_inbox::inbox_account_filter),
         ("inbox-bulk-select", sample_inbox::inbox_bulk_select),
+        ("inbox-select-all", sample_inbox::inbox_select_all),
         ("inbox-snoozed", sample_inbox::inbox_snoozed),
         ("inbox-merged", sample_inbox::inbox_merged),
         ("inbox-sidebar-tree", sample_inbox::inbox_sidebar_tree),
@@ -821,6 +822,7 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         }
     }
     changed |= ui::toast::expire(s, tx);
+    changed |= s.tick_bulk_job(tx);
     changed |= motion::play_haptics(&mut s.fx, tx);
     changed |= motion::expire_copied(s, tx);
     changed |= onboarding::poll(s, now, tx);
@@ -835,7 +837,7 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
 
 fn sync_macos_chrome(s: &mut AppState) {
     let has_err = !s.sync_errors.is_empty();
-    let needs_reply = s.needs_reply_items().len() as u32;
+    let needs_reply = s.needs_reply_count_live();
     let badge = macos::dock::compute(s.macos.notify.dock_badge_mode, Some(needs_reply), s.unread, has_err);
     let badge_label = badge.label();
     if s.macos.last_dock_badge.as_ref() != Some(&badge_label) {

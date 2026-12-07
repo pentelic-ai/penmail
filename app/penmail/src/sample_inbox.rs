@@ -628,6 +628,144 @@ pub fn inbox_bulk_select(s: &mut AppState) {
     s.body = sample::body(&s.items[3]);
 }
 
+/// Scene `inbox-select-all` (Package T): ⌘A select-all over 37 visible threads across 8 accounts
+/// with "Select all 142 in this folder" prompt, row checkboxes, floating bulk bar, and summary pane.
+pub fn inbox_select_all(s: &mut AppState) {
+    init_base(s, [9, 4, 0, 6, 3, 2, 0, 0]);
+    let off = s.snooze_offset();
+    let mut items = vec![
+        mk_item(
+            &s.accounts,
+            3,
+            700,
+            "Mira Santos",
+            "mira@lakeside.example",
+            "Can't export case to PDF",
+            "Export spins on Q3 report, filing at 2pm.",
+            local_ts(4, 9, 41, off),
+            true,
+            false,
+            3,
+            true,
+        ),
+        mk_item(
+            &s.accounts,
+            1,
+            699,
+            "Stripe",
+            "payouts@stripe.example",
+            "Your payout of $4,218.40 is on the way",
+            "Expected Monday Dec 7 in account ending 4421.",
+            local_ts(4, 9, 12, off),
+            true,
+            false,
+            1,
+            false,
+        ),
+        mk_item(
+            &s.accounts,
+            0,
+            698,
+            "Jordan Lee · Brightwater Partners",
+            "jordan@brightwater.example",
+            "Re: Portal access for new team members",
+            "Two new team members start Monday, same role.",
+            local_ts(4, 8, 47, off),
+            true,
+            false,
+            5,
+            false,
+        ),
+        mk_item(
+            &s.accounts,
+            1,
+            697,
+            "Sam Okafor",
+            "sam@oakline.example",
+            "Invoice INV-2291 question",
+            "The October retainer shows twice on this invoice.",
+            local_ts(4, 8, 29, off),
+            true,
+            false,
+            2,
+            false,
+        ),
+        mk_item(
+            &s.accounts,
+            5,
+            696,
+            "Deploy bot",
+            "alerts@harbor.example",
+            "Deployment failed on harbor-web (main)",
+            "Build exited with code 1 in app/page.tsx:42.",
+            local_ts(3, 17, 12, off),
+            false,
+            false,
+            1,
+            false,
+        ),
+    ];
+    let extra_cast: [(usize, &str, &str, &str, &str); 8] = [
+        (0, "Theo Marsh", "theo@oakline.example", "Q4 roadmap sign-off", "Ready to lock milestones once billing review closes."),
+        (1, "Nina Okoro", "nina@lakeside.example", "Updated W-9 for Northwind", "Attached the revised tax form for next quarter."),
+        (
+            2,
+            "Alex Rivera",
+            "alex@northwind.example",
+            "Travel itinerary for Boston",
+            "Flight confirmation and hotel check-in details inside.",
+        ),
+        (
+            3,
+            "Mira Santos",
+            "mira@lakeside.example",
+            "Re: Filing export workaround",
+            "Splitting the exhibit bundle worked for the afternoon deadline.",
+        ),
+        (
+            4,
+            "Jordan Lee",
+            "jordan@brightwater.example",
+            "Customer onboarding checklist",
+            "Shared access links for the three pilot workspaces.",
+        ),
+        (5, "Resend", "hello@resend.example", "Domain harbor.example verified", "SPF, DKIM and return-path checks all passed."),
+        (6, "Sam Okafor", "sam@oakline.example", "Notes from Thursday sync", "Captured the follow-ups and owner assignments."),
+        (
+            7,
+            "Cloudflare",
+            "noreply@cloudflare.example",
+            "TLS certificate renewed",
+            "Edge certificate for lakeside.example renewed cleanly.",
+        ),
+    ];
+    for k in 0..32_usize {
+        let (acct, from, email, subj, snip) = extra_cast[k % extra_cast.len()];
+        let uid = 695 - k as u32;
+        let ts = local_ts(3, 16, 40, off) - (k as i64) * 3600;
+        items.push(mk_item(
+            &s.accounts,
+            acct,
+            uid,
+            from,
+            email,
+            &format!("{subj} #{}", k + 1),
+            snip,
+            ts,
+            k < 12,
+            k % 7 == 0,
+            if k % 4 == 0 { 2 } else { 1 },
+            k % 5 == 0,
+        ));
+    }
+    s.items = items;
+    s.sample_items = s.items.clone();
+    s.inbox.folder_total = Some(142);
+    s.selected = Some(0);
+    s.body = sample::body(&s.items[0]);
+    s.select_all_visible();
+}
+
 /// Frame `inbox-05-snoozed-scheduled`: 6 snoozed threads across 3 return groups + row-anchored snooze popover.
 pub fn inbox_snoozed(s: &mut AppState) {
     init_base(s, [9, 4, 0, 6, 3, 2, 0, 0]);

@@ -1255,3 +1255,45 @@ fn inbox_zero_stats_archived_today_and_median_reply() {
     // Median of [300, 840, 3600] is 840s (14m).
     assert_eq!(s.median_reply_secs(midnight - 30 * 86_400).unwrap(), Some(840));
 }
+
+#[test]
+fn count_list_and_paginated_ids_support_subfilters_and_search() {
+    let mut s = Store::open_in_memory().unwrap();
+    let a1 = account("a1", "support@fernhill.example");
+    let a2 = account("a2", "billing@northwind.example");
+    s.upsert_account(&a1).unwrap();
+    s.upsert_account(&a2).unwrap();
+    s.upsert_mailbox(&inbox("a1")).unwrap();
+    s.upsert_mailbox(&inbox("a2")).unwrap();
+
+    let mut batch = Vec::new();
+    for k in 0..12_u32 {
+        let acc = if k % 2 == 0 { "a1" } else { "a2" };
+        let mut m =
+            msg(acc, k + 1, &format!("Quarterly report {k}"), &format!("q{k}@lakeside.example"), &[], 1_700_000_000 + i64::from(k) * 60);
+        m.flags.seen = k >= 5;
+        m.has_attachments = k % 3 == 0;
+        batch.push(m);
+    }
+    s.upsert_messages(&mut batch).unwrap();
+
+    let all_sub = ListSubfilter::default();
+    assert_eq!(s.count_list(&ListFilter::AllInboxes, &all_sub).unwrap(), 12);
+    let page1 = s.list_ids(&ListFilter::AllInboxes, &all_sub, 0, 5).unwrap();
+    let page2 = s.list_ids(&ListFilter::AllInboxes, &all_sub, 5, 5).unwrap();
+    let page3 = s.list_ids(&ListFilter::AllInboxes, &all_sub, 10, 5).unwrap();
+    assert_eq!((page1.len(), page2.len(), page3.len()), (5, 5, 2));
+
+    let unread_sub = ListSubfilter { unread_only: true, ..Default::default() };
+    assert_eq!(s.count_list(&ListFilter::AllInboxes, &unread_sub).unwrap(), 5);
+    assert_eq!(s.list_ids(&ListFilter::AllInboxes, &unread_sub, 0, 10).unwrap().len(), 5);
+
+    let acct_sub = ListSubfilter { accounts: vec![a1.id.clone()], ..Default::default() };
+    assert_eq!(s.count_list(&ListFilter::AllInboxes, &acct_sub).unwrap(), 6);
+
+    let q = query::parse("Quarterly");
+    assert_eq!(s.count_search_at(&q, 1_700_010_000, &[]).unwrap(), 12);
+    assert_eq!(s.count_search_at(&q, 1_700_010_000, std::slice::from_ref(&a2.id)).unwrap(), 6);
+    let s_ids = s.search_ids_at(&q, 1_700_010_000, &[a2.id], 2, 3).unwrap();
+    assert_eq!(s_ids.len(), 3);
+}
