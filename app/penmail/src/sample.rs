@@ -1155,3 +1155,195 @@ pub fn reading_09(s: &mut AppState) {
     };
     s.reader.quick_look = Some(QuickLook::open(0, 4, vec![page1, page2]));
 }
+
+/// `reading-long-thread-html`: long 12-message thread with an on-device AI summary card,
+/// 11 collapsed earlier messages, quick-reply chips, and an expanded HTML last message.
+/// Exercises native WKWebView clipping against the scroll viewport, quick-reply bar, docked
+/// reply bar, and bottom status bar.
+pub fn reading_long_thread_html(s: &mut AppState) {
+    use crate::ai::ThreadSummaryState;
+    use crate::reader_state::HtmlCanvasPreview;
+    use pm_ai::{Availability, ThreadSummary};
+    inbox(s);
+    s.select(0);
+    if let Some(it) = s.items.get_mut(0) {
+        it.thread_count = 12;
+        it.meta.from = Some(Address::new(Some("Mira Santos"), "mira@lakeside.example"));
+        it.meta.to = vec![Address::new(None, "alex@northwind.example")];
+        it.meta.cc = vec![Address::new(None, "jordan@brightwater.example"), Address::new(None, "sam@harbor.example")];
+        it.meta.subject = "Re: Q4 portal cutover schedule and settlement summary".into();
+        it.meta.snippet = "Final HTML settlement sheet and cutover checklist attached inline below.".into();
+        it.meta.flags.seen = true;
+    }
+    let msg_id = s.items[0].meta.id.clone();
+    let base_meta = s.items[0].meta.clone();
+    let mk_earlier = |n: u32, name: &str, email: &str, snippet: &str, hours_ago: i64| MessageMeta {
+        id: MessageId::new(format!("{msg_id}-long-{n}")),
+        from: Some(Address::new(Some(name), email)),
+        to: vec![Address::new(None, "alex@northwind.example")],
+        snippet: snippet.into(),
+        date: NOW - hours_ago * 3_600,
+        ..base_meta.clone()
+    };
+
+    let earlier = vec![
+        mk_earlier(
+            1,
+            "Jordan Lee",
+            "jordan@brightwater.example",
+            "Opening the Q4 cutover thread so legal, billing, and ops stay synced.",
+            96,
+        ),
+        mk_earlier(2, "You", "alex@northwind.example", "Confirmed Monday 07:00 EST maintenance window with zero-downtime failover.", 88),
+        mk_earlier(
+            3,
+            "Mira Santos",
+            "mira@lakeside.example",
+            "Lakeside exhibits queue is cleared; only the Q3 archive export remains.",
+            79,
+        ),
+        mk_earlier(
+            4,
+            "Sam Okafor",
+            "sam@harbor.example",
+            "Harbor webhook signing keys rotated in staging and verified against replay.",
+            71,
+        ),
+        mk_earlier(
+            5,
+            "Theo Marsh",
+            "theo@cedar.example",
+            "DNS TTL lowered to 60s across northwind.example and fernhill.example zones.",
+            62,
+        ),
+        mk_earlier(
+            6,
+            "Nina Okoro",
+            "nina@harbor.example",
+            "Load test passed at 4,200 concurrent IMAP sessions with p99 latency at 48ms.",
+            54,
+        ),
+        mk_earlier(
+            7,
+            "Jordan Lee",
+            "jordan@brightwater.example",
+            "Brightwater partners signed off on the 16 named seats and audit export.",
+            45,
+        ),
+        mk_earlier(8, "You", "alex@northwind.example", "Shared the dry-run checklist and rollback script in the release channel.", 36),
+        mk_earlier(9, "Sam Okafor", "sam@harbor.example", "Invoice #NW-4092 reconciled; awaiting final net settlement breakdown.", 22),
+        mk_earlier(
+            10,
+            "Theo Marsh",
+            "theo@cedar.example",
+            "TLS certificates renewed and OCSP stapling verified on eu-west and us-east.",
+            12,
+        ),
+        mk_earlier(
+            11,
+            "Nina Okoro",
+            "nina@harbor.example",
+            "Green light from infrastructure; Mira is posting the final HTML summary next.",
+            4,
+        ),
+    ];
+
+    let html_body = "\
+<div style=\"background:#ffffff;color:#111111;padding:24px 28px;font-family:-apple-system,BlinkMacSystemFont,'Inter',sans-serif;line-height:1.55\">\
+  <div style=\"display:flex;justify-content:space-between;align-items:center;padding-bottom:14px;border-bottom:1px solid #e4e4e4\">\
+    <strong style=\"font-size:17px;color:#3b5cf6;letter-spacing:-0.02em\">Lakeside Ops</strong>\
+    <span style=\"font-family:monospace;font-size:12px;color:#6b6b6b\">Cutover #Q4-2026-12</span>\
+  </div>\
+  <h2 style=\"margin:18px 0 8px;font-size:22px;font-weight:600;color:#111111\">Final Q4 Cutover &amp; Settlement Sheet</h2>\
+  <p style=\"margin:0 0 16px;font-size:14px;color:#3a3a3a\">All eleven pre-flight items are complete across Northwind, Lakeside, Brightwater, and Harbor. Please confirm the settlement breakdown below before 17:00 EST so billing can release the batch.</p>\
+  <table style=\"width:100%;border-collapse:collapse;font-size:14px;margin:16px 0\">\
+    <thead>\
+      <tr style=\"border-bottom:2px solid #d2d2d2;text-align:left;color:#6b6b6b;font-family:monospace;font-size:12px\">\
+        <th style=\"padding:8px 0\">WORKSTREAM</th><th style=\"padding:8px 0\">OWNER</th><th style=\"padding:8px 0;text-align:right\">AMOUNT</th>\
+      </tr>\
+    </thead>\
+    <tbody>\
+      <tr style=\"border-bottom:1px solid #e4e4e4\"><td style=\"padding:10px 0\">Managed Portal Seats (16 named)</td><td style=\"padding:10px 0;color:#6b6b6b\">Jordan Lee</td><td style=\"padding:10px 0;text-align:right;font-family:monospace\">$6,400.00</td></tr>\
+      <tr style=\"border-bottom:1px solid #e4e4e4\"><td style=\"padding:10px 0\">Archive Export &amp; Verification</td><td style=\"padding:10px 0;color:#6b6b6b\">Mira Santos</td><td style=\"padding:10px 0;text-align:right;font-family:monospace\">$1,850.00</td></tr>\
+      <tr style=\"border-bottom:1px solid #e4e4e4\"><td style=\"padding:10px 0\">Harbor Inbound Webhook Cluster</td><td style=\"padding:10px 0;color:#6b6b6b\">Sam Okafor</td><td style=\"padding:10px 0;text-align:right;font-family:monospace\">$940.00</td></tr>\
+      <tr style=\"border-bottom:1px solid #e4e4e4\"><td style=\"padding:10px 0\">DNS Cutover &amp; TLS Verification</td><td style=\"padding:10px 0;color:#6b6b6b\">Theo Marsh</td><td style=\"padding:10px 0;text-align:right;font-family:monospace\">$420.00</td></tr>\
+      <tr style=\"border-bottom:1px solid #d2d2d2\"><td style=\"padding:10px 0\">Staging Load-Test Credit</td><td style=\"padding:10px 0;color:#6b6b6b\">Nina Okoro</td><td style=\"padding:10px 0;text-align:right;font-family:monospace;color:#6b6b6b\">-$310.00</td></tr>\
+      <tr><td style=\"padding:12px 0;font-weight:600\">Net Q4 Settlement</td><td style=\"padding:12px 0;color:#6b6b6b\">billing@northwind.example</td><td style=\"padding:12px 0;text-align:right;font-family:monospace;font-weight:600\">$9,300.00</td></tr>\
+    </tbody>\
+  </table>\
+  <div style=\"margin:18px 0;padding:14px 16px;background:#f5f5f5;border:1px solid #e4e4e4\">\
+    <div style=\"font-family:monospace;font-size:11px;text-transform:uppercase;color:#6b6b6b;margin-bottom:6px\">Rollback &amp; Verification Notes</div>\
+    <p style=\"margin:0 0 8px;font-size:13px;color:#3a3a3a\">1. Primary IMAP and Graph sync remain live throughout DNS propagation; dual-write stays enabled for 24 hours after cutover.</p>\
+    <p style=\"margin:0 0 8px;font-size:13px;color:#3a3a3a\">2. Automated smoke checks run every 60 seconds against us-east and eu-west gateways with instant fallback to standby pods.</p>\
+    <p style=\"margin:0;font-size:13px;color:#3a3a3a\">3. Post-cutover audit logs archive automatically to the client-owned encrypted vault with zero remote telemetry.</p>\
+  </div>\
+  <p style=\"margin:16px 0;font-size:14px;color:#3a3a3a\">Reply with confirmation or open the live cutover dashboard at <a href=\"https://status.lakeside.example/cutover/q4-2026\">status.lakeside.example/cutover/q4-2026</a>.</p>\
+  <div style=\"margin-top:20px;padding-top:12px;border-top:1px solid #e4e4e4;display:flex;justify-content:space-between;font-size:12px;color:#6b6b6b\">\
+    <span>Lakeside Operations · Automated Settlement Dispatch</span>\
+    <span style=\"font-family:monospace\">Ref NW-4092 · Verified</span>\
+  </div>\
+</div>";
+
+    s.body = Body {
+        id: Some(msg_id.clone()),
+        html: Some(html_body.into()),
+        text: Some(
+            "Final Q4 Cutover & Settlement Sheet ($9,300.00 net). All 11 pre-flight items are complete across Northwind, Lakeside, Brightwater, and Harbor.".into(),
+        ),
+        blocked_images: 0,
+        earlier,
+    };
+
+    s.reader.reset_for_message();
+    s.reader.auth = Some(pm_core::AuthResults::from_verdicts(Some("pass"), Some("pass"), Some("pass")));
+    s.reader.route_provider_override = Some("Microsoft 365".into());
+    s.reader.toolbar_label_override = Some("Thread · 12 messages · HTML".into());
+
+    s.ai.availability = Availability::Available;
+    s.ai.enabled = true;
+    s.ai.summary_open = true;
+    s.ai.summary_collapsed = false;
+    s.ai.summaries.insert(
+        msg_id,
+        ThreadSummaryState::Ready(ThreadSummary {
+            bullets: vec![
+                "11 earlier updates confirm DNS TTL (60s), TLS renewals, and load tests passed.".into(),
+                "Mira posted the final HTML Q4 settlement sheet totaling $9,300.00 net.".into(),
+                "Sign-off needed before 17:00 EST ahead of Monday's 07:00 EST cutover.".into(),
+            ],
+            quick_replies: vec![
+                "Approved, release settlement".into(),
+                "Hold pending audit log check".into(),
+                "Confirmed for 07:00 cutover".into(),
+            ],
+        }),
+    );
+
+    // In `--snap` headless screenshots there is no live WKWebView; draw the canvas preview so the
+    // shot shows the HTML card clipped inside the long thread. In `cargo test` and live windows
+    // (`!rune::is_headless()`), keep `html_preview = None` so `reader-slot` and WKWebView mount.
+    if rune::is_headless() {
+        s.reader.html_preview = Some(HtmlCanvasPreview {
+            brand: "lake".into(),
+            ref_id: "Cutover #Q4-2026-12".into(),
+            blocked_banner_name: None,
+            blocked_banner_dims: None,
+            eyebrow: "Net Q4 Settlement · billing@northwind.example".into(),
+            amount: "$9,300.00".into(),
+            status_pill: "Ready for sign-off".into(),
+            intro: "All eleven pre-flight items are complete across Northwind, Lakeside, Brightwater, and Harbor.".into(),
+            ledger: vec![
+                ("Managed Portal Seats (16 named)".into(), "$6,400.00".into(), false),
+                ("Archive Export & Verification".into(), "$1,850.00".into(), false),
+                ("Harbor Webhook Cluster & DNS Cutover".into(), "$1,360.00".into(), false),
+                ("Staging Load-Test Credit".into(), "-$310.00".into(), false),
+                ("Net Q4 Settlement".into(), "$9,300.00".into(), true),
+            ],
+            cta_label: "Open cutover dashboard".into(),
+            cta_url: "https://status.lakeside.example/cutover/q4-2026".into(),
+            trace_id: "Ref NW-4092 · Verified".into(),
+            footer_left: "Lakeside Operations · Automated Settlement Dispatch".into(),
+            footer_right: "Cutover checklist · Support".into(),
+        });
+    }
+}

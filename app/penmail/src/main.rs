@@ -622,6 +622,7 @@ fn scenes() -> &'static [Scene] {
         ("reading-05", sample::reading_05),
         ("reading-06", sample::reading_06),
         ("reading-09", sample::reading_09),
+        ("reading-long-thread-html", sample::reading_long_thread_html),
         ("onboarding-welcome", onboarding::samples::welcome),
         ("onboarding-providers", onboarding::samples::providers),
         ("onboarding-reconnect", onboarding::samples::reconnect),
@@ -829,37 +830,16 @@ fn poll_reader(s: &mut AppState) -> bool {
     #[cfg(target_os = "macos")]
     {
         // Show the selected message's HTML in the webview once per selection; hide the webview
-        // under sheets and when there's no HTML to show.
-        let compose_blocks_reader = s.compose.as_ref().is_some_and(|c| c.surface != compose::ComposeSurface::Inline && !c.window_detached);
-        let want = if s.phase == Phase::Inbox
-            && !onboarding::covers_reader(s)
-            && s.sheet.is_none()
-            && !compose_blocks_reader
-            && s.limit.is_none()
-            && !s.confirm_sign_out
-            && !s.vault.needs_screen()
-            && s.approval.is_none()
-            && s.reader.reading_mode.is_none()
-            && s.reader.quick_look.is_none()
-            && !s.reader.overflow_open
-            && s.triage.is_none()
-            && !s.search_ui.open
-            && s.account_hud.is_none()
-            && s.palette.is_none()
-            && !s.shortcuts
-            && s.macos.context_menu.is_none()
-            && s.macos.drag.row.is_none()
-            && !s.macos.menubar.preview
-        {
-            s.body.html.as_ref().and(s.body.id.clone())
-        } else {
-            None
-        };
+        // under sheets, menus, and popovers or when there is no HTML to show.
+        let want = if reader_state::reader_webview_should_show(s) { s.body.id.clone() } else { None };
         let theme = reader_theme(s.is_dark());
         pm_render::reader::set_theme(theme);
         let allow_remote = s.remote_images_allowed();
         pm_render::reader::set_visible(want.is_some());
         if want.is_some() && (s.shown != want || s.shown_theme != Some(theme) || s.reader.shown_allow_remote != allow_remote) {
+            if s.shown != want {
+                s.reader.html_content_height = None;
+            }
             if let Some(html) = &s.body.html {
                 pm_render::reader::load_body_with_remote_images(html, theme, allow_remote);
             }
@@ -1028,6 +1008,17 @@ fn main() -> std::process::ExitCode {
     #[cfg(target_os = "macos")]
     {
         let handle = app.handle();
+        let height_handle = app.handle();
+        pm_render::reader::install_content_height_handler(move |h| {
+            height_handle.update(move |s: &mut AppState, _| {
+                if s.body.html.is_some() {
+                    let clamped = h.clamp(reader_state::HTML_SLOT_MIN_H, reader_state::HTML_SLOT_MAX_H);
+                    if s.reader.html_content_height.is_none_or(|prev| (prev - clamped).abs() >= 1.0) {
+                        s.reader.html_content_height = Some(clamped);
+                    }
+                }
+            });
+        });
         pm_render::reader::install_key_monitor(move |_| {
             handle.update(|s: &mut AppState, tx: &mut Tx| {
                 s.reader_focused = false;
@@ -1052,9 +1043,10 @@ fn main() -> std::process::ExitCode {
             })
             .on_frame_drawn(|rt| {
                 pm_render::reader::set_theme(reader_theme(rt.state.effective_dark(rt.env.system_dark)));
+                let clip = reader_state::compute_reader_clip(|k| rt.presented(k));
                 match rt.presented("reader-slot") {
-                    Some((r, _)) => pm_render::reader::set_frame(r),
-                    None => pm_render::reader::set_frame([0.0; 4]),
+                    Some((r, _)) => pm_render::reader::set_frame(r, clip),
+                    None => pm_render::reader::set_frame([0.0; 4], [0.0; 4]),
                 }
             });
     }

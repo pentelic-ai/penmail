@@ -3213,3 +3213,242 @@ fn welcome_waiting_open_again_rotates_attempt_and_esc_cancels() {
     assert_eq!(ui.state.sign_in_seq, 0);
     assert!(ui.state.sign_in_url.is_empty());
 }
+
+#[test]
+fn o_long_thread_html_clips_slot_above_quick_replies_docked_and_status() {
+    let mut rt = rt(crate::sample::reading_long_thread_html);
+    settle(&mut rt);
+
+    // 11 collapsed earlier messages + AI summary + quick replies + docked bar + HTML slot.
+    assert_eq!(rt.state.body.earlier.len(), 11);
+    assert!(rt.state.body.html.is_some());
+    assert!(crate::reader_state::reader_webview_should_show(&rt.state));
+
+    let (slot, _) = rt.presented("reader-slot").expect("reader-slot presented");
+    let (scroll, _) = rt.presented("reader-scroll").expect("reader-scroll presented");
+    let (quick, _) = rt.presented("ai-quick-replies").expect("ai-quick-replies presented");
+    let (docked_stack, _) = rt.presented("reader-docked-stack").expect("reader-docked-stack presented");
+    let (docked_slot, _) = rt.presented("reader-docked-slot").expect("reader-docked-slot presented");
+    let (status, _) = rt.presented("status").expect("status bar presented");
+    let (toolbar, _) = rt.presented("toolbar").expect("toolbar presented");
+    let (sidebar, _) = rt.presented("sidebar").expect("sidebar presented");
+    let (list, _) = rt.presented("list").expect("list presented");
+
+    // Reproduces the reported long-thread geometry: the unclipped slot runs past the scroll viewport.
+    assert!(
+        slot[1] + slot[3] > scroll[1] + scroll[3],
+        "expected long-thread HTML slot bottom ({}) to extend past reader-scroll bottom ({})",
+        slot[1] + slot[3],
+        scroll[1] + scroll[3]
+    );
+
+    let clip = crate::reader_state::compute_reader_clip(|k| rt.presented(k));
+    assert!(clip[2] > 100.0 && clip[3] > 100.0, "expected non-empty reader clip rect, got {clip:?}");
+
+    let clip_left = clip[0];
+    let clip_top = clip[1];
+    let clip_bottom = clip[1] + clip[3];
+    assert!(clip_top >= toolbar[1] + toolbar[3] - 0.5, "clip top {clip_top} overlaps toolbar bottom {}", toolbar[1] + toolbar[3]);
+    assert!(clip_left >= sidebar[0] + sidebar[2] - 0.5, "clip left {clip_left} overlaps sidebar right {}", sidebar[0] + sidebar[2]);
+    assert!(clip_left >= list[0] + list[2] - 0.5, "clip left {clip_left} overlaps list right {}", list[0] + list[2]);
+    assert!(clip_bottom <= scroll[1] + scroll[3] + 0.5, "clip bottom {clip_bottom} exceeds reader-scroll bottom {}", scroll[1] + scroll[3]);
+    assert!(clip_bottom <= quick[1] + 0.5, "clip bottom {clip_bottom} overlaps quick replies top {}", quick[1]);
+    assert!(clip_bottom <= docked_stack[1] + 0.5, "clip bottom {clip_bottom} overlaps docked stack top {}", docked_stack[1]);
+    assert!(clip_bottom <= docked_slot[1] + 0.5, "clip bottom {clip_bottom} overlaps docked slot top {}", docked_slot[1]);
+    assert!(clip_bottom <= status[1] + 0.5, "clip bottom {clip_bottom} overlaps status bar top {}", status[1]);
+
+    // Visible clipped container rect stays strictly inside `clip` (or hides if entirely below it).
+    let vis = crate::reader_state::intersect_rect(slot, clip);
+    if vis[2] > 0.0 && vis[3] > 0.0 {
+        assert!(vis[1] + vis[3] <= quick[1] + 0.5, "visible webview bottom {} overlaps quick replies {}", vis[1] + vis[3], quick[1]);
+        assert!(
+            vis[1] + vis[3] <= docked_slot[1] + 0.5,
+            "visible webview bottom {} overlaps docked slot {}",
+            vis[1] + vis[3],
+            docked_slot[1]
+        );
+        assert!(vis[1] + vis[3] <= status[1] + 0.5, "visible webview bottom {} overlaps status {}", vis[1] + vis[3], status[1]);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(frames) = pm_render::reader::compute_view_frames(slot, clip) {
+        assert!(frames.container[1] + frames.container[3] <= quick[1] + 0.5);
+        assert!(frames.container[1] + frames.container[3] <= status[1] + 0.5);
+        assert!((frames.container[1] + frames.web[1] - slot[1]).abs() < 0.01);
+    }
+
+    // Quick-reply chip remains clickable while the long HTML thread is open.
+    click(&mut rt, "ai-quick-reply-1");
+    settle(&mut rt);
+    assert!(rt.state.compose.is_some(), "clicking quick-reply chip should open inline reply");
+}
+
+#[test]
+fn o_scrolling_long_thread_syncs_clip_and_hides_offscreen_slot() {
+    let mut rt = rt(crate::sample::reading_long_thread_html);
+    settle(&mut rt);
+
+    // Simulate the WebKit layout probe reporting a long 1100 pt HTML body after initial load.
+    rt.update(|s, _| {
+        s.reader.html_content_height = Some(1100.0);
+    });
+    settle(&mut rt);
+
+    let (slot_top, _) = rt.presented("reader-slot").expect("reader-slot");
+    let clip = crate::reader_state::compute_reader_clip(|k| rt.presented(k));
+    assert!((slot_top[3] - 1100.0).abs() < 1.0, "slot should adopt measured content height, got {}", slot_top[3]);
+
+    // When scrolled down so the slot moves up into the viewport and past the top edge,
+    // the webview stays clipped to both top and bottom of `reader-scroll`.
+    let cx = clip[0] + clip[2] * 0.5;
+    let cy = clip[1] + clip[3] * 0.5;
+    for _ in 0..24 {
+        rt.wheel(cx, cy, -60.0);
+        rt.frame(1.0 / 60.0);
+    }
+    settle(&mut rt);
+
+    let (slot_mid, _) = rt.presented("reader-slot").expect("reader-slot after scroll");
+    assert!(slot_mid[1] < slot_top[1] - 200.0, "scrolling reader should move reader-slot upward ({} -> {})", slot_top[1], slot_mid[1]);
+    let clip_mid = crate::reader_state::compute_reader_clip(|k| rt.presented(k));
+    #[cfg(target_os = "macos")]
+    {
+        let frames = pm_render::reader::compute_view_frames(slot_mid, clip_mid).expect("visible after scroll");
+        assert!(frames.container[1] >= clip_mid[1] - 0.5, "container top must not cross toolbar");
+        assert!(frames.container[1] + frames.container[3] <= clip_mid[1] + clip_mid[3] + 0.5, "container bottom must stay inside clip");
+        if slot_mid[1] < clip_mid[1] {
+            assert!(frames.web[1] < 0.0, "webview y offset should be negative when top is scrolled above clip");
+            assert!((frames.container[1] + frames.web[1] - slot_mid[1]).abs() < 0.01);
+        }
+    }
+
+    // Slot pushed completely below or above viewport hides cleanly (`None`).
+    #[cfg(target_os = "macos")]
+    {
+        let below_slot = [slot_top[0], clip[1] + clip[3] + 24.0, slot_top[2], slot_top[3]];
+        assert!(pm_render::reader::compute_view_frames(below_slot, clip).is_none());
+        let above_slot = [slot_top[0], clip[1] - slot_top[3] - 24.0, slot_top[2], slot_top[3]];
+        assert!(pm_render::reader::compute_view_frames(above_slot, clip).is_none());
+    }
+}
+
+#[test]
+fn o_overlays_never_sit_under_webview() {
+    let mut rt = rt(|s| {
+        crate::sample::reading_long_thread_html(s);
+        s.clock_now = Some(crate::sample::now());
+    });
+    settle(&mut rt);
+    rt.update(|s, _| {
+        s.reader.html_content_height = Some(900.0);
+    });
+    settle(&mut rt);
+
+    // 1. Expanded docked inline composer: webview stays visible (clipped above expanded composer).
+    press(&mut rt, Key::Text("r".into()));
+    settle(&mut rt);
+    assert!(crate::reader_state::reader_webview_should_show(&rt.state));
+    let (expanded, _) = rt.presented("inline-slot-expanded").expect("expanded inline composer");
+    let clip_expanded = crate::reader_state::compute_reader_clip(|k| rt.presented(k));
+    assert!(
+        clip_expanded[1] + clip_expanded[3] <= expanded[1] + 0.5,
+        "clip bottom {} must stay above expanded inline composer top {}",
+        clip_expanded[1] + clip_expanded[3],
+        expanded[1]
+    );
+
+    // 2. Inline composer floating popovers (From picker, Schedule send) hide the webview.
+    rt.update(|s, _| {
+        s.compose.as_mut().expect("compose").from_open = true;
+    });
+    assert!(!crate::reader_state::reader_webview_should_show(&rt.state));
+    rt.update(|s, _| {
+        let c = s.compose.as_mut().expect("compose");
+        c.from_open = false;
+        c.later_open = true;
+    });
+    assert!(!crate::reader_state::reader_webview_should_show(&rt.state));
+    rt.update(|s, _| {
+        s.compose = None;
+    });
+    settle(&mut rt);
+
+    // 3. Triage undo toast: clip excludes the toast rect so it never sits under the webview.
+    rt.update(|s, _| {
+        s.ai.summary_open = false;
+        s.toast("Archived · Lakeside Ops");
+    });
+    settle(&mut rt);
+    let (toast_layer, _) = rt.presented("triage-toast-layer").expect("triage toast layer");
+    let clip_toast = crate::reader_state::compute_reader_clip(|k| rt.presented(k));
+    assert!(
+        clip_toast[1] + clip_toast[3] <= toast_layer[1] + 0.5,
+        "clip bottom {} must not cover triage undo toast top {}",
+        clip_toast[1] + clip_toast[3],
+        toast_layer[1]
+    );
+
+    // 4. Drag-copy progress pill: clip excludes `copy-progress`.
+    rt.update(|s, _| {
+        s.fx.toast = None;
+        let src = s.items[0].clone();
+        s.macos.copy_progress = Some(crate::macos::drag::CopyProgress {
+            op_id: None,
+            source_email: src.account_email,
+            source_color: src.account_color,
+            dest_label: "billing / Invoices".into(),
+            dest_color: Some(2),
+            stage: crate::macos::drag::CopyStage::Queued,
+            done_text: "Copied".into(),
+        });
+    });
+    settle(&mut rt);
+    let (copy_pill, _) = rt.presented("copy-progress").expect("copy progress pill");
+    let clip_copy = crate::reader_state::compute_reader_clip(|k| rt.presented(k));
+    assert!(
+        clip_copy[1] + clip_copy[3] <= copy_pill[1] + 0.5,
+        "clip bottom {} must not cover drag-copy pill top {}",
+        clip_copy[1] + clip_copy[3],
+        copy_pill[1]
+    );
+
+    // 5. Offline queued toast: clip excludes `offline-toast`.
+    rt.update(|s, _| {
+        s.macos.copy_progress = None;
+        s.sys.offline_toast = Some("Reply queued offline".into());
+    });
+    settle(&mut rt);
+    let (off_toast, _) = rt.presented("offline-toast").expect("offline toast");
+    let clip_off = crate::reader_state::compute_reader_clip(|k| rt.presented(k));
+    assert!(
+        clip_off[1] + clip_off[3] <= off_toast[1] + 0.5,
+        "clip bottom {} must not cover offline toast top {}",
+        clip_off[1] + clip_off[3],
+        off_toast[1]
+    );
+
+    // 6. Modal sheets & overflow menus hide the webview.
+    rt.update(|s, _| {
+        s.sys.offline_toast = None;
+        s.reader.overflow_open = true;
+    });
+    assert!(!crate::reader_state::reader_webview_should_show(&rt.state));
+    rt.update(|s, _| {
+        s.reader.overflow_open = false;
+        s.shortcuts = true;
+    });
+    assert!(!crate::reader_state::reader_webview_should_show(&rt.state));
+    rt.update(|s, _| {
+        s.shortcuts = false;
+        s.sys.cert_inspect = Some(crate::system::TlsIssue {
+            account: s.accounts[0].id.clone(),
+            host: "imap.northwind.example".into(),
+            port: 993,
+            presented_sha256: "AA:BB:CC".into(),
+            pinned_sha256: None,
+            self_signed: true,
+            cert_summary: "CN=imap.northwind.example".into(),
+            detail: "Self-signed certificate".into(),
+        });
+    });
+    assert!(!crate::reader_state::reader_webview_should_show(&rt.state));
+}
