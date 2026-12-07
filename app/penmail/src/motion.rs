@@ -471,6 +471,9 @@ pub const DRAG_FLOAT: &[Beat] =
 pub const DROP_GLOW: &[Beat] =
     &[Beat::new(0.0).opacity(1.0), Beat::new(0.9).opacity(0.78).easing(EASE_IN_OUT), Beat::new(1.8).opacity(1.0).easing(EASE_IN_OUT)];
 
+/// Continuous clockwise 360-degree spin for the plan Refresh icon while fetching (900 ms linear).
+pub const SPIN_ICON: &[Beat] = &[Beat::new(0.0).rotate(0.0), Beat::new(0.9).rotate(std::f32::consts::TAU).easing(Easing::LINEAR)];
+
 /// Runs a repeating keyframe loop on `e`.
 pub fn looped(e: El, beats: &'static [Beat]) -> El {
     e.sequence(Sequence::new(beats).repeating())
@@ -508,7 +511,8 @@ pub enum RowExit {
     Fold,
 }
 
-/// The undo toast after a triage action (`arch-toast`, canvas `Toast`).
+/// The bottom-centre toast: either a triage undo toast (`undoable = true`) or a calm status note
+/// (`undoable = false`, e.g. plan change confirmation).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Toast {
     pub text: String,
@@ -518,6 +522,8 @@ pub struct Toast {
     pub shown: i64,
     /// The action it belongs to (keys its entrance).
     pub seq: u64,
+    /// Shows "Undo ⌘Z" and countdown ring when true; calm check confirmation when false.
+    pub undoable: bool,
 }
 
 /// One-shot motion cues the latest action left for the view: which row pops what. Each carries

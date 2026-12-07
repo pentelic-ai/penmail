@@ -104,7 +104,7 @@ pub fn sheet(s: &AppState, i: &Ink) -> [El; 2] {
     }
     actions = actions.child(button(i, "limit-upgrade", "Upgrade in browser", None, Tone::Ink, Size::Md).default_button().on_press(
         |s: &mut AppState| {
-            crate::worker::open_checkout(s.me.is_some());
+            s.open_billing_checkout();
             close(s);
         },
     ));

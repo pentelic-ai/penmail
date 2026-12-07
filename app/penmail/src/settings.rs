@@ -131,7 +131,7 @@ impl Section {
             Self::Account => &[
                 ("Sign-in methods", "sign in apple email code two-step verification"),
                 ("Encrypted sync & recovery key", "recovery key setup sync encrypted"),
-                ("Plan usage & billing", "plan free plus polar upgrade subscription"),
+                ("Plan usage & billing", "plan free plus polar upgrade subscription refresh"),
                 ("Sign out & delete account", "session sign out delete account"),
             ],
             Self::Devices => &[
@@ -139,7 +139,7 @@ impl Section {
                 ("Signed-out devices", "signed out removed last 30 days"),
                 ("Approve new devices", "approve new devices 6-digit code"),
             ],
-            Self::Plan => &[("Compare Free & Plus", "plan pricing free plus founder 0.99 4.99 polar")],
+            Self::Plan => &[("Compare Free & Plus", "plan pricing free plus founder 0.99 4.99 polar refresh")],
         }
     }
 

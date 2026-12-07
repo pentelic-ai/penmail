@@ -99,10 +99,10 @@ pub(super) fn plan(s: &AppState, i: &Ink) -> El {
                 .gap(6.0)
                 .child(if plus {
                     button(i, "plan-manage", "Manage subscription", None, Tone::Ghost, Size::Md)
-                        .on_press(|_: &mut AppState| crate::worker::open_portal())
+                        .on_press(|s: &mut AppState| s.open_billing_portal())
                 } else {
                     button(i, "plan-upgrade", "Upgrade in browser", None, Tone::Ink, Size::Md)
-                        .on_press(|s: &mut AppState| crate::worker::open_checkout(s.me.is_some()))
+                        .on_press(|s: &mut AppState| s.open_billing_checkout())
                 })
                 .child(
                     row()
@@ -112,15 +112,17 @@ pub(super) fn plan(s: &AppState, i: &Ink) -> El {
                         .child(text("Checkout by Polar").font(mono(size::XS)).color(i.muted)),
                 ),
         );
+    let header_right = row()
+        .gap(10.0)
+        .center_y()
+        .shrink_by(0.0)
+        .children(super::account::plan_refresh_status(s, i, "plan-page", None))
+        .child(super::account::plan_refresh_button(s, i, "plan-page"))
+        .child(plan_badge(i, if plus { "Plus" } else { "Free" }).key("plan-page-badge"));
     col()
         .w_full()
-        .child(page_header(
-            i,
-            "Pentelic account",
-            "Plan",
-            "Monthly only, no trial. The free plan is the full app.",
-            plan_badge(i, if plus { "Plus" } else { "Free" }),
-        ))
+        .child(page_header(i, "Pentelic account", "Plan", "Monthly only, no trial. The free plan is the full app.", header_right))
+        .children(super::account::plan_refresh_error_row(s, i, "plan-page").map(|e| e.mt(14.0)))
         .child(table)
         .child(cta)
 }

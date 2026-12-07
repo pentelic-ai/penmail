@@ -65,6 +65,7 @@ pub enum Cmd {
     Search(String),
     AddMailbox,
     SyncAll,
+    RefreshPlan,
     Shortcuts,
     ToggleTheme,
     ToggleSidebar,
@@ -587,6 +588,16 @@ pub fn commands(s: &AppState) -> Vec<Item> {
     );
     add(
         "Penmail",
+        "Refresh account & plan",
+        "Check your Pentelic plan and limits now".into(),
+        String::new(),
+        "",
+        RowIcon::RotateCcw,
+        false,
+        Cmd::RefreshPlan,
+    );
+    add(
+        "Penmail",
         "Keyboard shortcuts",
         "Browse and filter every shortcut".into(),
         String::new(),
@@ -1104,6 +1115,7 @@ pub fn run(s: &mut AppState, cmd: Cmd, tx: &mut Tx) {
         }
         Cmd::AddMailbox => s.open_add_account(),
         Cmd::SyncAll => s.start_check_all(),
+        Cmd::RefreshPlan => s.refresh_plan_manual(),
         Cmd::Shortcuts => {
             s.shortcuts = true;
             s.shortcuts_filter = TextEdit::new("");

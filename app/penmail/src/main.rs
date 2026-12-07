@@ -470,6 +470,10 @@ fn scenes() -> &'static [Scene] {
             }
         }),
         ("settings-account", |s| sample::settings(s, settings::Section::Account)),
+        ("settings-account-refreshing", |s| {
+            sample::settings(s, settings::Section::Account);
+            s.plan_refresh.set_refreshing_for_scene();
+        }),
         ("settings-devices", |s| sample::settings(s, settings::Section::Devices)),
         ("settings-plan", |s| sample::settings(s, settings::Section::Plan)),
         ("settings-rules", |s| sample::settings(s, settings::Section::Rules)),
@@ -721,10 +725,10 @@ fn sample_eight_accounts() -> Vec<pm_core::Account> {
         .collect()
 }
 
-/// Handles `mailto:` URLs (RFC 6068), `penmail://message/<id>` deep links, and the sign-in
-/// callback (`penmail://auth/callback?…`, staging `penmail-dev://`), delivered by Rune's
-/// `kAEGetURL` Apple Event handler.
-fn on_open_url(s: &mut AppState, url: &str, _: &mut Tx) {
+/// Handles `mailto:` URLs (RFC 6068), `penmail://message/<id>` deep links,
+/// `penmail://billing/refresh`, and the sign-in callback (`penmail://auth/callback?…`, staging
+/// `penmail-dev://`), delivered by Rune's `kAEGetURL` Apple Event handler.
+fn on_open_url(s: &mut AppState, url: &str, tx: &mut Tx) {
     if let Some(draft) = macos::services::parse_mailto(url) {
         s.open_mailto(&draft);
         return;
@@ -734,6 +738,10 @@ fn on_open_url(s: &mut AppState, url: &str, _: &mut Tx) {
         s.settings = None;
         s.phase = Phase::Inbox;
         s.select_message_id(&msg_id);
+        return;
+    }
+    if macos::services::is_billing_refresh_link(url, scheme) {
+        s.on_billing_refresh_link(tx);
         return;
     }
     let Some(attempt) = s.sign_in.clone() else { return };
@@ -804,6 +812,7 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     changed |= macos::drag::poll_auto_expand(s, tx);
     sync_macos_chrome(s);
     changed |= s.tick_system(now, tx);
+    changed |= s.tick_plan_refresh(now, tx);
     changed |= ui::add_account::poll(s, now, tx);
     changed |= reader_state::poll_reader_scroll(s, tx);
     changed | poll_reader(s)

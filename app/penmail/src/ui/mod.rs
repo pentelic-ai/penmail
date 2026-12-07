@@ -77,6 +77,7 @@ fn on_window_focus(s: &mut AppState, focused: bool, tx: &mut Tx) {
         s.sign_in_focus_returned_at = Some(now);
         tx.wake_after_key(rune::WakeKey::new(46), grace);
     }
+    s.on_window_focus_plan_refresh(tx);
 }
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
@@ -185,6 +186,15 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         if s.sys.cert_inspect.is_some() {
             root = root.children(banners::cert_inspect_sheet(s, &i));
         }
+    }
+    if s.phase == Phase::Inbox
+        && s.sys.board.is_none()
+        && !s.vault.needs_screen()
+        && !s.onboarding.screen()
+        && s.settings.is_some()
+        && let Some(t) = toast::toast(s, &i)
+    {
+        root = root.child(t);
     }
     if s.phase == Phase::Inbox && !s.vault.needs_screen() && s.approval.is_some() {
         root = root.children(encryption::approval_sheet(s, &i));
