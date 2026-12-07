@@ -2810,3 +2810,406 @@ fn m2_sample_names_exclude_jules_patel_and_priya() {
     let bounce = b.sys.bounce.as_ref().expect("bounce sample");
     assert!(!bounce.report.recipient.contains("priya.p@"));
 }
+
+fn find_text(rt: &Runtime<AppState>, needle: &str) -> bool {
+    rt.elements().into_iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains(needle)))
+}
+
+#[test]
+fn microsoft_add_cancel_resets_state_and_stale_results_are_ignored() {
+    let mut rt = rt(|s| {
+        crate::sample::inbox(s);
+        s.open_add_account();
+        s.add.choice = ProviderChoice::Microsoft;
+        s.add.form = true;
+        s.add.email = rune::TextEdit::new("alex@contoso.example");
+    });
+
+    assert!(rt.find("connect").is_some());
+    assert!(rt.find("cancel-oauth").is_none());
+    assert!(find_text(&rt, "↵ connect · esc back"));
+
+    click(&mut rt, "connect");
+    assert!(rt.state.add.busy);
+    let seq1 = rt.state.add.oauth_seq;
+    assert!(seq1 > 0);
+    let url1 = rt.state.add.oauth_url.clone().expect("authorize url");
+    let parsed = url::Url::parse(&url1).unwrap();
+    let q: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+    assert_eq!(q.get("login_hint").map(String::as_str), Some("alex@contoso.example"));
+    assert!(!q.contains_key("prompt"), "login_hint omits prompt=select_account");
+
+    // Primary button became secondary Cancel, footer reads "esc cancel", utility actions show.
+    assert!(rt.find("connect").is_none());
+    assert!(rt.find("cancel-oauth").is_some());
+    assert!(rt.find("open-microsoft-again").is_some());
+    assert!(rt.find("copy-oauth").is_some());
+    assert!(find_text(&rt, "esc cancel"));
+
+    // Cancel resets form to clean idle state.
+    click(&mut rt, "cancel-oauth");
+    assert!(!rt.state.add.busy);
+    assert!(rt.state.add.oauth_url.is_none());
+    assert!(rt.state.add.error.is_none());
+    assert!(rt.state.add.note.is_none());
+    assert_eq!(rt.state.add.oauth_seq, 0);
+    assert!(rt.find("connect").is_some());
+
+    // Any stale results for the cancelled attempt are ignored.
+    assert!(!rt.state.add.apply_oauth_url(seq1, "https://example.invalid/late".into()));
+    assert!(!rt.state.add.mark_oauth_received(seq1));
+    assert!(!rt.state.add.finish_oauth_timeout(seq1));
+    assert!(!rt.state.add.finish_oauth_browser_cancelled(seq1));
+    assert!(!rt.state.add.fail_oauth(seq1, "late error".into()));
+    assert!(rt.state.add.oauth_url.is_none());
+    assert!(rt.state.add.error.is_none());
+    assert!(rt.state.add.note.is_none());
+}
+
+#[test]
+fn microsoft_add_restart_produces_new_url_and_copy_uses_current() {
+    let mut rt = rt(|s| {
+        crate::sample::inbox(s);
+        s.open_add_account();
+        s.add.choice = ProviderChoice::Microsoft;
+        s.add.form = true;
+        s.add.email = rune::TextEdit::new("alex@contoso.example");
+    });
+    let cb = rune::clipboard::memory();
+    rt.use_clipboard(&cb);
+
+    click(&mut rt, "connect");
+    let seq1 = rt.state.add.oauth_seq;
+    let url1 = rt.state.add.oauth_url.clone().unwrap();
+    let state1 = url::Url::parse(&url1).unwrap().query_pairs().find(|(k, _)| k == "state").map(|(_, v)| v.into_owned()).unwrap();
+
+    // Email stays editable while waiting and editing it does NOT auto-restart.
+    rt.state.add.email = rune::TextEdit::new("jordan@brightwater.example");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.add.busy);
+    assert_eq!(rt.state.add.oauth_seq, seq1);
+    assert_eq!(rt.state.add.oauth_url.as_deref(), Some(url1.as_str()));
+
+    // Clicking "Open Microsoft again" cancels seq1 and starts a fresh attempt with a new URL/state.
+    click(&mut rt, "open-microsoft-again");
+    let seq2 = rt.state.add.oauth_seq;
+    let url2 = rt.state.add.oauth_url.clone().unwrap();
+    let parsed2 = url::Url::parse(&url2).unwrap();
+    let q2: std::collections::HashMap<_, _> = parsed2.query_pairs().into_owned().collect();
+    assert!(seq2 > seq1);
+    assert_ne!(url2, url1);
+    assert_ne!(q2["state"], state1);
+    assert_eq!(q2.get("login_hint").map(String::as_str), Some("jordan@brightwater.example"));
+    assert!(!q2.contains_key("prompt"));
+
+    // Late results from seq1 cannot clobber seq2.
+    assert!(!rt.state.add.fail_oauth(seq1, "stale failure".into()));
+    assert!(!rt.state.add.finish_oauth_browser_cancelled(seq1));
+    assert!(rt.state.add.busy);
+    assert_eq!(rt.state.add.oauth_seq, seq2);
+
+    // "Copy the sign-in link" copies the CURRENT attempt's URL (url2).
+    click(&mut rt, "copy-oauth");
+    assert!(rt.state.copied);
+    assert_eq!(cb.text().as_deref().map(String::as_str), Some(url2.as_str()));
+}
+
+#[test]
+fn microsoft_add_esc_and_back_cancel_in_sheet_and_onboarding() {
+    // 1. Add-mailbox sheet.
+    let mut rt = rt(|s| {
+        crate::sample::inbox(s);
+        s.open_add_account();
+        s.add.choice = ProviderChoice::Microsoft;
+        s.add.form = true;
+        s.add.email = rune::TextEdit::new("alex@contoso.example");
+    });
+    click(&mut rt, "connect");
+    assert!(rt.state.add.busy);
+
+    // Focus the email input, then press Esc: cancels the waiting attempt and keeps the form open.
+    click(&mut rt, "email");
+    press(&mut rt, Key::Escape);
+    assert!(!rt.state.add.busy);
+    assert!(rt.state.add.oauth_url.is_none());
+    assert!(rt.state.add.form, "first Esc cancels waiting attempt without closing form");
+
+    // Second Esc while idle returns to provider picker.
+    press(&mut rt, Key::Escape);
+    assert!(!rt.state.add.form);
+
+    // Re-enter form, start waiting, click Back: cancels AND navigates back to picker.
+    click(&mut rt, "continue");
+    assert!(rt.state.add.form);
+    click(&mut rt, "connect");
+    assert!(rt.state.add.busy);
+    click(&mut rt, "back");
+    assert!(!rt.state.add.busy);
+    assert!(rt.state.add.oauth_url.is_none());
+    assert!(!rt.state.add.form);
+
+    // 2. Onboarding Providers step.
+    let mut onb = self::rt(crate::onboarding::samples::microsoft);
+    click(&mut onb, "connect");
+    assert!(onb.state.add.busy);
+    assert!(find_text(&onb, "esc cancel"));
+    press(&mut onb, Key::Escape);
+    assert!(!onb.state.add.busy);
+    assert!(onb.state.add.form);
+    click(&mut onb, "connect");
+    assert!(onb.state.add.busy);
+    click(&mut onb, "back");
+    assert!(!onb.state.add.busy);
+    assert!(!onb.state.add.form);
+}
+
+#[test]
+fn onboarding_reconnect_passes_microsoft_address_as_login_hint() {
+    let mut rt = rt(|s| {
+        crate::onboarding::samples::reconnect(s);
+        s.sample = false;
+    });
+    let ms_id = rt.state.accounts.iter().find(|a| a.provider == pm_core::ProviderKind::Graph).unwrap().id.clone();
+    let expected_email = rt.state.account(&ms_id).unwrap().email.clone();
+    crate::onboarding::reconnect(&mut rt.state, &ms_id);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.add.form);
+    assert!(rt.state.add.busy);
+    assert_eq!(rt.state.add.email.text, expected_email);
+    let url = rt.state.add.oauth_url.clone().expect("reconnect generates authorize url");
+    let q: std::collections::HashMap<_, _> = url::Url::parse(&url).unwrap().query_pairs().into_owned().collect();
+    assert_eq!(q.get("login_hint").map(String::as_str), Some(expected_email.as_str()));
+    assert!(!q.contains_key("prompt"));
+}
+
+#[test]
+fn microsoft_access_denied_and_timeout_reset_to_friendly_idle_via_loopback() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let rt_io = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let (query, http_resp, attempt) = rt_io.block_on(async {
+        let lb = pm_sync::graph::oauth::Loopback::bind().await.unwrap();
+        let attempt = pm_sync::graph::oauth::Attempt::new(&lb.redirect_uri, Some("alex@contoso.example")).unwrap();
+        let port: u16 = lb.redirect_uri.rsplit(':').next().unwrap().parse().unwrap();
+        let waiter = tokio::spawn(lb.wait_cancellable(std::time::Duration::from_secs(5), std::future::pending()));
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!("GET /?error=access_denied&state={} HTTP/1.1\r\nHost: localhost\r\n\r\n", attempt.state);
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        let pm_sync::graph::oauth::WaitOutcome::Redirect(q) = waiter.await.unwrap().unwrap() else {
+            panic!("expected redirect");
+        };
+        (q, resp, attempt)
+    });
+
+    assert!(http_resp.contains("Sign-in cancelled. You can close this tab."));
+    assert_eq!(attempt.accept_redirect(&query).unwrap(), pm_sync::graph::oauth::RedirectOutcome::Cancelled("access_denied".into()));
+
+    let mut ui = rt(|s| {
+        crate::sample::inbox(s);
+        s.open_add_account();
+        s.add.choice = ProviderChoice::Microsoft;
+        s.add.form = true;
+    });
+    click(&mut ui, "connect");
+    let seq = ui.state.add.oauth_seq;
+    ui.update(|s, _| {
+        assert!(s.add.finish_oauth_browser_cancelled(seq));
+    });
+    ui.frame(1.0 / 60.0);
+    assert!(!ui.state.add.busy);
+    assert!(ui.state.add.oauth_url.is_none());
+    assert!(ui.state.add.error.is_none(), "user cancel must not show an error banner");
+    assert_eq!(ui.state.add.note.as_deref(), Some("You cancelled in Microsoft."));
+    assert!(ui.find("oauth-note").is_some());
+
+    // Timeout resets to idle with muted timeout note.
+    click(&mut ui, "connect");
+    let seq2 = ui.state.add.oauth_seq;
+    ui.update(|s, _| {
+        assert!(s.add.finish_oauth_timeout(seq2));
+    });
+    ui.frame(1.0 / 60.0);
+    assert!(!ui.state.add.busy);
+    assert!(ui.state.add.error.is_none());
+    assert_eq!(ui.state.add.note.as_deref(), Some("Sign-in timed out. Try again."));
+    assert!(ui.find("oauth-note").is_some());
+}
+
+#[test]
+fn microsoft_focus_return_shows_abandonment_prompt_after_grace() {
+    let mut ui = rt(|s| {
+        crate::sample::inbox(s);
+        s.open_add_account();
+        s.add.choice = ProviderChoice::Microsoft;
+        s.add.form = true;
+        s.add.email = rune::TextEdit::new("alex@contoso.example");
+    });
+
+    click(&mut ui, "connect");
+    assert!(ui.find("oauth-abandoned").is_none());
+
+    // Browser takes focus, then user closes it and returns to Penmail.
+    ui.window_focus(false);
+    ui.frame(0.1);
+    ui.window_focus(true);
+    ui.frame(0.1);
+    assert!(!ui.state.add.oauth_abandoned, "grace period has not elapsed yet");
+    assert!(ui.find("oauth-abandoned").is_none());
+
+    // Leaving focus again before 2 s cancels the grace timer.
+    ui.frame(1.0);
+    ui.window_focus(false);
+    ui.frame(1.0 / 60.0);
+    ui.frame(2.5);
+    assert!(!ui.state.add.oauth_abandoned, "leaving app clears focus-return timer");
+
+    // Returning again and waiting past the 2 s grace reveals the calm prompt.
+    ui.window_focus(true);
+    ui.frame(0.1);
+    ui.frame(2.1);
+    assert!(ui.state.add.oauth_abandoned);
+    assert!(ui.find("oauth-abandoned").is_some());
+    assert!(ui.find("abandoned-cancel").is_some());
+    assert!(ui.find("abandoned-open-again").is_some());
+    assert!(find_text(&ui, "Still signing in? If you closed the browser, cancel or open Microsoft again."));
+
+    // Clicking "Open again" inside the prompt restarts with a fresh attempt and hides the prompt.
+    let old_seq = ui.state.add.oauth_seq;
+    click(&mut ui, "abandoned-open-again");
+    assert!(ui.state.add.oauth_seq > old_seq);
+    assert!(!ui.state.add.oauth_abandoned);
+    assert!(ui.find("oauth-abandoned").is_none());
+
+    // If the loopback receives a redirect during the grace window, the prompt stays hidden.
+    let seq = ui.state.add.oauth_seq;
+    ui.window_focus(false);
+    ui.frame(0.1);
+    ui.window_focus(true);
+    ui.frame(0.5);
+    ui.update(|s, _| {
+        assert!(s.add.mark_oauth_received(seq));
+    });
+    ui.frame(2.5);
+    assert!(!ui.state.add.oauth_abandoned);
+    assert!(ui.find("oauth-abandoned").is_none());
+
+    // Fallback: if window focus never bounces (non-sample), prompt still appears after 45 s.
+    let mut fallback = rt(|s| {
+        crate::sample::inbox(s);
+        s.open_add_account();
+        s.add.choice = ProviderChoice::Microsoft;
+        s.add.form = true;
+        s.sample = false;
+    });
+    click(&mut fallback, "connect");
+    fallback.frame(20.0);
+    assert!(!fallback.state.add.oauth_abandoned);
+    fallback.frame(26.0);
+    assert!(fallback.state.add.oauth_abandoned);
+    assert!(fallback.find("oauth-abandoned").is_some());
+}
+
+#[test]
+fn microsoft_reauth_cancel_restart_esc_and_abandonment() {
+    let mut ui = rt(|s| {
+        crate::system::scene_reauth_microsoft(s);
+        s.sample = false;
+    });
+    let cb = rune::clipboard::memory();
+    ui.use_clipboard(&cb);
+
+    click(&mut ui, "reauth-submit");
+    let seq1 = ui.state.sys.reauth.as_ref().unwrap().oauth_seq;
+    let url1 = ui.state.sys.reauth.as_ref().unwrap().oauth_url.clone().unwrap();
+    assert!(seq1 > 0);
+    assert!(ui.find("reauth-cancel-oauth").is_some());
+    assert!(ui.find("reauth-open-again").is_some());
+    assert!(ui.find("reauth-copy-url").is_some());
+
+    // Focus return reveals abandonment prompt on reauth sheet too.
+    ui.window_focus(false);
+    ui.frame(0.1);
+    ui.window_focus(true);
+    ui.frame(0.1);
+    ui.frame(2.1);
+    assert!(ui.find("reauth-abandoned").is_some());
+
+    // Restart produces a new URL and seq; Copy copies the new URL.
+    click(&mut ui, "reauth-open-again");
+    let seq2 = ui.state.sys.reauth.as_ref().unwrap().oauth_seq;
+    let url2 = ui.state.sys.reauth.as_ref().unwrap().oauth_url.clone().unwrap();
+    assert!(seq2 > seq1);
+    assert_ne!(url2, url1);
+    assert!(!ui.state.sys.reauth.as_ref().unwrap().oauth_abandoned);
+    click(&mut ui, "reauth-copy-url");
+    assert_eq!(cb.text().as_deref().map(String::as_str), Some(url2.as_str()));
+
+    // Stale seq1 result is ignored.
+    assert!(!ui.state.finish_reauth_timeout(seq1));
+    assert!(ui.state.sys.reauth.as_ref().unwrap().busy);
+
+    // Esc cancels waiting attempt to idle; second Esc closes the reauth sheet.
+    press(&mut ui, Key::Escape);
+    assert!(ui.state.sys.reauth.is_some());
+    assert!(!ui.state.sys.reauth.as_ref().unwrap().busy);
+    press(&mut ui, Key::Escape);
+    assert!(ui.state.sys.reauth.is_none());
+
+    // Reopen, start, access_denied -> friendly idle note.
+    let aid = ui.state.accounts[2].id.clone();
+    ui.update(|s, _| s.open_reauth(&aid));
+    ui.frame(1.0 / 60.0);
+    click(&mut ui, "reauth-submit");
+    let seq3 = ui.state.sys.reauth.as_ref().unwrap().oauth_seq;
+    ui.update(|s, _| {
+        assert!(s.finish_reauth_browser_cancelled(seq3));
+    });
+    ui.frame(1.0 / 60.0);
+    let r = ui.state.sys.reauth.as_ref().unwrap();
+    assert!(!r.busy);
+    assert!(r.error.is_none());
+    assert_eq!(r.note.as_deref(), Some("You cancelled in Microsoft."));
+    assert!(ui.find("reauth-note").is_some());
+}
+
+#[test]
+fn welcome_waiting_open_again_rotates_attempt_and_esc_cancels() {
+    let mut ui = rt(|s| s.phase = Phase::Welcome);
+    let cb = rune::clipboard::memory();
+    ui.use_clipboard(&cb);
+
+    click(&mut ui, "sign-in");
+    assert_eq!(ui.state.phase, Phase::Waiting);
+    let seq1 = ui.state.sign_in_seq;
+    let url1 = ui.state.sign_in_url.clone();
+    assert!(seq1 > 0);
+
+    // Focus return shows calm prompt after 2 s grace.
+    ui.window_focus(false);
+    ui.frame(0.1);
+    ui.window_focus(true);
+    ui.frame(0.1);
+    ui.frame(2.1);
+    assert!(ui.state.sign_in_abandoned);
+    assert!(ui.find("sign-in-abandoned").is_some());
+
+    // "Open browser again" cancels old attempt and creates a fresh PKCE attempt + URL.
+    click(&mut ui, "open-again");
+    let seq2 = ui.state.sign_in_seq;
+    let url2 = ui.state.sign_in_url.clone();
+    assert!(seq2 > seq1);
+    assert_ne!(url2, url1);
+    assert!(!ui.state.sign_in_abandoned);
+
+    click(&mut ui, "copy-link");
+    assert_eq!(cb.text().as_deref().map(String::as_str), Some(url2.as_str()));
+
+    // Esc cancels back to Welcome and invalidates sign_in_seq.
+    press(&mut ui, Key::Escape);
+    assert_eq!(ui.state.phase, Phase::Welcome);
+    assert!(ui.state.sign_in.is_none());
+    assert_eq!(ui.state.sign_in_seq, 0);
+    assert!(ui.state.sign_in_url.is_empty());
+}

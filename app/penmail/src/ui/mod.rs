@@ -29,10 +29,55 @@ pub mod toast;
 pub mod triage;
 pub mod welcome;
 
-use rune::{Cx, El, col};
+use rune::{Cx, El, Tx, col};
 
-use crate::state::{AppState, Phase, Sheet};
+use crate::state::{AppState, Phase, ProviderChoice, Sheet};
 use crate::theme::Ink;
+
+/// Tracks native window focus changes to notice when the user returns from the browser without
+/// completing sign-in.
+fn on_window_focus(s: &mut AppState, focused: bool, tx: &mut Tx) {
+    if !focused {
+        s.add.oauth_focus_returned_at = None;
+        if let Some(r) = s.sys.reauth.as_mut() {
+            r.oauth_focus_returned_at = None;
+        }
+        s.sign_in_focus_returned_at = None;
+        return;
+    }
+    let now = tx.clock();
+    let grace = std::time::Duration::from_secs_f64(crate::state::OAUTH_FOCUS_GRACE_SECS);
+    if s.add.form
+        && s.add.choice == ProviderChoice::Microsoft
+        && s.add.busy
+        && !s.add.oauth_received
+        && !s.add.oauth_abandoned
+        && s.add.oauth_focus_returned_at.is_none()
+    {
+        s.add.oauth_focus_returned_at = Some(now);
+        tx.wake_after_key(rune::WakeKey::new(44), grace);
+    }
+    if let Some(r) = s.sys.reauth.as_mut()
+        && r.account.provider == pm_core::ProviderKind::Graph
+        && r.busy
+        && !r.oauth_received
+        && !r.oauth_abandoned
+        && r.oauth_focus_returned_at.is_none()
+    {
+        r.oauth_focus_returned_at = Some(now);
+        tx.wake_after_key(rune::WakeKey::new(45), grace);
+    }
+    if s.phase == Phase::Waiting
+        && s.sign_in.is_some()
+        && !s.sign_in_received
+        && s.sign_in_error.is_none()
+        && !s.sign_in_abandoned
+        && s.sign_in_focus_returned_at.is_none()
+    {
+        s.sign_in_focus_returned_at = Some(now);
+        tx.wake_after_key(rune::WakeKey::new(46), grace);
+    }
+}
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     // Rune follows System Settings › Accessibility › Reduce motion on its own; this forces it on
@@ -79,7 +124,14 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     };
     // Hover fills and colours ease in over `--dur-fast` and out a little slower (motion-05).
     let (hover_in, hover_out) = (crate::motion::out(crate::motion::FAST), crate::motion::out(crate::motion::ROW));
-    let mut root = col().key("root").w_full().h_full().fill(i.bg).hover_motion_within(hover_in, hover_out).child(screen);
+    let mut root = col()
+        .key("root")
+        .w_full()
+        .h_full()
+        .fill(i.bg)
+        .hover_motion_within(hover_in, hover_out)
+        .on_window_focus(on_window_focus)
+        .child(screen);
     // The recovery key and unlock screens come first; sheets wait behind them.
     let inbox =
         s.phase == Phase::Inbox && s.sys.board.is_none() && !s.vault.needs_screen() && s.settings.is_none() && !s.onboarding.screen();

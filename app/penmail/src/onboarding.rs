@@ -242,15 +242,19 @@ fn save(s: &AppState, v: &'static str) {
     }
 }
 
-/// Back (Escape): a form goes back to the tiles, a step to the one before.
+/// Back (Escape): cancels a waiting Microsoft sign-in, a form goes back to the tiles, a step to the one before.
 pub fn back(s: &mut AppState) {
     if s.add.busy {
+        if s.add.choice == ProviderChoice::Microsoft {
+            crate::ui::add_account::cancel_microsoft(s);
+        }
         return;
     }
     let Some(step) = s.onboarding.flow else { return };
     if step == Step::Providers && s.add.form {
         s.add.form = false;
         s.add.error = None;
+        s.add.note = None;
         return;
     }
     if step == Step::Providers && s.onboarding.picker && !to_reconnect(s).is_empty() {
@@ -272,7 +276,11 @@ pub fn back(s: &mut AppState) {
 /// "Skip for now": the inbox with its empty state; onboarding won't show again on this Mac.
 pub fn skip(s: &mut AppState) {
     if s.add.busy {
-        return;
+        if s.add.choice == ProviderChoice::Microsoft {
+            crate::ui::add_account::cancel_microsoft(s);
+        } else {
+            return;
+        }
     }
     s.add = AddAccount::default();
     s.onboarding.flow = None;
@@ -596,8 +604,7 @@ pub fn reconnect(s: &mut AppState, id: &AccountId) {
     s.add = add;
     s.onboarding.flow = Some(Step::Providers);
     if choice == ProviderChoice::Microsoft && !s.sample {
-        s.add.busy = true;
-        crate::worker::add_microsoft_account(Some(a.email));
+        crate::ui::add_account::start_microsoft_attempt(s, None);
     }
 }
 
