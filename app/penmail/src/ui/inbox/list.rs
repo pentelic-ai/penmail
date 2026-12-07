@@ -19,7 +19,7 @@ use crate::ui::parts::{self, TagTone, account_dot, chip, kbd, label};
 use crate::ui::tooltip;
 
 use super::briefing;
-use super::row::{arriving_row, msg_row, now, row_height_for, total_row_height};
+use super::row::{arriving_row, header_height_for, local_offset_secs, msg_row, now, row_height_for, total_row_height};
 use super::status::coverage_bar;
 use super::{LIST_W, ROW_H};
 
@@ -1340,6 +1340,12 @@ fn message_rows(s: &AppState, i: &Ink, vis: Vec<usize>, label: &str) -> El {
     let vis = std::rc::Rc::new(vis);
     let row_ink = *i;
     let (v_key, v_row, v_h) = (vis.clone(), vis.clone(), vis.clone());
+    let base_h = row_height_for(s);
+    let hdr_h = header_height_for(s);
+    let date_grouped = s.folder != Folder::Snoozed && s.inbox.group_by == GroupBy::Date;
+    let off_secs = local_offset_secs();
+    let now_day = (now(s) + off_secs).div_euclid(86_400);
+    let idle_active = motion::idle_loops_active();
     col()
         .key("rows")
         .role("list")
@@ -1348,17 +1354,37 @@ fn message_rows(s: &AppState, i: &Ink, vis: Vec<usize>, label: &str) -> El {
         .growth(GrowthSpec { spring: motion::SPRING_PANE, ..GrowthSpec::default() })
         .virtual_rows(
             vis.len(),
-            row_height_for(s),
+            base_h,
             move |s: &AppState, n| match v_key.get(n).and_then(|&k| s.items.get(k)) {
                 Some(it) => Cow::Borrowed(it.meta.id.as_str()),
                 None => Cow::Borrowed(""),
             },
             move |s: &AppState, n| match v_row.get(n) {
-                Some(&k) if k < s.items.len() => msg_row(s, &row_ink, &v_row, n, k),
+                Some(&k) if k < s.items.len() => motion::with_idle_loops(idle_active, || msg_row(s, &row_ink, &v_row, n, k)),
                 _ => el(),
             },
         )
-        .virtual_row_heights(move |s: &AppState, n| (n < v_h.len() && v_h[n] < s.items.len()).then(|| total_row_height(s, &v_h, n)))
+        .virtual_row_heights(move |s: &AppState, n| {
+            let &idx = v_h.get(n)?;
+            let it = s.items.get(idx)?;
+            if date_grouped {
+                let has_hdr = if n == 0 {
+                    true
+                } else {
+                    let prev = s.items.get(v_h[n - 1])?;
+                    let bucket = |ts: i64| match now_day - (ts + off_secs).div_euclid(86_400) {
+                        ..=0 => 0u8,
+                        1 => 1,
+                        2..=6 => 2,
+                        _ => 3,
+                    };
+                    bucket(prev.meta.date) != bucket(it.meta.date)
+                };
+                Some(if has_hdr { base_h + hdr_h } else { base_h })
+            } else {
+                Some(total_row_height(s, &v_h, n))
+            }
+        })
         .reveal_selected(true)
         .virtual_selected_row(s.selected_item().map(|it| it.meta.id.as_str()))
         .on_key(list_key)
@@ -1537,7 +1563,10 @@ fn empty_list(s: &AppState, i: &Ink) -> El {
         .center()
         .gap(8.0)
         .px(32.0)
-        .child(zero(motion::looped(icon(&icons::MARK, 24.0).color(i.border_strong).mb(8.0), motion::NIB_GLOW), 0.0))
+        .child(zero(
+            motion::once_if_active(icon(&icons::MARK, 24.0).key("empty-list-nib").color(i.border_strong).mb(8.0), motion::NIB_GLOW),
+            0.0,
+        ))
         .child(zero(text(title).font(mono(size::MD)).color(i.emphasis), 1.0))
         .child(zero(text(body).font(sans(size::SM, 400.0)).color(i.muted).wrap().align(rune::Align::Center), 2.0));
     if s.accounts.is_empty() {

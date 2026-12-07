@@ -738,6 +738,12 @@ pub struct AppState {
     pub version_override: Option<String>,
     /// Live plan and account refresh state (manual Refresh, focus refresh, billing polling).
     pub plan_refresh: crate::account::PlanRefreshState,
+    /// True while the main window is key (focused). Idle loops run only while active.
+    pub window_active: bool,
+    /// Monotonic version bumped whenever `items` or `accounts` change.
+    list_version: u64,
+    /// Cached `needs_reply_count` keyed by `(list_version, items.len(), accounts.len(), items_ptr, accounts_ptr)`.
+    needs_reply_cache: Option<(u64, usize, usize, usize, usize, u32)>,
 }
 
 impl AppState {
@@ -823,6 +829,9 @@ impl AppState {
             macos: crate::macos::MacosState::default(),
             version_override: None,
             plan_refresh: crate::account::PlanRefreshState::default(),
+            window_active: rune::is_headless() || cfg!(test),
+            list_version: 0,
+            needs_reply_cache: None,
         }
     }
 
@@ -1158,6 +1167,7 @@ impl AppState {
         let is_gmail = self.account(id).is_some_and(|a| a.provider == pm_core::ProviderKind::Gmail);
         let mut revoke_google = false;
         self.accounts.retain(|a| &a.id != id);
+        self.bump_list_version();
         self.clear_sync(id);
         self.finish_check_all_account_outcome(id, false);
         self.sync_errors.retain(|(a, _)| a != id);
@@ -1181,6 +1191,7 @@ impl AppState {
         if self.sample {
             self.items.retain(|it| &it.meta.account != id);
             self.sample_items.retain(|it| &it.meta.account != id);
+            self.bump_list_version();
             self.unread = self.items.iter().filter(|it| it.meta.unread()).count() as u32;
             self.selected = if self.items.is_empty() { None } else { Some(0) };
             self.body = self.items.first().map(crate::sample::body).unwrap_or_default();
@@ -1198,6 +1209,7 @@ impl AppState {
         }
         let acct = self.accounts.remove(from);
         self.accounts.insert(to, acct);
+        self.bump_list_version();
         if !self.sample {
             let ids: Vec<AccountId> = self.accounts.iter().map(|a| a.id.clone()).collect();
             crate::worker::reorder_accounts(ids);
@@ -1390,15 +1402,32 @@ impl AppState {
         pm_store::is_needs_reply(&it.meta, &own, false)
     }
 
+    /// Whether every item in `self.items` is visible with no active filter predicates.
+    fn is_unfiltered(&self) -> bool {
+        if self.searching() {
+            return self.inbox.account_filter.is_empty();
+        }
+        let snooze_filtered = self.folder == Folder::Snoozed && self.inbox.snooze_filter != crate::inbox_view::SnoozeFilter::All;
+        !self.unread_only
+            && !self.attachments_only
+            && !self.inbox.needs_reply_only
+            && !self.inbox.merged_only
+            && self.inbox.account_filter.is_empty()
+            && !snooze_filtered
+            && self.inbox.folder_subfilter.is_none()
+    }
+
     /// Indices of `items` the list shows under the active chip, account, snooze and folder filters.
     pub fn visible(&self) -> Vec<usize> {
-        if self.searching() {
-            return (0..self.items.len())
-                .filter(|&n| self.inbox.account_filter.is_empty() || self.inbox.account_filter.contains(&self.items[n].meta.account))
-                .collect();
+        if self.is_unfiltered() {
+            return (0..self.items.len()).collect();
         }
+        if self.searching() {
+            return (0..self.items.len()).filter(|&n| self.inbox.account_filter.contains(&self.items[n].meta.account)).collect();
+        }
+        let snooze_filtered = self.folder == Folder::Snoozed && self.inbox.snooze_filter != crate::inbox_view::SnoozeFilter::All;
         let own = self.inbox.needs_reply_only.then(|| self.own_emails());
-        let now = self.now_secs();
+        let now = if snooze_filtered { self.now_secs() } else { 0 };
         (0..self.items.len())
             .filter(|&n| {
                 let it = &self.items[n];
@@ -1520,6 +1549,7 @@ impl AppState {
                     self.items = self.sample_items.clone();
                 }
             }
+            self.bump_list_version();
             if !self.items.is_empty() {
                 self.select(0);
             }
@@ -1550,6 +1580,7 @@ impl AppState {
         let Some(ctx) = crate::worker::ctx() else { return };
         let Some(store) = crate::worker::open_store(&ctx) else { return };
         self.accounts = store.accounts().unwrap_or_default();
+        self.bump_list_version();
         self.inbox.mailboxes = store.all_mailboxes().unwrap_or_default();
         self.inbox.folder_orders.clear();
         for a in &self.accounts {
@@ -1688,6 +1719,7 @@ impl AppState {
         it.meta.flags.seen = false;
         let sel = self.selected.map(|k| k + 1);
         self.items.insert(0, it.clone());
+        self.bump_list_version();
         self.selected = sel;
         self.unread += 1;
         self.fx.next();
@@ -1810,6 +1842,7 @@ impl AppState {
             self.inbox.snoozed_until.insert(item.meta.id.clone(), until);
             self.inbox.snoozed_count += 1;
             self.items.remove(idx);
+            self.bump_list_version();
             self.after_remove(idx);
             self.notice = Some((format!("Snoozed until {when} · z to undo"), false));
             return;
@@ -1864,6 +1897,7 @@ impl AppState {
                 self.snoozed_items.retain(|(it, _)| !id_set.contains(&it.meta.id));
                 if self.folder == Folder::Snoozed {
                     self.items.retain(|it| !id_set.contains(&it.meta.id));
+                    self.bump_list_version();
                     self.after_remove(0);
                 }
                 self.inbox.clear_bulk();
@@ -1892,6 +1926,7 @@ impl AppState {
             self.snoozed_items.retain(|(it, _)| it.meta.id != item.meta.id);
             if self.folder == Folder::Snoozed {
                 self.items.remove(idx);
+                self.bump_list_version();
                 self.after_remove(idx);
             }
             self.notice = Some(("Unsnoozed to All Inboxes".into(), false));
@@ -2009,6 +2044,7 @@ impl AppState {
             self.search_ui.facets =
                 crate::search::compute_facets(&q, &hits, Some(&self.sample_items), &self.accounts, now, &self.search_ui);
             self.items = hits;
+            self.bump_list_version();
             if !self.items.is_empty() {
                 self.select(0);
             }
@@ -2186,6 +2222,7 @@ impl AppState {
                     orig.meta.flags = flags;
                 }
             }
+            self.bump_list_version();
             self.unread = self.items.iter().filter(|i| i.meta.unread()).count() as u32;
             self.inbox.starred_count = self.sample_items.iter().filter(|i| i.meta.flags.flagged).count() as u32;
             self.notice = Some((format!("{what} · z to undo"), false));
@@ -2371,6 +2408,7 @@ impl AppState {
                 } else {
                     self.items.insert(index, *item);
                 }
+                self.bump_list_version();
                 self.selected = Some(index);
                 self.body = crate::sample::body(&self.items[index]);
                 self.unread = self.items.iter().filter(|i| i.meta.unread()).count() as u32;
@@ -2395,6 +2433,7 @@ impl AppState {
                         self.sample_items.insert(sp, item);
                     }
                 }
+                self.bump_list_version();
                 if !self.items.is_empty() && self.selected.is_none() {
                     self.selected = Some(0);
                 }
@@ -3329,6 +3368,24 @@ impl AppState {
 
     /// Plain `↓`/`↑` or `J`/`K`: moves focus and clears any active multi-selection (Mail.app).
     pub fn move_focus(&mut self, delta: isize) -> Option<usize> {
+        if self.is_unfiltered() {
+            let len = self.items.len();
+            if len == 0 {
+                return None;
+            }
+            let pos = self.inbox.bulk_focus.or_else(|| self.selected.filter(|&sel| sel < len));
+            if self.inbox.is_bulk_active() {
+                self.inbox.clear_bulk();
+            }
+            let next_pos = match pos {
+                Some(p) if delta > 0 => (p + 1).min(len - 1),
+                Some(p) if delta < 0 => p.saturating_sub(1),
+                Some(p) => p.min(len - 1),
+                None => 0,
+            };
+            self.select(next_pos);
+            return Some(next_pos);
+        }
         let vis = self.visible();
         if vis.is_empty() {
             return None;
@@ -3648,6 +3705,7 @@ impl AppState {
                 self.sample_items.retain(|it| !chunk.contains(&it.meta.id));
             }
         }
+        self.bump_list_version();
         job.cursor = end;
         if job.cursor < job.total {
             if let Some(p) = self.inbox.bulk_progress.as_mut() {
@@ -3732,6 +3790,7 @@ impl AppState {
                     }
                 }
             }
+            self.bump_list_version();
             self.undo.push(Undo::BatchSample { items: snapshot, what: what.clone(), moved: moves });
             self.unread = self.items.iter().filter(|i| i.meta.unread()).count() as u32;
             self.inbox.starred_count = self.sample_items.iter().filter(|i| i.meta.flags.flagged).count() as u32;
@@ -3814,6 +3873,7 @@ impl AppState {
             self.inbox.snoozed_count += ids.len() as u32;
             self.items.retain(|it| !id_set.contains(&it.meta.id));
             self.sample_items.retain(|it| !id_set.contains(&it.meta.id));
+            self.bump_list_version();
             self.after_remove(0);
             self.undo.push(Undo::BatchSample { items: snapshot, what: what.clone(), moved: true });
             self.toast(&what);
@@ -4666,15 +4726,45 @@ impl AppState {
         }
     }
 
-    /// Messages awaiting a human reply (used by Dock badge and Menu Bar Extra popover).
-    pub fn needs_reply_items(&self) -> Vec<ListItem> {
-        let own: Vec<String> = self.accounts.iter().map(|a| a.email.clone()).collect();
-        self.items.iter().filter(|it| crate::macos::notify::looks_needs_reply(&it.meta, &own)).cloned().collect()
+    /// Bumps the list version counter and clears cached list aggregates when `items` or
+    /// `accounts` change.
+    pub fn bump_list_version(&mut self) {
+        self.list_version = self.list_version.wrapping_add(1);
+        self.needs_reply_cache = None;
     }
 
-    /// Allocation-free count of messages awaiting a human reply (used by `poll` chrome sync).
-    pub fn needs_reply_count_live(&self) -> u32 {
-        let own: Vec<String> = self.accounts.iter().map(|a| a.email.clone()).collect();
-        self.items.iter().filter(|it| crate::macos::notify::looks_needs_reply(&it.meta, &own)).count() as u32
+    /// Allocation-free count of `self.items` awaiting a human reply.
+    pub fn count_needs_reply(&self) -> u32 {
+        self.items
+            .iter()
+            .filter(|it| crate::macos::notify::looks_needs_reply_with_own(&it.meta, self.accounts.iter().map(|a| a.email.as_str())))
+            .count() as u32
+    }
+
+    /// Cached count of `self.items` awaiting a human reply (used by Dock badge and Menu Bar Extra).
+    /// Recomputes only when `items` or `accounts` change.
+    pub fn needs_reply_count(&mut self) -> u32 {
+        let key = (self.list_version, self.items.len(), self.accounts.len(), self.items.as_ptr() as usize, self.accounts.as_ptr() as usize);
+        if let Some((ver, ilen, alen, iptr, aptr, count)) = self.needs_reply_cache
+            && (ver, ilen, alen, iptr, aptr) == key
+        {
+            return count;
+        }
+        let count = self.count_needs_reply();
+        self.needs_reply_cache = Some((key.0, key.1, key.2, key.3, key.4, count));
+        count
+    }
+
+    /// Borrows `self.items` awaiting a human reply without allocating or cloning.
+    pub fn iter_needs_reply(&self) -> impl Iterator<Item = &ListItem> {
+        self.items
+            .iter()
+            .filter(|it| crate::macos::notify::looks_needs_reply_with_own(&it.meta, self.accounts.iter().map(|a| a.email.as_str())))
+    }
+
+    /// Messages awaiting a human reply (used by Menu Bar Extra popover and tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn needs_reply_items(&self) -> Vec<ListItem> {
+        self.iter_needs_reply().cloned().collect()
     }
 }

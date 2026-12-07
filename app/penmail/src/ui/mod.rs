@@ -38,6 +38,7 @@ use crate::theme::Ink;
 /// Tracks native window focus changes to notice when the user returns from the browser without
 /// completing sign-in.
 fn on_window_focus(s: &mut AppState, focused: bool, tx: &mut Tx) {
+    s.window_active = focused;
     if !focused {
         s.add.oauth_focus_returned_at = None;
         if let Some(r) = s.sys.reauth.as_mut() {
@@ -91,6 +92,12 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     s.record_system_dark(system_dark);
     let i = Ink::for_dark(s.effective_dark(system_dark));
     cx.help_look(tooltip::look(&i, s.inbox.forced_tooltip.is_some()));
+    let idle_active = s.window_active && !cx.is_reduced_motion();
+    crate::motion::with_idle_loops(idle_active, || view_body(s, cx, &i))
+}
+
+fn view_body(s: &AppState, cx: &mut Cx<AppState>, i: &Ink) -> El {
+    let i = *i;
     if s.compose_spec_board {
         return col().key("root").w_full().h_full().fill(i.bg).child(compose::send_states_board(s, &i));
     }

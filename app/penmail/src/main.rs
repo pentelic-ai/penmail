@@ -838,7 +838,7 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
 
 fn sync_macos_chrome(s: &mut AppState) {
     let has_err = !s.sync_errors.is_empty();
-    let needs_reply = s.needs_reply_count_live();
+    let needs_reply = s.needs_reply_count();
     let badge = macos::dock::compute(s.macos.notify.dock_badge_mode, Some(needs_reply), s.unread, has_err);
     let badge_label = badge.label();
     if s.macos.last_dock_badge.as_ref() != Some(&badge_label) {
@@ -972,6 +972,10 @@ fn main() -> std::process::ExitCode {
     };
     let mut app = App::new(spec)
         .chrome(rune::Chrome { full_size_content: true, traffic_lights: Some((16.0, 13.0)), drag_regions: true })
+        .unfocused_fps(4.0)
+        .on_focus(|s, focused, _| {
+            s.window_active = focused;
+        })
         .standard_menus()
         .keep_running()
         .on_close(|s, tx| {

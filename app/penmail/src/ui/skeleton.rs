@@ -17,6 +17,9 @@ fn shimmer_bone(w_el: El, bg: Color, hi: Color, h: f32, delay: f64, pill: bool) 
     if pill {
         b = b.radius(h / 2.0);
     }
+    if !motion::idle_loops_active() {
+        return b;
+    }
     b.child(
         el().pin(Some(0.0), Some(0.0), None, Some(0.0))
             .w_frac(0.55)
@@ -109,7 +112,13 @@ pub fn check_all_drawer(s: &AppState, i: &Ink, _width: f32) -> Option<El> {
         let color = s.account(aid).map(|a| a.color).unwrap_or(idx as u8);
         let done = ch.completed.contains(aid);
         let dot = el().key(format!("check-dot-{idx}")).size(6.0, 6.0).radius(3.0).fill(account_hue(color));
-        dots = dots.child(if done { dot } else { dot.cycle(motion::dot_wave(idx)) });
+        dots = dots.child(if done {
+            dot
+        } else if motion::idle_loops_active() {
+            dot.cycle(motion::dot_wave(idx))
+        } else {
+            dot.opacity(0.75)
+        });
     }
     Some(
         col()
@@ -318,8 +327,8 @@ pub fn loading_board(_s: &AppState, i: &Ink) -> El {
     // 02 · Checking 8 accounts (Pull-to-refresh · ⌘R)
     let mut wave_dots = row().gap(5.0).center_y();
     for idx in 0..8usize {
-        wave_dots = wave_dots
-            .child(el().key(format!("b-dot-{idx}")).size(6.0, 6.0).radius(3.0).fill(account_hue(idx as u8)).cycle(motion::dot_wave(idx)));
+        let dot = el().key(format!("b-dot-{idx}")).size(6.0, 6.0).radius(3.0).fill(account_hue(idx as u8));
+        wave_dots = wave_dots.child(if motion::idle_loops_active() { dot.cycle(motion::dot_wave(idx)) } else { dot.opacity(0.75) });
     }
     let mini_row = |from: &str, time_str: &str, subj: &str, snip: &str, route: &str, hue: u8, sel: bool| {
         row()

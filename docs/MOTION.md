@@ -31,8 +31,9 @@ hold full). `PENMAIL_REDUCE_MOTION=1` forces it, for recording the reduced varia
 
 **Principles (motion-01).** React inside 120 ms; never block queued input (every handler
 commits at once, motion runs on the render thread, `E E E` archives three rows); containers
-never overshoot, only micro icons under 16 pt do; animate transform and opacity only; the only
-idle loop is the sync dot.
+never overshoot, only micro icons under 16 pt do; animate transform and opacity only; idle loops
+run only while the window is key (holding their Reduce Motion calm pose otherwise), and the
+inbox-zero nib plays once.
 
 ## Recordings
 
@@ -203,7 +204,7 @@ a busy state is `parts::spinner(key, Spin::Sm, colour)`; a value that retargets 
 | `recdot` | settings-07-keyboard | `.rec-dot` | 1.5s ease-in-out infinite | live / checking | Motion | **done** | `motion::looped` with the `PULSE_*` beats (opacity to .35–.48 on `--ease-in-out`) |
 | `apipulse` | settings-08-privacy-advanced | `.api-dot` | 2.2s ease-in-out infinite | live / checking | Motion | **done** | `motion::looped` with the `PULSE_*` beats (opacity to .35–.48 on `--ease-in-out`) |
 | `zero-in` | states-01-inbox-zero | `.zero-enter` | 380ms ease-out both | empty list | Motion | **done** | `motion::rise(6)` over 380 ms, 90 ms stagger (`enter_delay`) |
-| `nib-glow` | states-01-inbox-zero | `.nib-pulse` | 2.8s ease-in-out infinite | empty list | Motion | **done** | `motion::NIB_GLOW` on the mark in the empty list |
+| `nib-glow` | states-01-inbox-zero | `.nib-pulse` | 2.8s ease-in-out infinite | empty list | Motion | **done** | `motion::NIB_GLOW` plays once on the mark in the empty list (`motion::once_if_active`) |
 | `fadeup` | states-02-first-sync | `.fade-up` | 320ms ease-out both | panels | Motion | **done** | `motion::rise(4–6)` / `pane_in` on settings panes, the empty list (`zero-in`) and the reader; search results (package D) use the same |
 | `qpulse` | states-03-offline-mode | `.q-badge-dot` | 2s ease-in-out infinite | offline | Motion | **done** | status-bar dot: `motion::PULSE_QUEUE` (2.2 s, .3) |
 | `qin` | states-03-offline-mode | `.queued-card` | 260ms ease-out both | banners | Motion | **done** | banners and notices rise in (`rise(±3–6)`, 220–280 ms); offline banner uses `bnrin` |

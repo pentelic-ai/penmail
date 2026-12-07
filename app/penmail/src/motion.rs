@@ -12,7 +12,32 @@
 // The whole token set lives here, whether or not every screen uses every token yet.
 #![allow(dead_code)]
 
+use std::cell::Cell;
+
 use rune::{Anim, Beat, Curve, Cycle, Easing, El, LoopSpec, Sequence, Spring, SpringPair, Transition};
+
+thread_local! {
+    static IDLE_LOOPS_ACTIVE: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Whether idle loops should animate during the current view build (`true` while the main window
+/// is key and Reduce Motion is off; defaults to `true` outside [`with_idle_loops`]).
+pub fn idle_loops_active() -> bool {
+    IDLE_LOOPS_ACTIVE.with(Cell::get)
+}
+
+/// Runs `f` with [`idle_loops_active`] set to `active`, restoring the previous value on exit.
+pub fn with_idle_loops<R>(active: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            IDLE_LOOPS_ACTIVE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = IDLE_LOOPS_ACTIVE.with(|c| c.replace(active));
+    let _guard = Reset(prev);
+    f()
+}
 
 /// `--dur-fast`: hover, press, keycap tap.
 pub const FAST: f32 = 0.120;
@@ -306,8 +331,10 @@ pub fn marching_dashes(pts: &[[f32; 2]], size: [f32; 2], dash: f32, gap: f32, sp
     let len = arc_lengths(pts);
     let total = *len.last().unwrap_or(&0.0);
     let period = dash + gap;
+    let active = idle_loops_active();
+    let count = if active { PHASES } else { 1 };
     let mut layer = rune::el().size(size[0], size[1]);
-    for k in 0..PHASES {
+    for k in 0..count {
         let shift = period * k as f32 / PHASES as f32;
         let mut shape = rune::Shape::new();
         let mut s = shift - period;
@@ -318,14 +345,18 @@ pub fn marching_dashes(pts: &[[f32; 2]], size: [f32; 2], dash: f32, gap: f32, sp
             }
             s += period;
         }
-        let cycle = rune::Cycle {
-            period: period / speed,
-            phase: k as f32 / PHASES as f32,
-            stops: STOPS,
-            still: if k == 0 { 1.0 } else { 0.0 },
-            fps: rune::Cycle::DISPLAY_RATE,
-        };
-        layer = layer.child(rune::el().size(size[0], size[1]).pin(Some(0.0), Some(0.0), None, None).shape(shape).cycle(cycle));
+        let mut child = rune::el().size(size[0], size[1]).pin(Some(0.0), Some(0.0), None, None).shape(shape);
+        if active {
+            let cycle = rune::Cycle {
+                period: period / speed,
+                phase: k as f32 / PHASES as f32,
+                stops: STOPS,
+                still: if k == 0 { 1.0 } else { 0.0 },
+                fps: rune::Cycle::DISPLAY_RATE,
+            };
+            child = child.cycle(cycle);
+        }
+        layer = layer.child(child);
     }
     layer
 }
@@ -454,6 +485,9 @@ pub const NIB_GLOW: &[Beat] = &[
 /// `inbox-pulse` (motion-06): a 1 pt ring of `c` round `e` that brightens and fades every 3 s, in
 /// step with the envelopes landing (a box-shadow loop, so the border itself stays put).
 pub fn looped_shadow(e: El, c: rune::Color) -> El {
+    if !idle_loops_active() {
+        return e;
+    }
     const PULSE: &[rune::ShadowBeat] = &[
         rune::ShadowBeat::new(0.0).spread(1.0).alpha(0.0),
         rune::ShadowBeat::new(1.8).spread(1.0).alpha(0.0),
@@ -474,15 +508,22 @@ pub const DROP_GLOW: &[Beat] =
 /// Continuous clockwise 360-degree spin for the plan Refresh icon while fetching (900 ms linear).
 pub const SPIN_ICON: &[Beat] = &[Beat::new(0.0).rotate(0.0), Beat::new(0.9).rotate(std::f32::consts::TAU).easing(Easing::LINEAR)];
 
-/// Runs a repeating keyframe loop on `e`.
+/// Runs a repeating keyframe loop on `e` while the window is key (and Reduce Motion is off);
+/// otherwise holds `e` in its calm pose.
 pub fn looped(e: El, beats: &'static [Beat]) -> El {
-    e.sequence(Sequence::new(beats).repeating())
+    if idle_loops_active() { e.sequence(Sequence::new(beats).repeating()) } else { e }
 }
 
 /// Plays a keyframe sequence once, holding the element's own pose before and after (CSS
 /// `animation-fill-mode: none`). Key the element by what triggers it so a change replays it.
 pub fn once(e: El, beats: &'static [Beat]) -> El {
     e.sequence(Sequence::new(beats).release())
+}
+
+/// Plays a decorative one-shot sequence once while the window is key (and Reduce Motion is off);
+/// otherwise holds `e` in its calm pose.
+pub fn once_if_active(e: El, beats: &'static [Beat]) -> El {
+    if idle_loops_active() { once(e, beats) } else { e }
 }
 
 /// `sk-sweep` / `st-shimmer`: the skeleton highlight sweeps from -100 % to +220 % of its own
