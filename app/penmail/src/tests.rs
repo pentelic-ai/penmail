@@ -634,6 +634,7 @@ fn send_later_is_plus_with_a_calm_upsell() {
         s.clock_now = Some(crate::sample::now());
     });
     press(&mut rt, Key::Text("r".into()));
+    settle(&mut rt);
     click(&mut rt, "compose-later");
     assert!(rt.find("compose-later-menu").is_some());
     click(&mut rt, "later-0");
@@ -1531,13 +1532,14 @@ fn inline_reply_switch_kind_and_cross_account_mismatch_fix() {
         s.select(3); // Deploy bot alert on alerts@harbor.example
     });
     key(&mut rt, "f");
+    settle(&mut rt);
     let c = rt.state.compose.as_ref().expect("inline forward open");
     assert_eq!(c.surface, crate::compose::ComposeSurface::Inline);
     assert_eq!(c.kind, pm_core::DraftKind::Forward);
     // Switch From to a different mailbox -> amber mismatch warning appears.
     rt.state.compose.as_mut().unwrap().set_from(1, true);
     rt.invalidate();
-    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
     assert!(rt.find("inline-mismatch-warn").is_some());
     // One-click fix restores alerts@harbor.example.
     click(&mut rt, "inline-mismatch-fix");
@@ -2612,4 +2614,199 @@ fn live_cross_account_copy_fake_imap_drives_progress_panel_to_undo_toast() {
     assert!(ui.state.macos.copy_progress.is_none());
     assert!(ui.state.fx.toast.is_none(), "refusal must not show a Copied undo toast");
     assert!(ui.state.notice.as_ref().is_some_and(|(m, err)| *err && m.contains("Couldn't copy message")));
+}
+
+#[test]
+fn m2_drag_counts_conversations_not_messages_inside_thread() {
+    let mut rt = rt(crate::sample::inbox);
+    settle(&mut rt);
+    let idx = rt.state.items.iter().position(|it| it.thread_count > 1).expect("sample has multi-message thread");
+    assert!(rt.state.items[idx].thread_count >= 2);
+    let msg_key = rt.state.items[idx].meta.id.as_str().to_owned();
+    let (x, y) = rt.find(&msg_key).expect("multi-message row mounted");
+
+    // Dragging one multi-message thread counts as 1 dragged conversation.
+    rt.pointer_down(x, y);
+    rt.pointer_move(x - 30.0, y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.macos.drag.row.as_ref().map(|d| d.thread_count), Some(1));
+    rt.pointer_up(x - 30.0, y);
+    settle(&mut rt);
+
+    // Dragging a checked row in a 3-row bulk selection counts 3 conversations.
+    for k in 0..3 {
+        let id = rt.state.items[k].meta.id.clone();
+        rt.state.inbox.bulk_selected.push(id);
+    }
+    rt.invalidate();
+    settle(&mut rt);
+    let first_key = rt.state.items[0].meta.id.as_str().to_owned();
+    let (bx, by) = rt.find(&first_key).expect("bulk row mounted");
+    rt.pointer_down(bx, by);
+    rt.pointer_move(bx - 30.0, by);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.macos.drag.row.as_ref().map(|d| d.thread_count), Some(3));
+    rt.pointer_up(bx - 30.0, by);
+}
+
+#[test]
+fn m2_states_03_shows_queued_badge_on_row_and_omits_overlapping_reply_bar() {
+    let mut rt = rt(crate::system::scene_states_03);
+    settle(&mut rt);
+    let queued_src = rt
+        .state
+        .sys
+        .outbox
+        .iter()
+        .find_map(|d| d.source.as_ref().map(|m| m.as_str().to_owned()))
+        .expect("states-03 has queued reply tied to a thread");
+    assert!(rt.find(&format!("row-queued-{queued_src}")).is_some(), "queued badge should appear on the row");
+    assert!(rt.find("docked-reply-trigger").is_none(), "resting docked reply bar omitted while queued card is shown");
+    assert!(rt.find("offline-toast").is_some());
+}
+
+#[test]
+fn m2_states_05_and_06_boards_have_zero_footer_overlap() {
+    for (setup, grid_key, footer_key) in [
+        (crate::system::scene_states_05 as fn(&mut AppState), "errors-board-grid", "errors-board-footer"),
+        (crate::system::scene_states_06 as fn(&mut AppState), "loading-board-grid", "loading-board-footer"),
+    ] {
+        let mut rt = rt(setup);
+        settle(&mut rt);
+        let els = rt.elements();
+        let grid = els.iter().find(|e| e.key.as_deref() == Some(grid_key)).expect("board grid").rect;
+        let footer = els.iter().find(|e| e.key.as_deref() == Some(footer_key)).expect("board footer").rect;
+        assert!(
+            footer[1] >= grid[1] + grid[3] - 0.5,
+            "{footer_key} top ({}) must not overlap {grid_key} bottom ({})",
+            footer[1],
+            grid[1] + grid[3]
+        );
+    }
+}
+
+#[test]
+fn m2_settings_08_privacy_shows_never_collected_and_10s_undo_default() {
+    let mut rt = rt(|s| crate::sample::settings(s, crate::settings::Section::Privacy));
+    settle(&mut rt);
+    assert!(rt.find("priv-never-collected").is_some());
+    assert!(rt.find("crash-toggle").is_some());
+    assert!(!rt.state.crash_reports);
+    assert_eq!(rt.state.undo_send_secs, 10);
+}
+
+#[test]
+fn m2_states_02_first_sync_summary_pause_and_click_row() {
+    let mut rt = rt(crate::onboarding::samples::first_sync);
+    settle(&mut rt);
+    let sum = crate::onboarding::sync_summary(&rt.state);
+    assert_eq!(sum.total_accounts, 8);
+    assert_eq!(sum.syncing, 3);
+    assert_eq!(sum.ready, 3);
+    assert_eq!(sum.queued, 2);
+    assert_eq!(sum.indexed, 41_220);
+    assert_eq!(sum.overall_pct, 55);
+    assert_eq!(sum.eta_label.as_deref(), Some("~2 min remaining"));
+
+    assert!(!rt.state.onboarding.backfill_paused);
+    click(&mut rt, "sync-pause-backfill");
+    assert!(rt.state.onboarding.backfill_paused);
+    click(&mut rt, "sync-pause-backfill");
+    assert!(!rt.state.onboarding.backfill_paused);
+
+    let first_id = rt.state.items[0].meta.id.as_str().to_owned();
+    click(&mut rt, &format!("arriving-{first_id}"));
+    assert!(!rt.state.onboarding.sync_panel);
+    assert_eq!(rt.state.selected, Some(0));
+}
+
+#[test]
+fn m2_motion_cmp_grow_expands_docked_row_from_bottom() {
+    let mut rt = rt(|s| {
+        crate::sample::inbox(s);
+        s.clock_now = Some(crate::sample::now());
+    });
+    settle(&mut rt);
+    let rest_rect = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("reader-docked-row")).expect("docked row").rect;
+    let rest_bottom = rest_rect[1] + rest_rect[3];
+
+    press(&mut rt, Key::Text("r".into()));
+    rt.frame(1.0 / 60.0);
+    let mid_rect = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("reader-docked-row")).expect("gliding docked row").rect;
+    settle(&mut rt);
+    let open_rect = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("reader-docked-row")).expect("open docked row").rect;
+    let open_bottom = open_rect[1] + open_rect[3];
+
+    assert!(open_rect[3] > rest_rect[3] + 100.0, "inline composer grew taller ({} -> {})", rest_rect[3], open_rect[3]);
+    assert!(
+        mid_rect[3] > rest_rect[3] && mid_rect[3] < open_rect[3],
+        "docked row height glides between {} and {}, got {}",
+        rest_rect[3],
+        open_rect[3],
+        mid_rect[3]
+    );
+    assert!((open_bottom - rest_bottom).abs() < 1.0, "bottom edge stays anchored ({rest_bottom} vs {open_bottom})");
+}
+
+#[test]
+fn m2_motion_reading_and_focus_modes_tuck_sidebar_and_list() {
+    let mut rt = rt(crate::sample::inbox);
+    settle(&mut rt);
+    let width = |rt: &Runtime<AppState>, key: &str| {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).map(|e| e.rect[2]).unwrap_or(-1.0)
+    };
+    assert!((width(&rt, "sidebar") - 240.0).abs() < 1.0);
+    assert!((width(&rt, "list") - 400.0).abs() < 1.0);
+
+    // Enter Reading Mode (Cmd+Shift+R): sidebar and list glide from 240/400 -> 0.
+    rt.key(KeyEvent { key: Key::Command('r'), mods: Mods { cmd: true, shift: true, ..Mods::default() } });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    let mid_sb = width(&rt, "sidebar");
+    let mid_list = width(&rt, "list");
+    assert!(mid_sb > 1.0 && mid_sb < 239.0, "sidebar width should glide mid-flight, got {mid_sb}");
+    assert!(mid_list > 1.0 && mid_list < 399.0, "list width should glide mid-flight, got {mid_list}");
+    settle(&mut rt);
+    assert!(width(&rt, "sidebar") < 1.0);
+    assert!(width(&rt, "list") < 1.0);
+    assert!(rt.find("reading-mode").is_some());
+    assert!(rt.find("reading-progress-fill").is_some());
+
+    // Escape returns to inbox and glides panes back out.
+    press(&mut rt, Key::Escape);
+    settle(&mut rt);
+    assert!((width(&rt, "sidebar") - 240.0).abs() < 1.0);
+    assert!((width(&rt, "list") - 400.0).abs() < 1.0);
+
+    // Focus mode compose also tucks sidebar and list cleanly.
+    press(&mut rt, Key::Text("c".into()));
+    settle(&mut rt);
+    click(&mut rt, "compose-focus-btn");
+    settle(&mut rt);
+    assert!(rt.find("compose-focus").is_some());
+    assert!(width(&rt, "sidebar") < 1.0);
+    assert!(width(&rt, "list") < 1.0);
+    click(&mut rt, "compose-focus-exit");
+    settle(&mut rt);
+    assert!((width(&rt, "sidebar") - 240.0).abs() < 1.0);
+    assert!((width(&rt, "list") - 400.0).abs() < 1.0);
+}
+
+#[test]
+fn m2_sample_names_exclude_jules_patel_and_priya() {
+    let mut s = AppState::new();
+    crate::sample::inbox(&mut s);
+    for it in &s.items {
+        let from = it.meta.from.as_ref().map(|a| format!("{} {}", a.display(), a.email)).unwrap_or_default();
+        assert!(!from.contains("Jules Patel"), "unexpected Jules Patel in sample items");
+        assert!(!from.contains("priya.p@"), "unexpected priya.p@ in sample items");
+    }
+    for c in &s.contacts {
+        assert!(!c.name.as_deref().unwrap_or("").contains("Jules Patel"));
+        assert!(!c.email.contains("priya.p@"));
+    }
+    let mut b = AppState::new();
+    crate::system::scene_bounce(&mut b);
+    let bounce = b.sys.bounce.as_ref().expect("bounce sample");
+    assert!(!bounce.report.recipient.contains("priya.p@"));
 }

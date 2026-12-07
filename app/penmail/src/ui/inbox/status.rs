@@ -100,6 +100,9 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
     let syncing = !s.syncing_accounts.is_empty();
     let mail_offline = !s.sys.network_online;
     let err = s.sync_errors.first();
+    let initial_sync = crate::onboarding::sync_panel_visible(s);
+    let paused = s.onboarding.backfill_paused;
+    let cov_active = coverage_label(&s.coverage).is_some();
     let (dot, left, left_color) = if mail_offline && s.notice.is_none() {
         let q = s.sys.queued_count();
         let msg = match q {
@@ -108,6 +111,13 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
             n => format!("offline · {n} messages queued · changes will sync"),
         };
         (i.warning, msg, i.warning)
+    } else if initial_sync && s.notice.is_none() {
+        let sum = crate::onboarding::sync_summary(s);
+        if paused {
+            (i.warning, format!("backfill paused · {} messages", thousands(sum.indexed)), i.muted)
+        } else {
+            (i.accent, format!("syncing {} of {} accounts · {} messages", sum.syncing, sum.total_accounts, thousands(sum.indexed)), i.muted)
+        }
     } else if let (Some((days, left)), None) = (s.offline, &s.notice) {
         (
             i.warning,
@@ -142,20 +152,41 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
         };
         let accts = format!("{} account{}", s.accounts.len(), if s.accounts.len() == 1 { "" } else { "s" });
         match coverage_label(&s.coverage) {
-            Some(c) => (i.accent, c, i.muted),
+            Some(_c) if paused => {
+                let server = s.coverage.server.unwrap_or(0);
+                (i.warning, format!("{} of {} on this Mac · backfill paused", thousands(s.coverage.stored), thousands(server)), i.muted)
+            }
+            Some(c) => {
+                let with_eta = match s.onboarding.eta_minutes {
+                    Some(m) => format!("{c} · ~{m} min remaining"),
+                    None => c,
+                };
+                (i.accent, with_eta, i.muted)
+            }
             None => (i.success, format!("{when} · {accts}"), i.muted),
         }
     };
     // The only idle loops: the syncing dot breathes (`sync-glow`), the offline dot pulses (`qpulse`).
     let live = if (mail_offline || s.offline.is_some()) && s.notice.is_none() {
         Some(motion::PULSE_QUEUE)
-    } else if s.notice.is_none() && err.is_none() && s.sys.auth_expired.is_empty() && (syncing || coverage_label(&s.coverage).is_some()) {
+    } else if !paused && s.notice.is_none() && err.is_none() && s.sys.auth_expired.is_empty() && (syncing || initial_sync || cov_active) {
         Some(motion::SYNC_GLOW)
     } else {
         None
     };
     let center = if mail_offline {
         format!("{} · local cache active", s.folder_title())
+    } else if initial_sync {
+        if crate::onboarding::sync_summary(s).indexed == 0 {
+            "All Inboxes · waiting for first messages".into()
+        } else {
+            "All Inboxes · newest mail ready".into()
+        }
+    } else if s.folder == crate::state::Folder::Outbox {
+        match s.sys.outbox_selected.and_then(|idx| s.sys.outbox.get(idx)) {
+            Some(d) => format!("Outbox · from {}", d.from.email),
+            None => "Outbox".into(),
+        }
     } else if let Some(slot) = s.account_hud {
         if slot == 0 {
             format!("All Inboxes · {} unread · ⌘0", s.unread)
@@ -317,7 +348,34 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
                 .child(text(left).font(mono(size::XS)).color(left_color).truncate()),
         )
         .child(text(center).font(mono(size::XS)).color(center_color).truncate())
-        .child(row().grow(1.0).min_w(0.0).justify_end().child(text(right).font(mono(size::XS)).color(i.muted)))
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .justify_end()
+                .gap(10.0)
+                .center_y()
+                .children((cov_active && !initial_sync).then(|| {
+                    row()
+                        .key("status-pause-backfill")
+                        .role("button")
+                        .label(if paused { "Resume backfill" } else { "Pause backfill" })
+                        .focusable(true)
+                        .h(18.0)
+                        .px(6.0)
+                        .center_y()
+                        .fill(if paused { i.accent_soft } else { i.subtle })
+                        .hover_fill(i.hover)
+                        .border(1.0, if paused { i.accent } else { i.border })
+                        .on_press(crate::onboarding::toggle_backfill_paused)
+                        .child(text(if paused { "Resume backfill" } else { "Pause backfill" }).font(mono(size::XS)).color(if paused {
+                            i.accent
+                        } else {
+                            i.emphasis
+                        }))
+                }))
+                .child(text(right).font(mono(size::XS)).color(i.muted)),
+        )
 }
 
 #[cfg(test)]

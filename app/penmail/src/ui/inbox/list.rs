@@ -17,7 +17,7 @@ use crate::theme::{Ink, account_hue, mono, sans, size};
 use crate::ui::parts::{self, TagTone, account_dot, chip, kbd, label};
 
 use super::briefing;
-use super::row::{msg_row, now, row_height_for, total_row_height};
+use super::row::{arriving_row, msg_row, now, row_height_for, total_row_height};
 use super::status::coverage_bar;
 use super::{LIST_W, ROW_H};
 
@@ -682,7 +682,19 @@ fn follow_ups_view(s: &AppState, i: &Ink) -> El {
         col().key("list-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(c)
     };
 
-    col().key("list").w(LIST_W).h_full().min_h(0.0).fill(i.surface).border_sides([0.0, 1.0, 0.0, 1.0], i.border).child(head).child(body)
+    col()
+        .key("list")
+        .w(LIST_W)
+        .h_full()
+        .min_h(0.0)
+        .fill(i.surface)
+        .border_sides([0.0, 1.0, 0.0, 1.0], i.border)
+        .opacity(1.0)
+        .frame_motion(motion::spring(motion::PAGE))
+        .width_leads()
+        .opacity_motion(motion::in_out(motion::PAGE))
+        .child(head)
+        .child(body)
 }
 
 /// Header for an individual folder selected from the sidebar tree (`inbox-07-sidebar-tree.html`).
@@ -874,6 +886,11 @@ pub(super) fn list(s: &AppState, i: &Ink) -> El {
                 ))
                 .font(mono(size::XS))
                 .color(i.accent)
+            } else if crate::onboarding::sync_panel_visible(s) {
+                let sum = crate::onboarding::sync_summary(s);
+                let paused = s.onboarding.backfill_paused;
+                let txt = if paused { "backfill paused".to_owned() } else { format!("syncing {} of {}", sum.syncing, sum.total_accounts) };
+                text(txt).font(mono(size::XS)).color(if paused { i.warning } else { i.accent })
             } else if !s.sys.network_online {
                 // F (`states-03`): offline, with what's waiting to go out.
                 let q = s.sys.queued_count();
@@ -998,7 +1015,10 @@ pub(super) fn list(s: &AppState, i: &Ink) -> El {
         }
     };
 
-    let body = if s.folder == Folder::Snoozed && s.inbox.snooze_filter == SnoozeFilter::ScheduledSend {
+    let initial_sync = crate::onboarding::sync_panel_visible(s);
+    let body = if initial_sync {
+        initial_sync_list(s, i, &vis)
+    } else if s.folder == Folder::Snoozed && s.inbox.snooze_filter == SnoozeFilter::ScheduledSend {
         scheduled_drafts_list(s, i)
     } else if vis.is_empty() {
         empty_list(s, i)
@@ -1027,11 +1047,23 @@ pub(super) fn list(s: &AppState, i: &Ink) -> El {
         .min_h(0.0)
         .fill(i.surface)
         .border_sides([0.0, 1.0, 0.0, 1.0], i.border)
+        .opacity(1.0)
+        .frame_motion(motion::spring(motion::PAGE))
+        .width_leads()
+        .opacity_motion(motion::in_out(motion::PAGE))
         .child(head.key("list-head"))
-        .child(match crate::ui::skeleton::check_all_drawer(s, i, LIST_W) {
-            // F (`states-06`): ⌘R's "Checking N accounts…" drawer takes the coverage bar's place.
-            Some(drawer) => col().key("list-coverage").w_full().child(drawer),
-            None => coverage_bar(s, i).key("list-coverage"),
+        .child(if initial_sync {
+            if s.onboarding.backfill_paused {
+                el().key("list-coverage").w_full().h(2.0).fill(i.border)
+            } else {
+                parts::progress_indeterminate(i, "sync-list-prog", 0.0, i.accent, parts::ProgressSize::Xs).key("list-coverage")
+            }
+        } else {
+            match crate::ui::skeleton::check_all_drawer(s, i, LIST_W) {
+                // F (`states-06`): ⌘R's "Checking N accounts…" drawer takes the coverage bar's place.
+                Some(drawer) => col().key("list-coverage").w_full().child(drawer),
+                None => coverage_bar(s, i).key("list-coverage"),
+            }
         });
     // F's account-level recovery cards (`states-04`, `states-05`), most urgent first.
     if let Some(auth) = s.sys.active_auth_banner() {
@@ -1149,7 +1181,85 @@ fn search_list(s: &AppState, i: &Ink, q: &str) -> El {
     } else {
         col().key("list-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(result_rows(s, i))
     };
-    col().key("list").w(LIST_W).h_full().min_h(0.0).fill(i.surface).border_sides([0.0, 1.0, 0.0, 1.0], i.border).child(head).child(body)
+    col()
+        .key("list")
+        .w(LIST_W)
+        .h_full()
+        .min_h(0.0)
+        .fill(i.surface)
+        .border_sides([0.0, 1.0, 0.0, 1.0], i.border)
+        .opacity(1.0)
+        .frame_motion(motion::spring(motion::PAGE))
+        .width_leads()
+        .opacity_motion(motion::in_out(motion::PAGE))
+        .child(head)
+        .child(body)
+}
+
+/// Initial sync list body (`states-02`): newest arriving rows on top, skeleton backfill rows
+/// below, and a pinned streaming footer with overall percentage.
+fn initial_sync_list(s: &AppState, i: &Ink, vis: &[usize]) -> El {
+    let sum = crate::onboarding::sync_summary(s);
+    let paused = s.onboarding.backfill_paused;
+    let mut stack = col().w_full();
+    if !vis.is_empty() {
+        stack = stack.child(
+            row()
+                .w_full()
+                .pt(12.0)
+                .px(16.0)
+                .pb(6.0)
+                .justify_between()
+                .center_y()
+                .fill(i.surface)
+                .child(label("Today · Arriving", i.muted))
+                .child(label("newest first", i.muted)),
+        );
+        for (vis_pos, &idx) in vis.iter().enumerate() {
+            stack = stack.child(arriving_row(s, i, vis_pos, idx));
+        }
+    }
+    stack = stack.child(
+        row()
+            .w_full()
+            .pt(12.0)
+            .px(16.0)
+            .pb(6.0)
+            .justify_between()
+            .center_y()
+            .fill(i.surface)
+            .child(label("Fetching threads", i.muted))
+            .child(label(if paused { "paused" } else { "backfilling" }, i.muted)),
+    );
+    let skel_count = if vis.is_empty() { 8 } else { 4 };
+    for k in 0..skel_count {
+        stack = stack.child(crate::ui::skeleton::skeleton_row(i, k, s.sys.list_compact));
+    }
+    let foot_left = if paused {
+        "Backfill paused · newest mail ready".to_owned()
+    } else {
+        let n = sum.syncing.max(1);
+        format!("Streaming older threads from {n} account{}…", if n == 1 { "" } else { "s" })
+    };
+    let foot_right = if sum.overall_pct > 0 { format!("{}%", sum.overall_pct) } else { "…".into() };
+    let footer = row()
+        .key("sync-list-footer")
+        .w_full()
+        .py(10.0)
+        .px(16.0)
+        .justify_between()
+        .center_y()
+        .fill(i.bg)
+        .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
+        .child(text(foot_left).font(mono(size::XS)).color(i.muted).truncate())
+        .child(text(foot_right).font(mono(size::XS)).color(i.muted));
+    col()
+        .key("initial-sync-list")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(stack))
+        .child(footer)
 }
 
 fn empty_list(s: &AppState, i: &Ink) -> El {
@@ -1211,7 +1321,18 @@ fn outbox_list(s: &AppState, i: &Ink) -> El {
             .child(text("Outbox").font(mono(size::XL).tracking(-0.4)).color(i.ink))
             .child(text(status_txt).font(mono(size::XS)).color(if !s.sys.network_online { i.warning } else { i.muted })),
     );
-    let mut pane = col().key("list").w(LIST_W).h_full().min_h(0.0).fill(i.surface).border_sides([0.0, 1.0, 0.0, 1.0], i.border).child(head);
+    let mut pane = col()
+        .key("list")
+        .w(LIST_W)
+        .h_full()
+        .min_h(0.0)
+        .fill(i.surface)
+        .border_sides([0.0, 1.0, 0.0, 1.0], i.border)
+        .opacity(1.0)
+        .frame_motion(motion::spring(motion::PAGE))
+        .width_leads()
+        .opacity_motion(motion::in_out(motion::PAGE))
+        .child(head);
     if let Some(rl) = s.sys.rate_limits.first() {
         pane = pane.child(crate::ui::banners::rate_limited_card(i, rl, s.now_secs(), false, true));
     }

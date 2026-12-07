@@ -194,6 +194,12 @@ pub struct Onboarding {
     pub last: Option<(Command, u32)>,
     /// First inbox: the first-sync panel is up (until sync settles or it's dismissed).
     pub sync_panel: bool,
+    /// User paused background backfill workers from the first-sync panel or status bar.
+    pub backfill_paused: bool,
+    /// Optional estimated minutes remaining for initial sync / backfill (sample override or computed).
+    pub eta_minutes: Option<u32>,
+    /// Optional local index size in bytes (sample override or read from store).
+    pub index_size_bytes: Option<u64>,
     /// First inbox: which tour card shows (0–2); `None` once the tour is done.
     pub coach: Option<u8>,
     pub zero: Zero,
@@ -307,9 +313,17 @@ pub fn coach_skip(s: &mut AppState) {
     s.onboarding.flow = None;
 }
 
-/// The first-sync panel's "Go to inbox".
+/// The first-sync panel's dismissal (Esc or clicking an arrived message).
 pub fn close_sync_panel(s: &mut AppState) {
     s.onboarding.sync_panel = false;
+}
+
+/// Pauses or resumes background backfill workers (`states-02` Pause backfill button).
+pub fn toggle_backfill_paused(s: &mut AppState) {
+    s.onboarding.backfill_paused = !s.onboarding.backfill_paused;
+    if !s.sample {
+        crate::worker::set_backfill_paused(s.onboarding.backfill_paused);
+    }
 }
 
 /// The tour card showing now, if any: after the first-sync panel, over a selected message.
@@ -918,13 +932,76 @@ pub fn sync_state(s: &AppState, a: &Account) -> Sync {
     }
     let p = s.onboarding.progress.iter().find(|p| p.account == a.id);
     let (stored, server, complete) = p.map(|p| (p.stored, p.server, p.complete)).unwrap_or((0, None, false));
-    if s.syncing_accounts.contains(&a.id) || server.is_some_and(|n| stored < n && !complete) {
+    if s.syncing_accounts.contains(&a.id) || (stored > 0 && server.is_some_and(|n| stored < n && !complete)) {
         return Sync::Syncing { stored, server };
     }
-    if p.is_none() || stored == 0 && server.is_none() {
+    if p.is_none() || (stored == 0 && !complete) {
         return Sync::Queued;
     }
     Sync::Synced { stored: server.unwrap_or(stored).max(stored) }
+}
+
+/// Aggregate metrics for the initial sync panel, sidebar, list, and status bar (`states-02`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SyncSummary {
+    pub ready: usize,
+    pub syncing: usize,
+    pub queued: usize,
+    pub total_accounts: usize,
+    pub indexed: u32,
+    pub server_total: u32,
+    pub overall_frac: f32,
+    pub overall_pct: u32,
+    pub eta_label: Option<String>,
+    pub index_size_label: String,
+}
+
+pub fn sync_summary(s: &AppState) -> SyncSummary {
+    let mut ready = 0usize;
+    let mut syncing = 0usize;
+    let mut queued = 0usize;
+    for a in &s.accounts {
+        match sync_state(s, a) {
+            Sync::Synced { .. } => ready += 1,
+            Sync::Syncing { .. } => syncing += 1,
+            Sync::Queued | Sync::NeedsCredentials | Sync::Failed => queued += 1,
+        }
+    }
+    let server_total: u32 = s.onboarding.progress.iter().filter_map(|p| p.server).sum();
+    let indexed = s.onboarding.indexed;
+    let overall_frac = if server_total > 0 && indexed > 0 {
+        (indexed as f32 / server_total as f32).clamp(0.02, 1.0)
+    } else if s.coverage.server.is_some_and(|srv| srv > 0) && s.coverage.stored > 0 {
+        (s.coverage.stored as f32 / s.coverage.server.unwrap_or(1) as f32).clamp(0.02, 1.0)
+    } else {
+        0.0
+    };
+    let overall_pct = (overall_frac * 100.0).round() as u32;
+    let eta_mins = s.onboarding.eta_minutes.or_else(|| {
+        let rem = server_total.saturating_sub(indexed);
+        (rem > 0 && syncing > 0).then(|| (rem / 8_000).max(1))
+    });
+    let eta_label = eta_mins.map(|m| format!("~{m} min remaining"));
+    let size_bytes = s.onboarding.index_size_bytes.unwrap_or_else(|| u64::from(indexed) * 7_900);
+    let index_size_label = if size_bytes >= 1_048_576 {
+        format!("{} MB", (size_bytes as f64 / 1_048_576.0).round() as u64)
+    } else if size_bytes > 0 {
+        crate::settings::format_bytes(size_bytes)
+    } else {
+        "0 MB".into()
+    };
+    SyncSummary {
+        ready,
+        syncing,
+        queued,
+        total_accounts: s.accounts.len(),
+        indexed,
+        server_total,
+        overall_frac,
+        overall_pct,
+        eta_label,
+        index_size_label,
+    }
 }
 
 /// "12,408".
@@ -1174,22 +1251,99 @@ pub mod samples {
         tried(s, Command::Archive);
     }
 
-    /// "States · 02 First sync": the newest mail has arrived; the rest is still coming.
+    /// "States · 02 First sync": 8 accounts (3 syncing, 3 ready, 2 queued), newest mail
+    /// arriving at the top over skeleton rows, live sync queue and Pause backfill.
     pub fn first_sync(s: &mut AppState) {
         base(s, Step::FirstInbox);
-        let keep: Vec<_> = s.items.iter().take(2).cloned().collect();
-        mailboxes(s);
-        s.accounts.push(acct("a3", ProviderKind::Imap, "me@alexrivera.example", Some("imap.fastmail.com"), 6));
-        s.accounts.push(acct("a4", ProviderKind::Imap, "alex@icloud.example", Some("imap.mail.me.com"), 7));
-        s.syncing_accounts.insert(AccountId::new("a3"));
-        s.onboarding.progress.push(Progress { account: AccountId::new("a3"), stored: 910, server: Some(2850), complete: false });
+        let acct_named = |id: &str, provider: ProviderKind, email: &str, label: &str, host: Option<&str>, color: u8| Account {
+            id: AccountId::new(id),
+            provider,
+            email: email.into(),
+            display_name: Some(label.into()),
+            color,
+            imap: host.map(|h| ImapSettings {
+                imap: Endpoint::new(h, 993, Security::Tls),
+                smtp: Endpoint::new(h.replacen("imap", "smtp", 1), 465, Security::Tls),
+                username: email.into(),
+            }),
+            aliases: vec![],
+        };
+        s.accounts = vec![
+            acct_named("a0", ProviderKind::Imap, "alex@northwind.example", "northwind.example", Some("imap.northwind.example"), 0),
+            acct_named("a1", ProviderKind::Imap, "billing@northwind.example", "billing@northwind", Some("imap.northwind.example"), 1),
+            acct_named("a2", ProviderKind::Graph, "alex.rivera@outlook.example", "Outlook · personal", None, 2),
+            acct_named("a3", ProviderKind::Graph, "support@fernhill.example", "Fernhill support", None, 3),
+            acct_named("a4", ProviderKind::Resend, "hello@harbor.example", "hello@harbor.example", None, 4),
+            acct_named("a5", ProviderKind::Resend, "alerts@harbor.example", "alerts@harbor.example", None, 5),
+            acct_named("a6", ProviderKind::Imap, "me@alexrivera.example", "me@alexrivera.example", Some("imap.fastmail.com"), 6),
+            acct_named("a7", ProviderKind::Imap, "alex@icloud.example", "iCloud", Some("imap.mail.me.com"), 7),
+        ];
+        let p = |id: &str, stored, server, complete| Progress { account: AccountId::new(id), stored, server, complete };
+        s.onboarding.progress = vec![
+            p("a0", 18_410, Some(25_570), false), // 72%
+            p("a1", 5_290, Some(5_290), true),
+            p("a2", 0, Some(6_200), false),      // queued
+            p("a3", 9_840, Some(17_891), false), // 55%
+            p("a4", 2_140, Some(2_140), true),
+            p("a5", 1_420, Some(1_420), true),
+            p("a6", 4_120, Some(11_771), false), // 35%
+            p("a7", 0, Some(4_660), false),      // queued
+        ];
         s.onboarding.indexed = s.onboarding.progress.iter().map(|p| p.stored).sum();
+        s.onboarding.eta_minutes = Some(2);
+        s.onboarding.index_size_bytes = Some(312 * 1_048_576);
+        s.onboarding.backfill_paused = false;
+        s.syncing_accounts.clear();
+        for id in ["a0", "a3", "a6"] {
+            s.syncing_accounts.insert(AccountId::new(id));
+        }
+        s.inbox.account_unreads.clear();
+        s.inbox.account_unreads.insert(AccountId::new("a1"), 4);
+        s.inbox.account_unreads.insert(AccountId::new("a4"), 3);
+        s.inbox.account_unreads.insert(AccountId::new("a5"), 2);
         s.last_sync = None;
+
+        // Two arrived rows matching `states-02-first-sync`: Mira Santos (Fernhill) and Stripe (billing).
+        let base_ts = crate::sample::now();
+        let mut keep: Vec<_> = s.items.iter().take(2).cloned().collect();
+        if let Some(mira) = keep.first_mut() {
+            mira.meta.account = AccountId::new("a3");
+            mira.account_color = 3;
+            mira.account_email = "support@fernhill.example".into();
+            mira.meta.from = Some(pm_core::Address::new(Some("Mira Santos"), "mira@lakeside.example"));
+            mira.meta.subject = "Can't export case to PDF".into();
+            mira.meta.snippet =
+                "Every time I click Export on the Q3 report it spins and then nothing downloads. We have a filing at 2pm.".into();
+            mira.meta.date = base_ts;
+            mira.meta.flags.seen = false;
+            mira.meta.flags.answered = false;
+            mira.meta.flags.flagged = false;
+            mira.meta.has_attachments = false;
+            mira.thread_count = 1;
+        }
+        if let Some(stripe) = keep.get_mut(1) {
+            stripe.meta.account = AccountId::new("a1");
+            stripe.account_color = 1;
+            stripe.account_email = "billing@northwind.example".into();
+            stripe.meta.from = Some(pm_core::Address::new(Some("Stripe"), "payouts@stripe.example"));
+            stripe.meta.subject = "Your payout of $4,218.40 is on the way".into();
+            stripe.meta.snippet = "Expected to arrive Monday, Dec 7 in your account ending 4421.".into();
+            stripe.meta.date = base_ts - 29 * 60;
+            stripe.meta.flags.seen = false;
+            stripe.meta.flags.answered = false;
+            stripe.meta.flags.flagged = false;
+            stripe.meta.has_attachments = false;
+            stripe.thread_count = 1;
+        }
+        s.inbox.row_tags.clear();
         s.items = keep;
         s.sample_items = s.items.clone();
         s.selected = None;
         s.body = crate::state::Body::default();
-        s.unread = s.items.iter().filter(|i| i.meta.unread()).count() as u32;
+        s.unread = 12;
+        s.inbox.needs_reply_count = 0;
+        s.inbox.snoozed_count = 0;
+        s.inbox.drafts_count = 0;
         s.onboarding.sync_panel = true;
         s.onboarding.coach = Some(0);
     }

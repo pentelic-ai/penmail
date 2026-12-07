@@ -1157,12 +1157,12 @@ Content-Type: multipart/report; report-type=delivery-status; boundary=\"b1\"\r\n
 --b1\r\n\
 Content-Type: text/plain; charset=utf-8\r\n\
 \r\n\
-Your message could not be delivered to priya.p@lakeside.example.\r\n\
+Your message could not be delivered to m.santos@lakeside.example.\r\n\
 \r\n\
 --b1\r\n\
 Content-Type: message/delivery-status\r\n\
 \r\n\
-Final-Recipient: rfc822; priya.p@lakeside.example\r\n\
+Final-Recipient: rfc822; m.santos@lakeside.example\r\n\
 Action: failed\r\n\
 Status: 5.1.1\r\n\
 Diagnostic-Code: smtp; 550 5.1.1 User unknown\r\n\
@@ -1171,13 +1171,13 @@ Diagnostic-Code: smtp; 550 5.1.1 User unknown\r\n\
 Content-Type: text/rfc822-headers\r\n\
 \r\n\
 From: support@fernhill.example\r\n\
-To: priya.p@lakeside.example\r\n\
+To: m.santos@lakeside.example\r\n\
 Subject: Can't export report to PDF\r\n\
 \r\n\
 --b1--\r\n";
     s.items[0].meta.from = Some(pm_core::Address::new(Some("Mail Delivery System"), "MAILER-DAEMON@fernhill.example"));
     s.items[0].meta.subject = "Undelivered Mail Returned to Sender".into();
-    s.items[0].meta.snippet = "Your message could not be delivered to priya.p@lakeside.example.".into();
+    s.items[0].meta.snippet = "Your message could not be delivered to m.santos@lakeside.example.".into();
     s.check_bounce_for_raw(&msg_id, raw, None);
 }
 

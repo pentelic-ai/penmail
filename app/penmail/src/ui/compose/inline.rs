@@ -170,18 +170,22 @@ fn expanded_inline(s: &AppState, i: &Ink, c: &Compose) -> El {
                 }
             }
         })
-        .enter(motion::rise(8.0), motion::PANE)
-        .child(hdr);
+        .enter(rune::Transition::opacity(), motion::FAST)
+        .child(hdr.key("inline-hdr"));
 
-    // Editable To row in Forward mode (and Cc/Bcc rows when revealed).
+    // Editable To row in Forward mode (and Cc/Bcc rows when revealed, `cmp-extra`).
     if is_forward {
-        card = card.child(recipient_row(i, c, RecipientField::To, "To", 42.0, 12.0, true));
+        card = card.child(recipient_row(i, c, RecipientField::To, "To", 42.0, 12.0, true).key("inline-to-row"));
     }
     if c.show_cc {
-        card = card.child(recipient_row(i, c, RecipientField::Cc, "Cc", 42.0, 12.0, false));
+        card = card.child(
+            recipient_row(i, c, RecipientField::Cc, "Cc", 42.0, 12.0, false).key("inline-cc-row").enter(motion::rise(4.0), motion::ROW),
+        );
     }
     if c.show_bcc {
-        card = card.child(recipient_row(i, c, RecipientField::Bcc, "Bcc", 42.0, 12.0, false));
+        card = card.child(
+            recipient_row(i, c, RecipientField::Bcc, "Bcc", 42.0, 12.0, false).key("inline-bcc-row").enter(motion::rise(4.0), motion::ROW),
+        );
     }
 
     // Cross-account amber warning bar with one-click identity fix (`reading-04`).
@@ -223,11 +227,11 @@ fn expanded_inline(s: &AppState, i: &Ink, c: &Compose) -> El {
                     .child(text("Use").font(sans(size::XS, 400.0)).color(i.emphasis))
                     .child(text(rec.clone()).font(mono(size::XS)).color(i.ink)),
             );
-        card = card.child(col().w_full().pt(10.0).px(12.0).child(warn_bar));
+        card = card.child(col().key("inline-warn-wrap").w_full().pt(10.0).px(12.0).child(warn_bar));
     }
 
     if c.show_format_bar {
-        card = card.child(format_bar(i, c, false, false));
+        card = card.child(format_bar(i, c, false, false).key("inline-fmt-bar"));
     }
 
     // Body editor + auto-switched signature OR folded forwarded excerpt.
@@ -290,36 +294,72 @@ fn expanded_inline(s: &AppState, i: &Ink, c: &Compose) -> El {
     } else if let Some((sig_title, sig_detail)) = signature_preview_lines(c) {
         let hue = c.choice().map(|ch| ch.color).unwrap_or(0);
         let pill_name = c.choice().map(|ch| ch.sig_label.clone()).unwrap_or_default();
+        let in_edge = if c.from_dir < 0 { rune::Edge::Top } else { rune::Edge::Bottom };
+        let out_edge = if c.from_dir < 0 { rune::Edge::Bottom } else { rune::Edge::Top };
+        // `sig-roll`: signature text and auto chip roll through clipped slots in step with From.
         body_section = body_section.child(
             row()
+                .key("inline-sig-bar")
                 .w_full()
                 .pt(9.0)
                 .gap(12.0)
                 .justify_between()
+                .center_y()
                 .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
                 .child(
-                    col()
+                    row()
+                        .key("inline-sig-slot")
                         .grow(1.0)
                         .min_w(0.0)
-                        .gap(2.0)
-                        .child(text(sig_title).font(sans(size::XS, 500.0)).color(i.emphasis).truncate())
-                        .child(text(sig_detail).font(mono(size::XS)).color(i.muted).truncate()),
+                        .h(36.0)
+                        .center_y()
+                        .clip_soft(0.0)
+                        .child_exit(rune::Transition::roll(out_edge))
+                        .child(
+                            col()
+                                .key(format!("inline-sig-{}", c.from))
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .transition(rune::Transition::roll(in_edge))
+                                .transition_motion(motion::out(motion::ROW), motion::out(motion::ROW))
+                                .child(text(sig_title).font(sans(size::XS, 500.0)).color(i.emphasis).truncate())
+                                .child(text(sig_detail).font(mono(size::XS)).color(i.muted).truncate()),
+                        ),
                 )
                 .child(
                     row()
+                        .key("inline-sig-pill")
                         .h(22.0)
                         .px(8.0)
                         .gap(6.0)
                         .center_y()
                         .fill(i.subtle)
                         .border(1.0, i.border)
-                        .child(account_dot(hue, 6.0))
-                        .child(text(format!("{pill_name} signature")).font(mono(size::XS)).color(i.emphasis))
+                        .child(account_dot(hue, 6.0).key("inline-sig-dot").motion(motion::spring(motion::ROW)))
+                        .child(
+                            row()
+                                .key("inline-sig-label-slot")
+                                .h(16.0)
+                                .center_y()
+                                .clip_soft(0.0)
+                                .animate_layout()
+                                .frame_motion(motion::spring(motion::ROW))
+                                .child_exit(rune::Transition::roll(out_edge))
+                                .child(
+                                    text(format!("{pill_name} signature"))
+                                        .key(format!("inline-sig-lbl-{}", c.from))
+                                        .font(mono(size::XS))
+                                        .color(i.emphasis)
+                                        .transition(rune::Transition::roll(in_edge))
+                                        .transition_motion(motion::out(motion::ROW), motion::out(motion::ROW)),
+                                ),
+                        )
                         .child(text("· auto").font(mono(size::XS)).color(i.muted)),
                 ),
         );
     }
-    card = card.child(body_section);
+    card = card.child(body_section.key("inline-body-section"));
 
     // Inline composer footer
     let mut footer = row()
@@ -362,8 +402,11 @@ fn expanded_inline(s: &AppState, i: &Ink, c: &Compose) -> El {
         && c.attachments.is_empty()
         && let Some(ch) = c.choice()
     {
+        let in_edge = if c.from_dir < 0 { rune::Edge::Top } else { rune::Edge::Bottom };
+        let out_edge = if c.from_dir < 0 { rune::Edge::Bottom } else { rune::Edge::Top };
         footer = footer.child(
             row()
+                .key("inline-fwd-sig-pill")
                 .h(22.0)
                 .px(8.0)
                 .ml(4.0)
@@ -371,8 +414,25 @@ fn expanded_inline(s: &AppState, i: &Ink, c: &Compose) -> El {
                 .center_y()
                 .fill(i.bg)
                 .border(1.0, i.border)
-                .child(account_dot(ch.color, 6.0))
-                .child(text(format!("{} signature", ch.sig_label)).font(mono(size::XS)).color(i.muted)),
+                .child(account_dot(ch.color, 6.0).key("inline-fwd-sig-dot").motion(motion::spring(motion::ROW)))
+                .child(
+                    row()
+                        .key("inline-fwd-sig-slot")
+                        .h(16.0)
+                        .center_y()
+                        .clip_soft(0.0)
+                        .animate_layout()
+                        .frame_motion(motion::spring(motion::ROW))
+                        .child_exit(rune::Transition::roll(out_edge))
+                        .child(
+                            text(format!("{} signature", ch.sig_label))
+                                .key(format!("inline-fwd-sig-{}", c.from))
+                                .font(mono(size::XS))
+                                .color(i.muted)
+                                .transition(rune::Transition::roll(in_edge))
+                                .transition_motion(motion::out(motion::ROW), motion::out(motion::ROW)),
+                        ),
+                ),
         );
     }
 
@@ -383,7 +443,7 @@ fn expanded_inline(s: &AppState, i: &Ink, c: &Compose) -> El {
         .child(el().grow(1.0))
         .child(status_chip(i, c, status_txt, status_col).mr(8.0))
         .child(parts::button(i, "compose-send", send_label, Some("⌘↵"), Tone::Ink, Size::Sm).on_press(AppState::send_compose));
-    card = card.child(footer);
+    card = card.child(footer.key("inline-footer"));
 
     // Anchored upward schedule popover for inline composer (From menu anchors inside `hdr`).
     if c.later_open {
@@ -411,7 +471,14 @@ fn sending_inline_slot(s: &AppState, i: &Ink, sending: &SendingInline) -> El {
         .fill(i.bg)
         .border(1.0, i.border_strong)
         .enter(motion::rise(-6.0), motion::PANE)
-        .child(row().key("inline-send-track").w_full().h(2.0).fill(i.border).child(el().h_full().w(prog_w).fill(i.accent)))
+        .child(
+            row()
+                .key("inline-send-track")
+                .w_full()
+                .h(2.0)
+                .fill(i.border)
+                .child(motion::looped(el().key("inline-send-bar").h_full().w(prog_w).fill(i.accent), motion::PULSE_SEND)),
+        )
         .child(
             row()
                 .w_full()

@@ -18,6 +18,9 @@ use super::{LIST_W, RAIL_W, SIDEBAR_W};
 
 fn search_placeholder(s: &AppState) -> String {
     let n = s.accounts.len();
+    if crate::onboarding::sync_panel_visible(s) {
+        return format!("Indexing {n} mailbox{}…", if n == 1 { "" } else { "es" });
+    }
     if !s.sys.network_online {
         return "Search local cache".into();
     }
@@ -206,9 +209,17 @@ pub(super) fn toolbar(s: &AppState, i: &Ink) -> El {
             )
     };
 
+    let sync_mode = crate::onboarding::sync_panel_visible(s);
     let zero_mode = crate::onboarding::zero_visible(s) && !s.accounts.is_empty();
     let snooze_active = s.folder == Folder::Snoozed || s.sheet == Some(crate::state::Sheet::Snooze);
-    let thread_label = if zero_mode { "All Inboxes · 0 messages".into() } else { reader_context_label(s) };
+    let thread_label = if sync_mode {
+        let sum = crate::onboarding::sync_summary(s);
+        format!("Initial sync · {} messages", crate::onboarding::thousands(sum.indexed))
+    } else if zero_mode {
+        "All Inboxes · 0 messages".into()
+    } else {
+        reader_context_label(s)
+    };
 
     let bulk_on = !s.inbox.bulk_selected.is_empty();
     let mut right_bar = row()
@@ -218,11 +229,20 @@ pub(super) fn toolbar(s: &AppState, i: &Ink) -> El {
         .h_full()
         .pl(16.0)
         .pr(12.0)
-        .gap(2.0)
+        .gap(if sync_mode { 8.0 } else { 2.0 })
         .center_y()
         .border_sides([0.0, 0.0, 0.0, 1.0], i.border)
+        .children(
+            (sync_mode && !s.onboarding.backfill_paused)
+                .then(|| crate::ui::parts::spinner("tb-sync-spin", crate::ui::parts::Spin::Sm, i.muted)),
+        )
         .child(label(thread_label, i.muted).key("tb-ctx-label").grow(1.0).truncate());
-    if zero_mode {
+    if sync_mode {
+        right_bar = right_bar.child(
+            icon_button_active(i, "reader-overflow", "More actions", &icons::ELLIPSIS, s.reader.overflow_open)
+                .on_press(|s: &mut AppState| s.reader.overflow_open = !s.reader.overflow_open),
+        );
+    } else if zero_mode {
         right_bar = right_bar
             .child(icon_button(i, "sync-all", "Sync all", &icons::REFRESH).on_press(|s: &mut AppState| {
                 if !s.sample {

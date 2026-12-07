@@ -380,6 +380,7 @@ fn scenes() -> &'static [Scene] {
         ("backfill", |s| {
             sample::inbox(s);
             s.coverage = pm_store::Coverage { stored: 1240, server: Some(3812), complete: false };
+            s.onboarding.eta_minutes = Some(2);
         }),
         ("search", cmd_scenes::search),
         ("search-suggest", cmd_scenes::search_suggest),
@@ -510,8 +511,8 @@ fn scenes() -> &'static [Scene] {
                         source_color: it.account_color,
                         sender,
                         subject,
-                        thread_count: it.thread_count.max(1),
-                        pointer: [164.0, 386.0],
+                        thread_count: 1,
+                        pointer: [262.0, 386.0],
                         target: Some(macos::drag::DropTarget::Mailbox {
                             account_id: acct.id.clone(),
                             account_label: acct.email.clone(),
@@ -561,11 +562,24 @@ fn scenes() -> &'static [Scene] {
         ("first-sync", |s| {
             sample::inbox(s);
             s.items.clear();
+            s.sample_items.clear();
             s.selected = None;
             s.body = state::Body::default();
-            for a in s.accounts.clone() {
-                s.syncing_accounts.insert(a.id);
+            s.unread = 0;
+            s.inbox.needs_reply_count = 0;
+            s.inbox.snoozed_count = 0;
+            s.inbox.drafts_count = 0;
+            s.inbox.account_unreads.clear();
+            s.inbox.smart_counts.clear();
+            let servers = [18_410u32, 9_840, 4_120];
+            for (idx, a) in s.accounts.clone().into_iter().enumerate() {
+                s.syncing_accounts.insert(a.id.clone());
+                let srv = servers.get(idx).copied().unwrap_or(2_400);
+                s.onboarding.progress.push(onboarding::Progress { account: a.id, stored: 0, server: Some(srv), complete: false });
             }
+            s.onboarding.indexed = 0;
+            s.onboarding.eta_minutes = Some(3);
+            s.onboarding.sync_panel = true;
         }),
         ("syncing", |s| {
             sample::inbox(s);

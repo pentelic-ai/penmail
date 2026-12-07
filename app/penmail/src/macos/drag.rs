@@ -196,6 +196,7 @@ pub fn handle_row_drag(message_id: MessageId, s: &mut AppState, d: &mut Drag, tx
                 };
                 let sender = it.meta.from.as_ref().map(|f| f.display().to_owned()).unwrap_or_else(|| "(no sender)".into());
                 let subject = if it.meta.subject.is_empty() { "(no subject)".into() } else { it.meta.subject.clone() };
+                let dragged_threads = if s.inbox.is_checked(&message_id) { s.inbox.bulk_selected.len().max(1) as u32 } else { 1 };
                 s.macos.context_menu = None;
                 s.macos.drag.row = Some(RowDrag {
                     message_id: message_id.clone(),
@@ -203,7 +204,7 @@ pub fn handle_row_drag(message_id: MessageId, s: &mut AppState, d: &mut Drag, tx
                     source_color: it.account_color,
                     sender,
                     subject,
-                    thread_count: it.thread_count.max(1),
+                    thread_count: dragged_threads,
                     pointer: d.window_point(),
                     target: None,
                     hover_collapsed: None,

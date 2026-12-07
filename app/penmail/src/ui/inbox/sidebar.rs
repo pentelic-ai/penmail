@@ -10,8 +10,8 @@ use crate::icons;
 use crate::inbox_view::{RailHover, TreeNode, build_account_tree};
 use crate::motion::{self, Enter};
 use crate::state::{AppState, Folder};
-use crate::theme::{Ink, LABEL, mono, sans, size};
-use crate::ui::parts::{self, TagTone, account_dot, avatar, icon_button, kbd, label};
+use crate::theme::{Ink, LABEL, account_hue, mono, sans, size};
+use crate::ui::parts::{self, ProgressSize, TagTone, account_dot, avatar, icon_button, kbd, label};
 
 use super::{RAIL_W, SIDEBAR_W};
 
@@ -46,8 +46,12 @@ pub(super) fn side_item(i: &Ink, key: String, lead: El, label_text: &str, count:
 fn section_accounts(s: &AppState, i: &Ink) -> El {
     let filtering = !s.inbox.account_filter.is_empty();
     let paused = s.sys.paused_or_expired_count();
+    let initial_sync = crate::onboarding::sync_panel_visible(s);
+    let syncing_n = if initial_sync { crate::onboarding::sync_summary(s).syncing } else { 0 };
     let count_text = if filtering {
         format!("{} / {}", s.inbox.account_filter.len(), s.accounts.len())
+    } else if initial_sync {
+        if s.onboarding.backfill_paused { "paused".into() } else { format!("{syncing_n} syncing") }
     } else if paused > 0 {
         // F (`states-04`): mailboxes waiting on sign-in, a certificate or a rate limit.
         format!("{paused} paused")
@@ -56,6 +60,10 @@ fn section_accounts(s: &AppState, i: &Ink) -> El {
     };
     let count_color = if filtering {
         i.accent
+    } else if initial_sync && s.onboarding.backfill_paused {
+        i.warning
+    } else if initial_sync {
+        i.muted
     } else if paused > 0 {
         i.warning
     } else {
@@ -72,16 +80,12 @@ fn section_accounts(s: &AppState, i: &Ink) -> El {
         .hover_fill(i.hover)
         .on_press(AppState::open_add_account)
         .child(icon(&icons::PLUS, 11.0).color(i.icon.alpha(0.55)));
-    row()
-        .w_full()
-        .pt(16.0)
-        .pb(6.0)
-        .pl(20.0)
-        .pr(16.0)
-        .center_y()
-        .justify_between()
-        .child(label("Accounts", i.muted))
-        .child(row().gap(4.0).center_y().child(text(count_text).font(LABEL).color(count_color)).child(add_btn))
+    let right = if initial_sync {
+        row().gap(4.0).center_y().child(label(count_text, count_color))
+    } else {
+        row().gap(4.0).center_y().child(text(count_text).font(LABEL).color(count_color)).child(add_btn)
+    };
+    row().w_full().pt(16.0).pb(6.0).pl(20.0).pr(16.0).center_y().justify_between().child(label("Accounts", i.muted)).child(right)
 }
 
 fn section_smart(s: &AppState, i: &Ink, count: usize) -> El {
@@ -122,6 +126,64 @@ fn account_unread(s: &AppState, a: &Account) -> u32 {
     match s.inbox.account_unreads.get(&a.id) {
         Some(&n) => n,
         None => s.account_unread(&a.id),
+    }
+}
+
+fn account_sync_row(s: &AppState, i: &Ink, a: &Account) -> Option<El> {
+    if !crate::onboarding::sync_panel_visible(s) {
+        return None;
+    }
+    match crate::onboarding::sync_state(s, a) {
+        crate::onboarding::Sync::Syncing { stored, server } => {
+            let frac = server.filter(|&n| n > 0 && stored > 0).map(|n| (stored as f32 / n as f32).clamp(0.02, 1.0));
+            let pct_txt = match frac {
+                Some(f) => format!("{}%", (f * 100.0).round() as u32),
+                None => "…".into(),
+            };
+            let bar = match frac {
+                Some(f) => parts::progress(i, &format!("sb-prog-{}", a.id), a.label(), f, account_hue(a.color), ProgressSize::Xs),
+                None => parts::progress_indeterminate(i, &format!("sb-prog-ind-{}", a.id), 0.0, account_hue(a.color), ProgressSize::Xs),
+            };
+            Some(
+                col()
+                    .key(format!("f-acct-{}", a.id))
+                    .role("listitem")
+                    .label(format!("{} {}", a.label(), pct_txt))
+                    .mx(8.0)
+                    .pl(12.0)
+                    .pr(12.0)
+                    .pt(6.0)
+                    .pb(7.0)
+                    .gap(5.0)
+                    .hover_fill(i.hover)
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(10.0)
+                            .center_y()
+                            .child(row().w(16.0).center().child(account_dot(a.color, 8.0)))
+                            .child(text(a.label()).font(sans(size::SM, 400.0)).color(i.emphasis).grow(1.0).truncate())
+                            .child(text(pct_txt).font(mono(size::XS)).color(i.muted)),
+                    )
+                    .child(row().w_full().pl(26.0).child(bar)),
+            )
+        }
+        crate::onboarding::Sync::Queued => Some(
+            row()
+                .key(format!("f-acct-{}", a.id))
+                .role("listitem")
+                .label(format!("{} queued", a.label()))
+                .h(30.0)
+                .mx(8.0)
+                .px(12.0)
+                .gap(10.0)
+                .center_y()
+                .hover_fill(i.hover)
+                .child(row().w(16.0).center().child(account_dot(a.color, 8.0)))
+                .child(text(a.label()).font(sans(size::SM, 400.0)).color(i.muted).grow(1.0).truncate())
+                .child(text("queued").font(mono(size::XS)).color(i.muted)),
+        ),
+        _ => None,
     }
 }
 
@@ -757,8 +819,10 @@ fn collapsed_rail(s: &AppState, i: &Ink) -> El {
         .pb(8.0)
         .items_center()
         .fill(i.bg)
+        .opacity(1.0)
         .frame_motion(motion::spring(motion::PAGE))
         .width_leads()
+        .opacity_motion(motion::in_out(motion::PAGE))
         .child(new_btn)
         .child(primary)
         .child(el().w(24.0).h(1.0).my(6.0).fill(i.border))
@@ -827,6 +891,7 @@ pub(super) fn sidebar(s: &AppState, i: &Ink) -> El {
         .child(text("New message").font(sans(size::SM, 500.0)).color(i.on_ink).grow(1.0))
         .child(text("C").font(mono(size::XS)).color(i.on_ink.alpha(0.6)));
 
+    let all_inboxes_count = (crate::onboarding::sync_panel_visible(s) && s.unread > 0).then_some(s.unread);
     let mut items = col()
         .w_full()
         .child(side_item(
@@ -834,7 +899,7 @@ pub(super) fn sidebar(s: &AppState, i: &Ink) -> El {
             "f-all".into(),
             lead(&icons::INBOX, is(&Folder::AllInboxes)),
             "All Inboxes",
-            None,
+            all_inboxes_count,
             is(&Folder::AllInboxes),
             Folder::AllInboxes,
         ))
@@ -914,6 +979,10 @@ pub(super) fn sidebar(s: &AppState, i: &Ink) -> El {
     for a in &s.accounts {
         if let Some(warn) = account_warning_row(s, i, a) {
             items = items.child(warn);
+            continue;
+        }
+        if let Some(sync_el) = account_sync_row(s, i, a) {
+            items = items.child(sync_el);
             continue;
         }
         items = items.child(account_row(s, i, a, tree_mode));
@@ -998,8 +1067,10 @@ pub(super) fn sidebar(s: &AppState, i: &Ink) -> El {
         .pt(12.0)
         .pb(8.0)
         .fill(i.bg)
+        .opacity(1.0)
         .frame_motion(motion::spring(motion::PAGE))
         .width_leads()
+        .opacity_motion(motion::in_out(motion::PAGE))
         .child(new)
         .child(col().key("sidebar-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(items))
         .child(me_row)

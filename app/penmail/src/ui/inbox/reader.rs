@@ -421,19 +421,19 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
     } else {
         text("Loading message…").font(mono(size::XS)).color(i.muted).mt(8.0)
     };
-    let content = match queued_reply {
-        Some(q) => {
-            let user_initials =
-                s.me.as_ref()
-                    .map(|me| pm_core::Address::new(me.user.name.as_deref(), me.user.email.clone()).initials())
-                    .unwrap_or_else(|| "AR".into());
-            col()
-                .w_full()
-                .child(content.pb(16.0).border_sides([0.0, 0.0, 1.0, 0.0], i.border))
-                .child(crate::ui::banners::queued_reply_card(s, i, q, &user_initials, &short_time(q.updated_at, now)))
-        }
-        None => content,
-    };
+    let queued_reply_section = queued_reply.map(|q| {
+        let user_initials =
+            s.me.as_ref()
+                .map(|me| pm_core::Address::new(me.user.name.as_deref(), me.user.email.clone()).initials())
+                .unwrap_or_else(|| "AR".into());
+        col()
+            .key(format!("queued-reply-wrap-{}", q.id))
+            .w_full()
+            .mt(16.0)
+            .pt(16.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
+            .child(crate::ui::banners::queued_reply_card(s, i, q, &user_initials, &short_time(q.updated_at, now)))
+    });
 
     // A deploy alert (`inbox-09`) reads as structured metadata and the build log, not prose.
     let content = match &s.reader.deploy_alert {
@@ -507,7 +507,8 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
                 .children(inline_grid)
                 .children(attachments_section)
                 .children(invite_section)
-                .children(link_section),
+                .children(link_section)
+                .children(queued_reply_section),
         );
     }
 
@@ -533,6 +534,10 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
     let sending_here = s.sending_inline.as_ref().is_some_and(|si| si.source.as_ref() == Some(&m.id));
     let docked = if composing_inline || sending_here {
         Some(crate::ui::compose::inline_reply_slot(s, i))
+    } else if s.sys.queued_reply_for(&m.id).is_some() {
+        // `states-03`: the queued outgoing reply card already sits at the bottom of the thread,
+        // leaving clean room for the floating offline toast without overlapping a resting bar.
+        None
     } else if s.reader.deploy_alert.is_some() {
         Some(automated_alert_bar(i))
     } else {
@@ -545,6 +550,14 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
     // Quick replies (`reading-07`, keys 1-3) sit above the docked reply bar while composing isn't.
     let quick_replies = if composing_inline { None } else { crate::ui::ai::quick_replies(s, i) };
 
+    // `cmp-grow`: persistent growth stack with a stable-key `fold_glide` row so the resting
+    // quick-reply bar expands smoothly upward into the inline composer on `spring(PANE)`.
+    let docked_stack = col()
+        .key("reader-docked-stack")
+        .w_full()
+        .growth(rune::GrowthSpec { spring: motion::SPRING_PANE, ..rune::GrowthSpec::default() })
+        .children(docked.map(|d| col().key("reader-docked-row").w_full().fold_glide(motion::spring(motion::PANE)).child(d)));
+
     col()
         .key("reader")
         .grow(1.0)
@@ -554,7 +567,7 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
         .fill(i.surface)
         .child(scroll_pane)
         .children(quick_replies)
-        .children(docked)
+        .child(docked_stack)
         .children(crate::ui::banners::offline_toast(s, i))
 }
 

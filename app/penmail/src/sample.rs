@@ -271,7 +271,7 @@ pub fn contacts(accounts: &[Account]) -> Vec<pm_core::Contact> {
         pm_core::Contact {
             account: a2,
             email: "jules@harbor.example".into(),
-            name: Some("Jules Patel".into()),
+            name: Some("Jules Romero".into()),
             msg_count: 4,
             last_seen: NOW - 9 * 86_400,
             typical_hour: Some(16),

@@ -184,19 +184,26 @@ fn compose_body_shell(s: &AppState, i: &Ink, c: &Compose, native_chrome: bool) -
                     .child(text(format!("UTF-8 · {lines} line{}", if lines == 1 { "" } else { "s" })).font(mono(size::XS)).color(i.icon)),
             )
             .child(
-                text_input(&c.body, mono(size::SM).lh(19.0))
-                    .key("compose-body")
-                    .label("Raw markdown body")
-                    .placeholder("## Heading\n\nWrite Markdown here...", i.icon)
-                    .caret_color(i.accent)
-                    .color(i.emphasis)
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .px(20.0)
-                    .py(12.0)
-                    .on_edit(|s: &mut AppState| &mut s.compose.as_mut().expect("compose open").body)
-                    .on_input_key(super::body_key),
+                col().w_full().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).child(
+                    col().w_full().px(20.0).py(14.0).child(
+                        col().w_full().clip_soft(0.0).child(crate::ui::markdown_raw::apply_to_input(
+                            text_input(&c.body, mono(size::SM).lh(19.0))
+                                .key("compose-body")
+                                .label("Raw markdown body")
+                                .placeholder("## Heading\n\nWrite Markdown here...", i.icon)
+                                .caret_color(i.accent)
+                                .color(i.emphasis)
+                                .w_full()
+                                .min_h(352.0)
+                                .on_edit(|s: &mut AppState| &mut s.compose.as_mut().expect("compose open").body)
+                                .on_input_key(super::body_key),
+                            &c.body.text,
+                            i,
+                            19.0,
+                            "compose-md",
+                        )),
+                    ),
+                ),
             );
 
         let right_prev = col()
@@ -220,6 +227,27 @@ fn compose_body_shell(s: &AppState, i: &Ink, c: &Compose, native_chrome: bool) -
             .child(markdown_preview(i, &c.body.text));
 
         row().w_full().grow(1.0).min_h(0.0).child(left_md).child(right_prev)
+    } else if c.markdown {
+        col().w_full().grow(1.0).min_h(0.0).fill(i.bg).scroll(rune::ScrollSpec { stick_bottom: false }).child(
+            col().w_full().px(20.0).py(18.0).child(
+                col().w_full().clip_soft(0.0).child(crate::ui::markdown_raw::apply_to_input(
+                    text_input(&c.body, mono(size::SM).lh(20.0))
+                        .key("compose-body")
+                        .label("Raw markdown body")
+                        .placeholder("## Heading\n\nWrite Markdown here...", i.icon)
+                        .caret_color(i.accent)
+                        .color(i.emphasis)
+                        .w_full()
+                        .min_h(284.0)
+                        .on_edit(|s: &mut AppState| &mut s.compose.as_mut().expect("compose open").body)
+                        .on_input_key(super::body_key),
+                    &c.body.text,
+                    i,
+                    20.0,
+                    "compose-md-single",
+                )),
+            ),
+        )
     } else {
         col().w_full().grow(1.0).min_h(0.0).fill(i.surface).child(
             text_input(&c.body, sans(size::BASE, 400.0).lh(25.0))
@@ -286,14 +314,10 @@ fn compose_body_shell(s: &AppState, i: &Ink, c: &Compose, native_chrome: bool) -
     shell
 }
 
-/// Fullscreen Focus Mode (`compose-07`): minimal 38 pt titlebar, centered 680 pt writing column,
-/// word/char/read-time count, and 24 pt status bar.
-pub(super) fn focus_window(s: &AppState, i: &Ink, c: &Compose) -> El {
-    let (words, chars, _) = c.word_stats();
-    let from_email = c.sender_email().to_owned();
-    let saved_lbl = c.saved_label(s.now_secs());
-
-    let titlebar = row()
+/// Minimal 38 pt Focus Mode titlebar (`compose-07`, `fm-badge`).
+pub fn focus_titlebar(s: &AppState, i: &Ink, c: &Compose) -> El {
+    row()
+        .key("focus-titlebar")
         .w_full()
         .h(38.0)
         .pl(16.0)
@@ -309,7 +333,9 @@ pub(super) fn focus_window(s: &AppState, i: &Ink, c: &Compose) -> El {
                 .gap(14.0)
                 .center_y()
                 .child(if rune::is_headless() || s.sample { traffic_lights(i, true) } else { el().w(68.0) })
-                .child(text("Focus mode").font(mono(size::XS)).color(i.muted)),
+                .child(
+                    text("Focus mode").key("focus-mode-badge").font(mono(size::XS)).color(i.muted).enter(motion::rise(-4.0), motion::PANE),
+                ),
         )
         .child(text(c.title()).font(LABEL).text_case(TextCase::Uppercase).color(i.emphasis))
         .child(
@@ -324,8 +350,12 @@ pub(super) fn focus_window(s: &AppState, i: &Ink, c: &Compose) -> El {
                     parts::icon_button(i, "compose-focus-exit", "Exit focus mode", &MINIMIZE_2)
                         .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.toggle_focus_mode(Some(tx))),
                 ),
-        );
+        )
+}
 
+/// Centered 680 pt Focus Mode writing canvas (`compose-07`), mounted inside the inbox shell so
+/// sidebar and message list tuck away on `spring(PAGE)` (`fm-sb`, `fm-list`).
+pub fn focus_canvas(s: &AppState, i: &Ink, c: &Compose) -> El {
     let from_row = row()
         .w_full()
         .min_h(42.0)
@@ -340,10 +370,14 @@ pub(super) fn focus_window(s: &AppState, i: &Ink, c: &Compose) -> El {
 
     let mut env = col().w_full().child(from_row).child(recipient_row(i, c, RecipientField::To, "To", 52.0, 0.0, true));
     if c.show_cc {
-        env = env.child(recipient_row(i, c, RecipientField::Cc, "Cc", 52.0, 0.0, false));
+        env = env.child(
+            recipient_row(i, c, RecipientField::Cc, "Cc", 52.0, 0.0, false).key("focus-cc-row").enter(motion::rise(4.0), motion::ROW),
+        );
     }
     if c.show_bcc {
-        env = env.child(recipient_row(i, c, RecipientField::Bcc, "Bcc", 52.0, 0.0, false));
+        env = env.child(
+            recipient_row(i, c, RecipientField::Bcc, "Bcc", 52.0, 0.0, false).key("focus-bcc-row").enter(motion::rise(4.0), motion::ROW),
+        );
     }
 
     let subject_block = row().w_full().pt(24.0).pb(18.0).border_sides([0.0, 0.0, 1.0, 0.0], i.border).child(
@@ -375,15 +409,28 @@ pub(super) fn focus_window(s: &AppState, i: &Ink, c: &Compose) -> El {
     if let Some((sig_first, sig_rest)) = signature_preview_lines(c)
         && !c.body.text.contains("-- ")
     {
+        let in_edge = if c.from_dir < 0 { rune::Edge::Top } else { rune::Edge::Bottom };
+        let out_edge = if c.from_dir < 0 { rune::Edge::Bottom } else { rune::Edge::Top };
         prose = prose.child(
-            col()
+            row()
+                .key("focus-sig-slot")
                 .w_full()
                 .mt(12.0)
                 .mb(8.0)
-                .gap(3.0)
-                .child(text("--").font(mono(size::XS)).color(i.icon))
-                .child(text(sig_first).font(sans(size::SM, 400.0)).color(i.text))
-                .child(text(sig_rest).font(mono(size::XS)).color(i.muted)),
+                .h(56.0)
+                .clip_soft(0.0)
+                .child_exit(rune::Transition::roll(out_edge))
+                .child(
+                    col()
+                        .key(format!("focus-sig-{}", c.from))
+                        .w_full()
+                        .gap(3.0)
+                        .transition(rune::Transition::roll(in_edge))
+                        .transition_motion(motion::out(motion::ROW), motion::out(motion::ROW))
+                        .child(text("--").font(mono(size::XS)).color(i.icon))
+                        .child(text(sig_first).font(sans(size::SM, 400.0)).color(i.text))
+                        .child(text(sig_rest).font(mono(size::XS)).color(i.muted)),
+                ),
         );
     }
 
@@ -392,7 +439,7 @@ pub(super) fn focus_window(s: &AppState, i: &Ink, c: &Compose) -> El {
         .max_w(680.0)
         .grow(1.0)
         .min_h(0.0)
-        .enter(motion::rise(6.0), motion::PANE)
+        .enter(motion::rise(6.0), motion::PAGE)
         .child(env)
         .child(subject_block)
         .child(format_bar(i, c, true, true))
@@ -416,7 +463,41 @@ pub(super) fn focus_window(s: &AppState, i: &Ink, c: &Compose) -> El {
         column = column.child(follow_up_menu(s, i, c));
     }
 
-    let status = row()
+    col()
+        .key("compose-focus")
+        .role("dialog")
+        .label("Focus mode compose")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .items_center()
+        .fill(i.surface)
+        .pt(40.0)
+        .px(32.0)
+        .pb(16.0)
+        .on_drop_hover(|s: &mut AppState, over, _| {
+            if let Some(c) = s.compose.as_mut() {
+                c.drop_hover = over;
+            }
+        })
+        .on_drop_files(|s: &mut AppState, files, _| {
+            if let Some(c) = s.compose.as_mut() {
+                c.drop_hover = false;
+                if let Some(err) = c.add_files(files) {
+                    c.error = Some(err);
+                }
+            }
+        })
+        .child(column)
+}
+
+/// 24 pt Focus Mode status bar (`compose-07`).
+pub fn focus_status(s: &AppState, i: &Ink, c: &Compose) -> El {
+    let (words, chars, _) = c.word_stats();
+    let from_email = c.sender_email().to_owned();
+    let saved_lbl = c.saved_label(s.now_secs());
+    row()
         .key("focus-status")
         .w_full()
         .h(24.0)
@@ -433,30 +514,18 @@ pub(super) fn focus_window(s: &AppState, i: &Ink, c: &Compose) -> El {
                 .child(text(format!("{saved_lbl} · {from_email}")).font(mono(size::XS)).color(i.muted)),
         )
         .child(text(format!("{words} words · {chars} chars · Focus mode")).font(mono(size::XS)).color(i.muted))
-        .child(text("Esc to minimize · ⌘↵ send").font(mono(size::XS)).color(i.muted));
+        .child(text("Esc to minimize · ⌘↵ send").font(mono(size::XS)).color(i.muted))
+}
 
+/// Fallback fullscreen Focus Mode overlay when opened above non-inbox screens (`triage` / `search`).
+pub(super) fn focus_window(s: &AppState, i: &Ink, c: &Compose) -> El {
     col()
-        .key("compose-focus")
-        .role("dialog")
-        .label("Focus mode compose")
+        .key("compose-focus-overlay")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(i.bg)
-        .on_drop_hover(|s: &mut AppState, over, _| {
-            if let Some(c) = s.compose.as_mut() {
-                c.drop_hover = over;
-            }
-        })
-        .on_drop_files(|s: &mut AppState, files, _| {
-            if let Some(c) = s.compose.as_mut() {
-                c.drop_hover = false;
-                if let Some(err) = c.add_files(files) {
-                    c.error = Some(err);
-                }
-            }
-        })
-        .child(titlebar)
-        .child(col().w_full().grow(1.0).min_h(0.0).items_center().fill(i.surface).pt(40.0).px(32.0).pb(16.0).child(column))
-        .child(status)
+        .child(focus_titlebar(s, i, c))
+        .child(focus_canvas(s, i, c))
+        .child(focus_status(s, i, c))
 }
 
 /// Bottom-right minimized draft pills dock (`compose-08`, `CmpDraftPill` 304×36).
