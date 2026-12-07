@@ -2,7 +2,7 @@
 //! reconnect flows, classified error cards (SMTP 535, DSN bounce, attachment cap, HTTP 429,
 //! TLS certificate change, disk space), ⌘R check-all drawer, and 180ms reader skeleton gate.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use pm_core::{Account, AccountId, Draft, DraftKind, DraftState, MessageId, ProviderKind};
 use pm_sync::disk::DiskStatus;
@@ -14,6 +14,88 @@ use crate::state::{AppState, Folder};
 
 /// Threshold before showing the reading-pane skeleton on a cold body fetch (`states-06` #03).
 pub const READER_SKELETON_DELAY_SECS: f64 = 0.180;
+
+/// Consecutive network failures before an unreachable account escalates to a list banner.
+pub const UNREACHABLE_BANNER_ATTEMPTS: u32 = 3;
+
+/// Minimum elapsed seconds since first failure before an unreachable account escalates to a banner.
+pub const UNREACHABLE_BANNER_SECS: i64 = 120;
+
+/// Outbox row message shown when a send fails transiently while the Mac is online.
+pub const TRANSIENT_SEND_RETRY_MSG: &str = "Couldn't reach the server, retrying";
+
+/// Per-account transient network failure state (`Package X`).
+/// Kept per-account so one unreachable server never flips the whole app offline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnreachableInfo {
+    /// Unix seconds of the first consecutive failure in this streak.
+    pub since: i64,
+    /// Consecutive network or timeout failures for this account.
+    pub attempts: u32,
+    /// Last error string from the provider.
+    pub last_error: String,
+    /// Server hostname shown in sidebar tooltips and banners (e.g. `imap.northwind.example`).
+    pub host: String,
+    /// Unix seconds when the next automatic retry is scheduled.
+    pub retry_at: Option<i64>,
+    /// True once the user dismissed the escalated banner (sidebar warning dot remains until sync).
+    pub dismissed: bool,
+}
+
+impl UnreachableInfo {
+    /// True once the account has failed at least 3 consecutive times over at least 2 minutes.
+    pub fn is_escalated(&self, now: i64) -> bool {
+        self.attempts >= UNREACHABLE_BANNER_ATTEMPTS && now.saturating_sub(self.since) >= UNREACHABLE_BANNER_SECS
+    }
+
+    /// True when the per-account error banner should be rendered above the list.
+    pub fn should_show_banner(&self, now: i64) -> bool {
+        !self.dismissed && self.is_escalated(now)
+    }
+
+    /// Short countdown phrase for tooltips and banners (e.g. `"retrying in 30 s"`).
+    pub fn retry_phrase(&self, now: i64) -> String {
+        match self.retry_at.map(|t| t - now) {
+            Some(rem) if rem > 0 => format!("retrying in {rem} s"),
+            _ => "retrying soon".into(),
+        }
+    }
+
+    /// Sidebar account row tooltip (`"Can't reach imap.example.com · retrying in 30 s"`).
+    pub fn tooltip(&self, now: i64) -> String {
+        format!("Can't reach {} · {}", self.host, self.retry_phrase(now))
+    }
+}
+
+/// Backoff schedule for transient send failures while the Mac is online (15 s, 30 s, 60 s).
+pub const fn send_retry_backoff_secs(attempt: u32) -> i64 {
+    match attempt {
+        0 | 1 => 15,
+        2 => 30,
+        _ => 60,
+    }
+}
+
+/// Default retry interval displayed when a sync failure is recorded without an explicit timer.
+pub const fn sync_unreachable_default_retry_secs(attempt: u32) -> u64 {
+    match attempt {
+        0 | 1 => 15,
+        2 => 30,
+        3 => 60,
+        4 => 120,
+        _ => 300,
+    }
+}
+
+/// Primary mail server hostname for an account, used in unreachable tooltips and banners.
+pub fn account_server_host(account: &Account) -> String {
+    match account.provider {
+        ProviderKind::Imap => account.imap.as_ref().map(|im| im.imap.host.clone()).unwrap_or_else(|| "mail server".into()),
+        ProviderKind::Graph => "graph.microsoft.com".into(),
+        ProviderKind::Resend => "api.resend.com".into(),
+        ProviderKind::Gmail => "gmail.googleapis.com".into(),
+    }
+}
 
 /// Per-account authentication expiration (`states-04`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -199,6 +281,10 @@ pub struct SystemState {
     pub force_reader_skeleton: bool,
     /// Compact skeleton density flag.
     pub list_compact: bool,
+    /// Per-account transient network failures while the Mac itself is online.
+    pub account_unreachable: HashMap<AccountId, UnreachableInfo>,
+    /// Consecutive transient send retry counts keyed by draft id (backoff: 15 s, 30 s, 60 s).
+    pub send_retry_attempts: HashMap<String, u32>,
     /// Headless spec-board view (`None` in normal app usage).
     pub board: Option<BoardView>,
 }
@@ -228,6 +314,8 @@ impl Default for SystemState {
             reader_skeleton_visible: false,
             force_reader_skeleton: false,
             list_compact: false,
+            account_unreachable: HashMap::new(),
+            send_retry_attempts: HashMap::new(),
             board: None,
         }
     }
@@ -281,6 +369,31 @@ impl SystemState {
         self.outbox.iter().find(|d| matches!(d.state, DraftState::Queued | DraftState::Sending) && d.source.as_ref() == Some(msg_id))
     }
 
+    /// Whether `id` is currently unable to reach its server while the Mac is online.
+    pub fn unreachable_for(&self, id: &AccountId) -> Option<&UnreachableInfo> {
+        if !self.network_online {
+            return None;
+        }
+        self.account_unreachable.get(id)
+    }
+
+    /// True when `draft` is queued in Outbox for a transient server retry (not global offline).
+    pub fn is_draft_retrying(draft: &Draft) -> bool {
+        draft.state == DraftState::Queued && draft.error.as_deref().is_some_and(|e| !e.is_empty() && e != "offline")
+    }
+
+    /// Increments and returns the transient retry attempt count for `draft_id`.
+    pub fn bump_send_retry(&mut self, draft_id: &str) -> u32 {
+        let entry = self.send_retry_attempts.entry(draft_id.to_owned()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    /// Clears transient send retry tracking for `draft_id`.
+    pub fn clear_send_retry(&mut self, draft_id: &str) {
+        self.send_retry_attempts.remove(draft_id);
+    }
+
     /// Marks that a cold body fetch just began; the skeleton waits for 180 ms before showing.
     pub fn begin_body_load(&mut self) {
         self.body_loading_since = None;
@@ -292,12 +405,6 @@ impl SystemState {
         self.body_loading_since = None;
         self.reader_skeleton_visible = false;
     }
-}
-
-/// Parses `/usr/sbin/scutil -r <host>` output into whether the network is reachable.
-pub fn parse_scutil_reachability(stdout: &str) -> bool {
-    let lc = stdout.to_ascii_lowercase();
-    lc.contains("reachable") && !lc.contains("not reachable")
 }
 
 /// Short elapsed label (`just now`, `14m ago`, `2h ago`, `3d ago`).
@@ -351,10 +458,11 @@ pub fn attachment_limit_mb(provider: ProviderKind, host_or_email: &str) -> u32 {
 }
 
 impl AppState {
-    /// Updates network reachability from the background monitor or a sync failure.
-    pub fn set_network_online(&mut self, online: bool) {
+    /// Reconciles global network reachability from the OS path monitor (`NWPathMonitor`) or a
+    /// self-healing successful sync. Returns `true` iff reachability transitioned `false -> true`.
+    pub fn apply_reachability(&mut self, online: bool) -> bool {
         if self.sys.network_online == online {
-            return;
+            return false;
         }
         self.sys.network_online = online;
         if online {
@@ -368,6 +476,7 @@ impl AppState {
             if !self.sample {
                 self.notice = Some(("Back online · syncing queued changes".into(), false));
             }
+            true
         } else {
             self.sys.offline_since = Some(self.now_secs());
             if let Some(c) = self.compose.as_mut()
@@ -375,21 +484,55 @@ impl AppState {
             {
                 c.send_state = SendState::OfflineQueued;
             }
+            false
         }
+    }
+
+    /// Records a successful network sync for `id`: clears per-account errors (including any
+    /// unreachable streak) and self-heals a stale global offline state. Returns `true` if global
+    /// reachability healed from offline to online.
+    pub fn record_sync_success(&mut self, id: &AccountId) -> bool {
+        self.last_sync = Some(std::time::SystemTime::now());
+        self.syncing_accounts.remove(id);
+        self.clear_account_errors(id);
+        self.finish_check_all_account(id);
+        if !self.sys.network_online { self.apply_reachability(true) } else { false }
     }
 
     /// Classifies and records a sync error for `account`.
     pub fn record_sync_error(&mut self, account: &Account, err: &pm_sync::Error) {
+        self.record_sync_error_with_retry(account, err, None);
+    }
+
+    /// Classifies and records a sync error for `account`, optionally supplying the next retry delay
+    /// in seconds for per-account unreachable tooltips.
+    pub fn record_sync_error_with_retry(&mut self, account: &Account, err: &pm_sync::Error, retry_in_secs: Option<u64>) {
         use pm_sync::ErrorKind;
         let now = self.now_secs();
         self.syncing_accounts.remove(&account.id);
         self.finish_check_all_account(&account.id);
         match err.classify() {
-            ErrorKind::Network => {
-                self.set_network_online(false);
-                self.sync_error(&account.id, err.to_string());
+            ErrorKind::Network | ErrorKind::Timeout(_) => {
+                // Per-account failure never flips global `network_online` offline.
+                if self.sys.network_online {
+                    let host = account_server_host(account);
+                    let entry = self.sys.account_unreachable.entry(account.id.clone()).or_insert_with(|| UnreachableInfo {
+                        since: now,
+                        attempts: 0,
+                        last_error: String::new(),
+                        host: host.clone(),
+                        retry_at: None,
+                        dismissed: false,
+                    });
+                    entry.attempts = entry.attempts.saturating_add(1);
+                    entry.last_error = err.to_string();
+                    entry.host = host;
+                    let wait = retry_in_secs.unwrap_or_else(|| sync_unreachable_default_retry_secs(entry.attempts));
+                    entry.retry_at = Some(now + wait as i64);
+                }
             }
             ErrorKind::Auth { .. } => {
+                self.sys.account_unreachable.remove(&account.id);
                 let provider_name = provider_short_name(account);
                 let friendly = match account.provider {
                     ProviderKind::Graph => "Microsoft needs you to sign in again.".into(),
@@ -413,6 +556,7 @@ impl AppState {
                 self.sync_error(&account.id, "sign in required".into());
             }
             ErrorKind::RateLimited { provider, host, retry_after_secs, detail } => {
+                self.sys.account_unreachable.remove(&account.id);
                 let queued_count = self.sys.outbox.iter().filter(|d| d.account == account.id).count().max(1);
                 self.sys.rate_limits.retain(|r| r.account != account.id);
                 self.sys.rate_limits.push(RateLimitIssue {
@@ -430,6 +574,7 @@ impl AppState {
                 self.sync_error(&account.id, format!("rate limited ({retry_after_secs}s)"));
             }
             ErrorKind::TlsCertChanged { host, port, presented_sha256, pinned_sha256, self_signed, detail } => {
+                self.sys.account_unreachable.remove(&account.id);
                 self.sys.tls_issues.retain(|t| t.account != account.id);
                 let cert_summary = if self_signed { "self-signed certificate".into() } else { "certificate changed".into() };
                 self.sys.tls_issues.push(TlsIssue {
@@ -457,7 +602,25 @@ impl AppState {
         }
     }
 
-    /// Classifies and records a failed send (SMTP 535, HTTP 429, or general error).
+    /// Clears active sending indicators when a draft is deferred for offline or transient retry.
+    pub fn clear_sending_progress(&mut self, draft_id: &str) {
+        if self.pending.as_ref().is_some_and(|p| p.draft == draft_id) {
+            self.pending = None;
+        }
+        self.sending_inline = None;
+    }
+
+    /// Records a transient send retry while the Mac is online (never flips the app offline).
+    pub fn record_transient_send_retry(&mut self, draft_id: &str, retry_at: i64) {
+        self.clear_sending_progress(draft_id);
+        if let Some(d) = self.sys.outbox.iter_mut().find(|d| d.id == draft_id) {
+            d.state = DraftState::Queued;
+            d.send_at = Some(retry_at);
+            d.error = Some(TRANSIENT_SEND_RETRY_MSG.into());
+        }
+    }
+
+    /// Classifies and records a failed send (SMTP 535, HTTP 429, transient retry, or general error).
     pub fn record_send_failure(&mut self, draft_id: &str, account: &Account, recipient: &str, err: &pm_sync::Error) {
         use pm_sync::ErrorKind;
         let kind = err.classify();
@@ -468,9 +631,19 @@ impl AppState {
                 self.record_sync_error(account, err);
                 return;
             }
-            ErrorKind::Network => {
-                self.set_network_online(false);
-                self.sys.offline_toast = Some("Reply queued · sends when you reconnect".into());
+            ErrorKind::Network | ErrorKind::Timeout(_) => {
+                if !self.sys.network_online {
+                    self.clear_sending_progress(draft_id);
+                    self.sys.offline_toast = Some("Reply queued · sends when you reconnect".into());
+                    if let Some(d) = self.sys.outbox.iter_mut().find(|d| d.id == draft_id) {
+                        d.state = DraftState::Queued;
+                        d.error = Some("offline".into());
+                    }
+                } else {
+                    let attempt = self.sys.bump_send_retry(draft_id);
+                    let retry_at = self.now_secs() + send_retry_backoff_secs(attempt);
+                    self.record_transient_send_retry(draft_id, retry_at);
+                }
                 return;
             }
             other => ("SEND FAILED".into(), format!("{other:?}"), false),
@@ -519,15 +692,66 @@ impl AppState {
         self.send_finished(draft_id, Outcome::Failed { from: account.email.clone(), error: response });
     }
 
-    /// Clears sync/auth/TLS/rate-limit errors for `id` after a successful sync or reconnect.
+    /// Clears sync/auth/TLS/rate-limit/unreachable errors for `id` after a successful sync or reconnect.
     pub fn clear_account_errors(&mut self, id: &AccountId) {
         self.sync_errors.retain(|(a, _)| a != id);
+        self.sys.account_unreachable.remove(id);
         self.sys.auth_expired.retain(|a| &a.account != id);
         self.sys.tls_issues.retain(|t| &t.account != id);
         self.sys.rate_limits.retain(|r| &r.account != id);
         self.sys.paused_accounts.remove(id);
         if self.sys.send_failure.as_ref().is_some_and(|f| &f.account == id) {
             self.sys.send_failure = None;
+        }
+    }
+
+    /// First non-dismissed unreachable account that crossed the escalation threshold
+    /// (3 consecutive failures over 2 minutes) while the Mac is online.
+    pub fn active_unreachable_banner(&self) -> Option<(&Account, &UnreachableInfo)> {
+        if !self.sys.network_online {
+            return None;
+        }
+        let now = self.now_secs();
+        self.accounts.iter().find_map(|a| {
+            if self.sys.paused_accounts.contains(&a.id)
+                || self.sys.auth_issue_for(&a.id).is_some()
+                || self.sys.tls_issue_for(&a.id).is_some()
+            {
+                return None;
+            }
+            let info = self.sys.account_unreachable.get(&a.id)?;
+            info.should_show_banner(now).then_some((a, info))
+        })
+    }
+
+    /// First escalated unreachable account (including dismissed banners) for the status bar.
+    pub fn first_escalated_unreachable(&self) -> Option<(&Account, &UnreachableInfo)> {
+        if !self.sys.network_online {
+            return None;
+        }
+        let now = self.now_secs();
+        self.accounts.iter().find_map(|a| {
+            let info = self.sys.account_unreachable.get(&a.id)?;
+            info.is_escalated(now).then_some((a, info))
+        })
+    }
+
+    /// Retries syncing an unreachable account immediately from its per-account banner.
+    pub fn retry_unreachable_account(&mut self, id: &AccountId) {
+        let email = self.account(id).map(|a| a.email.clone()).unwrap_or_else(|| "Account".into());
+        if self.sample {
+            self.record_sync_success(id);
+            self.notice = Some((format!("Reconnected {email}"), false));
+            return;
+        }
+        self.syncing(id, true);
+        crate::worker::sync_account_id(id.clone());
+    }
+
+    /// Dismisses the escalated unreachable banner while keeping the sidebar warning dot visible.
+    pub fn dismiss_unreachable_banner(&mut self, id: &AccountId) {
+        if let Some(info) = self.sys.account_unreachable.get_mut(id) {
+            info.dismissed = true;
         }
     }
 
@@ -859,6 +1083,7 @@ impl AppState {
     pub fn edit_outbox_draft(&mut self, draft_id: &str) {
         let Some(d) = self.sys.outbox.iter().find(|d| d.id == draft_id).cloned() else { return };
         self.sys.outbox.retain(|x| x.id != draft_id);
+        self.sys.clear_send_retry(draft_id);
         if !self.sample {
             crate::worker::unqueue_for_edit(draft_id.to_owned());
         }
@@ -868,6 +1093,7 @@ impl AppState {
     /// Cancels a queued Outbox draft and removes it from Outbox.
     pub fn cancel_outbox_draft(&mut self, draft_id: &str) {
         self.sys.outbox.retain(|d| d.id != draft_id);
+        self.sys.clear_send_retry(draft_id);
         if self.sys.outbox.is_empty() {
             self.sys.outbox_selected = None;
         } else if let Some(sel) = self.sys.outbox_selected {
@@ -949,6 +1175,20 @@ impl AppState {
             }
             if !self.sys.rate_limits.is_empty() {
                 tx.wake_after_key(rune::WakeKey::new(7), std::time::Duration::from_millis(500));
+                changed = true;
+            }
+        }
+
+        // Live 1 s refresh while any account has an active unreachable retry countdown or
+        // is approaching the 2-minute banner escalation threshold.
+        if !self.sys.account_unreachable.is_empty() && self.sys.network_online && !self.sample {
+            let now = self.now_secs();
+            let needs_tick = self.sys.account_unreachable.values().any(|u| {
+                u.retry_at.is_some_and(|t| t > now)
+                    || (u.attempts >= UNREACHABLE_BANNER_ATTEMPTS && now.saturating_sub(u.since) < UNREACHABLE_BANNER_SECS)
+            });
+            if needs_tick {
+                tx.wake_after_key(rune::WakeKey::new(47), std::time::Duration::from_secs(1));
                 changed = true;
             }
         }
@@ -1475,16 +1715,55 @@ pub fn scene_compose_offline(s: &mut AppState) {
     }
 }
 
+/// Scene `account-unreachable`: one IMAP account failed 3 consecutive times over 2+ minutes while
+/// the Mac remains online and the other 7 mailboxes keep syncing normally.
+pub fn scene_account_unreachable(s: &mut AppState) {
+    seed_eight_inbox(s);
+    let now = crate::sample::now();
+    s.unread = 24;
+    let acct = s.accounts[0].clone();
+    s.inbox.account_unreads.insert(acct.id.clone(), 3);
+    s.sys.account_unreachable.insert(
+        acct.id.clone(),
+        UnreachableInfo {
+            since: now - 3 * 60,
+            attempts: 3,
+            last_error: "timed out talking to imap.northwind.example".into(),
+            host: account_server_host(&acct),
+            retry_at: Some(now + 30),
+            dismissed: false,
+        },
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn parses_scutil_reachability_flags() {
-        assert!(parse_scutil_reachability("Reachable,Transient Connection\n"));
-        assert!(parse_scutil_reachability("Reachable\n"));
-        assert!(!parse_scutil_reachability("Not Reachable\n"));
-        assert!(!parse_scutil_reachability(""));
+    fn send_retry_backoff_steps_15_30_60() {
+        assert_eq!(send_retry_backoff_secs(1), 15);
+        assert_eq!(send_retry_backoff_secs(2), 30);
+        assert_eq!(send_retry_backoff_secs(3), 60);
+        assert_eq!(send_retry_backoff_secs(8), 60);
+    }
+
+    #[test]
+    fn unreachable_tooltip_and_escalation_window() {
+        let info = UnreachableInfo {
+            since: 1_000,
+            attempts: 2,
+            last_error: "timed out".into(),
+            host: "imap.northwind.example".into(),
+            retry_at: Some(1_150),
+            dismissed: false,
+        };
+        assert_eq!(info.tooltip(1_120), "Can't reach imap.northwind.example · retrying in 30 s");
+        assert!(!info.should_show_banner(1_120), "2 failures must not escalate");
+
+        let three_early = UnreachableInfo { attempts: 3, ..info.clone() };
+        assert!(!three_early.should_show_banner(1_090), "under 2 minutes must not escalate");
+        assert!(three_early.should_show_banner(1_120), "3 failures spanning 2 minutes escalates");
     }
 
     #[test]

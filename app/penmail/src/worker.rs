@@ -96,6 +96,30 @@ pub struct Ctx {
     reauth_microsoft_oauth: OAuthSlot,
     /// Active Pentelic account sign-in callback exchange task.
     sign_in_oauth: OAuthSlot,
+    /// Live OS network reachability from `NWPathMonitor` (self-healed on any successful sync).
+    pub os_online: Arc<AtomicBool>,
+    /// Consecutive transient send retry attempts per draft id (backoff: 15 s, 30 s, 60 s).
+    send_retry_attempts: Mutex<HashMap<String, u32>>,
+}
+
+impl Ctx {
+    /// True when the OS reachability monitor reports a satisfied route (or a sync just succeeded).
+    pub fn is_os_online(&self) -> bool {
+        self.os_online.load(Ordering::Acquire)
+    }
+
+    fn bump_send_retry(&self, draft_id: &str) -> u32 {
+        let Ok(mut map) = self.send_retry_attempts.lock() else { return 1 };
+        let entry = map.entry(draft_id.to_owned()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    fn clear_send_retry(&self, draft_id: &str) {
+        if let Ok(mut map) = self.send_retry_attempts.lock() {
+            map.remove(draft_id);
+        }
+    }
 }
 
 static CTX: OnceLock<Arc<Ctx>> = OnceLock::new();
@@ -153,6 +177,8 @@ pub fn start(handle: AppHandle<AppState>) {
         add_microsoft_oauth: OAuthSlot::default(),
         reauth_microsoft_oauth: OAuthSlot::default(),
         sign_in_oauth: OAuthSlot::default(),
+        os_online: Arc::new(AtomicBool::new(true)),
+        send_retry_attempts: Mutex::new(HashMap::new()),
     });
     if CTX.set(ctx.clone()).is_err() {
         return;
@@ -238,6 +264,10 @@ async fn op_runner(ctx: Arc<Ctx>) {
     let c = ctx.clone();
     let _ = tokio::task::spawn_blocking(move || open_store(&c).map(|s| s.requeue_running_ops())).await;
     loop {
+        if !ctx.is_os_online() {
+            let _ = tokio::time::timeout(Duration::from_secs(60), ctx.ops.notified()).await;
+            continue;
+        }
         let c = ctx.clone();
         let now = crate::compose::now();
         let (ops, accounts) = tokio::task::spawn_blocking(move || {
@@ -1165,8 +1195,8 @@ pub fn sync_account_now(id: AccountId) {
         let acct = tokio::task::spawn_blocking(move || open_store(&c2).and_then(|s| s.account(&id2).ok())).await.ok().flatten();
         if let Some(account) = acct {
             if let Err(e) = sync_once(&c, &account).await {
-                let msg = e.to_string();
-                c.handle.update(move |s, _| s.sync_error(&id, msg));
+                let acct_err = account.clone();
+                c.handle.update(move |s, _| s.record_sync_error(&acct_err, &e));
             } else {
                 settings_opened(crate::settings::Section::Accounts);
             }
@@ -1186,10 +1216,9 @@ pub fn sync_all_accounts() {
         for account in accounts {
             let c3 = c.clone();
             c.rt.spawn(async move {
-                let id = account.id.clone();
                 if let Err(e) = sync_once(&c3, &account).await {
-                    let msg = e.to_string();
-                    c3.handle.update(move |s, _| s.sync_error(&id, msg));
+                    let acct_err = account.clone();
+                    c3.handle.update(move |s, _| s.record_sync_error(&acct_err, &e));
                 } else {
                     settings_opened(crate::settings::Section::Accounts);
                 }
@@ -2181,7 +2210,8 @@ pub fn spawn_account(ctx: &Arc<Ctx>, account: Account) {
                         _ => backoff,
                     };
                     let acct = account.clone();
-                    c.handle.update(move |s, _| s.record_sync_error(&acct, &e));
+                    let wait_secs = retry_wait.as_secs();
+                    c.handle.update(move |s, _| s.record_sync_error_with_retry(&acct, &e, Some(wait_secs)));
                     if pause {
                         // Stop hammering the server until the user reconnects or trusts the cert.
                         return;
@@ -2198,7 +2228,8 @@ pub fn spawn_account(ctx: &Arc<Ctx>, account: Account) {
             }
             let Some(provider) = imap_provider(&c, &account) else { return };
             match provider.idle(std::future::pending()).await {
-                Ok(pm_sync::Change::MailboxChanged | pm_sync::Change::Timeout) => {}
+                // IDLE ending with a timeout is normal; reconnect without recording an error.
+                Ok(pm_sync::Change::MailboxChanged | pm_sync::Change::Timeout) | Err(pm_sync::Error::Timeout(_)) => {}
                 Ok(pm_sync::Change::Stopped) => return,
                 Err(_) => tokio::time::sleep(backoff).await,
             }
@@ -2278,11 +2309,13 @@ async fn sync_once(c: &Arc<Ctx>, account: &Account) -> Result<(), pm_sync::Error
     }
     let notify_email = account.email.clone();
     let done_id = account.id.clone();
+    let c_heal = c.clone();
     c.handle.update(move |s, tx| {
-        s.last_sync = Some(std::time::SystemTime::now());
-        s.syncing_accounts.remove(&done_id);
-        s.clear_account_errors(&done_id);
-        s.finish_check_all_account(&done_id);
+        if s.record_sync_success(&done_id) {
+            c_heal.os_online.store(true, Ordering::Release);
+            let c_spawn = c_heal.clone();
+            c_heal.rt.spawn(async move { flush_on_reconnect(&c_spawn).await });
+        }
         // New mail glides in (`arrive-row`): a sync commit has no input behind it, so Rune would
         // land it at once; ask for the motion when the list gained rows at the top.
         if s.reload_arrivals() {
@@ -2408,6 +2441,7 @@ pub fn save_draft(d: pm_core::Draft) {
 
 pub fn discard_draft(id: String) {
     let Some(ctx) = ctx() else { return };
+    ctx.clear_send_retry(&id);
     let c = ctx.clone();
     ctx.rt.spawn_blocking(move || {
         if let Some(store) = open_store(&c) {
@@ -2519,6 +2553,7 @@ async fn hand_over(ctx: &Arc<Ctx>, d: pm_core::Draft, at: i64) {
 /// Undo send: takes the draft back if the outbox hasn't started on it, and reopens it.
 pub fn undo_send(id: String) {
     let Some(ctx) = ctx() else { return };
+    ctx.clear_send_retry(&id);
     let c = ctx.clone();
     ctx.rt.spawn(async move {
         let c2 = c.clone();
@@ -2538,17 +2573,23 @@ async fn outbox(ctx: Arc<Ctx>) {
     let c = ctx.clone();
     let _ = tokio::task::spawn_blocking(move || open_store(&c).map(|s| s.fail_interrupted())).await;
     loop {
+        if !ctx.is_os_online() {
+            let _ = tokio::time::timeout(Duration::from_secs(60), ctx.outbox.notified()).await;
+            continue;
+        }
         let c = ctx.clone();
         let now = crate::compose::now();
-        let (due, next) = tokio::task::spawn_blocking(move || {
-            let Some(mut store) = open_store(&c) else { return (Vec::new(), None) };
-            (store.claim_due(now).unwrap_or_default(), store.next_due().ok().flatten())
+        let due = tokio::task::spawn_blocking(move || {
+            let Some(mut store) = open_store(&c) else { return Vec::new() };
+            store.claim_due(now).unwrap_or_default()
         })
         .await
         .unwrap_or_default();
         for d in due {
             send_now(&ctx, d).await;
         }
+        let c = ctx.clone();
+        let next = tokio::task::spawn_blocking(move || open_store(&c).and_then(|s| s.next_due().ok().flatten())).await.ok().flatten();
         let wait = match next {
             Some(t) => Duration::from_secs((t - crate::compose::now()).clamp(0, 3600) as u64).max(Duration::from_millis(200)),
             None => Duration::from_secs(3600),
@@ -2573,6 +2614,7 @@ async fn send_now(ctx: &Arc<Ctx>, d: pm_core::Draft) {
     let from = d.from.email.clone();
     match result {
         Ok(account) => {
+            ctx.clear_send_retry(&d.id);
             let id = d.id.clone();
             let acct = d.account.clone();
             let recipients = draft_recipients(&d);
@@ -2584,7 +2626,17 @@ async fn send_now(ctx: &Arc<Ctx>, d: pm_core::Draft) {
                 }
             })
             .await;
-            ctx.handle.update(move |s, _| s.send_finished(&d.id, crate::compose::Outcome::Sent { from }));
+            let acct_done = d.account.clone();
+            let c_heal = ctx.clone();
+            ctx.handle.update(move |s, _| {
+                s.sys.clear_send_retry(&d.id);
+                if s.record_sync_success(&acct_done) {
+                    c_heal.os_online.store(true, Ordering::Release);
+                    let c_spawn = c_heal.clone();
+                    c_heal.rt.spawn(async move { flush_on_reconnect(&c_spawn).await });
+                }
+                s.send_finished(&d.id, crate::compose::Outcome::Sent { from });
+            });
             // Pick up the Sent copy.
             spawn_sync_once(ctx, account);
         }
@@ -2592,15 +2644,32 @@ async fn send_now(ctx: &Arc<Ctx>, d: pm_core::Draft) {
             let id = d.id.clone();
             let now = crate::compose::now();
             match e.classify() {
-                pm_sync::ErrorKind::Network => {
-                    let retry_at = now + 15;
-                    let _ =
-                        tokio::task::spawn_blocking(move || open_store(&c).map(|s| s.defer_draft(&id, retry_at, Some("offline")))).await;
-                    ctx.handle.update(|s, _| {
-                        s.set_network_online(false);
-                        s.sys.offline_toast = Some("Reply queued · sends when you reconnect".into());
-                        s.reload_from_store();
-                    });
+                pm_sync::ErrorKind::Network | pm_sync::ErrorKind::Timeout(_) => {
+                    if !ctx.is_os_online() {
+                        // Reachability reports the Mac is offline: queue until reconnect.
+                        let retry_at = now + 15;
+                        let draft_id = d.id.clone();
+                        let _ = tokio::task::spawn_blocking(move || open_store(&c).map(|s| s.defer_draft(&id, retry_at, Some("offline"))))
+                            .await;
+                        ctx.handle.update(move |s, _| {
+                            s.clear_sending_progress(&draft_id);
+                            s.sys.offline_toast = Some("Reply queued · sends when you reconnect".into());
+                            s.reload_from_store();
+                        });
+                    } else {
+                        // Mac is online: transient server failure; retry with 15 s / 30 s / 60 s backoff.
+                        let attempt = ctx.bump_send_retry(&d.id);
+                        let wait = crate::system::send_retry_backoff_secs(attempt);
+                        let retry_at = now + wait;
+                        let draft_id = d.id.clone();
+                        let reason = crate::system::TRANSIENT_SEND_RETRY_MSG;
+                        let _ =
+                            tokio::task::spawn_blocking(move || open_store(&c).map(|s| s.defer_draft(&id, retry_at, Some(reason)))).await;
+                        ctx.handle.update(move |s, _| {
+                            s.record_transient_send_retry(&draft_id, retry_at);
+                            s.reload_from_store();
+                        });
+                    }
                 }
                 pm_sync::ErrorKind::RateLimited { retry_after_secs, .. } => {
                     let retry_at = now + retry_after_secs as i64;
@@ -2619,6 +2688,7 @@ async fn send_now(ctx: &Arc<Ctx>, d: pm_core::Draft) {
                     });
                 }
                 _ => {
+                    ctx.clear_send_retry(&d.id);
                     let msg = e.to_string();
                     let m2 = msg.clone();
                     let _ = tokio::task::spawn_blocking(move || open_store(&c).map(|s| s.fail_draft(&id, &m2))).await;
@@ -2628,6 +2698,7 @@ async fn send_now(ctx: &Arc<Ctx>, d: pm_core::Draft) {
                         tokio::task::spawn_blocking(move || open_store(&c2).and_then(|s| s.account(&aid).ok())).await.ok().flatten();
                     let recipient = d.to.clone();
                     ctx.handle.update(move |s, _| {
+                        s.sys.clear_send_retry(&d.id);
                         if let Some(a) = account.as_ref() {
                             s.record_send_failure(&d.id, a, &recipient, &e);
                         } else {
@@ -2662,36 +2733,45 @@ fn spawn_sync_once(ctx: &Arc<Ctx>, account: Account) {
 
 // ───────────────────────────── system states (Package F) ─────────────────────────────
 
-/// Polls macOS SystemConfiguration reachability (`scutil -r 1.1.1.1`) and flushes queued Outbox
-/// drafts and pending ops automatically on reconnect.
-async fn reachability_monitor(ctx: Arc<Ctx>) {
-    let mut was_online = true;
-    loop {
-        let online = tokio::task::spawn_blocking(|| {
-            #[cfg(target_os = "macos")]
-            {
-                let Ok(out) = std::process::Command::new("/usr/sbin/scutil").args(["-r", "1.1.1.1"]).output() else {
-                    return true;
-                };
-                crate::system::parse_scutil_reachability(&String::from_utf8_lossy(&out.stdout))
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                true
-            }
-        })
-        .await
-        .unwrap_or(true);
-        if online != was_online {
-            was_online = online;
-            ctx.handle.update(move |s, _| s.set_network_online(online));
-            if online {
-                ctx.outbox.notify_one();
-                ctx.ops.notify_one();
-                check_all_accounts();
-            }
+/// Flushes deferred Outbox drafts, backed-off ops, and account syncs immediately when reachability
+/// transitions from offline to online (or self-heals on a successful sync).
+async fn flush_on_reconnect(ctx: &Arc<Ctx>) {
+    let c = ctx.clone();
+    let now = crate::compose::now();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Some(store) = open_store(&c) {
+            let _ = store.requeue_deferred_drafts(now);
+            let _ = store.requeue_pending_ops(now);
         }
-        tokio::time::sleep(Duration::from_secs(5)).await;
+    })
+    .await;
+    ctx.outbox.notify_one();
+    ctx.ops.notify_one();
+    check_all_accounts();
+}
+
+/// Observes macOS reachability via `NWPathMonitor` and reconciles `sys.network_online` on every
+/// path snapshot and periodic check (not just edges) so a stale offline state cannot persist.
+async fn reachability_monitor(ctx: Arc<Ctx>) {
+    let (monitor, mut rx) = crate::macos::reachability::PathMonitor::start(ctx.os_online.clone());
+    let mut reconcile = tokio::time::interval(Duration::from_secs(15));
+    reconcile.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        let online = tokio::select! {
+            ev = rx.recv() => match ev {
+                Some(status) => status.is_online(),
+                None => return,
+            },
+            _ = reconcile.tick() => monitor.is_online(),
+        };
+        ctx.os_online.store(online, Ordering::Release);
+        let c_flush = ctx.clone();
+        ctx.handle.update(move |s, _| {
+            if s.apply_reachability(online) {
+                let c_spawn = c_flush.clone();
+                c_flush.rt.spawn(async move { flush_on_reconnect(&c_spawn).await });
+            }
+        });
     }
 }
 
@@ -2928,6 +3008,7 @@ pub fn retry_outbox_now(account: AccountId) {
 /// Unqueues a queued Outbox draft back to `draft` state so the user can edit it.
 pub fn unqueue_for_edit(id: String) {
     let Some(ctx) = ctx() else { return };
+    ctx.clear_send_retry(&id);
     let c = ctx.clone();
     ctx.rt.spawn_blocking(move || {
         if let Some(store) = open_store(&c) {

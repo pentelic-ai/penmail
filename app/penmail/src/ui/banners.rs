@@ -2,14 +2,17 @@
 //! `compose-06`), reconnect flows (Graph PKCE, IMAP password, Resend API key), and certificate
 //! inspector sheet.
 
-use pm_core::{AccountId, Draft, ProviderKind};
+use pm_core::{Account, AccountId, Draft, ProviderKind};
 use pm_sync::disk::{DiskStatus, format_bytes};
 use rune::{El, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, row, text};
 
 use crate::icons;
 use crate::motion::{self, Enter};
 use crate::state::{AppState, Folder, ProviderChoice};
-use crate::system::{AuthIssue, BounceCard, OversizeWarning, RateLimitIssue, SendFailureCard, TlsIssue, ago_short, provider_short_name};
+use crate::system::{
+    AuthIssue, BounceCard, OversizeWarning, RateLimitIssue, SendFailureCard, SystemState, TRANSIENT_SEND_RETRY_MSG, TlsIssue,
+    UnreachableInfo, ago_short, provider_short_name,
+};
 use crate::theme::{Ink, LABEL, mono, sans, size, srgb_mix};
 use crate::ui::parts::{
     self, Banner, BannerLayout, BannerTone, ProgressSize, ProviderBadgeSize, Size, Spin, Tone, account_dot, avatar, banner, button,
@@ -84,6 +87,7 @@ pub fn queued_reply_card(s: &AppState, i: &Ink, draft: &Draft, initials: &str, q
     let body_text = draft.body.trim();
     let body_preview = if body_text.is_empty() { "(empty reply)".to_owned() } else { body_text.to_owned() };
     let failed = draft.state == pm_core::DraftState::Failed;
+    let retrying = SystemState::is_draft_retrying(draft);
     let status_badge = if failed {
         row()
             .key("failed-card-badge")
@@ -95,11 +99,15 @@ pub fn queued_reply_card(s: &AppState, i: &Ink, draft: &Draft, initials: &str, q
             .border(1.0, srgb_mix(i.border, i.danger, 0.45))
             .child(el().size(5.0, 5.0).radius(2.5).fill(i.danger))
             .child(text("failed · retry paused").font(mono(size::XS)).color(i.danger))
+    } else if retrying {
+        queued_badge(i, "queued-card-badge", "retrying")
     } else {
         queued_badge(i, "queued-card-badge", "queued · sends when online")
     };
     let foot_note = if failed {
         format!("failed {queued_time} · update credentials to retry")
+    } else if retrying {
+        draft.error.clone().unwrap_or_else(|| TRANSIENT_SEND_RETRY_MSG.to_owned())
     } else {
         format!("queued {queued_time} · retry automatic")
     };
@@ -127,12 +135,18 @@ pub fn queued_reply_card(s: &AppState, i: &Ink, draft: &Draft, initials: &str, q
                 .on_press(move |s: &mut AppState| s.cancel_outbox_draft(&id_cancel)),
         )
         .child(el().grow(1.0).min_w(0.0))
-        .child(text(foot_note).font(mono(size::XS)).color(i.muted).truncate());
+        .child(text(foot_note).font(mono(size::XS)).color(if retrying { i.warning } else { i.muted }).truncate());
     let _ = s;
     col()
         .key(format!("queued-card-{}", draft.id))
         .role("status")
-        .label(if failed { "Failed reply saved in Outbox" } else { "Queued reply waiting to send when online" })
+        .label(if failed {
+            "Failed reply saved in Outbox"
+        } else if retrying {
+            "Reply retrying after server connection issue"
+        } else {
+            "Queued reply waiting to send when online"
+        })
         .w_full()
         .mt(16.0)
         .py(16.0)
@@ -223,6 +237,46 @@ pub fn auth_expired_banner(s: &AppState, i: &Ink, issue: &AuthIssue) -> El {
                     .on_press(move |s: &mut AppState| s.pause_account(&aid_pause)),
             ],
             dismiss: Some(close_btn(i, "auth-dismiss").on_press(move |s: &mut AppState| s.dismiss_auth_banner(&aid_dismiss))),
+        },
+    )
+    .enter(motion::rise(-6.0), motion::BANNER_IN)
+}
+
+/// Dismissible per-account unreachable banner (`Package X`), shown only after 3 consecutive
+/// failures over 2+ minutes while the Mac itself remains online.
+pub fn account_unreachable_banner(s: &AppState, i: &Ink, account: &Account, info: &UnreachableInfo) -> El {
+    let now = s.now_secs();
+    let ago = ago_short(now - info.since);
+    let title = format!("{} can't connect", account.email);
+    let detail = format!("Can't reach {} · {}. Other mailboxes keep syncing.", info.host, info.retry_phrase(now));
+    let aid_retry = account.id.clone();
+    let aid_dismiss = account.id.clone();
+    let well = row()
+        .gap(8.0)
+        .py(3.0)
+        .px(8.0)
+        .center_y()
+        .fill(i.bg)
+        .border(1.0, i.border)
+        .child(account_provider_badge(i, account.provider, &account.email))
+        .child(account_dot(account.color, 6.0))
+        .child(text(format!("{} · {ago}", info.host)).font(mono(size::XS)).color(i.emphasis).truncate());
+    banner(
+        i,
+        Banner {
+            key: "account-unreachable-banner",
+            tone: BannerTone::Warning,
+            layout: BannerLayout::Banner,
+            icon: &icons::ALERT_TRIANGLE,
+            title: &title,
+            code: None,
+            detail: Some(&detail),
+            extra: Some(row().w_full().child(well)),
+            actions: vec![
+                button(i, "unreachable-retry", "Retry", None, Tone::Ink, Size::Sm)
+                    .on_press(move |s: &mut AppState| s.retry_unreachable_account(&aid_retry)),
+            ],
+            dismiss: Some(close_btn(i, "unreachable-dismiss").on_press(move |s: &mut AppState| s.dismiss_unreachable_banner(&aid_dismiss))),
         },
     )
     .enter(motion::rise(-6.0), motion::BANNER_IN)

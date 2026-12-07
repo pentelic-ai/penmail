@@ -141,6 +141,10 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
         (i.warning, format!("{} paused · retry in {left}s", rl.provider), i.muted)
     } else if let Some(ch) = s.sys.check_all.as_ref().filter(|c| c.active) {
         (i.accent, format!("checking {} accounts…", ch.accounts.len()), i.muted)
+    } else if let Some((acct, _)) = s.first_escalated_unreachable() {
+        let total = s.accounts.len();
+        let ok = total.saturating_sub(s.sys.account_unreachable.len());
+        (i.warning, format!("{ok} of {total} synced · {} can't connect", acct.label()), i.muted)
     } else if let Some((id, msg)) = err {
         let who = s.account(id).map(|a| a.label().to_owned()).unwrap_or_default();
         (i.warning, format!("{who}: {msg}"), i.muted)

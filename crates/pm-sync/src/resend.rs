@@ -278,7 +278,7 @@ impl ResendProvider {
                 .bearer_auth(self.key.as_str())
                 .send()
                 .await
-                .map_err(|e| Error::Other(format!("network: {e}")))?;
+                .map_err(|e| crate::reqwest_err("Resend", e))?;
             if res.status().as_u16() == 429 && tries < 2 {
                 let wait = crate::parse_retry_after(res.headers(), 1);
                 if wait > 3 {
@@ -301,7 +301,7 @@ impl ResendProvider {
                 .bearer_auth(self.key.as_str())
                 .send()
                 .await
-                .map_err(|e| Error::Other(format!("network: {e}")))?;
+                .map_err(|e| crate::reqwest_err("Resend", e))?;
             if res.status().as_u16() == 429 && tries < 4 {
                 tries += 1;
                 let wait = res.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(1u64);
@@ -678,7 +678,7 @@ impl Provider for ResendProvider {
             .json(&send_body(msg))
             .send()
             .await
-            .map_err(|e| Error::Other(format!("network: {e}")))?;
+            .map_err(|e| crate::reqwest_err("Resend send", e))?;
         let v: Value = check(res).await?.json().await.map_err(|e| Error::Smtp(e.to_string()))?;
         Ok(v["id"].as_str().unwrap_or_default().to_owned())
     }

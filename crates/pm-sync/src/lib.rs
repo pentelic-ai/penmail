@@ -412,8 +412,11 @@ pub enum Applied {
 /// High-level error classification used by the worker and UI recovery cards (`states-04`, `states-05`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ErrorKind {
-    /// Host unreachable, offline, DNS failure, or timeout.
+    /// Host unreachable, connection refused, or DNS failure for one provider/server.
     Network,
+    /// A single request timed out (e.g. slow IMAP command, huge attachment, or HTTP timeout).
+    /// Treated as transient for that operation/account, never as global network loss.
+    Timeout(String),
     /// OAuth token expired/revoked, IMAP login refused, Resend 401/403, or SMTP 535 auth failure.
     Auth { code: Option<String>, detail: String },
     /// Provider HTTP 429 throttle with a Retry-After duration.
@@ -426,6 +429,29 @@ pub enum ErrorKind {
     SendFailed { code: Option<String>, response: String },
     /// Unclassified error.
     Other(String),
+}
+
+/// Converts a `reqwest::Error` into `Error::Timeout` when the request timed out, otherwise a
+/// network-prefixed error.
+pub(crate) fn reqwest_err(service: &str, e: reqwest::Error) -> Error {
+    if e.is_timeout() { Error::Timeout(format!("{service}: {e}")) } else { Error::Other(format!("network: {e}")) }
+}
+
+/// Returns true when a lowercase error message looks like a request timeout.
+fn looks_like_timeout(lc: &str) -> bool {
+    lc.contains("timed out") || lc.contains("timeout")
+}
+
+/// Returns true when a lowercase error message looks like a transport/DNS reachability failure.
+fn looks_like_network(lc: &str) -> bool {
+    lc.contains("connection refused")
+        || lc.contains("connection reset")
+        || lc.contains("broken pipe")
+        || lc.contains("dns error")
+        || lc.contains("failed to lookup")
+        || lc.contains("network is unreachable")
+        || lc.contains("no route to host")
+        || lc.contains("error sending request")
 }
 
 /// Parses an HTTP `Retry-After` header value (integer seconds) with a fallback default.
@@ -442,7 +468,8 @@ impl Error {
     /// Classifies this provider error into an actionable recovery category.
     pub fn classify(&self) -> ErrorKind {
         match self {
-            Error::Connect { .. } | Error::Timeout(_) => ErrorKind::Network,
+            Error::Connect { .. } => ErrorKind::Network,
+            Error::Timeout(what) => ErrorKind::Timeout(what.clone()),
             Error::Login(detail) => ErrorKind::Auth { code: Some("AUTH EXPIRED".into()), detail: detail.clone() },
             Error::NoCredentials => ErrorKind::Auth { code: Some("NO CREDENTIALS".into()), detail: self.to_string() },
             Error::SmtpAuth { code, response, .. } => {
@@ -469,6 +496,10 @@ impl Error {
                 let lc = resp.to_ascii_lowercase();
                 if lc.contains("535") || lc.contains("5.7.8") || lc.contains("authentication") {
                     ErrorKind::Auth { code: Some("SMTP 535".into()), detail: resp.clone() }
+                } else if looks_like_timeout(&lc) {
+                    ErrorKind::Timeout(resp.clone())
+                } else if looks_like_network(&lc) {
+                    ErrorKind::Network
                 } else {
                     let code = resp
                         .split_whitespace()
@@ -477,12 +508,21 @@ impl Error {
                     ErrorKind::SendFailed { code, response: resp.clone() }
                 }
             }
-            Error::Other(m) if m.starts_with("network:") || m.contains("dns error") || m.contains("error sending request") => {
-                ErrorKind::Network
+            Error::Other(m) => {
+                let lc = m.to_ascii_lowercase();
+                if looks_like_timeout(&lc) {
+                    ErrorKind::Timeout(m.clone())
+                } else if m.starts_with("network:") || looks_like_network(&lc) {
+                    ErrorKind::Network
+                } else {
+                    ErrorKind::Other(m.clone())
+                }
             }
             Error::Imap(m) => {
                 let lc = m.to_ascii_lowercase();
-                if lc.contains("connection") || lc.contains("broken pipe") || lc.contains("io error") || lc.contains("eof") {
+                if looks_like_timeout(&lc) {
+                    ErrorKind::Timeout(m.clone())
+                } else if lc.contains("connection") || lc.contains("broken pipe") || lc.contains("io error") || lc.contains("eof") {
                     ErrorKind::Network
                 } else if lc.contains("authenticationfailed") || lc.contains("invalid credentials") {
                     ErrorKind::Auth { code: Some("IMAP AUTH".into()), detail: m.clone() }
@@ -494,16 +534,27 @@ impl Error {
         }
     }
 
-    /// Worth retrying later (network trouble or rate limit), as opposed to auth/cert/refusal.
+    /// Worth retrying later (network trouble, timeout, or rate limit), as opposed to auth/cert/refusal.
     pub fn is_transient(&self) -> bool {
         match self {
             Error::Connect { .. } | Error::Tls { .. } | Error::Timeout(_) | Error::RateLimited { .. } => true,
             Error::TlsCertChanged { .. } | Error::SmtpAuth { .. } | Error::DiskFull { .. } => false,
             Error::Imap(m) => {
-                let m = m.to_ascii_lowercase();
-                m.contains("connection") || m.contains("broken pipe") || m.contains("io error") || m.contains("eof")
+                let lc = m.to_ascii_lowercase();
+                looks_like_timeout(&lc)
+                    || lc.contains("connection")
+                    || lc.contains("broken pipe")
+                    || lc.contains("io error")
+                    || lc.contains("eof")
             }
-            Error::Other(m) => m.contains("HTTP 5") || m.contains("HTTP 429") || m.contains("network"),
+            Error::Smtp(m) => {
+                let lc = m.to_ascii_lowercase();
+                looks_like_timeout(&lc) || looks_like_network(&lc)
+            }
+            Error::Other(m) => {
+                let lc = m.to_ascii_lowercase();
+                m.contains("HTTP 5") || m.contains("HTTP 429") || lc.contains("network") || looks_like_timeout(&lc)
+            }
             _ => false,
         }
     }
@@ -858,6 +909,24 @@ mod op_tests {
             Error::DiskFull { available_bytes: 1_400_000_000, total_bytes: 500_000_000_000, percent_used: 94 }.classify(),
             ErrorKind::DiskSpace { percent_used: 94, .. }
         ));
+    }
+
+    #[test]
+    fn single_request_timeouts_do_not_classify_as_network_loss() {
+        assert!(matches!(Error::Timeout("FETCH PART".into()).classify(), ErrorKind::Timeout(ref w) if w == "FETCH PART"));
+        assert!(matches!(Error::Timeout("IDLE".into()).classify(), ErrorKind::Timeout(ref w) if w == "IDLE"));
+        assert!(matches!(Error::Other("network: error sending request: operation timed out".into()).classify(), ErrorKind::Timeout(_)));
+        assert!(matches!(Error::Imap("io error: operation timed out".into()).classify(), ErrorKind::Timeout(_)));
+        assert!(matches!(Error::Smtp("operation timed out".into()).classify(), ErrorKind::Timeout(_)));
+        assert!(Error::Smtp("operation timed out".into()).is_transient());
+
+        // Real connection failures still classify as Network (handled per-account by the app).
+        let connect = Error::Connect {
+            host: "imap.northwind.example".into(),
+            source: std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused"),
+        };
+        assert_eq!(connect.classify(), ErrorKind::Network);
+        assert_eq!(Error::Other("network: dns error: failed to lookup address".into()).classify(), ErrorKind::Network);
     }
 
     fn seed_cross_account_store() -> (pm_store::Store, pm_core::MessageId, i64) {

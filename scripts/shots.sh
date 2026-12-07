@@ -23,7 +23,7 @@ SCENES=(
   compose-autocomplete compose-markdown compose-schedule compose-templates compose-send-states compose-focus compose-drafts reply-sending
   menubar context-menu drag-folder drag-copying
   states-03 states-04 states-05 states-06 outbox reauth-microsoft reauth-imap reauth-resend check-all reader-skeleton
-  bounce rate-limited tls-warning disk-full compose-failed compose-offline
+  bounce rate-limited tls-warning disk-full compose-failed compose-offline account-unreachable
 )
 for scene in "${SCENES[@]}"; do
   "$BIN" --scene "$scene" --theme dark --snap "docs/shots/$scene.png" --size 1440x900 --settle >/dev/null

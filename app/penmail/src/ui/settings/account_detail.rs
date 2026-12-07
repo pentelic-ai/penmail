@@ -212,6 +212,12 @@ pub(super) fn account_detail(s: &AppState, i: &Ink) -> El {
             .center_y()
             .child(el().size(6.0, 6.0).radius(3.0).fill(i.warning))
             .child(text("Re-authentication required").font(mono(size::XS)).color(i.warning))
+    } else if let Some(u) = s.sys.unreachable_for(&id) {
+        row()
+            .gap(6.0)
+            .center_y()
+            .child(el().size(6.0, 6.0).radius(3.0).fill(i.warning))
+            .child(text(format!("Can't reach {}", u.host)).font(mono(size::XS)).color(i.warning))
     } else {
         row()
             .gap(6.0)

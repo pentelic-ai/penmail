@@ -99,9 +99,29 @@ impl std::fmt::Debug for ImapProvider {
 
 fn imap_err(e: async_imap::error::Error) -> Error {
     match e {
+        async_imap::error::Error::Io(io) if io.kind() == std::io::ErrorKind::TimedOut => Error::Timeout(format!("IMAP: {io}")),
         async_imap::error::Error::Io(io) => Error::Imap(format!("io error: {io}")),
         async_imap::error::Error::ConnectionLost => Error::Imap("connection lost".into()),
         other => Error::Imap(other.to_string()),
+    }
+}
+
+/// True when an IMAP IDLE wait ended because of a timeout or a normal server/NAT idle disconnect.
+fn is_idle_timeout_or_drop(e: &async_imap::error::Error) -> bool {
+    match e {
+        async_imap::error::Error::ConnectionLost => true,
+        async_imap::error::Error::Io(io) => matches!(
+            io.kind(),
+            std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionAborted
+        ),
+        other => {
+            let lc = other.to_string().to_ascii_lowercase();
+            lc.contains("timed out") || lc.contains("timeout") || lc.contains("autologout") || lc.contains("idle")
+        }
     }
 }
 
@@ -198,22 +218,53 @@ impl ImapProvider {
         let mut session = self.session().await?;
         timed("SELECT INBOX", async { session.select("INBOX").await.map_err(imap_err) }).await?;
         let mut handle = session.idle();
-        handle.init().await.map_err(imap_err)?;
+        if let Err(e) = handle.init().await {
+            if is_idle_timeout_or_drop(&e) {
+                return Ok(Change::Timeout);
+            }
+            return Err(imap_err(e));
+        }
         let (wait, interrupt) = handle.wait_with_timeout(IDLE_KEEPALIVE);
         tokio::pin!(stop);
+        let mut stopped = false;
+        let mut dropped = false;
         let res = tokio::select! {
-            r = wait => r.map_err(imap_err)?,
+            r = wait => match r {
+                Ok(resp) => resp,
+                Err(e) if is_idle_timeout_or_drop(&e) => {
+                    dropped = true;
+                    async_imap::extensions::idle::IdleResponse::Timeout
+                }
+                Err(e) => return Err(imap_err(e)),
+            },
             () = &mut stop => {
+                stopped = true;
                 drop(interrupt);
                 async_imap::extensions::idle::IdleResponse::ManualInterrupt
             }
         };
-        let change = match res {
-            async_imap::extensions::idle::IdleResponse::NewData(_) => Change::MailboxChanged,
-            async_imap::extensions::idle::IdleResponse::Timeout => Change::Timeout,
-            async_imap::extensions::idle::IdleResponse::ManualInterrupt => Change::Stopped,
+        let change = if stopped {
+            Change::Stopped
+        } else {
+            match res {
+                async_imap::extensions::idle::IdleResponse::NewData(data) => {
+                    if matches!(data.parsed(), async_imap::imap_proto::Response::Data { status: async_imap::imap_proto::Status::Bye, .. }) {
+                        dropped = true;
+                        Change::Timeout
+                    } else {
+                        Change::MailboxChanged
+                    }
+                }
+                async_imap::extensions::idle::IdleResponse::Timeout => Change::Timeout,
+                // `async-imap` also yields `ManualInterrupt` when the server closes the stream
+                // silently (EOF); since `stop` did not fire, treat it as a normal IDLE reconnect.
+                async_imap::extensions::idle::IdleResponse::ManualInterrupt => {
+                    dropped = true;
+                    Change::Timeout
+                }
+            }
         };
-        if let Ok(Ok(mut s)) = tokio::time::timeout(Duration::from_secs(5), handle.done()).await {
+        if !dropped && let Ok(Ok(mut s)) = tokio::time::timeout(Duration::from_secs(5), handle.done()).await {
             let _ = tokio::time::timeout(Duration::from_secs(5), s.logout()).await;
         }
         Ok(change)
@@ -1106,6 +1157,8 @@ pub mod smtp {
             });
             if code == Some(535) || lc.contains("535") || lc.contains("5.7.8") || lc.contains("authentication") {
                 Error::SmtpAuth { host: ep.host.clone(), port: ep.port, code: code.or(Some(535)), response: msg }
+            } else if e.is_timeout() || lc.contains("timed out") || lc.contains("timeout") {
+                Error::Timeout(ep.host.clone())
             } else {
                 Error::Smtp(msg)
             }
@@ -1289,5 +1342,98 @@ mod tests {
         assert_eq!(atts[1].part_id.as_deref(), Some("2"));
         assert!(!atts[1].inline);
         assert_eq!(atts[1].size, 1_500_000);
+    }
+
+    #[tokio::test]
+    async fn idle_server_timeout_drop_returns_timeout_change_not_error() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let settings = ImapSettings {
+            imap: pm_core::Endpoint::new("imap.northwind.example", 993, Security::Plain),
+            smtp: pm_core::Endpoint::new("smtp.northwind.example", 465, Security::Plain),
+            username: "alex@northwind.example".into(),
+        };
+        let provider = ImapProvider::new(AccountId::new("acc-idle"), settings, "pw".into()).with_stream_factory(|| {
+            let (client, server) = tokio::io::duplex(4096);
+            tokio::spawn(async move {
+                let (r, mut w) = tokio::io::split(server);
+                let mut lines = BufReader::new(r).lines();
+                let _ = w.write_all(b"* OK fake IMAP ready\r\n").await;
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let mut parts = line.split_whitespace();
+                    let tag = parts.next().unwrap_or("");
+                    let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
+                    match cmd.as_str() {
+                        "LOGIN" => {
+                            let _ = w.write_all(format!("{tag} OK LOGIN completed\r\n").as_bytes()).await;
+                        }
+                        "SELECT" => {
+                            let _ = w.write_all(b"* 1 EXISTS\r\n* FLAGS (\\Seen)\r\n").await;
+                            let _ = w.write_all(format!("{tag} OK [READ-WRITE] SELECT completed\r\n").as_bytes()).await;
+                        }
+                        "IDLE" => {
+                            let _ = w.write_all(b"+ idling\r\n").await;
+                            // Simulate server autologout / NAT idle drop by closing the connection.
+                            let _ = w.write_all(b"* BYE Autologout; idle for too long\r\n").await;
+                            let _ = w.shutdown().await;
+                            break;
+                        }
+                        _ => {
+                            let _ = w.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                        }
+                    }
+                }
+            });
+            Ok(Stream::Duplex(client))
+        });
+
+        let change = provider.idle(std::future::pending()).await.unwrap();
+        assert_eq!(change, Change::Timeout);
+    }
+
+    #[tokio::test]
+    async fn idle_silent_eof_drop_returns_timeout_change_not_error() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let settings = ImapSettings {
+            imap: pm_core::Endpoint::new("imap.northwind.example", 993, Security::Plain),
+            smtp: pm_core::Endpoint::new("smtp.northwind.example", 465, Security::Plain),
+            username: "alex@northwind.example".into(),
+        };
+        let provider = ImapProvider::new(AccountId::new("acc-idle-eof"), settings, "pw".into()).with_stream_factory(|| {
+            let (client, server) = tokio::io::duplex(4096);
+            tokio::spawn(async move {
+                let (r, mut w) = tokio::io::split(server);
+                let mut lines = BufReader::new(r).lines();
+                let _ = w.write_all(b"* OK fake IMAP ready\r\n").await;
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let mut parts = line.split_whitespace();
+                    let tag = parts.next().unwrap_or("");
+                    let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
+                    match cmd.as_str() {
+                        "LOGIN" => {
+                            let _ = w.write_all(format!("{tag} OK LOGIN completed\r\n").as_bytes()).await;
+                        }
+                        "SELECT" => {
+                            let _ = w.write_all(b"* 1 EXISTS\r\n* FLAGS (\\Seen)\r\n").await;
+                            let _ = w.write_all(format!("{tag} OK [READ-WRITE] SELECT completed\r\n").as_bytes()).await;
+                        }
+                        "IDLE" => {
+                            let _ = w.write_all(b"+ idling\r\n").await;
+                            // Simulate NAT/firewall silently dropping an idle socket.
+                            let _ = w.shutdown().await;
+                            break;
+                        }
+                        _ => {
+                            let _ = w.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                        }
+                    }
+                }
+            });
+            Ok(Stream::Duplex(client))
+        });
+
+        let change = provider.idle(std::future::pending()).await.unwrap();
+        assert_eq!(change, Change::Timeout);
     }
 }
