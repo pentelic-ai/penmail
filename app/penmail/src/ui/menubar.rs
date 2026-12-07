@@ -266,16 +266,25 @@ pub fn popover(s: &AppState, i: &Ink) -> El {
         }
     }
 
-    let sync_text = if s.sample {
-        "synced 12s ago".to_owned()
-    } else if !s.syncing_accounts.is_empty() {
-        "syncing…".to_owned()
-    } else if !s.sync_errors.is_empty() {
+    let has_err = !s.sync_errors.is_empty() || !s.sys.auth_expired.is_empty() || !s.sys.tls_issues.is_empty();
+    let sync_text = if !s.sys.network_online {
+        "offline".to_owned()
+    } else if has_err {
         "sync paused".to_owned()
+    } else if s.sync_visible() {
+        "syncing…".to_owned()
+    } else if s.sample {
+        "synced 12s ago".to_owned()
     } else {
-        "synced just now".to_owned()
+        s.last_sync_label()
     };
-    let sync_dot_color = if !s.sync_errors.is_empty() { i.warning } else { i.success };
+    let sync_dot_color = if !s.sys.network_online || has_err {
+        i.warning
+    } else if s.sync_visible() {
+        i.accent
+    } else {
+        i.success
+    };
     let more_label = if remaining > 0 { format!("{remaining} more · ⌘⇧M") } else { "Open Penmail · ⌘⇧M".into() };
 
     let footer = row()

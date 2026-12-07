@@ -14,6 +14,8 @@ use crate::state::{AppState, Folder};
 
 /// Threshold before showing the reading-pane skeleton on a cold body fetch (`states-06` #03).
 pub const READER_SKELETON_DELAY_SECS: f64 = 0.180;
+/// Threshold before revealing progress UI for a user-initiated sync (⌘R, "Sync all", "Sync now").
+pub const USER_SYNC_REVEAL_SECS: f64 = 2.0;
 
 /// Consecutive network failures before an unreachable account escalates to a list banner.
 pub const UNREACHABLE_BANNER_ATTEMPTS: u32 = 3;
@@ -273,6 +275,10 @@ pub struct SystemState {
     pub attachment_oversize: Option<OversizeWarning>,
     /// ⌘R check-all accounts drawer state.
     pub check_all: Option<CheckAllState>,
+    /// Window clock timestamp when the current user-initiated sync began (2 s reveal threshold).
+    pub sync_user_started_at: Option<f64>,
+    /// True once a user-initiated sync has been running for >= 2 s (or forced in a sample scene).
+    pub sync_user_visible: bool,
     /// Window clock timestamp when the selected body started cold-fetching.
     pub body_loading_since: Option<f64>,
     /// True once 180 ms have passed since `body_loading_since` without the body arriving.
@@ -310,6 +316,8 @@ impl Default for SystemState {
             bounce: None,
             attachment_oversize: None,
             check_all: None,
+            sync_user_started_at: None,
+            sync_user_visible: false,
             body_loading_since: None,
             reader_skeleton_visible: false,
             force_reader_skeleton: false,
@@ -488,14 +496,17 @@ impl AppState {
         }
     }
 
-    /// Records a successful network sync for `id`: clears per-account errors (including any
-    /// unreachable streak) and self-heals a stale global offline state. Returns `true` if global
-    /// reachability healed from offline to online.
+    /// Records a successful network sync or send for `id`: updates `last_sync`, clears per-account
+    /// errors (including any unreachable streak), and self-heals a stale global offline state.
+    /// Returns `true` if global reachability healed from offline to online.
+    ///
+    /// Callers ending a specific sync pass should also call `finish_sync(id, reason)` (and
+    /// `finish_check_all_account(id)` for `SyncReason::User`) so overlapping sync reasons stay
+    /// accurate.
     pub fn record_sync_success(&mut self, id: &AccountId) -> bool {
         self.last_sync = Some(std::time::SystemTime::now());
-        self.syncing_accounts.remove(id);
+        self.sys.last_sync_ago_secs = None;
         self.clear_account_errors(id);
-        self.finish_check_all_account(id);
         if !self.sys.network_online { self.apply_reachability(true) } else { false }
     }
 
@@ -509,8 +520,8 @@ impl AppState {
     pub fn record_sync_error_with_retry(&mut self, account: &Account, err: &pm_sync::Error, retry_in_secs: Option<u64>) {
         use pm_sync::ErrorKind;
         let now = self.now_secs();
-        self.syncing_accounts.remove(&account.id);
-        self.finish_check_all_account(&account.id);
+        self.clear_sync(&account.id);
+        self.finish_check_all_account_outcome(&account.id, false);
         match err.classify() {
             ErrorKind::Network | ErrorKind::Timeout(_) => {
                 // Per-account failure never flips global `network_online` offline.
@@ -744,7 +755,7 @@ impl AppState {
             self.notice = Some((format!("Reconnected {email}"), false));
             return;
         }
-        self.syncing(id, true);
+        self.start_sync(id, crate::state::SyncReason::User);
         crate::worker::sync_account_id(id.clone());
     }
 
@@ -1025,7 +1036,8 @@ impl AppState {
         crate::worker::trim_cache(90);
     }
 
-    /// ⌘R: reveals the "Checking N accounts…" drawer and syncs all non-paused accounts.
+    /// ⌘R: starts a user-initiated sync across all non-paused accounts.
+    /// The "Checking N accounts…" drawer reveals only if still running after 2 s.
     pub fn start_check_all(&mut self) {
         let active: Vec<AccountId> =
             self.accounts.iter().filter(|a| !self.sys.paused_accounts.contains(&a.id)).map(|a| a.id.clone()).collect();
@@ -1036,8 +1048,15 @@ impl AppState {
             self.notice = Some(("Offline · will check accounts when reconnected".into(), true));
             return;
         }
+        // Ignore a second ⌘R while a user check is already running (uses raw state, not
+        // `sync_visible()`, so presses within the 2 s reveal window don't double-trigger).
+        if self.sys.check_all.as_ref().is_some_and(|c| c.active)
+            || active.iter().all(|id| self.syncing_accounts.contains(id) && self.sync_reasons.get(id).is_some_and(|r| r.user))
+        {
+            return;
+        }
         for id in &active {
-            self.syncing_accounts.insert(id.clone());
+            self.start_sync(id, crate::state::SyncReason::User);
         }
         self.sys.check_all = Some(CheckAllState { accounts: active, completed: HashSet::new(), started_at: 0.0, active: true });
         if !self.sample {
@@ -1047,7 +1066,16 @@ impl AppState {
 
     /// Marks one account done in the active ⌘R check-all pass; collapses drawer once all complete.
     pub fn finish_check_all_account(&mut self, id: &AccountId) {
-        self.syncing_accounts.remove(id);
+        self.finish_check_all_account_outcome(id, true);
+    }
+
+    /// Marks one account done in the active ⌘R check-all pass, updating `last_sync` only on success.
+    pub fn finish_check_all_account_outcome(&mut self, id: &AccountId, ok: bool) {
+        self.finish_sync(id, crate::state::SyncReason::User);
+        if ok {
+            self.last_sync = Some(std::time::SystemTime::now());
+            self.sys.last_sync_ago_secs = None;
+        }
         let done = if let Some(ch) = self.sys.check_all.as_mut() {
             ch.completed.insert(id.clone());
             ch.completed.len() >= ch.accounts.len()
@@ -1056,6 +1084,10 @@ impl AppState {
         };
         if done {
             self.sys.check_all = None;
+            if !self.has_user_sync() {
+                self.sys.sync_user_started_at = None;
+                self.sys.sync_user_visible = false;
+            }
         }
     }
 
@@ -1162,6 +1194,31 @@ impl AppState {
         } else if !body_loading && (self.sys.body_loading_since.is_some() || self.sys.reader_skeleton_visible) {
             self.sys.body_loading_since = None;
             self.sys.reader_skeleton_visible = false;
+            changed = true;
+        }
+
+        // 2 s threshold before showing progress UI for a user-initiated sync (driven by poll
+        // clock via a single wake timer, never a frame loop).
+        if self.has_user_sync() {
+            if !self.sys.sync_user_visible {
+                let started = *self.sys.sync_user_started_at.get_or_insert(now_clock);
+                if let Some(ch) = self.sys.check_all.as_mut()
+                    && ch.started_at == 0.0
+                {
+                    ch.started_at = started;
+                }
+                let elapsed = now_clock - started;
+                if elapsed >= USER_SYNC_REVEAL_SECS {
+                    self.sys.sync_user_visible = true;
+                    changed = true;
+                } else {
+                    let rem = (USER_SYNC_REVEAL_SECS - elapsed).max(0.01);
+                    tx.wake_after_key(rune::WakeKey::new(49), std::time::Duration::from_secs_f64(rem));
+                }
+            }
+        } else if self.sys.sync_user_started_at.is_some() || self.sys.sync_user_visible {
+            self.sys.sync_user_started_at = None;
+            self.sys.sync_user_visible = false;
             changed = true;
         }
 
@@ -1596,10 +1653,11 @@ pub fn scene_reauth_resend(s: &mut AppState) {
     s.open_reauth(&id);
 }
 
-/// Scene `check-all`: ⌘R "Checking 8 accounts…" drawer revealed over the inbox.
+/// Scene `check-all`: ⌘R "Checking 8 accounts…" drawer revealed over the inbox (past 2 s threshold).
 pub fn scene_check_all(s: &mut AppState) {
     seed_eight_inbox(s);
     s.start_check_all();
+    s.sys.sync_user_visible = true;
 }
 
 /// Scene `reader-skeleton`: Cold-fetch reading-pane skeleton (past 180 ms threshold).

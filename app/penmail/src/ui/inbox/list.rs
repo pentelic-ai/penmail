@@ -1137,7 +1137,10 @@ pub(super) fn list(s: &AppState, i: &Ink) -> El {
             match crate::ui::skeleton::check_all_drawer(s, i, LIST_W) {
                 // F (`states-06`): ⌘R's "Checking N accounts…" drawer takes the coverage bar's place.
                 Some(drawer) => col().key("list-coverage").w_full().child(drawer),
-                None => coverage_bar(s, i).key("list-coverage"),
+                None => match coverage_bar(s, i) {
+                    Some(bar) => col().key("list-coverage").w_full().child(bar),
+                    None => el().key("list-coverage"),
+                },
             }
         });
     // F's account-level recovery cards (`states-04`, `states-05`), most urgent first.
@@ -1341,13 +1344,14 @@ fn initial_sync_list(s: &AppState, i: &Ink, vis: &[usize]) -> El {
 }
 
 fn empty_list(s: &AppState, i: &Ink) -> El {
-    // First sync (`states-02` / `states-06`): skeleton rows with the highlight sweeping down the list.
-    if !s.accounts.is_empty() && !s.syncing_accounts.is_empty() {
+    // First sync (`states-02` / `states-06`) or an empty list waiting on a visible fetch:
+    // skeleton rows with the highlight sweeping down the list.
+    if !s.accounts.is_empty() && s.sync_visible() {
         return crate::ui::skeleton::skeleton_list(i, s.sys.list_compact, 8);
     }
     let (title, body) = if s.accounts.is_empty() {
         ("No mailboxes yet", "Add an IMAP mailbox to bring its mail here. Gmail is coming soon.")
-    } else if !s.syncing_accounts.is_empty() {
+    } else if s.sync_visible() {
         ("Syncing", "Fetching the newest mail from your servers.")
     } else if s.folder == Folder::NeedsReply {
         ("All caught up", "No threads are waiting for your reply.")

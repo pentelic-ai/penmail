@@ -1,6 +1,6 @@
 //! The app's state: which screen shows, what the inbox lists, and the forms.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::SystemTime;
 
@@ -524,6 +524,49 @@ pub struct Body {
     pub earlier: Vec<pm_core::MessageMeta>,
 }
 
+/// Why a mailbox sync cycle is running.
+///
+/// Routine background cycles (`Background`) stay invisible in the UI; only initial sync/backfill
+/// of a newly added mailbox or a user-initiated sync (once past its 2 s reveal threshold) shows
+/// progress indicators.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncReason {
+    /// First sync of a newly added or never-synced mailbox.
+    Initial,
+    /// Historical backfill right after a newly added mailbox's initial sync.
+    Backfill,
+    /// User-initiated sync (⌘R, "Sync all", "Sync now", tray/dock/context sync).
+    User,
+    /// Routine background sync (delta poll, IDLE/push catch-up, post-send/op refresh,
+    /// reconnect catch-up, or background backfill after initial sync has completed).
+    Background,
+}
+
+/// Active sync reasons currently running for one mailbox. Multiple reasons can overlap
+/// (for instance a background delta poll in flight when the user presses ⌘R).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SyncReasons {
+    pub initial: bool,
+    pub backfill: bool,
+    pub user: bool,
+    pub background: bool,
+}
+
+impl SyncReasons {
+    pub fn set(&mut self, reason: SyncReason, on: bool) {
+        match reason {
+            SyncReason::Initial => self.initial = on,
+            SyncReason::Backfill => self.backfill = on,
+            SyncReason::User => self.user = on,
+            SyncReason::Background => self.background = on,
+        }
+    }
+
+    pub fn any(self) -> bool {
+        self.initial || self.backfill || self.user || self.background
+    }
+}
+
 pub struct AppState {
     pub phase: Phase,
     pub me: Option<Me>,
@@ -546,6 +589,8 @@ pub struct AppState {
     pub body: Body,
     pub last_sync: Option<SystemTime>,
     pub syncing_accounts: HashSet<AccountId>,
+    /// Active sync reasons per account (separates "sync running" from "sync should be shown").
+    pub sync_reasons: HashMap<AccountId, SyncReasons>,
     pub sync_errors: Vec<(AccountId, String)>,
     /// Set by `--scene` sample data: the view reads these instead of the store.
     pub sample: bool,
@@ -687,6 +732,7 @@ impl AppState {
             body: Body::default(),
             last_sync: None,
             syncing_accounts: HashSet::new(),
+            sync_reasons: HashMap::new(),
             sync_errors: Vec::new(),
             sample: false,
             unread_only: false,
@@ -1078,7 +1124,8 @@ impl AppState {
     pub fn remove_account(&mut self, id: &AccountId) {
         let email = self.account(id).map(|a| a.email.clone()).unwrap_or_default();
         self.accounts.retain(|a| &a.id != id);
-        self.syncing_accounts.remove(id);
+        self.clear_sync(id);
+        self.finish_check_all_account_outcome(id, false);
         self.sync_errors.retain(|(a, _)| a != id);
         if self.folder == Folder::Account(id.clone()) {
             self.folder = Folder::AllInboxes;
@@ -1167,19 +1214,118 @@ impl AppState {
         self.sheet = Some(Sheet::AddAccount);
     }
 
-    pub fn syncing(&mut self, id: &AccountId, on: bool) {
-        if on {
-            self.syncing_accounts.insert(id.clone());
-        } else {
+    /// Marks `id` as syncing for `reason` while keeping raw `syncing_accounts` up to date.
+    pub fn start_sync(&mut self, id: &AccountId, reason: SyncReason) {
+        let was_user = self.has_user_sync();
+        self.syncing_accounts.insert(id.clone());
+        self.sync_reasons.entry(id.clone()).or_default().set(reason, true);
+        if reason == SyncReason::User && !was_user {
+            self.sys.sync_user_started_at = None;
+            self.sys.sync_user_visible = false;
+        }
+        if reason != SyncReason::Background {
+            self.sync_errors.retain(|(a, _)| a != id);
+        }
+    }
+
+    /// Ends the `reason` sync pass on `id`. Removes `id` from `syncing_accounts` only once no
+    /// other sync reason remains active for that mailbox.
+    pub fn finish_sync(&mut self, id: &AccountId, reason: SyncReason) {
+        let mut keep = false;
+        if let Some(r) = self.sync_reasons.get_mut(id) {
+            r.set(reason, false);
+            keep = r.any();
+        }
+        if !keep {
+            self.sync_reasons.remove(id);
             self.syncing_accounts.remove(id);
         }
-        self.sync_errors.retain(|(a, _)| a != id);
+        if !self.has_user_sync() {
+            self.sys.sync_user_started_at = None;
+            self.sys.sync_user_visible = false;
+        }
+    }
+
+    /// Clears all sync state for `id` (errors, account removal, or legacy `syncing(id, false)`).
+    pub fn clear_sync(&mut self, id: &AccountId) {
+        self.syncing_accounts.remove(id);
+        self.sync_reasons.remove(id);
+        if !self.has_user_sync() {
+            self.sys.sync_user_started_at = None;
+            self.sys.sync_user_visible = false;
+        }
     }
 
     pub fn sync_error(&mut self, id: &AccountId, msg: String) {
-        self.syncing_accounts.remove(id);
+        self.clear_sync(id);
         self.sync_errors.retain(|(a, _)| a != id);
         self.sync_errors.push((id.clone(), msg));
+    }
+
+    /// Whether any account is running an initial sync pass.
+    pub fn has_initial_sync(&self) -> bool {
+        self.sync_reasons.values().any(|r| r.initial)
+    }
+
+    /// Whether any account is running a visible initial backfill pass.
+    pub fn has_initial_backfill(&self) -> bool {
+        self.sync_reasons.values().any(|r| r.backfill)
+    }
+
+    /// Whether any account is running a user-initiated sync (⌘R, "Sync all", "Sync now", etc.).
+    pub fn has_user_sync(&self) -> bool {
+        self.sync_reasons.values().any(|r| r.user) || self.sys.check_all.as_ref().is_some_and(|c| c.active)
+    }
+
+    /// Whether a user-initiated sync has crossed the 2 s visibility threshold.
+    pub fn user_sync_visible(&self) -> bool {
+        self.has_user_sync() && self.sys.sync_user_visible
+    }
+
+    /// Whether the ⌘R "Checking N accounts…" drawer should be shown now.
+    pub fn check_all_visible(&self) -> bool {
+        self.sys.check_all.as_ref().is_some_and(|c| c.active) && self.sys.sync_user_visible
+    }
+
+    /// Whether historical backfill coverage progress should be shown (initial sync / backfill of
+    /// a newly added mailbox only, not routine background backfill).
+    pub fn backfill_visible(&self) -> bool {
+        self.has_initial_sync() || self.has_initial_backfill() || (self.onboarding.first_inbox() && self.onboarding.sync_panel)
+    }
+
+    /// Whether sync activity for a specific account should be shown in the UI.
+    pub fn sync_visible_for(&self, id: &AccountId) -> bool {
+        let Some(r) = self.sync_reasons.get(id) else {
+            return false;
+        };
+        r.initial || r.backfill || (r.user && self.sys.sync_user_visible)
+    }
+
+    /// Whether any sync progress indicator should be visible in the UI right now.
+    ///
+    /// True only when the user needs to know or wait:
+    /// 1. Initial sync or initial backfill of a newly added mailbox;
+    /// 2. A user-initiated sync still running after the 2 s threshold (driven by `poll` time);
+    /// 3. The onboarding first-sync panel while mail is arriving.
+    ///
+    /// Routine background syncs (delta polls, IDLE/push catch-up, periodic refresh, background
+    /// backfill after first sync completes) return `false`.
+    pub fn sync_visible(&self) -> bool {
+        self.has_initial_sync()
+            || self.has_initial_backfill()
+            || self.user_sync_visible()
+            || (self.onboarding.first_inbox() && self.onboarding.sync_panel)
+    }
+
+    /// Relative time of the last completed sync ("synced just now", "synced 2m ago", …).
+    pub fn last_sync_label(&self) -> String {
+        let ago = self.sys.last_sync_ago_secs.or_else(|| self.last_sync.and_then(|t| t.elapsed().ok()).map(|d| d.as_secs()));
+        match ago {
+            None => "not synced yet".into(),
+            Some(0..=59) => "synced just now".into(),
+            Some(n) if n < 3600 => format!("synced {}m ago", n / 60),
+            Some(n) => format!("synced {}h ago", n / 3600),
+        }
     }
 
     pub fn account(&self, id: &AccountId) -> Option<&Account> {
@@ -3799,22 +3945,30 @@ impl AppState {
         });
     }
 
-    /// Triggers an immediate sync pass across all connected accounts.
+    /// Triggers an immediate user-initiated sync pass across all connected accounts.
     pub fn sync_all_accounts(&mut self) {
         if self.sample {
             self.toast("All mailboxes synced");
             return;
         }
-        crate::worker::sync_all();
+        self.start_check_all();
     }
 
-    /// Triggers an immediate sync pass for one account.
+    /// Triggers an immediate user-initiated sync pass for one account.
     pub fn sync_account(&mut self, account_id: &AccountId) {
         if self.sample {
             self.toast("Mailbox synced");
             return;
         }
-        crate::worker::sync_account_id(account_id.clone());
+        if !self.sys.network_online {
+            self.notice = Some(("Offline · will sync when reconnected".into(), true));
+            return;
+        }
+        if self.syncing_accounts.contains(account_id) && self.sync_reasons.get(account_id).is_some_and(|r| r.user) {
+            return;
+        }
+        self.start_sync(account_id, SyncReason::User);
+        crate::worker::sync_account_now(account_id.clone());
     }
 
     /// Marks every currently visible unread message as read.

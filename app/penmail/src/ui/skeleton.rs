@@ -98,6 +98,9 @@ pub fn skeleton_list(i: &Ink, compact: bool, count: usize) -> El {
 /// Replaces the list header's bottom divider with an active 2px accent indeterminate sweep so double
 /// hairlines never stack.
 pub fn check_all_drawer(s: &AppState, i: &Ink, _width: f32) -> Option<El> {
+    if !s.check_all_visible() {
+        return None;
+    }
     let ch = s.sys.check_all.as_ref().filter(|c| c.active)?;
     let n = ch.accounts.len().max(1);
     let label_text = format!("Checking {n} account{}…", if n == 1 { "" } else { "s" });

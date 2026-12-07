@@ -2199,6 +2199,11 @@ fn cmd_r_reveals_check_all_drawer_and_collapses_when_done() {
     let mut rt = rt(crate::sample::inbox);
     assert!(rt.find("check-all-drawer").is_none());
     rt.key(cmd('r'));
+    // Fast manual checks (< 2 s) must not flash the drawer.
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("check-all-drawer").is_none());
+    // Past the 2 s threshold while still running, the drawer reveals.
+    rt.frame(2.05);
     rt.frame(1.0 / 60.0);
     assert!(rt.find("check-all-drawer").is_some());
     let ids: Vec<_> = rt.state.accounts.iter().map(|a| a.id.clone()).collect();
@@ -5494,4 +5499,489 @@ fn tooltips_cover_r_thread_keys_x_unreachable_and_v_refresh() {
     assert_eq!(help_of(&v_spin, "account-plan-refresh"), "Checking your plan…");
     let v_pal = crate::palette::commands(&v_idle.state);
     assert!(v_pal.iter().any(|it| it.title == "Refresh account & plan" && it.cmd == crate::palette::Cmd::RefreshPlan));
+}
+
+// ───────────────────────────── Package U: silent background sync ─────────────────────────────
+
+fn all_texts(rt: &Runtime<AppState>) -> Vec<String> {
+    rt.elements().into_iter().filter_map(|e| e.text).collect()
+}
+
+#[test]
+fn u_background_delta_cycle_is_invisible_across_inbox_settings_and_menubar() {
+    use crate::state::SyncReason;
+
+    let mut rt = rt(|s| {
+        crate::sample::inbox(s);
+        s.sys.last_sync_ago_secs = Some(120);
+        // Simulate an incomplete background backfill after initial sync already completed.
+        s.coverage = pm_store::Coverage { stored: 1240, server: Some(3812), complete: false };
+    });
+    settle(&mut rt);
+
+    // Start a routine background delta poll on every account.
+    let ids: Vec<_> = rt.state.accounts.iter().map(|a| a.id.clone()).collect();
+    for id in &ids {
+        rt.state.start_sync(id, SyncReason::Background);
+    }
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+
+    // Raw state tracks the running sync, but nothing is shown in the UI.
+    assert_eq!(rt.state.syncing_accounts.len(), ids.len());
+    assert!(!rt.state.sync_visible());
+    assert!(rt.find("coverage").is_none(), "background poll must not render sweep or coverage bar");
+    assert!(rt.find("coverage-fill").is_none());
+    let cov_slot_h = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("list-coverage")).map(|e| e.rect[3]).unwrap_or(-1.0);
+    assert_eq!(cov_slot_h, 0.0, "list-coverage slot must collapse to 0 pt during background poll");
+    assert!(rt.find("status-dot-sync").is_none(), "background poll must not start SYNC_GLOW");
+    assert!(rt.find("status-dot").is_some(), "status bar keeps static synced dot");
+    assert!(rt.find("check-all-drawer").is_none());
+    assert!(rt.find("skeleton").is_none());
+    let texts = all_texts(&rt);
+    assert!(!texts.iter().any(|t| t.to_ascii_lowercase().contains("syncing")), "no syncing text during background poll: {texts:?}");
+    assert!(texts.iter().any(|t| t.contains("synced 2m ago")), "status bar stays 'synced 2m ago': {texts:?}");
+
+    // Empty folder (e.g. Starred) and Inbox Zero must not flash skeletons or first-sync panel.
+    rt.state.folder = crate::state::Folder::Starred;
+    rt.state.items.clear();
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("skeleton").is_none(), "empty folder must not flash skeleton during background poll");
+    assert!(rt.find("sync-panel").is_none());
+
+    rt.state.folder = crate::state::Folder::AllInboxes;
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(crate::onboarding::zero_visible(&rt.state), "Inbox Zero stays visible during background poll");
+    assert!(!crate::onboarding::sync_panel_visible(&rt.state));
+
+    // Settings -> Accounts rows must not show "Syncing…" during a background poll.
+    let mut srt = self::rt(|s| {
+        crate::sample::settings(s, crate::settings::Section::Accounts);
+        for a in s.accounts.clone() {
+            s.start_sync(&a.id, SyncReason::Background);
+        }
+    });
+    settle(&mut srt);
+    let set_texts = all_texts(&srt);
+    assert!(
+        !set_texts.iter().any(|t| t.contains("Syncing…")),
+        "settings accounts must not show Syncing… during background sync: {set_texts:?}"
+    );
+
+    // Menu bar extra popover follows the same rule (non-sample mode).
+    let mut ms = AppState::new();
+    crate::sample::inbox(&mut ms);
+    ms.sample = false;
+    ms.sys.last_sync_ago_secs = Some(120);
+    for a in ms.accounts.clone() {
+        ms.start_sync(&a.id, SyncReason::Background);
+    }
+    let mut mrt = Runtime::new(ms, crate::ui::menubar::window_view, (320.0, 420.0), Env { system_dark: true, scale: 2.0 });
+    mrt.frame(0.0);
+    let mb_texts = all_texts(&mrt);
+    assert!(
+        !mb_texts.iter().any(|t| t.to_ascii_lowercase().contains("syncing")),
+        "menu bar popover must stay quiet during background poll: {mb_texts:?}"
+    );
+    assert!(mb_texts.iter().any(|t| t == "synced 2m ago"), "menu bar shows relative last sync: {mb_texts:?}");
+
+    // Completing the background poll quietly updates last_sync without any visual flash.
+    for id in &ids {
+        rt.state.finish_sync(id, SyncReason::Background);
+    }
+    rt.state.last_sync = Some(std::time::SystemTime::now());
+    rt.state.sys.last_sync_ago_secs = None;
+    rt.state.items = rt.state.sample_items.clone();
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    let after = all_texts(&rt);
+    assert!(after.iter().any(|t| t.contains("synced just now")), "status bar updates quietly to synced just now: {after:?}");
+}
+
+#[test]
+fn u_cmd_r_shows_progress_only_after_two_seconds_and_synced_just_now_when_done() {
+    // Part 1: Fast ⌘R (< 2 s) never flashes progress UI and lands on "synced just now".
+    let mut rt = rt(|s| {
+        crate::sample::inbox(s);
+        s.sys.last_sync_ago_secs = Some(300);
+    });
+    settle(&mut rt);
+
+    rt.key(cmd('r'));
+    rt.frame(0.05);
+    assert!(!rt.state.syncing_accounts.is_empty(), "raw syncing_accounts tracks running check-all");
+    assert!(!rt.state.sync_visible(), "must not show progress before 2 s");
+    assert!(rt.find("check-all-drawer").is_none());
+    assert!(rt.find("coverage").is_none());
+    assert!(rt.find("status-dot-sync").is_none());
+    assert!(all_texts(&rt).iter().any(|t| t.contains("synced 5m ago")));
+
+    // A second ⌘R inside the 2 s window is ignored (raw syncing state guards it) and does not reset the timer.
+    let started_before = rt.state.sys.sync_user_started_at;
+    rt.frame(0.5);
+    rt.key(cmd('r'));
+    rt.frame(0.05);
+    assert_eq!(rt.state.sys.sync_user_started_at, started_before, "duplicate ⌘R must not reset timer");
+    assert!(rt.find("check-all-drawer").is_none());
+
+    // Complete all accounts before 2 s elapse -> status bar reads "synced just now".
+    let ids: Vec<_> = rt.state.accounts.iter().map(|a| a.id.clone()).collect();
+    for id in &ids {
+        rt.state.finish_check_all_account(id);
+    }
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.syncing_accounts.is_empty());
+    assert!(rt.find("check-all-drawer").is_none());
+    assert!(all_texts(&rt).iter().any(|t| t.contains("synced just now")));
+
+    // Part 2: Slow ⌘R (>= 2 s) reveals progress only after 2 s, then clears to "synced just now".
+    rt.state.sys.last_sync_ago_secs = Some(300);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+
+    rt.key(cmd('r'));
+    rt.frame(0.05);
+    rt.frame(1.0);
+    assert!(!rt.state.sync_visible(), "still hidden at ~1.0 s");
+    assert!(rt.find("check-all-drawer").is_none());
+    assert!(rt.find("status-dot-sync").is_none());
+
+    rt.frame(0.9);
+    assert!(!rt.state.sync_visible(), "still hidden at ~1.9 s");
+    assert!(rt.find("check-all-drawer").is_none());
+
+    // Cross the 2.0 s mark -> check-all drawer and status bar progress appear.
+    rt.frame(0.2);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.sync_visible(), "visible after 2 s");
+    assert!(rt.find("check-all-drawer").is_some(), "check-all drawer appears after 2 s");
+    assert!(rt.find("status-dot-sync").is_some(), "SYNC_GLOW starts once visible");
+    let checking_texts = all_texts(&rt);
+    assert!(
+        checking_texts.iter().any(|t| t.contains("checking ") && t.contains("accounts")),
+        "status bar reports checking accounts: {checking_texts:?}"
+    );
+
+    // Finish all accounts -> drawer collapses, SYNC_GLOW stops, "synced just now" appears.
+    for id in &ids {
+        rt.state.finish_check_all_account(id);
+    }
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.sync_visible());
+    assert!(rt.find("check-all-drawer").is_none());
+    assert!(rt.find("status-dot-sync").is_none());
+    let done_texts = all_texts(&rt);
+    assert!(done_texts.iter().any(|t| t.contains("synced just now")), "status bar shows synced just now: {done_texts:?}");
+}
+
+#[test]
+fn u_initial_sync_and_backfill_still_show_panel_and_coverage() {
+    use crate::state::SyncReason;
+
+    // 1. Newly added account with empty inbox: first-sync panel shows immediately (no 2 s delay).
+    let rt_init = rt(|s| {
+        crate::sample::inbox(s);
+        s.items.clear();
+        s.selected = None;
+        s.body = crate::state::Body::default();
+        s.last_sync = None;
+        if let Some(a) = s.accounts.first().cloned() {
+            s.start_sync(&a.id, SyncReason::Initial);
+        }
+    });
+    assert!(rt_init.state.sync_visible());
+    assert!(crate::onboarding::sync_panel_visible(&rt_init.state));
+    assert!(rt_init.find("sync-panel").is_some());
+    assert!(rt_init.find("status-dot-sync").is_some());
+
+    // 2. Initial backfill of a newly added mailbox shows coverage bar + real progress + Pause button.
+    let mut rt_bf = rt(|s| {
+        crate::sample::inbox(s);
+        s.coverage = pm_store::Coverage { stored: 1240, server: Some(3812), complete: false };
+        s.onboarding.eta_minutes = Some(2);
+        if let Some(a) = s.accounts.first().cloned() {
+            s.start_sync(&a.id, SyncReason::Backfill);
+        }
+    });
+    assert!(rt_bf.state.sync_visible());
+    assert!(rt_bf.state.backfill_visible());
+    assert!(rt_bf.find("coverage").is_some(), "initial backfill shows coverage bar");
+    assert!(rt_bf.find("coverage-fill").is_some());
+    assert!(rt_bf.find("status-pause-backfill").is_some());
+    assert!(rt_bf.find("status-dot-sync").is_some());
+    let bf_texts = all_texts(&rt_bf);
+    assert!(bf_texts.iter().any(|t| t.contains("1,240 of 3,812 on this Mac")), "status bar reports real backfill progress: {bf_texts:?}");
+
+    // Finishing initial backfill clears coverage bar and stops SYNC_GLOW.
+    let id = rt_bf.state.accounts[0].id.clone();
+    rt_bf.state.finish_sync(&id, SyncReason::Backfill);
+    rt_bf.invalidate();
+    rt_bf.frame(1.0 / 60.0);
+    assert!(!rt_bf.state.sync_visible());
+    assert!(rt_bf.find("coverage").is_none());
+    assert!(rt_bf.find("status-dot-sync").is_none());
+
+    // 3. Single-account user sync past 2 s reveals the indeterminate sweep bar and "syncing…".
+    let mut rt_user = self::rt(crate::sample::inbox);
+    settle(&mut rt_user);
+    let first_id = rt_user.state.accounts[0].id.clone();
+    rt_user.state.start_sync(&first_id, SyncReason::User);
+    rt_user.invalidate();
+    rt_user.frame(1.0 / 60.0);
+    rt_user.frame(1.0);
+    assert!(rt_user.find("coverage").is_none(), "single-account user sync stays hidden before 2 s");
+    rt_user.frame(1.1);
+    rt_user.frame(1.0 / 60.0);
+    assert!(rt_user.find("coverage").is_some(), "single-account user sync reveals sweep after 2 s");
+    assert!(rt_user.find("status-dot-sync").is_some());
+    assert!(all_texts(&rt_user).iter().any(|t| t == "syncing…"));
+}
+
+#[test]
+fn u_errors_still_show_during_invisible_background_sync() {
+    use crate::state::SyncReason;
+
+    // Auth-expired banner + status text stay visible even while another account polls in background.
+    let rt_auth = rt(|s| {
+        crate::system::scene_states_04(s);
+        if let Some(a) = s.accounts.first().cloned() {
+            s.start_sync(&a.id, SyncReason::Background);
+        }
+    });
+    assert!(rt_auth.find("auth-expired-banner").is_some());
+    let texts = all_texts(&rt_auth);
+    assert!(texts.iter().any(|t| t.contains("needs sign-in")), "auth status text preserved: {texts:?}");
+
+    // Generic sync error stays visible even if a background retry kicks off for the same account.
+    let rt_err = rt(|s| {
+        crate::sample::inbox(s);
+        let id = s.accounts[0].id.clone();
+        s.sync_error(&id, "connection timed out".into());
+        s.start_sync(&id, SyncReason::Background);
+    });
+    let err_texts = all_texts(&rt_err);
+    assert!(
+        err_texts.iter().any(|t| t.contains("connection timed out")),
+        "sync error remains visible during background retry: {err_texts:?}"
+    );
+    assert!(rt_err.find("status-dot-sync").is_none());
+
+    // Offline banner/status stays visible.
+    let rt_off = rt(crate::system::scene_states_03);
+    let off_texts = all_texts(&rt_off);
+    assert!(off_texts.iter().any(|t| t.contains("offline")), "offline status preserved: {off_texts:?}");
+}
+
+#[test]
+fn u_minute_of_background_polls_requests_zero_idle_animation_frames() {
+    use crate::state::SyncReason;
+
+    let mut rt = rt(|s| {
+        crate::sample::inbox(s);
+        s.sys.last_sync_ago_secs = Some(60);
+    });
+    settle(&mut rt);
+
+    // Baseline idle: zero animation frames and no scheduled wake timer.
+    assert!(!rt.frame(1.0 / 60.0), "settled inbox must not animate at idle");
+    assert!(!rt.animating);
+    assert!(rt.ambient.is_none());
+    assert!(rt.wake_deadline().is_none());
+
+    let ids: Vec<_> = rt.state.accounts.iter().map(|a| a.id.clone()).collect();
+    let mut animation_frames_requested = 0usize;
+
+    // Simulate 60 seconds with periodic background delta polls (every 10 s, running for 1 s each).
+    for sec in 0..60usize {
+        if sec % 10 == 0 {
+            for id in &ids {
+                rt.state.start_sync(id, SyncReason::Background);
+            }
+            rt.invalidate();
+        } else if sec % 10 == 1 {
+            for id in &ids {
+                rt.state.finish_sync(id, SyncReason::Background);
+            }
+            rt.state.last_sync = Some(std::time::SystemTime::now());
+            rt.state.sys.last_sync_ago_secs = None;
+            rt.invalidate();
+        }
+        let animating = rt.frame(1.0);
+        if animating || rt.animating || rt.ambient.is_some() {
+            animation_frames_requested += 1;
+        }
+        assert!(rt.wake_deadline().is_none(), "no idle wake timer at t={sec}s");
+        assert!(rt.find("coverage").is_none(), "no sweep bar at t={sec}s");
+        assert!(rt.find("status-dot-sync").is_none(), "no SYNC_GLOW at t={sec}s");
+    }
+
+    assert_eq!(animation_frames_requested, 0, "expected 0 animation frames over 60 s of background polls");
+}
+
+#[test]
+fn u_overlapping_background_and_user_sync_and_settings_visibility() {
+    use crate::state::SyncReason;
+
+    // 1. Background poll in flight when user presses ⌘R: background finishing must not clear User sync.
+    let mut rt = self::rt(crate::sample::inbox);
+    settle(&mut rt);
+    let ids: Vec<_> = rt.state.accounts.iter().map(|a| a.id.clone()).collect();
+    rt.state.start_sync(&ids[0], SyncReason::Background);
+    assert!(!rt.state.sync_visible());
+
+    rt.key(cmd('r'));
+    rt.frame(1.0 / 60.0);
+    // Background finishes early while User check is still running.
+    rt.state.finish_sync(&ids[0], SyncReason::Background);
+    assert!(rt.state.syncing_accounts.contains(&ids[0]), "raw syncing_accounts keeps account while User runs");
+    assert!(!rt.state.sync_visible(), "still below 2 s threshold");
+
+    rt.frame(2.05);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.sync_visible(), "User check still reveals after 2 s even though Background ended");
+    assert!(rt.find("check-all-drawer").is_some());
+
+    // Conversely, if a Background poll overlaps when User finishes, UI clears immediately while raw state remains.
+    rt.state.start_sync(&ids[0], SyncReason::Background);
+    for id in &ids {
+        rt.state.finish_check_all_account(id);
+    }
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.syncing_accounts.contains(&ids[0]), "Background poll still tracked in raw syncing_accounts");
+    assert!(!rt.state.sync_visible(), "UI hides sync immediately when User check finishes");
+    assert!(rt.find("check-all-drawer").is_none());
+    assert!(rt.find("status-dot-sync").is_none());
+
+    // 2. Settings -> Accounts shows "Syncing…" for Initial or revealed User sync, never Background.
+    let mut srt = self::rt(|s| {
+        crate::sample::settings(s, crate::settings::Section::Accounts);
+        let a0 = s.accounts[0].id.clone();
+        let a1 = s.accounts[1].id.clone();
+        s.start_sync(&a0, SyncReason::Initial);
+        s.start_sync(&a1, SyncReason::Background);
+    });
+    settle(&mut srt);
+    let syncing_labels = all_texts(&srt).into_iter().filter(|t| t == "Syncing…").count();
+    assert_eq!(syncing_labels, 1, "only the Initial-syncing account shows Syncing… in Settings");
+
+    // 3. Menu bar popover shows "syncing…" when User sync crosses 2 s and "sync paused" on error.
+    let mut ms = AppState::new();
+    crate::sample::inbox(&mut ms);
+    ms.sample = false;
+    let first = ms.accounts[0].id.clone();
+    ms.start_sync(&first, SyncReason::User);
+    ms.sys.sync_user_visible = true;
+    let mut mrt = Runtime::new(ms, crate::ui::menubar::window_view, (320.0, 420.0), Env { system_dark: true, scale: 2.0 });
+    mrt.frame(0.0);
+    assert!(all_texts(&mrt).iter().any(|t| t == "syncing…"), "menu bar shows syncing… when sync_visible()");
+    mrt.state.sync_error(&first, "auth expired".into());
+    mrt.invalidate();
+    mrt.frame(0.0);
+    assert!(all_texts(&mrt).iter().any(|t| t == "sync paused"), "menu bar shows sync paused on error");
+}
+
+#[test]
+fn u_x_integration_account_detail_precedence_and_overlap_self_heal() {
+    use crate::state::SyncReason;
+
+    // 1. Overlapping Background success self-heals offline and clears unreachable without
+    //    dropping a concurrent User check-all sync.
+    let mut rt = self::rt(crate::sample::inbox);
+    settle(&mut rt);
+    let acct0 = rt.state.accounts[0].clone();
+    rt.state.start_sync(&acct0.id, SyncReason::Background);
+    rt.key(cmd('r'));
+    rt.frame(1.0 / 60.0);
+    rt.state.record_sync_error_with_retry(&acct0, &pm_sync::Error::Timeout("imap.northwind.example".into()), Some(30));
+    // Re-start both Background and User after error to test concurrent completion.
+    rt.state.start_sync(&acct0.id, SyncReason::Background);
+    rt.state.start_sync(&acct0.id, SyncReason::User);
+    assert!(!rt.state.apply_reachability(false));
+    assert!(!rt.state.sys.network_online);
+
+    // Background pass completes: finishes Background reason and calls record_sync_success.
+    rt.state.finish_sync(&acct0.id, SyncReason::Background);
+    let healed = rt.state.record_sync_success(&acct0.id);
+    assert!(healed, "background sync success must self-heal stale offline state");
+    assert!(rt.state.sys.network_online);
+    assert!(rt.state.sys.unreachable_for(&acct0.id).is_none());
+    assert!(rt.state.syncing_accounts.contains(&acct0.id), "concurrent User sync stays tracked");
+    assert!(rt.state.has_user_sync(), "concurrent User sync is not cleared by Background completion");
+
+    // 2. Settings -> Account detail status precedence:
+    //    auth issue -> TLS issue -> Can't reach {host} -> visible Syncing… -> idle.
+    let mut drt = self::rt(|s| {
+        crate::sample::settings(s, crate::settings::Section::AccountDetail);
+        s.sample = false;
+        s.sys.last_sync_ago_secs = Some(120);
+    });
+    settle(&mut drt);
+    let id = drt.state.settings.as_ref().and_then(|st| st.detail_account.clone()).unwrap_or_else(|| drt.state.accounts[0].id.clone());
+    let acct = drt.state.account(&id).cloned().unwrap();
+
+    // Idle with Background sync running stays quiet ("Synced 2m ago").
+    drt.state.start_sync(&id, SyncReason::Background);
+    drt.invalidate();
+    drt.frame(1.0 / 60.0);
+    let t_bg = all_texts(&drt);
+    assert!(!t_bg.iter().any(|t| t == "Syncing…"), "background sync must stay hidden on account detail: {t_bg:?}");
+    assert!(t_bg.iter().any(|t| t == "Synced 2m ago"), "idle label shown during background sync: {t_bg:?}");
+
+    // Visible User sync shows "Syncing…".
+    drt.state.start_sync(&id, SyncReason::User);
+    drt.state.sys.sync_user_visible = true;
+    drt.invalidate();
+    drt.frame(1.0 / 60.0);
+    assert!(all_texts(&drt).iter().any(|t| t == "Syncing…"));
+
+    // Unreachable overrides visible sync ("Can't reach {host}").
+    drt.state.sys.account_unreachable.insert(
+        id.clone(),
+        crate::system::UnreachableInfo {
+            since: 1000,
+            attempts: 1,
+            last_error: "timeout".into(),
+            host: "imap.northwind.example".into(),
+            retry_at: Some(1030),
+            dismissed: false,
+        },
+    );
+    drt.invalidate();
+    drt.frame(1.0 / 60.0);
+    assert!(all_texts(&drt).iter().any(|t| t == "Can't reach imap.northwind.example"));
+
+    // TLS issue overrides unreachable.
+    drt.state.sys.tls_issues.push(crate::system::TlsIssue {
+        account: id.clone(),
+        host: "imap.northwind.example".into(),
+        port: 993,
+        presented_sha256: "AA:BB".into(),
+        pinned_sha256: Some("CC:DD".into()),
+        self_signed: false,
+        cert_summary: "certificate changed".into(),
+        detail: "mismatch".into(),
+    });
+    drt.invalidate();
+    drt.frame(1.0 / 60.0);
+    assert!(all_texts(&drt).iter().any(|t| t == "Certificate changed on imap.northwind.example"));
+
+    // Auth issue overrides TLS issue.
+    drt.state.sys.auth_expired.push(crate::system::AuthIssue {
+        account: id.clone(),
+        provider_name: "IMAP".into(),
+        email: acct.email.clone(),
+        provider: acct.provider,
+        color: acct.color,
+        since: 1000,
+        detail: "rejected".into(),
+        dismissed: false,
+    });
+    drt.invalidate();
+    drt.frame(1.0 / 60.0);
+    assert!(all_texts(&drt).iter().any(|t| t == "Re-authentication required"));
 }

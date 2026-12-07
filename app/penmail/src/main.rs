@@ -406,6 +406,9 @@ fn scenes() -> &'static [Scene] {
             sample::inbox(s);
             s.coverage = pm_store::Coverage { stored: 1240, server: Some(3812), complete: false };
             s.onboarding.eta_minutes = Some(2);
+            if let Some(a) = s.accounts.first().cloned() {
+                s.start_sync(&a.id, state::SyncReason::Backfill);
+            }
         }),
         ("search", cmd_scenes::search),
         ("search-suggest", cmd_scenes::search_suggest),
@@ -602,7 +605,7 @@ fn scenes() -> &'static [Scene] {
             s.inbox.smart_counts.clear();
             let servers = [18_410u32, 9_840, 4_120];
             for (idx, a) in s.accounts.clone().into_iter().enumerate() {
-                s.syncing_accounts.insert(a.id.clone());
+                s.start_sync(&a.id, state::SyncReason::Initial);
                 let srv = servers.get(idx).copied().unwrap_or(2_400);
                 s.onboarding.progress.push(onboarding::Progress { account: a.id, stored: 0, server: Some(srv), complete: false });
             }
@@ -613,7 +616,15 @@ fn scenes() -> &'static [Scene] {
         ("syncing", |s| {
             sample::inbox(s);
             if let Some(a) = s.accounts.first().cloned() {
-                s.syncing_accounts.insert(a.id);
+                s.start_sync(&a.id, state::SyncReason::User);
+                s.sys.sync_user_visible = true;
+            }
+        }),
+        ("background-sync", |s| {
+            sample::inbox(s);
+            s.sys.last_sync_ago_secs = Some(120);
+            for a in s.accounts.clone() {
+                s.start_sync(&a.id, state::SyncReason::Background);
             }
         }),
         ("empty", |s| {
