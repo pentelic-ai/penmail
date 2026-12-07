@@ -249,34 +249,56 @@ fn iso(unix: i64) -> String {
     time::OffsetDateTime::from_unix_timestamp(unix).unwrap().format(&time::format_description::well_known::Rfc3339).unwrap()
 }
 
-/// Advances virtual time in `step` increments while draining real loopback I/O and waiting for
-/// any triggered sync pass (holding `sync_gate`) to complete before the next tick.
-async fn advance_and_settle(total: Duration, step: Duration, sync_gate: &tokio::sync::Mutex<()>) {
-    let mut remaining = total;
-    while !remaining.is_zero() {
-        let chunk = remaining.min(step);
-        tokio::time::advance(chunk).await;
-        for _ in 0..16 {
-            tokio::task::yield_now().await;
+/// Builds a `reqwest::Client` safe under `tokio::time::pause()`: disables hyper's 90 s
+/// `IdleTask` pool timer (which otherwise registers a Tokio timer that auto-advances paused
+/// virtual time while waiting on loopback `wiremock` responses or `spawn_blocking` calls)
+/// and skips macOS system-proxy lookup.
+fn test_http_client() -> reqwest::Client {
+    reqwest::Client::builder().pool_idle_timeout(None).no_proxy().build().unwrap()
+}
+
+/// Advances Tokio's paused virtual clock by `total`, stepping directly to each scheduled timer of
+/// `run_account_loop` and waiting for every triggered pass (including loopback `wiremock` HTTP
+/// I/O, `spawn_blocking` store work, and timer re-arming) to park before advancing again.
+/// Uses zero real-time sleeps.
+async fn advance_loop_for(ctrl: &AccountControl, total: Duration) {
+    let _ = ctrl.wait_parked().await;
+    let end = tokio::time::Instant::now() + total;
+    loop {
+        let (seq, next_timer) = ctrl.wait_parked().await;
+        let now = tokio::time::Instant::now();
+        if now >= end {
+            return;
         }
-        let _ = sync_gate.lock().await;
-        for _ in 0..16 {
-            tokio::task::yield_now().await;
+        match next_timer {
+            Some(t) if t <= end => {
+                // Let Tokio's paused clock advance directly to `t` (its exact timer-wheel tick)
+                // and wait until the triggered pass finishes and the loop parks again. While
+                // `run_sync_pass` runs, all select! timers are dropped and `test_http_client()`
+                // registers no timers, so the paused clock cannot drift during HTTP or disk work.
+                let _ = ctrl.wait_parked_after(seq).await;
+            }
+            _ => {
+                let delta = end.saturating_duration_since(now);
+                if !delta.is_zero() {
+                    tokio::time::advance(delta).await;
+                }
+                let _ = ctrl.wait_parked().await;
+                return;
+            }
         }
-        remaining -= chunk;
     }
 }
 
-/// Waits briefly in real wall-clock yields for a loopback HTTP or duplex IMAP task without
-/// advancing the paused virtual clock.
-async fn settle_io_until<F: Fn() -> bool>(cond: F) {
-    for _ in 0..500 {
-        if cond() {
-            return;
-        }
-        tokio::task::yield_now().await;
-        std::thread::sleep(Duration::from_millis(1));
+/// Switches test activity and waits for `run_account_loop` to process the change, re-arm its
+/// cadence timers (or enter the `Asleep` wait), and park again.
+async fn set_activity_and_settle(hub: &ActivityHub, ctrl: &AccountControl, act: Activity) {
+    let (seq, _) = ctrl.wait_parked().await;
+    if hub.current() == act {
+        return;
     }
+    hub.set_activity_for_test(act);
+    let _ = ctrl.wait_parked_after(seq).await;
 }
 
 #[tokio::test]
@@ -386,7 +408,7 @@ async fn fresh_mail_graph() {
 
     let secrets: pm_crypto::keychain::Shared = Arc::new(Memory::new());
     secrets.set(&account.credential_service(), &account.email, b"rt-0", Scope::Device).unwrap();
-    let provider = build_graph_provider(&account, &base, secrets, reqwest::Client::new());
+    let provider = build_graph_provider(&account, &base, secrets, test_http_client());
     let ui = TestUiSink::new();
     let hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), true);
     let env = AccountLoopEnv {
@@ -562,7 +584,7 @@ async fn fresh_mail_resend() {
     }
 
     let provider =
-        ResendProvider::new(account.id.clone(), "re_test_key".into(), vec![account.email.clone()], reqwest::Client::new()).with_base(base);
+        ResendProvider::new(account.id.clone(), "re_test_key".into(), vec![account.email.clone()], test_http_client()).with_base(base);
     let ui = TestUiSink::new();
     let hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), true);
     let env = AccountLoopEnv {
@@ -698,12 +720,7 @@ async fn key_cadence_graph() {
     let env = AccountLoopEnv {
         open_store: open_store.clone(),
         provider_factory: Arc::new(move || {
-            Ok(AccountProvider::Generic(Arc::new(build_graph_provider(
-                &acct_for_fac,
-                &base_for_fac,
-                secrets.clone(),
-                reqwest::Client::new(),
-            ))))
+            Ok(AccountProvider::Generic(Arc::new(build_graph_provider(&acct_for_fac, &base_for_fac, secrets.clone(), test_http_client()))))
         }),
         hub: hub.clone(),
         ui: ui.clone(),
@@ -719,12 +736,10 @@ async fn key_cadence_graph() {
     };
 
     let task = tokio::spawn(run_account_loop(account, SyncReason::Background, env, ctrl.clone()));
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
+    let _ = ctrl.wait_parked().await;
 
     // Advance 60 s at Activity::Key -> 6 +/- 1 inbox delta calls, 0 folder list calls, 0 UI updates.
-    advance_and_settle(Duration::from_secs(60), Duration::from_millis(250), &ctrl.sync_gate).await;
+    advance_loop_for(&ctrl, Duration::from_secs(60)).await;
     let hits_60 = inbox_hits.load(Ordering::SeqCst);
     assert!((5..=7).contains(&hits_60), "expected 6 +/- 1 inbox calls in 60 s, got {hits_60}");
     assert_eq!(folder_list_hits.load(Ordering::SeqCst), 0, "expected 0 mailFolders list calls");
@@ -733,7 +748,7 @@ async fn key_cadence_graph() {
 
     // Advance another 5 min (360 s total, comfortably past 300 s + 10% = 330 s and below 540 s)
     // -> exactly 1 $batch carrying 4 non-inbox folder deltas.
-    advance_and_settle(Duration::from_secs(300), Duration::from_millis(500), &ctrl.sync_gate).await;
+    advance_loop_for(&ctrl, Duration::from_secs(300)).await;
     assert_eq!(batch_hits.load(Ordering::SeqCst), 1, "expected exactly 1 $batch after 5 min");
     assert_eq!(*batch_sizes.lock().unwrap(), vec![4], "expected $batch carrying 4 folder deltas");
     assert_eq!(folder_list_hits.load(Ordering::SeqCst), 0);
@@ -785,12 +800,7 @@ async fn background_cadence_graph() {
     let env = AccountLoopEnv {
         open_store,
         provider_factory: Arc::new(move || {
-            Ok(AccountProvider::Generic(Arc::new(build_graph_provider(
-                &acct_for_fac,
-                &base_for_fac,
-                secrets.clone(),
-                reqwest::Client::new(),
-            ))))
+            Ok(AccountProvider::Generic(Arc::new(build_graph_provider(&acct_for_fac, &base_for_fac, secrets.clone(), test_http_client()))))
         }),
         hub: hub.clone(),
         ui,
@@ -806,47 +816,33 @@ async fn background_cadence_graph() {
     };
 
     let task = tokio::spawn(run_account_loop(account, SyncReason::Background, env, ctrl.clone()));
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
+    let _ = ctrl.wait_parked().await;
 
     // Background { battery: false } (60 s) for 10 min -> 10 +/- 1 delta calls.
-    hub.set_activity_for_test(Activity::Background { battery: false });
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
+    set_activity_and_settle(&hub, &ctrl, Activity::Background { battery: false }).await;
     inbox_hits.store(0, Ordering::SeqCst);
-    advance_and_settle(Duration::from_secs(600), Duration::from_millis(500), &ctrl.sync_gate).await;
+    advance_loop_for(&ctrl, Duration::from_secs(600)).await;
     let bg_ac = inbox_hits.load(Ordering::SeqCst);
     assert!((9..=11).contains(&bg_ac), "Background AC 10 min: expected 10 +/- 1, got {bg_ac}");
 
     // Background { battery: true } (120 s) for 10 min -> 5 +/- 1 delta calls.
-    hub.set_activity_for_test(Activity::Background { battery: true });
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
+    set_activity_and_settle(&hub, &ctrl, Activity::Background { battery: true }).await;
     inbox_hits.store(0, Ordering::SeqCst);
-    advance_and_settle(Duration::from_secs(600), Duration::from_millis(500), &ctrl.sync_gate).await;
+    advance_loop_for(&ctrl, Duration::from_secs(600)).await;
     let bg_bat = inbox_hits.load(Ordering::SeqCst);
     assert!((4..=6).contains(&bg_bat), "Background battery 10 min: expected 5 +/- 1, got {bg_bat}");
 
     // LowPower (300 s) for 10 min -> 2 +/- 1 delta calls.
-    hub.set_activity_for_test(Activity::LowPower);
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
+    set_activity_and_settle(&hub, &ctrl, Activity::LowPower).await;
     inbox_hits.store(0, Ordering::SeqCst);
-    advance_and_settle(Duration::from_secs(600), Duration::from_millis(500), &ctrl.sync_gate).await;
+    advance_loop_for(&ctrl, Duration::from_secs(600)).await;
     let lpm = inbox_hits.load(Ordering::SeqCst);
     assert!((1..=3).contains(&lpm), "LowPower 10 min: expected 2 +/- 1, got {lpm}");
 
     // Asleep -> 0 delta calls.
-    hub.set_activity_for_test(Activity::Asleep);
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
+    set_activity_and_settle(&hub, &ctrl, Activity::Asleep).await;
     inbox_hits.store(0, Ordering::SeqCst);
-    advance_and_settle(Duration::from_secs(600), Duration::from_secs(10), &ctrl.sync_gate).await;
+    advance_loop_for(&ctrl, Duration::from_secs(600)).await;
     assert_eq!(inbox_hits.load(Ordering::SeqCst), 0, "Asleep must make 0 calls");
 
     task.abort();
@@ -896,12 +892,7 @@ async fn focus_kick() {
     let env = AccountLoopEnv {
         open_store,
         provider_factory: Arc::new(move || {
-            Ok(AccountProvider::Generic(Arc::new(build_graph_provider(
-                &acct_for_fac,
-                &base_for_fac,
-                secrets.clone(),
-                reqwest::Client::new(),
-            ))))
+            Ok(AccountProvider::Generic(Arc::new(build_graph_provider(&acct_for_fac, &base_for_fac, secrets.clone(), test_http_client()))))
         }),
         hub: hub.clone(),
         ui: TestUiSink::new(),
@@ -917,23 +908,24 @@ async fn focus_kick() {
     };
 
     let task = tokio::spawn(run_account_loop(account, SyncReason::Background, env, ctrl.clone()));
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
+    let (seq, _) = ctrl.wait_parked().await;
     assert_eq!(inbox_hits.load(Ordering::SeqCst), 0);
 
     // Gain focus from Background -> 1 delta within 100 ms virtual time.
     let t0 = tokio::time::Instant::now();
     hub.set_focus(true);
-    settle_io_until(|| inbox_hits.load(Ordering::SeqCst) >= 1).await;
+    let (seq, _) = ctrl.wait_parked_after(seq).await;
     assert_eq!(inbox_hits.load(Ordering::SeqCst), 1);
     assert!(t0.elapsed() <= Duration::from_millis(100), "focus kick took {:?}", t0.elapsed());
 
     // Second focus within 5 s -> debounced, no extra delta call.
     hub.set_focus(false);
-    advance_and_settle(Duration::from_secs(1), Duration::from_millis(500), &ctrl.sync_gate).await;
+    let _ = ctrl.wait_parked_after(seq).await;
+    advance_loop_for(&ctrl, Duration::from_secs(1)).await;
+    let (seq, _) = ctrl.wait_parked().await;
     hub.set_focus(true);
-    advance_and_settle(Duration::from_millis(100), Duration::from_millis(20), &ctrl.sync_gate).await;
+    let _ = ctrl.wait_parked_after(seq).await;
+    advance_loop_for(&ctrl, Duration::from_millis(100)).await;
     assert_eq!(inbox_hits.load(Ordering::SeqCst), 1, "second focus within 5 s must be debounced");
 
     task.abort();
@@ -977,13 +969,14 @@ async fn wake_kick_imap() {
     };
 
     let task = tokio::spawn(run_account_loop(account, SyncReason::Initial, env, ctrl.clone()));
-    tokio::time::timeout(Duration::from_secs(5), fake.wait_for_idle(1)).await.expect("IDLE should be held");
+    // Wait directly without a paused-clock timeout so `spawn_blocking` store work cannot race it.
+    fake.wait_for_idle(1).await;
     let logins_before = fake.login_count();
     let t0 = tokio::time::Instant::now();
 
     // User wake fires stop_push, logs in a fresh session, runs sync, and re-enters IDLE within 1 s virtual.
     hub.power(rune::PowerEvent::DidWake { user: true }, &tokio::runtime::Handle::current());
-    tokio::time::timeout(Duration::from_secs(5), fake.wait_for_idle(2)).await.expect("IDLE should restart after wake");
+    fake.wait_for_idle(2).await;
     assert!(fake.login_count() >= logins_before + 2, "expected new sync + IDLE logins after wake");
     assert!(t0.elapsed() < Duration::from_secs(1), "wake recovery took {:?}", t0.elapsed());
 
@@ -1028,13 +1021,13 @@ async fn path_change_kick() {
     };
 
     let task = tokio::spawn(run_account_loop(account, SyncReason::Initial, env, ctrl.clone()));
-    tokio::time::timeout(Duration::from_secs(5), fake.wait_for_idle(1)).await.expect("IDLE should be held");
+    fake.wait_for_idle(1).await;
     let logins_before = fake.login_count();
     let t0 = tokio::time::Instant::now();
 
     // Inject PathChanged (interface switch while still online) -> stop IDLE, new login, sync within 1 s virtual.
     assert!(hub.handle_path_event(PathEvent::PathChanged));
-    tokio::time::timeout(Duration::from_secs(5), fake.wait_for_idle(2)).await.expect("IDLE should restart after PathChanged");
+    fake.wait_for_idle(2).await;
     assert!(fake.login_count() >= logins_before + 2, "expected new sync + IDLE logins after PathChanged");
     assert!(t0.elapsed() < Duration::from_secs(1), "PathChanged recovery took {:?}", t0.elapsed());
 
@@ -1167,7 +1160,7 @@ async fn resend_peek() {
         open_store,
         provider_factory: Arc::new(move || {
             Ok(AccountProvider::Generic(Arc::new(
-                ResendProvider::new(aid.clone(), "re_test_key".into(), vec![email.clone()], reqwest::Client::new()).with_base(&base_fac),
+                ResendProvider::new(aid.clone(), "re_test_key".into(), vec![email.clone()], test_http_client()).with_base(&base_fac),
             )))
         }),
         hub,
@@ -1185,19 +1178,18 @@ async fn resend_peek() {
 
     let task = tokio::spawn(run_account_loop(account, SyncReason::Background, env, ctrl.clone()));
     // Wait for initial peek pass -> exactly 1 limit=1 request, 0 limit=100 requests.
-    settle_io_until(|| limit1_hits.load(Ordering::SeqCst) >= 1).await;
-    let _ = ctrl.sync_gate.lock().await;
+    let _ = ctrl.wait_parked().await;
     assert_eq!(limit1_hits.load(Ordering::SeqCst), 1);
     assert_eq!(limit100_hits.load(Ordering::SeqCst), 0, "peek short-circuit must avoid limit=100");
 
     // Response returned `ratelimit-remaining: 1` (< 20% of default limit 10), so the 10 s Key
     // interval doubles to 20 s (+/- 10% = 18..22 s). Advancing 15 s must NOT trigger pass #2.
-    advance_and_settle(Duration::from_secs(15), Duration::from_secs(1), &ctrl.sync_gate).await;
+    advance_loop_for(&ctrl, Duration::from_secs(15)).await;
     assert_eq!(limit1_hits.load(Ordering::SeqCst), 1, "interval must double to ~20 s under ratelimit backpressure");
     assert_eq!(limit100_hits.load(Ordering::SeqCst), 0);
 
     // Advancing another 9 s (24 s total > 22 s max jittered 20 s) triggers pass #2.
-    advance_and_settle(Duration::from_secs(9), Duration::from_secs(1), &ctrl.sync_gate).await;
+    advance_loop_for(&ctrl, Duration::from_secs(9)).await;
     assert_eq!(limit1_hits.load(Ordering::SeqCst), 2, "second peek should fire after doubled ~20 s interval");
     assert_eq!(limit100_hits.load(Ordering::SeqCst), 0);
 
@@ -1260,11 +1252,16 @@ async fn graph_concurrency() {
         .mount(&server)
         .await;
 
-    // Wrap GraphProvider to accurately count overlapping async HTTP calls while delayed in wiremock.
+    // Wrap GraphProvider to accurately count overlapping async HTTP calls and signal entry/exit
+    // deterministically via watch channels (zero wall-clock sleeps).
     struct ConcurrencyGuardProvider {
         inner: GraphProvider,
         active: Arc<AtomicUsize>,
         peak: Arc<AtomicUsize>,
+        delta_entries: tokio::sync::watch::Sender<usize>,
+        delta_done: tokio::sync::watch::Sender<usize>,
+        backfill_entries: tokio::sync::watch::Sender<usize>,
+        backfill_done: tokio::sync::watch::Sender<usize>,
     }
 
     #[async_trait::async_trait]
@@ -1287,17 +1284,21 @@ async fn graph_concurrency() {
         async fn sync_deltas(&self, reqs: &[pm_sync::DeltaRequest], window: u32) -> pm_sync::Result<Vec<pm_sync::Delta>> {
             let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.peak.fetch_max(cur, Ordering::SeqCst);
+            self.delta_entries.send_modify(|n| *n += 1);
             tokio::time::sleep(Duration::from_millis(200)).await;
             let res = self.inner.sync_deltas(reqs, window).await;
             self.active.fetch_sub(1, Ordering::SeqCst);
+            self.delta_done.send_modify(|n| *n += 1);
             res
         }
         async fn backfill(&self, req: &pm_sync::DeltaRequest, batch: u32) -> pm_sync::Result<pm_sync::Delta> {
             let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.peak.fetch_max(cur, Ordering::SeqCst);
+            self.backfill_entries.send_modify(|n| *n += 1);
             tokio::time::sleep(Duration::from_millis(200)).await;
             let res = self.inner.backfill(req, batch).await;
             self.active.fetch_sub(1, Ordering::SeqCst);
+            self.backfill_done.send_modify(|n| *n += 1);
             res
         }
         async fn apply(&self, ops: &[pm_store::Op]) -> Vec<pm_sync::Result<pm_sync::Applied>> {
@@ -1321,6 +1322,10 @@ async fn graph_concurrency() {
     let peak = Arc::new(AtomicUsize::new(0));
     let active_fac = active.clone();
     let peak_fac = peak.clone();
+    let (delta_entries_tx, mut delta_entries_rx) = tokio::sync::watch::channel(0usize);
+    let (delta_done_tx, mut delta_done_rx) = tokio::sync::watch::channel(0usize);
+    let (backfill_entries_tx, mut backfill_entries_rx) = tokio::sync::watch::channel(0usize);
+    let (backfill_done_tx, mut backfill_done_rx) = tokio::sync::watch::channel(0usize);
 
     let hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), true);
     let ctrl = AccountControl::new();
@@ -1331,8 +1336,16 @@ async fn graph_concurrency() {
     let env = AccountLoopEnv {
         open_store,
         provider_factory: Arc::new(move || {
-            let inner = build_graph_provider(&acct_for_fac, &base_for_fac, secrets.clone(), reqwest::Client::new());
-            Ok(AccountProvider::Generic(Arc::new(ConcurrencyGuardProvider { inner, active: active_fac.clone(), peak: peak_fac.clone() })))
+            let inner = build_graph_provider(&acct_for_fac, &base_for_fac, secrets.clone(), test_http_client());
+            Ok(AccountProvider::Generic(Arc::new(ConcurrencyGuardProvider {
+                inner,
+                active: active_fac.clone(),
+                peak: peak_fac.clone(),
+                delta_entries: delta_entries_tx.clone(),
+                delta_done: delta_done_tx.clone(),
+                backfill_entries: backfill_entries_tx.clone(),
+                backfill_done: backfill_done_tx.clone(),
+            })))
         }),
         hub,
         ui: TestUiSink::new(),
@@ -1349,24 +1362,29 @@ async fn graph_concurrency() {
 
     let task = tokio::spawn(run_account_loop(account, SyncReason::Background, env, ctrl.clone()));
 
-    // Wait for initial delta (200 ms virtual) to finish and spawn backfill, then fire kicks while
-    // backfill is mid-batch (200 ms virtual) and assert peak in-flight stays <= 2 (exact 1).
-    let mut kicked = false;
-    for _ in 0..80 {
-        tokio::time::advance(Duration::from_millis(50)).await;
-        for _ in 0..16 {
-            tokio::task::yield_now().await;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-        if !kicked && delta_hits.load(Ordering::SeqCst) >= 1 && active.load(Ordering::SeqCst) >= 1 {
-            kicked = true;
-            ctrl.request(PassKind::InboxOnly, SyncReason::Background, false);
-            ctrl.request(PassKind::InboxOnly, SyncReason::Background, false);
-        }
-        if kicked && backfill_hits.load(Ordering::SeqCst) >= 1 && delta_hits.load(Ordering::SeqCst) >= 2 {
-            break;
-        }
-    }
+    // 1. Wait for initial delta to enter, advance its 200 ms sleep, and wait for it to finish.
+    let _ = delta_entries_rx.wait_for(|&n| n >= 1).await.unwrap();
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_millis(200)).await;
+    let _ = delta_done_rx.wait_for(|&n| n >= 1).await.unwrap();
+
+    // 2. Wait for backfill to acquire `sync_gate` and enter its 200 ms virtual sleep, then fire
+    //    two sync kicks while backfill is mid-batch.
+    let _ = backfill_entries_rx.wait_for(|&n| n >= 1).await.unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(active.load(Ordering::SeqCst), 1, "backfill should hold sync_gate mid-batch");
+    let deltas_before_kick = *delta_entries_rx.borrow();
+    ctrl.request(PassKind::InboxOnly, SyncReason::Background, false);
+    ctrl.request(PassKind::InboxOnly, SyncReason::Background, false);
+    tokio::task::yield_now().await;
+
+    // 3. Advance backfill's 200 ms sleep; once backfill drops `sync_gate`, the kicked delta enters.
+    tokio::time::advance(Duration::from_millis(200)).await;
+    let _ = backfill_done_rx.wait_for(|&n| n >= 1).await.unwrap();
+    let _ = delta_entries_rx.wait_for(|&n| n > deltas_before_kick).await.unwrap();
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_millis(200)).await;
+    let _ = delta_done_rx.wait_for(|&n| n > deltas_before_kick).await.unwrap();
 
     assert!(backfill_hits.load(Ordering::SeqCst) >= 1, "backfill should have run");
     assert!(delta_hits.load(Ordering::SeqCst) >= 2, "initial delta + kicks should have run");
@@ -1374,6 +1392,7 @@ async fn graph_concurrency() {
     assert_eq!(peak.load(Ordering::SeqCst), 1, "sync_gate serialises backfill and sync to 1 in-flight request");
     assert!(max_in_flight.load(Ordering::SeqCst) <= 2);
 
+    ctrl.abort_all();
     task.abort();
 }
 
@@ -1423,12 +1442,7 @@ async fn token_reuse() {
     let env = AccountLoopEnv {
         open_store,
         provider_factory: Arc::new(move || {
-            Ok(AccountProvider::Generic(Arc::new(build_graph_provider(
-                &acct_for_fac,
-                &base_for_fac,
-                secrets.clone(),
-                reqwest::Client::new(),
-            ))))
+            Ok(AccountProvider::Generic(Arc::new(build_graph_provider(&acct_for_fac, &base_for_fac, secrets.clone(), test_http_client()))))
         }),
         hub,
         ui: TestUiSink::new(),
@@ -1444,15 +1458,12 @@ async fn token_reuse() {
     };
 
     let task = tokio::spawn(run_account_loop(account, SyncReason::Background, env, ctrl.clone()));
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
+    let (mut seq, _) = ctrl.wait_parked().await;
 
     // Run 10 passes through the long-lived provider.
-    for expected in 1..=10 {
+    for _ in 1..=10 {
         ctrl.request(PassKind::InboxOnly, SyncReason::Background, false);
-        settle_io_until(|| delta_hits.load(Ordering::SeqCst) >= expected).await;
-        let _ = ctrl.sync_gate.lock().await;
+        (seq, _) = ctrl.wait_parked_after(seq).await;
     }
 
     assert_eq!(delta_hits.load(Ordering::SeqCst), 10);
@@ -1657,12 +1668,7 @@ async fn idle_hour_https_budget_graph() {
     let env = AccountLoopEnv {
         open_store,
         provider_factory: Arc::new(move || {
-            Ok(AccountProvider::Generic(Arc::new(build_graph_provider(
-                &acct_for_fac,
-                &base_for_fac,
-                secrets.clone(),
-                reqwest::Client::new(),
-            ))))
+            Ok(AccountProvider::Generic(Arc::new(build_graph_provider(&acct_for_fac, &base_for_fac, secrets.clone(), test_http_client()))))
         }),
         hub: hub.clone(),
         ui: ui.clone(),
@@ -1678,12 +1684,10 @@ async fn idle_hour_https_budget_graph() {
     };
 
     let task = tokio::spawn(run_account_loop(account, SyncReason::Background, env, ctrl.clone()));
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
+    let _ = ctrl.wait_parked().await;
 
     // 1. Key idle hour (<= 400 HTTPS requests, 0 UI updates).
-    advance_and_settle(Duration::from_secs(3600), Duration::from_millis(500), &ctrl.sync_gate).await;
+    advance_loop_for(&ctrl, Duration::from_secs(3600)).await;
     let key_total = total_https.load(Ordering::SeqCst);
     let key_inbox = inbox_hits.load(Ordering::SeqCst);
     let key_batch = batch_hits.load(Ordering::SeqCst);
@@ -1696,26 +1700,20 @@ async fn idle_hour_https_budget_graph() {
     assert_eq!(token_hits.load(Ordering::SeqCst), 1);
 
     // 2. Background AC idle hour (<= 75 HTTPS requests, 0 UI updates).
-    hub.set_activity_for_test(Activity::Background { battery: false });
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
+    set_activity_and_settle(&hub, &ctrl, Activity::Background { battery: false }).await;
     total_https.store(0, Ordering::SeqCst);
     inbox_hits.store(0, Ordering::SeqCst);
     batch_hits.store(0, Ordering::SeqCst);
     folder_hits.store(0, Ordering::SeqCst);
-    advance_and_settle(Duration::from_secs(3600), Duration::from_secs(2), &ctrl.sync_gate).await;
+    advance_loop_for(&ctrl, Duration::from_secs(3600)).await;
     let bg_ac_total = total_https.load(Ordering::SeqCst);
     assert!(bg_ac_total <= 75, "Background AC idle hour exceeded 75 HTTPS: total={bg_ac_total}");
     assert_eq!(ui.update_count(), 0);
 
     // 3. Background battery idle hour (<= 40 HTTPS requests, 0 UI updates).
-    hub.set_activity_for_test(Activity::Background { battery: true });
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
+    set_activity_and_settle(&hub, &ctrl, Activity::Background { battery: true }).await;
     total_https.store(0, Ordering::SeqCst);
-    advance_and_settle(Duration::from_secs(3600), Duration::from_secs(2), &ctrl.sync_gate).await;
+    advance_loop_for(&ctrl, Duration::from_secs(3600)).await;
     let bg_bat_total = total_https.load(Ordering::SeqCst);
     assert!(bg_bat_total <= 40, "Background battery idle hour exceeded 40 HTTPS: total={bg_bat_total}");
     assert_eq!(ui.update_count(), 0);
@@ -1827,8 +1825,14 @@ async fn shared_mailbox_runs_in_i1_loop_with_users_path_shared_token_and_fresh_m
     secrets.set(&parent.credential_service(), &parent.email, b"rt-parent", Scope::Device).unwrap();
     assert!(secrets.get(&child.credential_service(), &child.email, Scope::Device).unwrap().is_none());
 
-    let shared_tokens =
-        pm_sync::token_source_with_url(&parent, &secrets, &format!("{base}/token"), &pm_sync::graph::oauth::scopes(true)).unwrap();
+    let shared_tokens = Arc::new(TokenSource::new(
+        test_http_client(),
+        format!("{base}/token"),
+        secrets,
+        parent.credential_service(),
+        parent.email.clone(),
+        pm_sync::graph::oauth::scopes(true),
+    ));
     let factory_calls = Arc::new(AtomicUsize::new(0));
     let ui = TestUiSink::new();
     let hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), true);
@@ -1840,7 +1844,7 @@ async fn shared_mailbox_runs_in_i1_loop_with_users_path_shared_token_and_fresh_m
         open_store: open_store.clone(),
         provider_factory: Arc::new(move || {
             factory_calls_c.fetch_add(1, Ordering::SeqCst);
-            let p = GraphProvider::new(child_fac.id.clone(), shared_tokens.clone(), reqwest::Client::new())
+            let p = GraphProvider::new(child_fac.id.clone(), shared_tokens.clone(), test_http_client())
                 .with_base(base_fac.clone())
                 .for_mailbox(&child_fac.email)?;
             Ok(AccountProvider::Generic(Arc::new(p)))
@@ -1859,9 +1863,9 @@ async fn shared_mailbox_runs_in_i1_loop_with_users_path_shared_token_and_fresh_m
     };
 
     let task = tokio::spawn(run_account_loop(child, SyncReason::Background, env, ctrl.clone()));
-    settle_io_until(|| !ui.fresh_seen.lock().unwrap().is_empty()).await;
-    advance_and_settle(Duration::from_secs(12), Duration::from_millis(500), &ctrl.sync_gate).await;
-    settle_io_until(|| token_hits.load(Ordering::SeqCst) >= 1).await;
+    // Initial pass runs before the loop parks for the first time.
+    let _ = ctrl.wait_parked().await;
+    advance_loop_for(&ctrl, Duration::from_secs(12)).await;
 
     let reqs = server.received_requests().await.unwrap();
     let req_summary: Vec<String> = reqs.iter().map(|r| format!("{} {}", r.method, r.url)).collect();
@@ -1943,8 +1947,14 @@ async fn shared_mailbox_403_records_no_access_never_pauses_parent_and_ignores_pa
 
     let secrets: pm_crypto::keychain::Shared = Arc::new(Memory::new());
     secrets.set(&parent.credential_service(), &parent.email, b"rt-parent", Scope::Device).unwrap();
-    let shared_tokens =
-        pm_sync::token_source_with_url(&parent, &secrets, &format!("{base}/token"), &pm_sync::graph::oauth::scopes(true)).unwrap();
+    let shared_tokens = Arc::new(TokenSource::new(
+        test_http_client(),
+        format!("{base}/token"),
+        secrets,
+        parent.credential_service(),
+        parent.email.clone(),
+        pm_sync::graph::oauth::scopes(true),
+    ));
 
     let ui = TestUiSink::new();
     let hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), true);
@@ -1959,7 +1969,7 @@ async fn shared_mailbox_403_records_no_access_never_pauses_parent_and_ignores_pa
     let env = AccountLoopEnv {
         open_store: open_store.clone(),
         provider_factory: Arc::new(move || {
-            let p = GraphProvider::new(child_fac.id.clone(), shared_tokens.clone(), reqwest::Client::new())
+            let p = GraphProvider::new(child_fac.id.clone(), shared_tokens.clone(), test_http_client())
                 .with_base(base_fac.clone())
                 .for_mailbox(&child_fac.email)?;
             Ok(AccountProvider::Generic(Arc::new(p)))
@@ -1978,7 +1988,8 @@ async fn shared_mailbox_403_records_no_access_never_pauses_parent_and_ignores_pa
     };
 
     let task = tokio::spawn(run_account_loop(child.clone(), SyncReason::Background, env, child_ctrl.clone()));
-    settle_io_until(|| hits_403.load(Ordering::SeqCst) >= 1 && !ui.error_kinds.lock().unwrap().is_empty()).await;
+    // Initial pass gets 403, records NoAccess, and parks in the 6 h backoff select!.
+    let (seq, _) = child_ctrl.wait_parked().await;
 
     assert_eq!(hits_403.load(Ordering::SeqCst), 1);
     assert!(hub.get_loop(&parent.id).is_some(), "shared 403 must never pause or remove the parent loop");
@@ -2004,12 +2015,14 @@ async fn shared_mailbox_403_records_no_access_never_pauses_parent_and_ignores_pa
 
     // Passive background focus kicks during 6 h backoff must NOT re-hit Graph.
     hub.kick_all(PassKind::InboxOnly, SyncReason::Background, false);
-    advance_and_settle(Duration::from_secs(2), Duration::from_millis(250), &child_ctrl.sync_gate).await;
+    let _ = child_ctrl.wait_parked_after(seq).await;
+    advance_loop_for(&child_ctrl, Duration::from_secs(2)).await;
+    let (seq, _) = child_ctrl.wait_parked().await;
     assert_eq!(hits_403.load(Ordering::SeqCst), 1, "passive focus kick must not hammer 403 shared mailbox");
 
     // Explicit User retry wakes backoff immediately.
     child_ctrl.request(PassKind::InboxOnly, SyncReason::User, false);
-    settle_io_until(|| hits_403.load(Ordering::SeqCst) >= 2).await;
+    let _ = child_ctrl.wait_parked_after(seq).await;
     assert_eq!(hits_403.load(Ordering::SeqCst), 2, "explicit user retry must wake NoAccess backoff");
 
     task.abort();
@@ -2071,10 +2084,17 @@ async fn shared_mailbox_loop_respects_four_concurrent_graph_cap() {
     };
     let secrets: pm_crypto::keychain::Shared = Arc::new(Memory::new());
     secrets.set(&parent.credential_service(), &parent.email, b"rt-parent", Scope::Device).unwrap();
-    let shared_tokens =
-        pm_sync::token_source_with_url(&parent, &secrets, &format!("{base}/token"), &pm_sync::graph::oauth::scopes(true)).unwrap();
+    let shared_tokens = Arc::new(TokenSource::new(
+        test_http_client(),
+        format!("{base}/token"),
+        secrets,
+        parent.credential_service(),
+        parent.email.clone(),
+        pm_sync::graph::oauth::scopes(true),
+    ));
     let sem = Arc::new(tokio::sync::Semaphore::new(4));
-    let hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), true);
+    // Background cadence (60 s) so slow machine load cannot trigger a second pass before all 6 finish.
+    let hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), false);
     let ui = TestUiSink::new();
 
     {
@@ -2083,6 +2103,7 @@ async fn shared_mailbox_loop_respects_four_concurrent_graph_cap() {
     }
 
     let mut tasks = Vec::new();
+    let mut ctrls = Vec::new();
     for i in 0..6usize {
         let email = format!("team{i}@northwind.example");
         let encoded = format!("team{i}%40northwind.example");
@@ -2120,7 +2141,7 @@ async fn shared_mailbox_loop_respects_four_concurrent_graph_cap() {
         let env = AccountLoopEnv {
             open_store: open_store.clone(),
             provider_factory: Arc::new(move || {
-                let p = GraphProvider::new(child_fac.id.clone(), tokens.clone(), reqwest::Client::new())
+                let p = GraphProvider::new(child_fac.id.clone(), tokens.clone(), test_http_client())
                     .with_base(base_fac.clone())
                     .for_mailbox(&child_fac.email)?;
                 Ok(AccountProvider::Generic(Arc::new(p)))
@@ -2138,12 +2159,12 @@ async fn shared_mailbox_loop_respects_four_concurrent_graph_cap() {
             initial_stagger: Duration::ZERO,
         };
         let ctrl = AccountControl::new();
+        ctrls.push(ctrl.clone());
         tasks.push(tokio::spawn(run_account_loop(child, SyncReason::Background, env, ctrl)));
     }
 
-    let start = tokio::time::Instant::now();
-    while completed.load(Ordering::SeqCst) < 6 && start.elapsed() < Duration::from_secs(5) {
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    for ctrl in &ctrls {
+        let _ = ctrl.wait_parked().await;
     }
     for t in tasks {
         t.abort();
