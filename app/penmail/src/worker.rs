@@ -450,6 +450,14 @@ impl ActivityHub {
         }
     }
 
+    pub(crate) fn abort_all_loops(&self) {
+        if let Ok(mut map) = self.loops.lock() {
+            for (_, ctrl) in map.drain() {
+                ctrl.abort_all();
+            }
+        }
+    }
+
     pub(crate) fn get_loop(&self, id: &AccountId) -> Option<Arc<AccountControl>> {
         self.loops.lock().ok().and_then(|m| m.get(id).cloned())
     }
@@ -1106,8 +1114,15 @@ fn start_background(handle: AppHandle<AppState>) {
     if CTX.set(ctx.clone()).is_err() {
         return;
     }
-    let info = device_info();
-    crate::crash::install(ctx.data_dir.clone(), info.os, info.model);
+    let c = ctx.clone();
+    ctx.rt.spawn(async move { launch(c).await });
+    // Install the crash panic hook off the UI thread: `device_info()` queries `scutil`,
+    // `sysctl`, and `sw_vers`, which would otherwise stall `App::on_ready`.
+    let crash_dir = ctx.data_dir.clone();
+    ctx.rt.spawn_blocking(move || {
+        let info = device_info();
+        crate::crash::install(crash_dir, info.os, info.model);
+    });
     // Debug builds: `PENMAIL_TEST_CRASH=1` panics the worker once, to test the reporter.
     if cfg!(debug_assertions) && std::env::var("PENMAIL_TEST_CRASH").is_ok_and(|v| v == "1") {
         ctx.rt.spawn(async {
@@ -1115,8 +1130,6 @@ fn start_background(handle: AppHandle<AppState>) {
             panic!("test crash for the reporter (sending as support@fernhill.example)");
         });
     }
-    let c = ctx.clone();
-    ctx.rt.spawn(async move { launch(c).await });
     let c = ctx.clone();
     ctx.rt.spawn(async move { outbox(c).await });
     let c = ctx.clone();
@@ -1416,6 +1429,171 @@ fn dev_imap() -> Option<NewImap> {
     Some(NewImap { email: user.to_owned(), name: Some("Fernhill support".into()), settings, password: pass.to_owned(), choice: None })
 }
 
+struct LoadedPrefs {
+    crash: bool,
+    approve: bool,
+    appearance: Option<crate::theme::Appearance>,
+    density: crate::inbox_view::Density,
+    preview: bool,
+    collapsed: bool,
+    merged: bool,
+    recent: Vec<crate::search::RecentSearch>,
+    saved: Vec<crate::search::SavedSearch>,
+    undo_secs: u16,
+    app_prefs: crate::settings::Prefs,
+    keymap: crate::keys::Keymap,
+    notify_prefs: Option<crate::macos::notify::NotifyPrefs>,
+    muted: Vec<pm_core::ThreadId>,
+    blocked: Vec<String>,
+    ai_summary_prefs: HashMap<pm_core::ThreadId, crate::ai::SummaryThreadPref>,
+}
+
+#[derive(Default)]
+struct LaunchBoot {
+    has_session: bool,
+    prefs: Option<LoadedPrefs>,
+    cached_me: Option<crate::account::CachedMe>,
+    onboarding: Option<crate::onboarding::Saved>,
+    accounts: Vec<(Account, state::SyncReason)>,
+    shared_parents: BTreeMap<AccountId, SharedParentMeta>,
+    shared_collapsed: BTreeMap<AccountId, bool>,
+}
+
+/// Classification of the background `/v1/me` check run after local-first launch.
+#[derive(Debug)]
+pub(crate) enum LaunchMeOutcome {
+    Ok(pm_cloud::Me),
+    SignedOut,
+    Offline,
+}
+
+/// Classifies `/v1/me` during background launch verification.
+///
+/// Only a definite 401 or server auth refusal signs this Mac out. Network errors, 5xx responses,
+/// timeouts, decode errors (for example a captive portal), and transient errors keep the local
+/// inbox open in offline mode.
+pub(crate) fn classify_launch_me(res: pm_cloud::Result<pm_cloud::Me>) -> LaunchMeOutcome {
+    match res {
+        Ok(me) => LaunchMeOutcome::Ok(me),
+        Err(pm_cloud::Error::SignedOut | pm_cloud::Error::DeviceLimit { .. }) => LaunchMeOutcome::SignedOut,
+        Err(pm_cloud::Error::Api { status: 401, .. }) => LaunchMeOutcome::SignedOut,
+        Err(pm_cloud::Error::Api { status: 403, code: Some(_), .. }) => LaunchMeOutcome::SignedOut,
+        Err(_) => LaunchMeOutcome::Offline,
+    }
+}
+
+fn apply_loaded_prefs(s: &mut AppState, tx: &mut rune::Tx, p: LoadedPrefs, saved_appearance: Option<crate::theme::Appearance>) {
+    s.crash_reports = p.crash;
+    s.approve_devices = p.approve;
+    if let Some(a) = saved_appearance {
+        s.appearance = a;
+        tx.set_color_scheme(a.color_scheme());
+    }
+    s.inbox.density = p.density;
+    s.inbox.show_preview = p.preview;
+    s.inbox.sidebar_collapsed = p.collapsed;
+    s.inbox.merged_mode = p.merged;
+    s.search_ui.recent = p.recent;
+    s.search_ui.saved = p.saved;
+    s.undo_send_secs = p.undo_secs;
+    s.prefs = p.app_prefs;
+    s.set_keymap_loaded(p.keymap);
+    if let Some(np) = p.notify_prefs {
+        s.macos.notify = np;
+    }
+    s.macos.muted_threads = p.muted.into_iter().collect();
+    s.macos.blocked_senders = p.blocked.into_iter().collect();
+    s.ai.summary_prefs = p.ai_summary_prefs;
+}
+
+async fn has_session_async(ctx: &Arc<Ctx>) -> bool {
+    let c = ctx.clone();
+    tokio::task::spawn_blocking(move || c.cloud.has_session()).await.unwrap_or(false)
+}
+
+async fn verify_launch_session(ctx: Arc<Ctx>, boot_cached_me: Option<crate::account::CachedMe>) {
+    let outcome = classify_launch_me(ctx.cloud.me().await);
+    rune::marks::mark("penmail.me.verified");
+    match outcome {
+        LaunchMeOutcome::Ok(me) => {
+            if !has_session_async(&ctx).await {
+                return;
+            }
+            remember_me(&ctx, &me).await;
+            let (c, user) = (ctx.clone(), me.user.id.clone());
+            ctx.rt.spawn(async move { crate::sync::start(c, user).await });
+            let now = crate::compose::now();
+            ctx.handle.update(move |s, _| {
+                if s.phase == Phase::Inbox {
+                    s.set_me_at(me, now);
+                }
+            });
+            let c = ctx.clone();
+            ctx.rt.spawn(async move { daily(c, true).await });
+        }
+        LaunchMeOutcome::Offline => {
+            if !has_session_async(&ctx).await {
+                return;
+            }
+            let cached = match boot_cached_me {
+                Some(cm) => Some(cm),
+                None => cached_me(&ctx).await,
+            };
+            if let Some(cm) = &cached {
+                let (c, user) = (ctx.clone(), cm.me.user.id.clone());
+                ctx.rt.spawn(async move { crate::sync::start(c, user).await });
+            }
+            let now = crate::compose::now();
+            ctx.handle.update(move |s, _| {
+                if s.phase == Phase::Inbox && s.plan_refresh.last_live_check_at.is_none() {
+                    s.working_offline(cached, now);
+                }
+            });
+            let c = ctx.clone();
+            ctx.rt.spawn(async move { daily(c, true).await });
+        }
+        LaunchMeOutcome::SignedOut => {
+            let _ = ctx.cloud.forget().await;
+            ctx.activity.abort_all_loops();
+            crate::sync::forget(&ctx);
+            ctx.handle.update_urgent(|s, _| {
+                if s.phase == Phase::Inbox {
+                    signed_out_elsewhere(s);
+                }
+            });
+        }
+    }
+}
+
+fn spawn_ai_probe(ctx: &Arc<Ctx>) {
+    // Apple FoundationModels: macOS 26+ Apple silicon with Apple Intelligence on. Checked on
+    // this Mac only (no network), off the launch critical path.
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let ai_avail = tokio::task::spawn_blocking(pm_ai::availability).await.unwrap_or(pm_ai::Availability::UnsupportedDevice);
+        c.handle.update(move |s, _| {
+            let ai_on = s.prefs.privacy.ai_summaries;
+            s.set_ai_status(ai_avail, ai_on);
+        });
+    });
+}
+
+fn spawn_crash_upload(ctx: &Arc<Ctx>, crash_opt_in: bool) {
+    // A crash report from the last run goes out only when the person opted in; it's deleted
+    // either way. Never blocks the inbox from appearing.
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let dir = c.data_dir.clone();
+        let crashed = tokio::task::spawn_blocking(move || crate::crash::take(&dir)).await.ok().flatten();
+        if let Some(report) = crashed
+            && crash_opt_in
+            && let Ok(body) = serde_json::to_value(&report)
+        {
+            let _ = c.cloud.crash(&body).await;
+        }
+    });
+}
+
 async fn launch(ctx: Arc<Ctx>) {
     if offline_dev() {
         let store_ctx = ctx.clone();
@@ -1434,14 +1612,16 @@ async fn launch(ctx: Arc<Ctx>) {
         })
         .await
         .unwrap_or_default();
+        rune::marks::mark("penmail.launch.boot_read");
         let ui_accounts: Vec<Account> = accounts.iter().map(|(a, _)| a.clone()).collect();
-        ctx.handle.update(move |s, _| {
+        ctx.handle.update_urgent(move |s, _| {
             s.accounts = ui_accounts;
             s.bump_list_version();
             s.shared.parents = shared_parents;
             s.shared.sidebar_collapsed = shared_collapsed;
             s.phase = Phase::Inbox;
             s.request_snapshot(crate::store_service::Scope::ALL);
+            rune::marks::mark("penmail.inbox.state");
         });
         if accounts.is_empty()
             && let Some(new) = dev_imap()
@@ -1453,11 +1633,16 @@ async fn launch(ctx: Arc<Ctx>) {
         }
         return;
     }
-    // Device and synced preferences, search history and saved searches.
+
+    // One store open on a blocking thread reads session state, preferences, cached `/me`,
+    // onboarding progress, and accounts so the inbox renders from disk before any network call.
     let c = ctx.clone();
-    let prefs = tokio::task::spawn_blocking(move || {
-        let s = open_store(&c)?;
-        let notify =
+    let boot = tokio::task::spawn_blocking(move || {
+        let has_session = c.cloud.has_session();
+        let Some(s) = open_store(&c) else {
+            return LaunchBoot { has_session, ..LaunchBoot::default() };
+        };
+        let notify_prefs =
             s.kv(crate::macos::notify::pref_keys::CONFIG).ok().flatten().and_then(|v| crate::macos::notify::NotifyPrefs::from_json(&v));
         let muted: Vec<pm_core::ThreadId> = s
             .kv(crate::macos::notify::pref_keys::MUTED_THREADS)
@@ -1474,152 +1659,110 @@ async fn launch(ctx: Arc<Ctx>) {
             .flatten()
             .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
             .unwrap_or_default();
-        Some((
-            s.kv(crate::account::keys::CRASH_REPORTS).ok().flatten().as_deref() == Some("true"),
-            s.kv(crate::account::keys::APPROVE_DEVICES).ok().flatten().as_deref() != Some("false"),
-            s.kv(crate::account::keys::APPEARANCE).ok().flatten().and_then(|v| crate::theme::Appearance::parse(&v)),
-            s.kv(crate::account::keys::DENSITY).ok().flatten().as_deref().map(crate::inbox_view::Density::parse).unwrap_or_default(),
-            s.kv(crate::account::keys::PREVIEW).ok().flatten().as_deref() != Some("false"),
-            s.kv(crate::account::keys::SIDEBAR_COLLAPSED).ok().flatten().as_deref() == Some("true"),
-            s.kv(crate::account::keys::MERGED_CONVERSATIONS).ok().flatten().as_deref() == Some("true"),
-            crate::search::load_recent(&s),
-            crate::search::load_saved(&s),
-            s.indexed_message_count().unwrap_or(0),
-            crate::compose::parse_undo_secs(s.kv(crate::account::keys::UNDO_SEND_SECS).ok().flatten().as_deref()),
-            (load_prefs(&s), notify, muted, blocked, crate::ai::load_summary_prefs(&s)),
-        ))
-    })
-    .await
-    .ok()
-    .flatten();
-    let crash_opt_in = prefs.as_ref().is_some_and(|p| p.0);
-    // Apple FoundationModels: macOS 26+ Apple silicon with Apple Intelligence on. Checked on
-    // this Mac only (no network). Elsewhere every AI surface stays hidden.
-    let ai_avail = tokio::task::spawn_blocking(pm_ai::availability).await.unwrap_or(pm_ai::Availability::UnsupportedDevice);
-    if let Some((
-        crash,
-        approve,
-        appearance,
-        density,
-        preview,
-        collapsed,
-        merged,
-        recent,
-        saved,
-        indexed,
-        undo_secs,
-        ((app_prefs, keymap), notify_prefs, muted, blocked, ai_summary_prefs),
-    )) = prefs
-    {
-        let saved_appearance = if crate::theme::cli_appearance().is_none() { appearance } else { None };
-        if let Some(a) = saved_appearance {
-            ctx.handle.set_color_scheme(a.color_scheme());
-        }
-        ctx.handle.update(move |s, tx| {
-            s.crash_reports = crash;
-            s.approve_devices = approve;
-            if let Some(a) = saved_appearance {
-                s.appearance = a;
-                tx.set_color_scheme(a.color_scheme());
-            }
-            s.inbox.density = density;
-            s.inbox.show_preview = preview;
-            s.inbox.sidebar_collapsed = collapsed;
-            s.inbox.merged_mode = merged;
-            s.search_ui.recent = recent;
-            s.search_ui.saved = saved;
-            s.search_ui.indexed_total = indexed;
-            s.undo_send_secs = undo_secs;
-            s.prefs = app_prefs;
-            s.set_keymap_loaded(keymap);
-            if let Some(np) = notify_prefs {
-                s.macos.notify = np;
-            }
-            s.macos.muted_threads = muted.into_iter().collect();
-            s.macos.blocked_senders = blocked.into_iter().collect();
-            s.ai.summary_prefs = ai_summary_prefs;
-            let ai_on = s.prefs.privacy.ai_summaries;
-            s.set_ai_status(ai_avail, ai_on);
+        let (app_prefs, keymap) = load_prefs(&s);
+        let prefs = Some(LoadedPrefs {
+            crash: s.kv(crate::account::keys::CRASH_REPORTS).ok().flatten().as_deref() == Some("true"),
+            approve: s.kv(crate::account::keys::APPROVE_DEVICES).ok().flatten().as_deref() != Some("false"),
+            appearance: s.kv(crate::account::keys::APPEARANCE).ok().flatten().and_then(|v| crate::theme::Appearance::parse(&v)),
+            density: s
+                .kv(crate::account::keys::DENSITY)
+                .ok()
+                .flatten()
+                .as_deref()
+                .map(crate::inbox_view::Density::parse)
+                .unwrap_or_default(),
+            preview: s.kv(crate::account::keys::PREVIEW).ok().flatten().as_deref() != Some("false"),
+            collapsed: s.kv(crate::account::keys::SIDEBAR_COLLAPSED).ok().flatten().as_deref() == Some("true"),
+            merged: s.kv(crate::account::keys::MERGED_CONVERSATIONS).ok().flatten().as_deref() == Some("true"),
+            recent: crate::search::load_recent(&s),
+            saved: crate::search::load_saved(&s),
+            undo_secs: crate::compose::parse_undo_secs(s.kv(crate::account::keys::UNDO_SEND_SECS).ok().flatten().as_deref()),
+            app_prefs,
+            keymap,
+            notify_prefs,
+            muted,
+            blocked,
+            ai_summary_prefs: crate::ai::load_summary_prefs(&s),
         });
-    } else {
-        ctx.handle.update(move |s, _| {
-            s.set_ai_status(ai_avail, true);
-        });
-    }
-    // A crash report from the last run goes out only when the person opted in; it's deleted
-    // either way.
-    let crashed = crate::crash::take(&ctx.data_dir);
-    if let Some(report) = crashed
-        && crash_opt_in
-        && let Ok(body) = serde_json::to_value(&report)
-    {
-        let _ = ctx.cloud.crash(&body).await;
-    }
-    // Local data first: the inbox shows from the store before any network.
-    let store_ctx = ctx.clone();
-    let (accounts, shared_parents, shared_collapsed, saved_onboarding) = tokio::task::spawn_blocking(move || {
-        let Some(s) = open_store(&store_ctx) else { return (Vec::new(), BTreeMap::new(), BTreeMap::new(), None) };
-        let saved = crate::onboarding::Saved::read(&s);
-        let raw_accounts = s.accounts().unwrap_or_default();
-        let (parents, collapsed) = load_shared_meta(&s, &raw_accounts);
-        let accounts: Vec<(Account, state::SyncReason)> = raw_accounts
-            .into_iter()
-            .map(|a| {
-                let reason = if account_has_synced(&s, &a.id) { state::SyncReason::Background } else { state::SyncReason::Initial };
-                (a, reason)
-            })
-            .collect();
-        (accounts, parents, collapsed, Some(saved))
+        let cached_me = s.kv_json::<crate::account::CachedMe>(crate::account::keys::ME).ok().flatten();
+        let onboarding = Some(crate::onboarding::Saved::read(&s));
+        let (accounts, shared_parents, shared_collapsed) = if has_session {
+            let raw_accounts = s.accounts().unwrap_or_default();
+            let (parents, collapsed) = load_shared_meta(&s, &raw_accounts);
+            let accounts: Vec<(Account, state::SyncReason)> = raw_accounts
+                .into_iter()
+                .map(|a| {
+                    let reason = if account_has_synced(&s, &a.id) { state::SyncReason::Background } else { state::SyncReason::Initial };
+                    (a, reason)
+                })
+                .collect();
+            (accounts, parents, collapsed)
+        } else {
+            (Vec::new(), BTreeMap::new(), BTreeMap::new())
+        };
+        LaunchBoot { has_session, prefs, cached_me, onboarding, accounts, shared_parents, shared_collapsed }
     })
     .await
     .unwrap_or_default();
-    if ctx.cloud.has_session() {
-        let me = ctx.cloud.me().await;
-        let signed_in = match me {
-            Ok(me) => {
-                remember_me(&ctx, &me).await;
-                let (c, user) = (ctx.clone(), me.user.id.clone());
-                ctx.rt.spawn(async move { crate::sync::start(c, user).await });
-                let now = crate::compose::now();
-                ctx.handle.update(move |s, _| s.set_me_at(me, now));
-                true
-            }
-            // Offline with a stored session: carry on with local data and the cached plan.
-            Err(pm_cloud::Error::Network(_)) | Err(pm_cloud::Error::Api { status: 500..=599, .. }) => {
-                let cached = cached_me(&ctx).await;
-                if let Some(cm) = &cached {
-                    let (c, user) = (ctx.clone(), cm.me.user.id.clone());
-                    ctx.rt.spawn(async move { crate::sync::start(c, user).await });
-                }
-                let now = crate::compose::now();
-                ctx.handle.update(move |s, _| s.working_offline(cached, now));
-                true
-            }
-            Err(_) => false,
-        };
-        if signed_in {
-            let ui_accounts: Vec<Account> = accounts.iter().map(|(a, _)| a.clone()).collect();
-            ctx.handle.update(move |s, _| {
-                s.accounts = ui_accounts;
-                s.bump_list_version();
-                s.shared.parents = shared_parents;
-                s.shared.sidebar_collapsed = shared_collapsed;
-                s.phase = Phase::Inbox;
-                if let Some(saved) = &saved_onboarding {
-                    crate::onboarding::apply(s, saved);
-                }
-                s.request_snapshot(crate::store_service::Scope::ALL);
-                s.maybe_start_briefing();
-            });
-            for (a, reason) in accounts {
-                spawn_account(&ctx, a, reason);
-            }
-            let c = ctx.clone();
-            ctx.rt.spawn(async move { daily(c, true).await });
-            return;
-        }
+    rune::marks::mark("penmail.launch.boot_read");
+
+    let crash_opt_in = boot.prefs.as_ref().is_some_and(|p| p.crash);
+    let saved_appearance = if crate::theme::cli_appearance().is_none() { boot.prefs.as_ref().and_then(|p| p.appearance) } else { None };
+    if let Some(a) = saved_appearance {
+        ctx.handle.set_color_scheme(a.color_scheme());
     }
-    ctx.handle.update(|s, _| s.phase = Phase::Welcome);
+
+    if boot.has_session {
+        // Local data first: show the inbox from disk immediately, then verify `/v1/me` in the
+        // background (signing out only on a definite 401/refusal).
+        let prefs = boot.prefs;
+        let cached_for_ui = boot.cached_me.clone();
+        let onboarding = boot.onboarding;
+        let ui_accounts: Vec<Account> = boot.accounts.iter().map(|(a, _)| a.clone()).collect();
+        let shared_parents = boot.shared_parents;
+        let shared_collapsed = boot.shared_collapsed;
+        ctx.handle.update_urgent(move |s, tx| {
+            if let Some(p) = prefs {
+                apply_loaded_prefs(s, tx, p, saved_appearance);
+            }
+            if let Some(cm) = cached_for_ui {
+                s.plan_refresh.cached_at = Some(cm.at);
+                if s.me.is_none() {
+                    s.me = Some(cm.me);
+                }
+            }
+            s.accounts = ui_accounts;
+            s.bump_list_version();
+            s.shared.parents = shared_parents;
+            s.shared.sidebar_collapsed = shared_collapsed;
+            s.phase = Phase::Inbox;
+            if let Some(saved) = &onboarding {
+                crate::onboarding::apply(s, saved);
+            }
+            s.request_snapshot(crate::store_service::Scope::ALL);
+            s.maybe_start_briefing();
+            rune::marks::mark("penmail.inbox.state");
+        });
+        for (a, reason) in boot.accounts {
+            spawn_account(&ctx, a, reason);
+        }
+        spawn_ai_probe(&ctx);
+        spawn_crash_upload(&ctx, crash_opt_in);
+        let c = ctx.clone();
+        let cached_for_bg = boot.cached_me;
+        ctx.rt.spawn(async move { verify_launch_session(c, cached_for_bg).await });
+        return;
+    }
+
+    let prefs = boot.prefs;
+    ctx.handle.update_urgent(move |s, tx| {
+        if let Some(p) = prefs {
+            apply_loaded_prefs(s, tx, p, saved_appearance);
+        }
+        s.phase = Phase::Welcome;
+    });
+    spawn_ai_probe(&ctx);
+    spawn_crash_upload(&ctx, crash_opt_in);
 }
 
 /// Saves `/me` with the time, so plan limits keep working offline for up to 30 days.

@@ -27,6 +27,7 @@
 #![allow(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
@@ -610,8 +611,33 @@ fn open_external(url: &str) {
     }
 }
 
+static ATTACHED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the reader `WKWebView` has been created and attached to the host window.
+/// Safe to query from any thread.
+pub fn is_attached() -> bool {
+    ATTACHED.load(Ordering::Acquire)
+}
+
+fn apply_cached_frame(r: &mut Reader) {
+    let (slot, _) = LAST.with(Cell::get);
+    let frames = LAST_FRAMES.with(Cell::get);
+    if let Some(f) = frames {
+        let [x, y, w, h] = f.container.map(f64::from);
+        r.clip.setFrame(CGRect::new(CGPoint::new(x, y), CGSize::new(w.max(0.0), h.max(0.0))));
+        let [wx, wy, ww, wh] = f.web.map(f64::from);
+        r.web.setFrame(CGRect::new(CGPoint::new(wx, wy), CGSize::new(ww.max(0.0), wh.max(0.0))));
+        r.metrics.slot_height = f.web[3];
+    } else if slot[2].is_finite() && slot[3].is_finite() && slot[2] >= 40.0 && slot[3] >= 1.0 {
+        r.web.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(f64::from(slot[2]), f64::from(slot[3]))));
+        r.metrics.slot_height = slot[3];
+    }
+    apply_visibility(r);
+}
+
 /// Creates the reader inside `ns_view` (the window's content view). Main thread only; a second
-/// call replaces the first reader.
+/// call replaces the first reader. Safe to call lazily on the first HTML message: any slot frame
+/// already recorded by [`set_frame`] is applied immediately.
 pub fn attach(ns_view: *mut std::ffi::c_void) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
@@ -619,7 +645,13 @@ pub fn attach(ns_view: *mut std::ffi::c_void) {
     if ns_view.is_null() {
         return;
     }
+    // Keep any slot/clip rects recorded by `set_frame` before lazy attachment so the newly
+    // attached webview lands at the exact slot without waiting for another layout change.
+    let prev_last = LAST.with(Cell::get);
+    let prev_frames = LAST_FRAMES.with(Cell::get);
     detach();
+    LAST.with(|l| l.set(prev_last));
+    LAST_FRAMES.with(|l| l.set(prev_frames));
     // SAFETY: `ns_view` is the window's live NSView, borrowed on the main thread.
     let parent: &NSView = unsafe { &*(ns_view as *const NSView) };
     // SAFETY: WebKit and AppKit configuration setters on fresh objects, main thread.
@@ -670,31 +702,33 @@ pub fn attach(ns_view: *mut std::ffi::c_void) {
         parent.addSubview(&clip);
         (clip, web, delegate)
     };
+    let mut reader = Reader {
+        clip,
+        web,
+        delegate,
+        block_rules: None,
+        allow_image_rules: None,
+        active_allow_images: false,
+        pending_load: None,
+        loaded_body: None,
+        loaded_theme: None,
+        loaded_allow_images: false,
+        did_finish_load: false,
+        metrics: ScrollMetrics::default(),
+        last_measured_width: 0.0,
+        last_reported_height: None,
+    };
+    apply_cached_frame(&mut reader);
     READER.with(|r| {
-        *r.borrow_mut() = Some(Reader {
-            clip,
-            web,
-            delegate,
-            block_rules: None,
-            allow_image_rules: None,
-            active_allow_images: false,
-            pending_load: None,
-            loaded_body: None,
-            loaded_theme: None,
-            loaded_allow_images: false,
-            did_finish_load: false,
-            metrics: ScrollMetrics::default(),
-            last_measured_width: 0.0,
-            last_reported_height: None,
-        })
+        *r.borrow_mut() = Some(reader);
     });
-    LAST.with(|l| l.set(([0.0; 4], [0.0; 4])));
-    LAST_FRAMES.with(|l| l.set(None));
+    ATTACHED.store(true, Ordering::Release);
     compile_rules(mtm);
 }
 
 /// Removes the reader from its window (call from `on_window_released`).
 pub fn detach() {
+    ATTACHED.store(false, Ordering::Release);
     READER.with(|r| {
         if let Some(r) = r.borrow_mut().take() {
             r.web.removeFromSuperview();

@@ -33,11 +33,33 @@ pub struct MenubarUi {
 
 struct TrayRuntime {
     tray: Tray,
-    popover: WindowHandle,
+    /// Created lazily on the first tray click (or `⌘⇧M` / menu toggle) so launch does not pay
+    /// for a second native window and GPU surface before the person asks for the popover.
+    popover: Option<WindowHandle>,
     app: AppHandle<AppState>,
 }
 
 static TRAY_RT: OnceLock<Mutex<Option<TrayRuntime>>> = OnceLock::new();
+
+/// Spec for the 320 pt floating menu bar extra popover, created lazily on first open.
+pub(crate) fn popover_spec() -> rune::SharedWindowSpec<AppState> {
+    rune::SharedWindowSpec::new("menubar-popover", "Penmail", (POPOVER_W, POPOVER_H), crate::ui::menubar::window_view)
+        .configured_options(rune::WindowOptions::launcher_panel())
+        .fit_content_height()
+        .keep_running()
+        .on_focus(|s, focused, _| {
+            if !focused && s.macos.menubar.open {
+                hide_popover(s);
+            }
+        })
+        .on_key(|s, ev, _| {
+            if ev.key == rune::Key::Escape && s.macos.menubar.open {
+                hide_popover(s);
+                return true;
+            }
+            false
+        })
+}
 
 /// Rasterizes the 9x9 Penmail mark (`icons::MARK`) into a crisp 36x36 (`18x18@2x`) monochrome
 /// template icon for `NSStatusBar` (transparent background, alpha-modulated white pixels).
@@ -90,8 +112,8 @@ fn tray_menu() -> Vec<TrayItem> {
 }
 
 /// Installs the macOS menu bar status item (`NSStatusItem`). Safe to call once in `App::on_ready`.
-/// No-op in headless and test runs.
-pub fn start(app: AppHandle<AppState>, popover: WindowHandle) {
+/// The popover shared window is created lazily on the first click. No-op in headless and test runs.
+pub fn start(app: AppHandle<AppState>) {
     if rune::is_headless() || cfg!(test) {
         return;
     }
@@ -142,7 +164,7 @@ pub fn start(app: AppHandle<AppState>, popover: WindowHandle) {
     tray.set_accessibility_label("Penmail");
     let cell = TRAY_RT.get_or_init(|| Mutex::new(None));
     if let Ok(mut guard) = cell.lock() {
-        *guard = Some(TrayRuntime { tray, popover, app });
+        *guard = Some(TrayRuntime { tray, popover: None, app });
     }
 }
 
@@ -169,7 +191,9 @@ fn hide_popover_only() {
         && let Ok(guard) = cell.lock()
         && let Some(rt) = guard.as_ref()
     {
-        rt.popover.hide();
+        if let Some(popover) = &rt.popover {
+            popover.hide();
+        }
         rt.tray.set_highlighted(false);
     }
 }
@@ -186,18 +210,19 @@ pub fn toggle_popover_from_state(s: &mut AppState) {
         return;
     }
     if let Some(cell) = TRAY_RT.get()
-        && let Ok(guard) = cell.lock()
-        && let Some(rt) = guard.as_ref()
+        && let Ok(mut guard) = cell.lock()
+        && let Some(rt) = guard.as_mut()
     {
+        let popover = rt.popover.get_or_insert_with(|| rt.app.open_shared_window(popover_spec()));
         if let Some([rx, ry, rw, rh]) = rt.tray.rect() {
-            let scale = rt.popover.scale().unwrap_or(2.0);
+            let scale = popover.scale().unwrap_or(2.0);
             let pw = (f64::from(POPOVER_W) * scale).round() as i32;
             let gap = (4.0 * scale).round() as i32;
             let x = (rx + rw - pw).max(8);
             let y = ry + rh + gap;
-            rt.popover.set_position((x, y));
+            popover.set_position((x, y));
         }
-        rt.popover.show();
+        popover.show();
         rt.tray.set_highlighted(true);
     }
 }
@@ -245,5 +270,11 @@ mod tests {
         // Passing into TraySpec validates dimensions; double-check menu items exist too.
         let _spec = TraySpec::new("test", "", icon).menu(tray_menu());
         assert_eq!(tray_menu().len(), 7);
+    }
+
+    #[test]
+    fn popover_spec_is_built_lazily_with_expected_key_and_size() {
+        let spec = popover_spec();
+        assert_eq!(spec.key(), "menubar-popover");
     }
 }

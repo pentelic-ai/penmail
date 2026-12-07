@@ -704,8 +704,15 @@ impl StoreService {
                 ReadCmd::DrainSnapshot => {
                     let req = pending.lock().ok().and_then(|mut g| g.take());
                     if let Some(req) = req {
+                        let first = stats.snapshots_run.load(Ordering::Acquire) == 0;
                         let payload = execute_snapshot(&store, &req, &throttle, &read_tx_defer, &stats);
-                        sink.send(move |s, tx| s.apply_snapshot(payload, tx));
+                        sink.send(move |s, tx| {
+                            s.apply_snapshot(payload, tx);
+                            if first {
+                                tx.request_urgent_frame();
+                                crate::note_first_snapshot_applied();
+                            }
+                        });
                     }
                     ControlFlow::Continue(())
                 }
