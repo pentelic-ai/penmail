@@ -73,6 +73,18 @@ fn merge_sync_reason(a: state::SyncReason, b: state::SyncReason) -> state::SyncR
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LoopPhase {
+    Busy,
+    /// Loop is parked waiting on timers, kicks, or activity changes. `seq` increments on every park.
+    Parked {
+        seq: u64,
+        next_timer: Option<tokio::time::Instant>,
+    },
+    Exited,
+}
+
 /// Per-account coordination handle owned by [`ActivityHub`].
 pub(crate) struct AccountControl {
     pub kick: tokio::sync::Notify,
@@ -82,6 +94,10 @@ pub(crate) struct AccountControl {
     /// sync + backfill to stay well inside Graph's 4-concurrent cap).
     pub sync_gate: Arc<tokio::sync::Mutex<()>>,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+    #[cfg(test)]
+    phase_tx: tokio::sync::watch::Sender<LoopPhase>,
+    #[cfg(test)]
+    park_seq: AtomicU64,
 }
 
 impl AccountControl {
@@ -93,7 +109,58 @@ impl AccountControl {
             stop_push_tx,
             sync_gate: Arc::new(tokio::sync::Mutex::new(())),
             tasks: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            phase_tx: tokio::sync::watch::channel(LoopPhase::Busy).0,
+            #[cfg(test)]
+            park_seq: AtomicU64::new(0),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_busy(&self) {
+        let _ = self.phase_tx.send_replace(LoopPhase::Busy);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_parked(&self, next_timer: Option<tokio::time::Instant>) {
+        let seq = self.park_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.phase_tx.send_replace(LoopPhase::Parked { seq, next_timer });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_exited(&self) {
+        let _ = self.phase_tx.send_replace(LoopPhase::Exited);
+    }
+
+    /// Waits until the account loop is parked in a quiescent wait (`select!`, `Asleep`, or
+    /// backoff) with `seq > min_seq` and no pending pass. Returns `(seq, next_timer)`.
+    #[cfg(test)]
+    pub(crate) async fn wait_parked_after(&self, min_seq: u64) -> (u64, Option<tokio::time::Instant>) {
+        let mut rx = self.phase_tx.subscribe();
+        loop {
+            let state = *rx
+                .wait_for(|p| matches!(p, LoopPhase::Parked { seq, .. } if *seq > min_seq) || matches!(p, LoopPhase::Exited))
+                .await
+                .expect("AccountControl phase channel closed");
+            match state {
+                LoopPhase::Parked { seq, next_timer } => {
+                    // Yield so the loop task enters its select!/wait immediately after publishing
+                    // Parked; if a timer was already <= now, a stale kick permit existed, or an
+                    // activity change was pending, the loop leaves this Parked state synchronously.
+                    tokio::task::yield_now().await;
+                    if *rx.borrow() == (LoopPhase::Parked { seq, next_timer }) && !self.has_pending() {
+                        return (seq, next_timer);
+                    }
+                }
+                LoopPhase::Exited => panic!("account loop exited unexpectedly while waiting to park"),
+                LoopPhase::Busy => unreachable!(),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_parked(&self) -> (u64, Option<tokio::time::Instant>) {
+        self.wait_parked_after(0).await
     }
 
     pub(crate) fn request(&self, kind: PassKind, reason: state::SyncReason, stop_push: bool) {
@@ -3662,10 +3729,26 @@ pub fn spawn_account(ctx: &Arc<Ctx>, account: Account, first_reason: state::Sync
     ctx.activity.register_loop(acct_id, ctrl);
 }
 
+#[cfg(test)]
+fn earliest_deadline(timers: &[Option<tokio::time::Instant>]) -> Option<tokio::time::Instant> {
+    timers.iter().copied().flatten().min()
+}
+
 /// Serial per-account loop: one long-lived provider (rebuilt only after an `Auth` or `Consent` error),
 /// activity-tiered timers, focus/wake/path/⌘R kicks, IMAP IDLE with `stop_push` + `UIDNEXT` race
 /// check, shared-mailbox stagger and 4-concurrent Graph cap, and backfill that yields on `sync_gate`.
 pub(crate) async fn run_account_loop(account: Account, first_reason: state::SyncReason, env: AccountLoopEnv, ctrl: Arc<AccountControl>) {
+    #[cfg(test)]
+    struct ExitGuard<'a>(&'a AccountControl);
+    #[cfg(test)]
+    impl Drop for ExitGuard<'_> {
+        fn drop(&mut self) {
+            self.0.set_exited();
+        }
+    }
+    #[cfg(test)]
+    let _exit_guard = ExitGuard(&ctrl);
+
     let mut backoff = Duration::from_secs(5);
     let mut no_access_failures: u32 = 0;
     let mut backfilled = false;
@@ -3680,10 +3763,15 @@ pub(crate) async fn run_account_loop(account: Account, first_reason: state::Sync
     // Stagger already-synced shared mailboxes at startup so many team mailboxes do not poll in the
     // same second; explicit initial/user passes start immediately.
     if env.run_initial_pass && first_reason == state::SyncReason::Background && !env.initial_stagger.is_zero() {
+        let stagger_deadline = tokio::time::Instant::now() + env.initial_stagger;
+        #[cfg(test)]
+        ctrl.set_parked(Some(stagger_deadline));
         tokio::select! {
-            () = tokio::time::sleep(env.initial_stagger) => {}
+            () = tokio::time::sleep_until(stagger_deadline) => {}
             () = ctrl.kick.notified() => {}
         }
+        #[cfg(test)]
+        ctrl.set_busy();
     }
 
     let now = tokio::time::Instant::now();
@@ -3835,14 +3923,20 @@ pub(crate) async fn run_account_loop(account: Account, first_reason: state::Sync
                         // explicitly requests a manual retry (ignore passive focus kicks).
                         let deadline = tokio::time::Instant::now() + retry_wait;
                         loop {
+                            #[cfg(test)]
+                            ctrl.set_parked(Some(deadline));
                             tokio::select! {
                                 () = tokio::time::sleep_until(deadline) => {
+                                    #[cfg(test)]
+                                    ctrl.set_busy();
                                     if *activity_rx.borrow() != Activity::Asleep {
                                         ctrl.request(pass_kind.clone(), state::SyncReason::Background, false);
                                     }
                                     break;
                                 }
                                 () = ctrl.kick.notified() => {
+                                    #[cfg(test)]
+                                    ctrl.set_busy();
                                     if let Some((k, r)) = ctrl.take_pending()
                                         && matches!(r, state::SyncReason::User | state::SyncReason::Initial)
                                     {
@@ -3854,11 +3948,16 @@ pub(crate) async fn run_account_loop(account: Account, first_reason: state::Sync
                         }
                         continue;
                     }
+                    let retry_deadline = tokio::time::Instant::now() + retry_wait;
+                    #[cfg(test)]
+                    ctrl.set_parked(Some(retry_deadline));
                     tokio::select! {
-                        () = tokio::time::sleep(retry_wait) => {}
+                        () = tokio::time::sleep_until(retry_deadline) => {}
                         () = ctrl.kick.notified() => {}
                         _ = activity_rx.changed() => {}
                     }
+                    #[cfg(test)]
+                    ctrl.set_busy();
                     backoff = (backoff * 2).min(Duration::from_secs(300));
                     if !ctrl.has_pending() && *activity_rx.borrow() != Activity::Asleep {
                         ctrl.request(pass_kind, state::SyncReason::Background, false);
@@ -3871,9 +3970,13 @@ pub(crate) async fn run_account_loop(account: Account, first_reason: state::Sync
 
         // 2. While asleep: no timers and no push sockets; wait until awake.
         if *activity_rx.borrow() == Activity::Asleep {
+            #[cfg(test)]
+            ctrl.set_parked(None);
             if activity_rx.changed().await.is_err() {
                 return;
             }
+            #[cfg(test)]
+            ctrl.set_busy();
             let act = *activity_rx.borrow_and_update();
             let now = tokio::time::Instant::now();
             next_inbox = next_deadline(account.provider, has_push, act, SyncScope::InboxOnly, loop_state.backpressure_mult, now);
@@ -3964,6 +4067,8 @@ pub(crate) async fn run_account_loop(account: Account, first_reason: state::Sync
         }
 
         // 4. Polling path (Graph without doorbell, shared Graph mailboxes, Resend): select over tier timers, kick, activity.
+        #[cfg(test)]
+        ctrl.set_parked(earliest_deadline(&[next_inbox, next_slow, next_folders]));
         tokio::select! {
             () = ctrl.kick.notified() => {}
             () = sleep_opt(next_inbox) => {
@@ -3991,6 +4096,8 @@ pub(crate) async fn run_account_loop(account: Account, first_reason: state::Sync
                 };
             }
         }
+        #[cfg(test)]
+        ctrl.set_busy();
     }
 }
 
