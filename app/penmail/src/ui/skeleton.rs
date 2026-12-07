@@ -81,7 +81,8 @@ pub fn skeleton_row(i: &Ink, n: usize, compact: bool) -> El {
         .pt(if compact { 8.0 } else { 12.0 })
         .pb(if compact { 8.0 } else { 13.0 })
         .fill(i.surface)
-        .border_sides([0.0, 0.0, 1.0, 2.0], i.border)
+        .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+        .child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(2.0).fill(i.hover))
         .child(el().size(6.0, 6.0).mt(4.0).radius(3.0).fill(i.border))
         .child(body)
 }

@@ -60,6 +60,61 @@ impl Memory {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Loads tab-separated `<scope>\t<service>\t<account>\t<hex>` entries into this in-memory
+    /// store. Blank lines and `#` comments are ignored. Used only with `PENMAIL_KEYCHAIN=memory`
+    /// and `PENMAIL_KEYCHAIN_SEED=<path>` so automated runs never touch the macOS Keychain.
+    pub fn load_seed_str(&self, content: &str) -> Result<usize> {
+        let mut count = 0;
+        for (line_no, raw) in content.lines().enumerate() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut parts = line.splitn(4, '\t');
+            let (Some(scope_s), Some(service), Some(account), Some(hex)) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+                return Err(Error::Keychain(format!("invalid keychain seed line {}", line_no + 1)));
+            };
+            let scope = match scope_s {
+                "device" => Scope::Device,
+                "synced" => Scope::Synced,
+                other => return Err(Error::Keychain(format!("unknown keychain seed scope {other:?} on line {}", line_no + 1))),
+            };
+            let bytes = decode_hex(hex).ok_or_else(|| Error::Keychain(format!("invalid hex in keychain seed line {}", line_no + 1)))?;
+            self.set(service, account, &bytes, scope)?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// Loads seed entries from `path` into this in-memory store.
+    pub fn load_seed_file(&self, path: &std::path::Path) -> Result<usize> {
+        let content = std::fs::read_to_string(path).map_err(|e| Error::Keychain(format!("read seed file: {e}")))?;
+        self.load_seed_str(&content)
+    }
+}
+
+fn decode_hex(s: &str) -> Option<Vec<u8>> {
+    let (pairs, rem) = s.as_bytes().as_chunks::<2>();
+    if !rem.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(pairs.len());
+    for &[hi_b, lo_b] in pairs {
+        let hi = hex_nibble(hi_b)?;
+        let lo = hex_nibble(lo_b)?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 impl SecretStore for Memory {
@@ -116,7 +171,11 @@ impl SecretStore for Prefixed {
 /// The system store: the real Keychain on macOS, unavailable elsewhere.
 pub fn system() -> Shared {
     if std::env::var("PENMAIL_KEYCHAIN").is_ok_and(|v| v == "memory") {
-        return Arc::new(Memory::new());
+        let mem = Memory::new();
+        if let Some(path) = std::env::var_os("PENMAIL_KEYCHAIN_SEED") {
+            let _ = mem.load_seed_file(std::path::Path::new(&path));
+        }
+        return Arc::new(mem);
     }
     #[cfg(target_os = "macos")]
     {
@@ -264,6 +323,27 @@ mod tests {
         assert!(m.get("a.svc", "acct", Scope::Device).expect("get").is_some());
         a.delete("svc", "acct", Scope::Device).expect("delete");
         assert!(m.get("a.svc", "acct", Scope::Device).expect("get").is_none());
+    }
+
+    #[test]
+    fn memory_seed_loads_device_and_synced_entries() {
+        let m = Memory::new();
+        let seed = "\
+# synthetic benchmark seed
+device\tai.pentelic.penmail.store-key\tdefault\t77362d6b6579
+synced\tai.pentelic.penmail.vault-key\tu-1\t00ff10
+";
+        assert_eq!(m.load_seed_str(seed).expect("load seed"), 2);
+        assert_eq!(
+            m.get("ai.pentelic.penmail.store-key", "default", Scope::Device).expect("get").as_deref().map(Vec::as_slice),
+            Some(&b"w6-key"[..])
+        );
+        assert_eq!(
+            m.get("ai.pentelic.penmail.vault-key", "u-1", Scope::Synced).expect("get").as_deref().map(Vec::as_slice),
+            Some(&[0x00, 0xff, 0x10][..])
+        );
+        assert!(m.load_seed_str("bogus\tsvc\tacct\t00\n").is_err());
+        assert!(m.load_seed_str("device\tsvc\tacct\tzz\n").is_err());
     }
 
     /// Touches the real login keychain; run by hand: `cargo test -p pm-crypto -- --ignored`.

@@ -334,3 +334,14 @@ async fn reports_the_app_version() {
     client.ping().await.unwrap();
     assert!(!crate::APP_VERSION.is_empty());
 }
+
+#[tokio::test]
+async fn forget_clears_local_session_without_network() {
+    let server = MockServer::start().await;
+    let (client, store) = signed_in(&server).await;
+    assert!(client.has_session());
+    assert!(store.has_session());
+    client.forget().await.unwrap();
+    assert!(!client.has_session());
+    assert!(!store.has_session());
+}

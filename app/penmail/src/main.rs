@@ -890,7 +890,7 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     changed |= s.tick_plan_refresh(now, tx);
     changed |= ui::add_account::poll(s, now, tx);
     changed |= reader_state::poll_reader_scroll(s, tx);
-    changed | poll_reader(s)
+    changed | poll_reader(s, tx)
 }
 
 fn sync_macos_chrome(s: &mut AppState) {
@@ -914,21 +914,167 @@ fn sync_macos_chrome(s: &mut AppState) {
 }
 
 #[cfg(target_os = "macos")]
+static MAIN_WINDOW: std::sync::OnceLock<std::sync::Mutex<Option<rune::WindowHandle>>> = std::sync::OnceLock::new();
+
+static LAUNCH_BOOT: std::sync::OnceLock<(rune::time::Instant, std::time::Duration)> = std::sync::OnceLock::new();
+static MARKS_PRINTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static INBOX_FRAME_DRAWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static INBOX_ROWS_DRAWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FIRST_SNAPSHOT_APPLIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WELCOME_FRAME_DRAWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn note_first_snapshot_applied() {
+    FIRST_SNAPSHOT_APPLIED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+fn launch_marks_enabled() -> bool {
+    std::env::var("PENMAIL_LAUNCH_MARKS").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Formats `rune::marks::marks()` anchored to `process_age` captured at `boot_at` (start of `main`).
+pub(crate) fn format_launch_marks(
+    boot_at: rune::time::Instant,
+    process_age: std::time::Duration,
+    marks: &[(&str, rune::time::Instant)],
+    metrics: &[(&str, u64)],
+    notes: &[(&str, &str)],
+    reader_attached: bool,
+) -> String {
+    use std::fmt::Write;
+    let since_start_ms = |at: rune::time::Instant| -> f64 {
+        let d = if at >= boot_at {
+            process_age + at.saturating_duration_since(boot_at)
+        } else {
+            process_age.saturating_sub(boot_at.saturating_duration_since(at))
+        };
+        d.as_secs_f64() * 1000.0
+    };
+    let mut out = String::new();
+    let _ = writeln!(out, "[launch-marks] process_age={:.1}ms reader_attached={reader_attached}", process_age.as_secs_f64() * 1000.0);
+    let mut prev_ms = 0.0_f64;
+    for &(name, at) in marks {
+        let ms = since_start_ms(at);
+        let delta = if prev_ms == 0.0 { 0.0 } else { (ms - prev_ms).max(0.0) };
+        prev_ms = ms;
+        let _ = writeln!(out, "launch-mark {name:<26} {ms:>7.1}ms (+{delta:.1}ms)");
+    }
+    if !metrics.is_empty() {
+        let joined: Vec<String> = metrics.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        let _ = writeln!(out, "[launch-metrics] {}", joined.join(" "));
+    }
+    if !notes.is_empty() {
+        let joined: Vec<String> = notes.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        let _ = writeln!(out, "[launch-notes] {}", joined.join(" "));
+    }
+    out
+}
+
+fn dump_launch_marks_once() {
+    if !launch_marks_enabled() || MARKS_PRINTED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let Some(&(boot_at, age)) = LAUNCH_BOOT.get() else { return };
+    let marks = rune::marks::marks();
+    let metrics = rune::marks::metrics();
+    let notes = rune::marks::notes();
+    #[cfg(target_os = "macos")]
+    let reader_attached = pm_render::reader::is_attached();
+    #[cfg(not(target_os = "macos"))]
+    let reader_attached = false;
+    let text = format_launch_marks(boot_at, age, &marks, &metrics, &notes, reader_attached);
+    eprint!("{text}");
+}
+
+fn spawn_launch_marks_reporter() {
+    if !launch_marks_enabled() {
+        return;
+    }
+    std::thread::spawn(|| {
+        let start = std::time::Instant::now();
+        let mut target_seen_at: Option<std::time::Instant> = None;
+        while start.elapsed() < std::time::Duration::from_millis(1200) {
+            if MARKS_PRINTED.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            let have_target = INBOX_ROWS_DRAWN.load(std::sync::atomic::Ordering::Acquire)
+                || (INBOX_FRAME_DRAWN.load(std::sync::atomic::Ordering::Acquire)
+                    && FIRST_SNAPSHOT_APPLIED.load(std::sync::atomic::Ordering::Acquire))
+                || WELCOME_FRAME_DRAWN.load(std::sync::atomic::Ordering::Acquire);
+            if have_target {
+                let seen = *target_seen_at.get_or_insert_with(std::time::Instant::now);
+                let has_display = rune::marks::marks().iter().any(|(n, _)| *n == "frame.first.on_display");
+                if (has_display && seen.elapsed() >= std::time::Duration::from_millis(120))
+                    || seen.elapsed() >= std::time::Duration::from_millis(250)
+                {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        dump_launch_marks_once();
+    });
+}
+
+#[cfg(target_os = "macos")]
 fn reader_theme(dark: bool) -> pm_render::Theme {
     if dark { pm_render::Theme::Dark } else { pm_render::Theme::Light }
 }
 
-fn poll_reader(s: &mut AppState) -> bool {
+#[cfg(target_os = "macos")]
+fn ensure_reader_attached() -> bool {
+    if pm_render::reader::is_attached() {
+        return true;
+    }
+    let win = MAIN_WINDOW.get().and_then(|m| m.lock().ok()).and_then(|g| g.clone());
+    let Some(w) = win else { return false };
+    let _ = w.with_raw_handle(|h| {
+        if let rune::raw_window_handle::RawWindowHandle::AppKit(a) = h.as_raw() {
+            rune::marks::mark("penmail.reader.attach");
+            pm_render::reader::attach(a.ns_view.as_ptr());
+        }
+    });
+    pm_render::reader::is_attached()
+}
+
+fn poll_reader(s: &mut AppState, tx: &mut Tx) -> bool {
     #[cfg(target_os = "macos")]
     {
-        // Show the selected message's HTML in the webview once per selection; hide the webview
-        // under sheets, menus, and popovers or when there is no HTML to show.
+        // Lazily create and attach WKWebView on the first HTML message actually shown so launch
+        // and plain-text reading spawn zero WebKit WebContent helper processes.
         let want = if reader_state::reader_webview_should_show(s) { s.body.id.clone() } else { None };
         let theme = reader_theme(s.is_dark());
         pm_render::reader::set_theme(theme);
+        if want.is_none() {
+            if pm_render::reader::is_attached() {
+                pm_render::reader::set_visible(false);
+                let f = pm_render::reader::has_focus();
+                if f != s.reader_focused {
+                    s.reader_focused = f;
+                    return true;
+                }
+            } else if s.reader_focused {
+                s.reader_focused = false;
+                return true;
+            }
+            return false;
+        }
+        let freshly_attached = !pm_render::reader::is_attached();
+        if freshly_attached {
+            // Let the first inbox frame with rows paint before paying for WKWebView creation, so
+            // inbox rows appear immediately and `reader-slot` coordinates are already known on attach.
+            let rows_ready = INBOX_ROWS_DRAWN.load(std::sync::atomic::Ordering::Acquire)
+                || (s.items.is_empty() && INBOX_FRAME_DRAWN.load(std::sync::atomic::Ordering::Acquire));
+            if !rows_ready {
+                tx.wake_after_key(rune::WakeKey::new(50), std::time::Duration::from_millis(1));
+                return false;
+            }
+            if !ensure_reader_attached() {
+                return false;
+            }
+        }
         let allow_remote = s.remote_images_allowed();
-        pm_render::reader::set_visible(want.is_some());
-        if want.is_some() && (s.shown != want || s.shown_theme != Some(theme) || s.reader.shown_allow_remote != allow_remote) {
+        pm_render::reader::set_visible(true);
+        if freshly_attached || s.shown != want || s.shown_theme != Some(theme) || s.reader.shown_allow_remote != allow_remote {
             if s.shown != want {
                 s.reader.html_content_height = None;
             }
@@ -945,7 +1091,7 @@ fn poll_reader(s: &mut AppState) -> bool {
             return true;
         }
     }
-    let _ = s;
+    let _ = (s, tx);
     false
 }
 
@@ -1013,6 +1159,10 @@ fn dump_store(keyfile: &str) -> std::process::ExitCode {
 }
 
 fn main() -> std::process::ExitCode {
+    let boot_at = rune::time::now();
+    let boot_age = rune::process_age().unwrap_or_default();
+    let _ = LAUNCH_BOOT.set((boot_at, boot_age));
+    rune::marks::mark("penmail.main");
     if std::env::args().any(|a| a == "--keychain-selftest") {
         return keychain_selftest();
     }
@@ -1059,97 +1209,97 @@ fn main() -> std::process::ExitCode {
     for item in macos::menus::build_app_menus(&keys::Keymap::default(), &macos::menus::MenuSignature::default()) {
         app = app.menu_item(item);
     }
-    let popover = app.shared_window(
-        rune::SharedWindowSpec::new(
-            "menubar-popover",
-            "Penmail",
-            (macos::tray::POPOVER_W, macos::tray::POPOVER_H),
-            ui::menubar::window_view,
-        )
-        .configured_options(rune::WindowOptions::launcher_panel())
-        .fit_content_height()
-        .keep_running()
-        .on_focus(|s, focused, _| {
-            if !focused && s.macos.menubar.open {
-                macos::tray::hide_popover(s);
-            }
-        })
-        .on_key(|s, ev, _| {
-            if ev.key == rune::Key::Escape && s.macos.menubar.open {
-                macos::tray::hide_popover(s);
-                return true;
-            }
-            false
-        }),
-    );
     // `--scene NAME` in a debug build opens a live window on sample data (e.g. to check a native
     // dialog): no sync worker, no Keychain, no network.
     let sample_scene = cfg!(debug_assertions) && std::env::args().any(|a| a == "--scene");
     let handle_ready = app.handle();
     let _ = MAIN_HANDLE.set(handle_ready.clone());
     if !rune::is_headless() {
-        let popover_ready = popover.clone();
         app = app.on_ready(move |_| {
+            rune::marks::mark("penmail.ready");
+            // Kick off the worker first so local store reads run off-thread in parallel with
+            // AppKit tray, notifications, and updater installation on the main thread.
+            if !sample_scene {
+                worker::start(handle_ready.clone());
+            }
             macos::notify::install(handle_ready.clone());
             macos::services::install_services_provider(handle_ready.clone());
-            macos::tray::start(handle_ready.clone(), popover_ready.clone());
+            macos::tray::start(handle_ready.clone());
             #[cfg(target_os = "macos")]
             {
                 let h_ctx = handle_ready.clone();
                 pm_render::reader::install_context_menu_handler(move |action| {
                     h_ctx.update(move |s, tx| macos::menus::handle_reader_menu_action(s, action, tx));
                 });
+                let height_handle = handle_ready.clone();
+                pm_render::reader::install_content_height_handler(move |h| {
+                    height_handle.update(move |s: &mut AppState, _| {
+                        if s.body.html.is_some() {
+                            let clamped = h.clamp(reader_state::HTML_SLOT_MIN_H, reader_state::HTML_SLOT_MAX_H);
+                            if s.reader.html_content_height.is_none_or(|prev| (prev - clamped).abs() >= 1.0) {
+                                s.reader.html_content_height = Some(clamped);
+                                if s.reader.reanchor_on_html_height && !s.reader.user_scrolled.load(std::sync::atomic::Ordering::Relaxed) {
+                                    s.reader.reanchor_on_html_height = false;
+                                    if let Some(id) = s.body.id.clone() {
+                                        s.reader.pending_scroll = Some(reader_state::ReaderScrollTarget::LandOnOpen { msg_id: id });
+                                    }
+                                }
+                            }
+                        }
+                    });
+                });
+                let key_handle = handle_ready.clone();
+                pm_render::reader::install_key_monitor(move |_| {
+                    key_handle.update(|s: &mut AppState, tx: &mut Tx| {
+                        s.reader_focused = false;
+                        if let Some(it) = s.selected_item() {
+                            tx.focus(it.meta.id.to_string(), true);
+                        }
+                    });
+                });
+                if !sample_scene {
+                    updater::start();
+                }
             }
-            if !sample_scene {
-                #[cfg(target_os = "macos")]
-                updater::start();
-                worker::start(handle_ready.clone());
-            }
+            spawn_launch_marks_reporter();
         });
     }
     #[cfg(target_os = "macos")]
     {
-        let handle = app.handle();
-        let height_handle = app.handle();
-        pm_render::reader::install_content_height_handler(move |h| {
-            height_handle.update(move |s: &mut AppState, _| {
-                if s.body.html.is_some() {
-                    let clamped = h.clamp(reader_state::HTML_SLOT_MIN_H, reader_state::HTML_SLOT_MAX_H);
-                    if s.reader.html_content_height.is_none_or(|prev| (prev - clamped).abs() >= 1.0) {
-                        s.reader.html_content_height = Some(clamped);
-                        if s.reader.reanchor_on_html_height && !s.reader.user_scrolled.load(std::sync::atomic::Ordering::Relaxed) {
-                            s.reader.reanchor_on_html_height = false;
-                            if let Some(id) = s.body.id.clone() {
-                                s.reader.pending_scroll = Some(reader_state::ReaderScrollTarget::LandOnOpen { msg_id: id });
-                            }
-                        }
-                    }
-                }
-            });
-        });
-        pm_render::reader::install_key_monitor(move |_| {
-            handle.update(|s: &mut AppState, tx: &mut Tx| {
-                s.reader_focused = false;
-                if let Some(it) = s.selected_item() {
-                    tx.focus(it.meta.id.to_string(), true);
-                }
-            });
-        });
         app = app
             .on_window(|w| {
                 macos::dock::set_window(Some(w.clone()));
-                let _ = w.with_raw_handle(|h| {
-                    if let rune::raw_window_handle::RawWindowHandle::AppKit(a) = h.as_raw() {
-                        pm_render::reader::attach(a.ns_view.as_ptr());
-                    }
-                });
+                if let Ok(mut slot) = MAIN_WINDOW.get_or_init(|| std::sync::Mutex::new(None)).lock() {
+                    *slot = Some(w.clone());
+                }
             })
             .on_window_released(|_| {
                 macos::dock::set_window(None);
+                if let Some(slot) = MAIN_WINDOW.get()
+                    && let Ok(mut guard) = slot.lock()
+                {
+                    *guard = None;
+                }
                 pm_render::reader::detach();
                 macos::quicklook::cleanup_temp();
             })
             .on_frame_drawn(|rt| {
+                match rt.state.phase {
+                    Phase::Inbox => {
+                        if !INBOX_FRAME_DRAWN.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                            rune::marks::mark("penmail.inbox.frame");
+                        }
+                        if !rt.state.items.is_empty() && !INBOX_ROWS_DRAWN.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                            rune::marks::mark("penmail.inbox.rows");
+                        }
+                    }
+                    Phase::Welcome => {
+                        if !WELCOME_FRAME_DRAWN.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                            rune::marks::mark("penmail.welcome.frame");
+                        }
+                    }
+                    Phase::Loading | Phase::Waiting => {}
+                }
                 pm_render::reader::set_theme(reader_theme(rt.state.effective_dark(rt.env.system_dark)));
                 let z = rt.zoom();
                 pm_render::reader::set_zoom(z);
@@ -1161,6 +1311,7 @@ fn main() -> std::process::ExitCode {
             });
     }
     app.run();
+    dump_launch_marks_once();
     std::process::ExitCode::SUCCESS
 }
 

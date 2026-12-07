@@ -384,7 +384,8 @@ impl Client {
         self.forget().await
     }
 
-    async fn forget(&self) -> Result<()> {
+    /// Clears the in-memory access token and deletes the stored refresh token locally (no network).
+    pub async fn forget(&self) -> Result<()> {
         *self.session.lock().await = Session::default();
         self.tokens.clear()
     }

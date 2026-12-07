@@ -7177,3 +7177,118 @@ fn w8_loading_phase_renders_skeleton_shell() {
     assert!(rt_load.find("loading-status").is_some());
     assert!(layout_violations(&rt_load).is_empty(), "loading shell at 1440x900 must have 0 layout violations");
 }
+
+#[test]
+fn phase_loading_renders_app_chrome_with_skeleton_list_and_zero_layout_violations() {
+    for (w, h) in [(1440.0, 900.0), (1080.0, 640.0)] {
+        for system_dark in [true, false] {
+            let s = AppState::new();
+            assert_eq!(s.phase, Phase::Loading);
+            let mut rt = Runtime::new(s, crate::ui::view, (w, h), Env { system_dark, scale: 2.0 });
+            rt.on_key = Some(crate::on_key);
+            rt.poll = Some(crate::poll);
+            settle(&mut rt);
+            let els = rt.elements();
+            for key in [
+                "loading-shell",
+                "loading-toolbar",
+                "loading-sidebar",
+                "loading-list",
+                "loading-reader",
+                "skeleton",
+                "reader-skeleton",
+                "loading-status",
+            ] {
+                let el = els
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing {key} in Phase::Loading @ {}x{}", w as u32, h as u32));
+                assert!(el.rect[2] > 0.0 && el.rect[3] > 0.0, "{key} has empty rect: {:?}", el.rect);
+            }
+            let violations = layout_violations(&rt);
+            assert!(violations.is_empty(), "Phase::Loading @ {}x{} dark={system_dark} violations: {violations:?}", w as u32, h as u32);
+            assert!(!crate::reader_state::reader_webview_should_show(&rt.state));
+        }
+    }
+}
+
+#[test]
+fn classify_launch_me_signs_out_only_on_definite_auth_refusal() {
+    use crate::worker::{LaunchMeOutcome, classify_launch_me};
+
+    let stub_me: pm_cloud::Me = serde_json::from_value(serde_json::json!({
+        "user": {"id": "u-1", "email": "alex@lakeside.example", "name": "Alex Rivera", "created_at": "2026-12-01T00:00:00Z"},
+        "plan": "free",
+        "plan_limits": {"devices": 2, "mailboxes": 3, "provider_rules": 10},
+        "founder": false,
+        "devices_used": 1
+    }))
+    .unwrap();
+
+    assert!(matches!(classify_launch_me(Ok(stub_me)), LaunchMeOutcome::Ok(_)));
+    assert!(matches!(classify_launch_me(Err(pm_cloud::Error::SignedOut)), LaunchMeOutcome::SignedOut));
+    assert!(matches!(classify_launch_me(Err(pm_cloud::Error::DeviceLimit { limit: 2 })), LaunchMeOutcome::SignedOut));
+    assert!(matches!(
+        classify_launch_me(Err(pm_cloud::Error::Api { status: 401, code: Some("unauthorized".into()), message: "expired".into() })),
+        LaunchMeOutcome::SignedOut
+    ));
+    assert!(matches!(
+        classify_launch_me(Err(pm_cloud::Error::Api { status: 403, code: Some("revoked".into()), message: "revoked".into() })),
+        LaunchMeOutcome::SignedOut
+    ));
+
+    // Offline, 5xx, rate-limits, captive portals (decode or uncoded 403) keep the inbox open.
+    assert!(matches!(classify_launch_me(Err(pm_cloud::Error::Network("dns failed".into()))), LaunchMeOutcome::Offline));
+    assert!(matches!(
+        classify_launch_me(Err(pm_cloud::Error::Api { status: 503, code: None, message: "maintenance".into() })),
+        LaunchMeOutcome::Offline
+    ));
+    assert!(matches!(
+        classify_launch_me(Err(pm_cloud::Error::Api { status: 429, code: Some("rate_limited".into()), message: "slow down".into() })),
+        LaunchMeOutcome::Offline
+    ));
+    assert!(matches!(
+        classify_launch_me(Err(pm_cloud::Error::Api { status: 403, code: None, message: "captive portal".into() })),
+        LaunchMeOutcome::Offline
+    ));
+    assert!(matches!(classify_launch_me(Err(pm_cloud::Error::Decode("<html>login</html>".into()))), LaunchMeOutcome::Offline));
+}
+
+#[test]
+fn launch_marks_formatter_anchors_marks_to_process_age() {
+    let boot = rune::time::now();
+    let age = std::time::Duration::from_millis(24);
+    let marks = [
+        ("penmail.main", boot),
+        ("window.shown", boot + std::time::Duration::from_millis(190)),
+        ("penmail.inbox.frame", boot + std::time::Duration::from_millis(260)),
+    ];
+    let metrics = [("text.glyphs", 128u64)];
+    let notes = [("uber", "metal")];
+    let out = crate::format_launch_marks(boot, age, &marks, &metrics, &notes, false);
+    assert!(out.contains("[launch-marks] process_age=24.0ms reader_attached=false"), "{out}");
+    assert!(out.contains("launch-mark penmail.main"), "{out}");
+    assert!(out.contains("24.0ms"), "{out}");
+    assert!(out.contains("launch-mark window.shown"), "{out}");
+    assert!(out.contains("214.0ms"), "{out}");
+    assert!(out.contains("launch-mark penmail.inbox.frame"), "{out}");
+    assert!(out.contains("284.0ms"), "{out}");
+    assert!(out.contains("[launch-metrics] text.glyphs=128"), "{out}");
+    assert!(out.contains("[launch-notes] uber=metal"), "{out}");
+}
+
+#[test]
+fn lazy_reader_stays_unattached_before_html_body() {
+    let mut s = AppState::new();
+    assert!(!crate::reader_state::reader_webview_should_show(&s));
+    s.phase = Phase::Welcome;
+    assert!(!crate::reader_state::reader_webview_should_show(&s));
+    crate::sample::inbox(&mut s);
+    s.body.html = None;
+    assert!(!crate::reader_state::reader_webview_should_show(&s));
+    #[cfg(target_os = "macos")]
+    {
+        assert!(!pm_render::reader::is_attached());
+        assert!(!std::thread::spawn(pm_render::reader::is_attached).join().unwrap());
+    }
+}
