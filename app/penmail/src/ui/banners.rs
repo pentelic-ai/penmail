@@ -466,7 +466,7 @@ pub fn send_failed_card(i: &Ink, card: &SendFailureCard, board: bool, in_outbox:
         }
         lines.push(log_col);
     }
-    let primary_label = if card.auth_error { "Update password" } else { "Retry send" };
+    let primary_label = if card.auth_error { "Reconnect" } else { "Retry send" };
     let mut btn_primary = button(i, "err-send-primary", primary_label, None, Tone::Ink, Size::Sm);
     let mut btn_outbox = button(i, "err-send-outbox", "Open in Outbox", None, Tone::Ghost, Size::Sm);
     let mut btn_log = button(i, "err-send-log", "SMTP log", None, Tone::Quiet, Size::Sm);

@@ -35,7 +35,7 @@ pub(super) fn view(s: &AppState, i: &Ink) -> (El, El) {
             continue;
         }
         if sep {
-            summary = summary.child(text("·").font(mono(size::XS)).color(i.icon));
+            summary = summary.child(text("·").font(mono(size::XS)).color(i.muted));
         }
         sep = true;
         summary = summary.child(text(format!("{count} {word}")).font(mono(size::XS)).color(c));

@@ -397,50 +397,98 @@ pub(super) fn appearance(s: &AppState, i: &Ink) -> El {
         true,
     );
 
-    // Interactive stepped slider 12..=16
-    let cur_sz = ap.font_size.clamp(12, 16);
-    let frac = (cur_sz - 12) as f32 / 4.0;
-    let track_w = 168.0f32;
+    // Interactive stepped Text size slider 90%..=150% (steps of 10%, also ⌘+ / ⌘− / ⌘0).
+    let cur_pct = s.text_scale_pct();
+    let step_idx = (cur_pct.saturating_sub(crate::settings::TEXT_SCALE_MIN) / crate::settings::TEXT_SCALE_STEP).min(6);
+    let frac = f32::from(cur_pct.saturating_sub(crate::settings::TEXT_SCALE_MIN)) / 60.0;
+    let track_w = 132.0f32;
     let thumb_x = frac * track_w - 6.0;
     let mut rail = el()
         .w(track_w)
         .h(2.0)
         .fill(i.border_strong)
         .child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(frac * track_w).fill(i.accent));
-    for step in 0..=4u8 {
-        let sx = (step as f32 / 4.0) * track_w;
-        let on = step <= (cur_sz - 12);
+    for step in 0..=6u16 {
+        let sx = (f32::from(step) / 6.0) * track_w;
+        let on = step <= step_idx;
         rail =
             rail.child(el().pin(Some(sx - 0.5), Some(-3.0), None, None).size(1.0, 8.0).fill(if on { i.accent } else { i.border_strong }));
     }
     let slider_track = row()
-        .key("app-font-slider")
+        .key("app-text-scale-slider")
         .role("slider")
-        .label(format!("Font size {cur_sz}px"))
+        .label(format!("Text size {cur_pct}%"))
+        .range_value(f64::from(cur_pct), f64::from(crate::settings::TEXT_SCALE_MIN), f64::from(crate::settings::TEXT_SCALE_MAX))
+        .range_step(f64::from(crate::settings::TEXT_SCALE_STEP))
         .focusable(true)
         .w(track_w)
         .h(20.0)
+        .shrink_by(0.0)
         .center_y()
+        .on_step(|s: &mut AppState, delta: i32, _: &mut Tx| {
+            if delta > 0 {
+                s.increase_text_size();
+            } else if delta < 0 {
+                s.decrease_text_size();
+            }
+        })
         .on_drag(move |s: &mut AppState, drag: &mut Drag, _: &mut Tx| {
             if matches!(drag.phase, DragPhase::Down | DragPhase::Move) {
                 let ratio = (drag.x / track_w).clamp(0.0, 1.0);
-                let val = 12 + (ratio * 4.0).round() as u8;
-                if s.prefs.appearance.font_size != val {
-                    s.prefs.appearance.font_size = val;
-                    save_appearance(s);
-                }
+                let step = (ratio * 6.0).round() as u16;
+                let val = crate::settings::TEXT_SCALE_MIN + step * crate::settings::TEXT_SCALE_STEP;
+                s.set_text_scale(val);
             }
         })
         .child(rail)
         .child(el().pin(Some(thumb_x), Some(4.0), None, None).size(12.0, 12.0).radius(6.0).fill(i.ink).border(2.0, i.accent));
 
-    let slider_ctrl = row()
-        .gap(12.0)
+    let dec_btn = row()
+        .key("app-text-scale-dec")
+        .role("button")
+        .label("Decrease text size")
+        .help("Smaller text (⌘−)")
+        .focusable(true)
+        .disabled(cur_pct <= crate::settings::TEXT_SCALE_MIN)
+        .size(24.0, 24.0)
+        .shrink_by(0.0)
+        .center()
+        .fill(i.bg)
+        .hover_fill(i.hover)
+        .border(1.0, i.border)
+        .on_press(AppState::decrease_text_size)
+        .child(icon(&icons::MINUS, 12.0).color(if cur_pct <= crate::settings::TEXT_SCALE_MIN { i.icon } else { i.emphasis }));
+    let inc_btn = row()
+        .key("app-text-scale-inc")
+        .role("button")
+        .label("Increase text size")
+        .help("Bigger text (⌘+)")
+        .focusable(true)
+        .disabled(cur_pct >= crate::settings::TEXT_SCALE_MAX)
+        .size(24.0, 24.0)
+        .shrink_by(0.0)
+        .center()
+        .fill(i.bg)
+        .hover_fill(i.hover)
+        .border(1.0, i.border)
+        .on_press(AppState::increase_text_size)
+        .child(icon(&icons::PLUS, 12.0).color(if cur_pct >= crate::settings::TEXT_SCALE_MAX { i.icon } else { i.emphasis }));
+
+    let mut slider_ctrl = row()
+        .gap(8.0)
+        .shrink_by(0.0)
         .center_y()
-        .child(text("12").font(mono(size::XS)).color(i.muted))
+        .child(dec_btn)
         .child(slider_track)
-        .child(text("16").font(mono(size::XS)).color(i.muted))
-        .child(row().w(34.0).justify_end().child(text(format!("{cur_sz}px")).font(mono(size::XS)).color(i.ink)));
+        .child(inc_btn)
+        .child(row().w(38.0).shrink_by(0.0).justify_end().child(text(format!("{cur_pct}%")).font(mono(size::XS)).color(i.ink)));
+    if cur_pct != crate::settings::TEXT_SCALE_DEFAULT {
+        slider_ctrl = slider_ctrl.child(
+            button(i, "app-text-scale-reset", "Reset", None, Tone::Quiet, Size::Sm)
+                .help("Actual text size (⌘0)")
+                .on_press(AppState::reset_text_size),
+        );
+    }
 
     let font_seg = row()
         .key("app-reading-font")
@@ -513,7 +561,7 @@ pub(super) fn appearance(s: &AppState, i: &Ink) -> El {
             "Number of body snippet lines displayed beneath each subject in Comfortable view.",
             preview_seg,
         ))
-        .child(set_row_dense(i, "Font size", "Adjust base UI and message body scale across all panes.", slider_ctrl))
+        .child(set_row_dense(i, "Text size", "Scale UI and message text from 90% to 150%. Use ⌘+ / ⌘− / ⌘0 anywhere.", slider_ctrl))
         .child(set_row_dense(i, "Reading pane font", "Typeface used for email body paragraphs inside threads and Reading mode.", font_seg));
 
     // 3. App icon

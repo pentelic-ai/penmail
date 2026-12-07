@@ -160,10 +160,10 @@ pub fn reader_skeleton(i: &Ink) -> El {
         .center_y()
         .fill(i.subtle)
         .border(1.0, i.border)
-        .child(bone(i, 20.0, 20.0, 0.11))
-        .child(bone(i, 240.0, 12.0, 0.11))
-        .child(el().grow(1.0))
-        .child(bone(i, 96.0, 12.0, 0.22));
+        .child(bone(i, 20.0, 20.0, 0.11).shrink_by(0.0))
+        .child(bone_grow(i, 12.0, 0.11, false).max_w(240.0))
+        .child(el().grow(0.3).min_w(0.0))
+        .child(bone(i, 72.0, 12.0, 0.22).shrink_by(0.0));
     let earlier = row()
         .w_full()
         .mt(16.0)
@@ -171,18 +171,18 @@ pub fn reader_skeleton(i: &Ink) -> El {
         .gap(12.0)
         .center_y()
         .border_sides([1.0, 0.0, 1.0, 0.0], i.border)
-        .child(bone_pill(i, 20.0, 0.11))
-        .child(bone(i, 92.0, 11.0, 0.11))
+        .child(bone_pill(i, 20.0, 0.11).shrink_by(0.0))
+        .child(bone(i, 78.0, 11.0, 0.11).shrink_by(0.0))
         .child(bone_grow(i, 11.0, 0.22, true))
-        .child(bone_sub(i, 36.0, 11.0, 0.22));
+        .child(bone_sub(i, 36.0, 11.0, 0.22).shrink_by(0.0));
     let sender = row()
         .w_full()
         .mt(18.0)
         .gap(12.0)
         .center_y()
-        .child(bone_pill(i, 38.0, 0.22))
-        .child(col().grow(1.0).gap(7.0).child(bone(i, 184.0, 13.0, 0.22)).child(bone_sub(i, 142.0, 10.0, 0.33)))
-        .child(bone_sub(i, 68.0, 11.0, 0.33));
+        .child(bone_pill(i, 38.0, 0.22).shrink_by(0.0))
+        .child(col().grow(1.0).min_w(0.0).gap(7.0).child(bone_frac(i, 0.56, 13.0, 0.22, false)).child(bone_frac(i, 0.42, 10.0, 0.33, true)))
+        .child(bone_sub(i, 58.0, 11.0, 0.33).shrink_by(0.0));
     let para = col()
         .w_full()
         .mt(18.0)
@@ -195,35 +195,217 @@ pub fn reader_skeleton(i: &Ink) -> El {
         .w_full()
         .mt(18.0)
         .pt(16.0)
+        .gap(10.0)
         .justify_between()
         .center_y()
         .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
         .child(
             row()
+                .grow(1.0)
+                .min_w(0.0)
+                .max_w(260.0)
                 .h(36.0)
                 .px(12.0)
                 .gap(10.0)
                 .center_y()
                 .fill(i.subtle)
                 .border(1.0, i.border)
-                .child(bone(i, 14.0, 14.0, 0.33))
-                .child(bone(i, 118.0, 11.0, 0.44))
-                .child(bone(i, 48.0, 10.0, 0.44)),
+                .child(bone(i, 14.0, 14.0, 0.33).shrink_by(0.0))
+                .child(bone_grow(i, 11.0, 0.44, false)),
         )
-        .child(row().gap(8.0).center_y().child(bone_sub(i, 72.0, 26.0, 0.33)).child(bone(i, 86.0, 26.0, 0.44)));
+        .child(row().gap(8.0).shrink_by(0.0).center_y().child(bone_sub(i, 56.0, 26.0, 0.33)).child(bone(i, 68.0, 26.0, 0.44)));
 
-    let top_group = col().w_full().child(chips).child(subject).child(route).child(earlier).child(sender).child(para);
+    let top_group = col().w_full().min_h(0.0).child(chips).child(subject).child(route).child(earlier).child(sender).child(para);
 
     col()
         .key("reader-skeleton")
         .role("status")
         .label("Loading message")
         .w_full()
-        .h_full()
+        .grow(1.0)
+        .min_h(0.0)
         .justify_between()
         .child(top_group)
         .child(footer)
         .enter(motion::rise(4.0), motion::ROW)
+}
+
+/// Startup skeleton shell for `Phase::Loading` (replaces a blank window while local state and
+/// mailboxes initialize). Uses the same 3-pane responsive geometry as the live inbox.
+pub fn loading_shell(cx: &mut rune::Cx<AppState>, i: &Ink) -> El {
+    let (vw, _) = cx.window_size();
+    let (sb_w, list_w, reader_w) = crate::ui::inbox::pane_widths(vw, false);
+    let compact_r = reader_w < 430.0;
+
+    let toolbar = row()
+        .key("loading-toolbar")
+        .w_full()
+        .h(38.0)
+        .fill(i.bg)
+        .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+        .window_drag()
+        .child(
+            row()
+                .w(sb_w)
+                .h_full()
+                .pl(78.0)
+                .pr(12.0)
+                .center_y()
+                .justify_end()
+                .border_sides([0.0, 1.0, 0.0, 0.0], i.border)
+                .child(bone_sub(i, 18.0, 18.0, 0.0)),
+        )
+        .child(
+            row().w(list_w).h_full().px(16.0).gap(8.0).center_y().border_sides([0.0, 1.0, 0.0, 0.0], i.border).child(
+                row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h(26.0)
+                    .px(10.0)
+                    .center_y()
+                    .fill(i.subtle)
+                    .border(1.0, i.border)
+                    .child(bone_frac(i, 0.45, 10.0, 0.06, true)),
+            ),
+        )
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .px(16.0)
+                .gap(8.0)
+                .center_y()
+                .justify_end()
+                .child(bone_sub(i, 20.0, 20.0, 0.08))
+                .child(bone_sub(i, 20.0, 20.0, 0.14))
+                .child(bone_sub(i, 20.0, 20.0, 0.20)),
+        );
+
+    let mut sb_items = col().w_full().grow(1.0).min_h(0.0).clip_soft(0.0);
+    for (idx, frac) in [0.62_f32, 0.54, 0.46, 0.42, 0.50].into_iter().enumerate() {
+        let d = idx as f64 * 0.08;
+        sb_items = sb_items.child(
+            row().h(30.0).mx(8.0).px(12.0).gap(10.0).center_y().child(bone_sub(i, 14.0, 14.0, d).shrink_by(0.0)).child(bone_frac(
+                i,
+                frac,
+                10.0,
+                d,
+                idx != 0,
+            )),
+        );
+    }
+    sb_items = sb_items.child(row().w_full().pt(16.0).pb(6.0).px(20.0).child(bone_sub(i, 58.0, 9.0, 0.2)));
+    for (idx, frac) in [0.66_f32, 0.58, 0.52].into_iter().enumerate() {
+        let d = 0.24 + idx as f64 * 0.08;
+        sb_items = sb_items.child(
+            row()
+                .h(30.0)
+                .mx(8.0)
+                .px(12.0)
+                .gap(10.0)
+                .center_y()
+                .child(row().w(16.0).center().child(bone_pill(i, 8.0, d)))
+                .child(bone_frac(i, frac, 10.0, d, true)),
+        );
+    }
+
+    let sidebar = col()
+        .key("loading-sidebar")
+        .role("navigation")
+        .label("Loading mailboxes")
+        .w(sb_w)
+        .h_full()
+        .min_h(0.0)
+        .pt(12.0)
+        .pb(8.0)
+        .fill(i.bg)
+        .border_sides([0.0, 1.0, 0.0, 0.0], i.border)
+        .child(row().mx(8.0).mb(12.0).child(bone_grow(i, 32.0, 0.0, false)))
+        .child(sb_items)
+        .child(
+            row()
+                .mx(8.0)
+                .px(10.0)
+                .py(8.0)
+                .gap(8.0)
+                .center_y()
+                .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
+                .child(bone_pill(i, 24.0, 0.2).shrink_by(0.0))
+                .child(bone_grow(i, 10.0, 0.26, true)),
+        );
+
+    let list_hdr = col()
+        .w_full()
+        .px(16.0)
+        .py(14.0)
+        .gap(10.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+        .child(bone_frac(i, 0.44, 18.0, 0.0, false))
+        .child(
+            row()
+                .w_full()
+                .gaps(6.0, 6.0)
+                .flex_wrap()
+                .child(bone_sub(i, 44.0, 22.0, 0.06))
+                .child(bone_sub(i, 64.0, 22.0, 0.12))
+                .child(bone_sub(i, 72.0, 22.0, 0.18)),
+        );
+
+    let list_pane = col()
+        .key("loading-list")
+        .w(list_w)
+        .h_full()
+        .min_h(0.0)
+        .fill(i.surface)
+        .border_sides([0.0, 1.0, 0.0, 0.0], i.border)
+        .child(list_hdr)
+        .child(skeleton_list(i, false, 9));
+
+    let reader_pane = col()
+        .key("loading-reader")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .fill(i.surface)
+        .px(if compact_r { 18.0 } else { 36.0 })
+        .py(24.0)
+        .clip_soft(0.0)
+        .child(col().w_full().max_w(736.0).grow(1.0).min_h(0.0).child(reader_skeleton(i)));
+
+    let status_bar = row()
+        .key("loading-status")
+        .role("status")
+        .label("Loading mailboxes")
+        .w_full()
+        .h(24.0)
+        .px(12.0)
+        .gap(12.0)
+        .center_y()
+        .justify_between()
+        .fill(i.bg)
+        .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .child(spinner("loading-shell-spin", Spin::Sm, i.accent))
+                .child(text("Loading mailboxes…").font(mono(size::XS)).color(i.muted).truncate()),
+        )
+        .child(text("Penmail").font(mono(size::XS)).color(i.muted).shrink_by(0.0));
+
+    col()
+        .key("loading-shell")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .fill(i.bg)
+        .child(toolbar)
+        .child(row().w_full().grow(1.0).min_h(0.0).child(sidebar).child(list_pane).child(reader_pane))
+        .child(status_bar)
 }
 
 // ───────────────────────────── states-06 Loading & Skeleton Board ─────────────────────────────
@@ -357,7 +539,7 @@ pub fn loading_board(_s: &AppState, i: &Ink) -> El {
                     )
                     .child(text(subj).font(sans(size::SM, 400.0)).color(i.emphasis).truncate())
                     .child(text(snip).font(sans(size::SM, 400.0)).color(i.muted).truncate())
-                    .child(text(route).font(mono(size::XS)).color(i.icon).mt(2.0).truncate()),
+                    .child(text(route).font(mono(size::XS)).color(i.muted).mt(2.0).truncate()),
             )
     };
     let cell_02 = col()

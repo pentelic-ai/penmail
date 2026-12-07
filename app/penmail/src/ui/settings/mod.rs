@@ -15,7 +15,7 @@ mod privacy;
 mod rules;
 mod signatures;
 
-use rune::{Color, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, icon, row, text, text_input};
+use rune::{Color, Cx, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, icon, row, text, text_input};
 
 use crate::icons;
 use crate::settings::{Section, filter_hits, format_bytes};
@@ -59,9 +59,11 @@ fn nav_item(i: &Ink, s: &AppState, sec: Option<Section>, key: &str, ic: &'static
     let active = sec.is_some() && s.settings.as_ref().map(|st| Some(st.section)) == Some(sec);
     let mut r = row()
         .key(key)
-        .role("listitem")
+        .role("treeitem")
         .label(name)
         .focusable(sec.is_some())
+        .focus_selected(active)
+        .level(1)
         .h(30.0)
         .mx(8.0)
         .px(12.0)
@@ -79,7 +81,7 @@ fn nav_item(i: &Ink, s: &AppState, sec: Option<Section>, key: &str, ic: &'static
                 } else if sec.is_some() {
                     i.text
                 } else {
-                    i.icon
+                    i.muted
                 })
                 .grow(1.0)
                 .truncate(),
@@ -100,9 +102,11 @@ fn quick_jump_item(i: &Ink, s: &AppState, a: &pm_core::Account) -> El {
     let display = a.label();
     let mut r = row()
         .key(format!("set-qj-{}", a.id))
-        .role("listitem")
+        .role("treeitem")
         .label(display)
         .focusable(true)
+        .focus_selected(active)
+        .level(1)
         .h(28.0)
         .mx(8.0)
         .px(12.0)
@@ -123,12 +127,12 @@ fn quick_jump_item(i: &Ink, s: &AppState, a: &pm_core::Account) -> El {
 fn nav_head(i: &Ink, t: &str, right: Option<String>) -> El {
     let mut r = row().w_full().pt(16.0).pb(6.0).px(20.0).justify_between().center_y().child(label(t, i.muted));
     if let Some(c) = right {
-        r = r.child(text(c).font(mono(size::XS)).color(i.icon));
+        r = r.child(text(c).font(mono(size::XS)).color(i.muted));
     }
     r
 }
 
-fn sidebar(s: &AppState, i: &Ink) -> El {
+fn sidebar(s: &AppState, i: &Ink, sb_w: f32) -> El {
     let query = s.settings.as_ref().map(|st| st.search.text.trim().to_owned()).unwrap_or_default();
     let filtering = !query.is_empty();
     let show = |sec: Section| !filtering || sec.matches_filter(&query);
@@ -150,7 +154,7 @@ fn sidebar(s: &AppState, i: &Ink) -> El {
     };
     let plan = s.me.as_ref().map(|m| m.plan_name()).unwrap_or("Free");
 
-    let mut items = col().w_full().pb(10.0);
+    let mut items = col().key("settings-tree").role("tree").label("Settings").focus_group().w_full().pb(10.0);
 
     // Mailboxes group
     let mb_any = show(Section::Accounts) || show(Section::Identities) || show(Section::Signatures) || show(Section::Rules);
@@ -292,7 +296,7 @@ fn sidebar(s: &AppState, i: &Ink) -> El {
         .key("settings-nav")
         .role("navigation")
         .label("Settings")
-        .w(240.0)
+        .w(sb_w)
         .h_full()
         .min_h(0.0)
         .pt(8.0)
@@ -358,7 +362,7 @@ pub(super) fn sec_head(i: &Ink, title: &str, meta: &str) -> El {
         .justify_between()
         .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
         .child(label(title, i.muted).shrink_by(0.0))
-        .child(text(meta).font(mono(size::XS)).color(i.icon).truncate())
+        .child(text(meta).font(mono(size::XS)).color(i.muted).truncate())
 }
 
 /// Compact section header (12 pt top gap) for dense multi-section pages like Account detail.
@@ -372,7 +376,7 @@ pub(super) fn sec_head_sm(i: &Ink, title: &str, meta: &str) -> El {
         .justify_between()
         .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
         .child(label(title, i.muted).shrink_by(0.0))
-        .child(text(meta).font(mono(size::XS)).color(i.icon).truncate())
+        .child(text(meta).font(mono(size::XS)).color(i.muted).truncate())
 }
 
 /// First section header directly below a card or page header (no extra top gap).
@@ -385,7 +389,7 @@ pub(super) fn sec_head_tight(i: &Ink, title: &str, meta: &str) -> El {
         .justify_between()
         .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
         .child(label(title, i.muted).shrink_by(0.0))
-        .child(text(meta).font(mono(size::XS)).color(i.icon).truncate())
+        .child(text(meta).font(mono(size::XS)).color(i.muted).truncate())
 }
 
 /// Dense settings row (`data-dense="true"`, 9 pt vertical padding).
@@ -536,7 +540,7 @@ fn filter_banner(s: &AppState, i: &Ink) -> El {
                 .border(1.0, if active { i.accent } else { i.border_strong })
                 .on_press(move |s: &mut AppState| open(s, sec))
                 .child(text(sec.title()).font(mono(size::XS)).color(if active { i.accent } else { i.muted }))
-                .child(text("·").font(mono(size::XS)).color(i.icon))
+                .child(text("·").font(mono(size::XS)).color(i.muted))
                 .child(text(lbl).font(sans(size::XS, 400.0)).color(i.ink)),
         );
     }
@@ -557,7 +561,7 @@ fn filter_banner(s: &AppState, i: &Ink) -> El {
                 .justify_between()
                 .center_y()
                 .child(label(format!("Matches for \"{query}\""), i.muted).grow(1.0).min_w(0.0).truncate())
-                .child(text("Click to jump · Esc clears").font(mono(size::XS)).color(i.icon)),
+                .child(text("Click to jump · Esc clears").font(mono(size::XS)).color(i.muted)),
         )
         .child(chips)
 }
@@ -883,7 +887,7 @@ fn status_copy(s: &AppState, i: &Ink) -> (Color, String, String, &'static str) {
             let ap = &s.prefs.appearance;
             (
                 i.success,
-                format!("{} · theme {} · {}px {}", sync_word(s), s.appearance.as_str(), ap.font_size, ap.reading_font.label()),
+                format!("{} · theme {} · {}% {}", sync_word(s), s.appearance.as_str(), s.text_scale_pct(), ap.reading_font.label()),
                 center,
                 "Esc inbox · ⌘F filter",
             )
@@ -948,21 +952,26 @@ fn status_copy(s: &AppState, i: &Ink) -> (Color, String, String, &'static str) {
     }
 }
 
-pub fn view(s: &AppState, i: &Ink) -> El {
+pub fn view(s: &AppState, cx: &mut Cx<AppState>, i: &Ink) -> El {
     let Some(st) = &s.settings else { return el() };
+    let (vw, _) = cx.window_size();
+    let narrow = vw < 900.0;
+    let sb_w = if narrow { 172.0 } else { 240.0 };
+    let content_px = if narrow { 16.0 } else { 40.0 };
+    let filter_w = if narrow { 156.0 } else { 236.0 };
     let body = match st.section {
         Section::Accounts => accounts::accounts(s, i),
         Section::AccountDetail => account_detail::account_detail(s, i),
         Section::Identities => identities::identities(s, i),
-        Section::Signatures => signatures::signatures(s, i),
+        Section::Signatures => signatures::signatures(s, i, narrow),
         Section::Rules => rules::rules(s, i),
         Section::Appearance => appearance::appearance(s, i),
-        Section::Keyboard => keyboard::keyboard(s, i),
+        Section::Keyboard => keyboard::keyboard(s, i, narrow),
         Section::Privacy => privacy::privacy(s, i),
         Section::Notifications => notifications::notifications(s, i),
         Section::Account => account::account(s, i),
         Section::Devices => devices::devices(s, i),
-        Section::Plan => plan::plan(s, i),
+        Section::Plan => plan::plan(s, i, narrow),
     };
     let breadcrumb = match st.section {
         Section::AccountDetail => {
@@ -988,13 +997,13 @@ pub fn view(s: &AppState, i: &Ink) -> El {
                         .child(icon(&icons::CHEVRON_LEFT, 13.0).color(i.muted))
                         .child(label("Settings · Accounts", i.muted)),
                 )
-                .child(text("/").font(mono(size::XS)).color(i.icon))
+                .child(text("/").font(mono(size::XS)).color(i.muted))
                 .child(label(email, i.emphasis).truncate())
         }
         sec => label(format!("Settings · {}", sec.title()), i.muted).grow(1.0).min_w(0.0).truncate(),
     };
     let filter_box = row()
-        .w(236.0)
+        .w(filter_w)
         .shrink_by(0.0)
         .h(26.0)
         .px(8.0)
@@ -1008,7 +1017,7 @@ pub fn view(s: &AppState, i: &Ink) -> El {
                 .single_line()
                 .key("settings-filter")
                 .label("Filter settings")
-                .placeholder("Filter settings", i.icon)
+                .placeholder("Filter settings", i.muted)
                 .caret_color(i.accent)
                 .color(i.ink)
                 .grow(1.0)
@@ -1044,7 +1053,7 @@ pub fn view(s: &AppState, i: &Ink) -> El {
         .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
         .window_drag()
         .child(
-            row().w(240.0).h_full().pl(16.0).pr(10.0).justify_end().center_y().border_sides([0.0, 1.0, 0.0, 0.0], i.border).child(
+            row().w(sb_w).h_full().pl(16.0).pr(10.0).justify_end().center_y().border_sides([0.0, 1.0, 0.0, 0.0], i.border).child(
                 row()
                     .key("settings-back")
                     .role("button")
@@ -1078,7 +1087,7 @@ pub fn view(s: &AppState, i: &Ink) -> El {
             .w_full()
             .items_center()
             .py(if st.section == Section::Notifications { 16.0 } else { 22.0 })
-            .px(40.0)
+            .px(content_px)
             .child(crate::motion::pane_in(content.key(pane_key))),
     );
 
@@ -1095,14 +1104,14 @@ pub fn view(s: &AppState, i: &Ink) -> El {
         .child(
             row()
                 .grow(1.0)
-                .min_w(200.0)
+                .min_w(0.0)
                 .gap(6.0)
                 .center_y()
                 .child(el().size(6.0, 6.0).shrink_by(0.0).radius(3.0).fill(dot_color))
                 .child(text(left_text).font(mono(size::XS)).color(if dot_color == i.warning { i.warning } else { i.muted }).truncate()),
         )
         .child(text(center_text).font(mono(size::XS)).color(i.muted).truncate())
-        .child(row().grow(1.0).min_w(200.0).justify_end().child(text(right_text).font(mono(size::XS)).color(i.muted).truncate()));
+        .child(row().grow(1.0).min_w(0.0).justify_end().child(text(right_text).font(mono(size::XS)).color(i.muted).truncate()));
 
     let mut shell = col()
         .key("settings")
@@ -1111,7 +1120,7 @@ pub fn view(s: &AppState, i: &Ink) -> El {
         .fill(i.bg)
         .on_key(keys)
         .child(top)
-        .child(row().w_full().grow(1.0).min_h(0.0).child(sidebar(s, i)).child(main))
+        .child(row().w_full().grow(1.0).min_h(0.0).child(sidebar(s, i, sb_w)).child(main))
         .child(status);
 
     if let Some(id) = &st.confirm_remove_account {

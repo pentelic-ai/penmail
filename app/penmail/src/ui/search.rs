@@ -166,7 +166,7 @@ fn suggest_screen(s: &AppState, i: &Ink) -> El {
         .single_line()
         .key("search")
         .label("Search mail")
-        .placeholder("Search messages, people, or type an operator (from:, in:, has:)…", i.icon)
+        .placeholder("Search messages, people, or type an operator (from:, in:, has:)…", i.muted)
         .caret_color(i.accent)
         .color(i.ink)
         .grow(1.0)
@@ -702,7 +702,7 @@ fn results_screen(s: &AppState, i: &Ink) -> El {
         .single_line()
         .key("search")
         .label("Search mail")
-        .placeholder("Add keyword or operator…", i.icon)
+        .placeholder("Add keyword or operator…", i.muted)
         .caret_color(i.accent)
         .color(i.ink)
         .grow(1.0)
@@ -721,7 +721,7 @@ fn results_screen(s: &AppState, i: &Ink) -> El {
                 .center_y()
                 .on_press_tx(|_: &mut AppState, tx: &mut Tx| tx.focus("search", false))
                 .child(el().w(1.5).h(15.0).fill(i.accent))
-                .child(text("Add keyword or operator…").font(sans(size::SM, 400.0)).color(i.icon).truncate())
+                .child(text("Add keyword or operator…").font(sans(size::SM, 400.0)).color(i.muted).truncate())
                 .child(input.w(1.0)),
         );
     } else {
@@ -1039,7 +1039,7 @@ fn grouped_results_col(s: &AppState, i: &Ink, terms: &[String], now: i64) -> El 
                         .child(icon(&icons::PAPERCLIP, 12.0).color(if on { i.accent } else { i.icon }))
                         .child(text(fname).font(mono(size::XS)).color(if on { i.emphasis } else { i.muted }).truncate())
                         .child(el().grow(1.0))
-                        .child(text(fsize).font(mono(size::XS)).color(if on { i.muted } else { i.icon })),
+                        .child(text(fsize).font(mono(size::XS)).color(if on { i.text } else { i.muted })),
                 );
             }
             // 2px left account hue rule (accent when selected).

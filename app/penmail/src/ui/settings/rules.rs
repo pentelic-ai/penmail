@@ -80,7 +80,8 @@ pub(super) fn rules(s: &AppState, i: &Ink) -> El {
     let used = all.iter().filter(|r| r.rule.enabled && r.placement.at_provider()).count() as u32;
     let limit = s.me.as_ref().and_then(|m| m.plan_limits.provider_rules);
     let chips = row()
-        .gap(6.0)
+        .gaps(6.0, 6.0)
+        .flex_wrap()
         .child(
             chip(i, "All", Some(all.len() as u32), false, st.filter == RuleFilter::All).key("rf-all").on_press(set_filter(RuleFilter::All)),
         )
@@ -244,7 +245,7 @@ pub(super) fn rules(s: &AppState, i: &Ink) -> El {
             "Penmail installs each rule as your provider's own, so it runs 24/7 even when your Mac is asleep.",
             header_actions,
         ))
-        .child(row().w_full().pt(20.0).gap(16.0).justify_between().items_end().child(chips).child(lim.w(300.0)));
+        .child(row().w_full().pt(20.0).gaps(12.0, 16.0).justify_between().items_end().flex_wrap().child(chips).child(lim.w(288.0)));
     if st.loaded.apply_rules.running {
         let ar = &st.loaded.apply_rules;
         let frac = if ar.total == 0 { 0.0 } else { ar.scanned as f32 / ar.total as f32 };
@@ -406,7 +407,7 @@ fn rule_form(s: &AppState, i: &Ink, f: &crate::settings::RuleForm) -> El {
             .single_line()
             .key(key)
             .label(ph)
-            .placeholder(ph, i.icon)
+            .placeholder(ph, i.muted)
             .caret_color(i.accent)
             .color(i.ink)
             .w(320.0)

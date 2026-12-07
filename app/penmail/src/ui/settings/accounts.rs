@@ -217,11 +217,13 @@ pub(super) fn accounts(s: &AppState, i: &Ink) -> El {
             (i.success, format!("Synced · {} messages", format_count(msgs)), i.muted)
         };
         let mut status_col = row()
-            .w(232.0)
+            .grow(1.0)
+            .min_w(0.0)
+            .max_w(232.0)
             .gap(8.0)
             .center_y()
-            .child(el().size(6.0, 6.0).radius(3.0).fill(sdot))
-            .child(text(stext).font(mono(size::XS)).color(scolor).truncate());
+            .child(el().size(6.0, 6.0).shrink_by(0.0).radius(3.0).fill(sdot))
+            .child(text(stext).font(mono(size::XS)).color(scolor).grow(1.0).min_w(0.0).truncate());
         if let Some(u) = unreachable {
             status_col = status_col.help(u.tooltip(s.now_secs()));
         }

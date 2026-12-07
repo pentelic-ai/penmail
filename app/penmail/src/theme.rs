@@ -176,8 +176,8 @@ impl Ink {
             accent: c("#3B5CF6"),
             accent_soft: c("#3B5CF6").alpha(0.08),
             on_accent: c("#FFFFFF"),
-            success: c("#1F8A4C"),
-            warning: c("#A86B00"),
+            success: c("#1B7A43"),
+            warning: c("#9A6200"),
             danger: c("#D0372A"),
             scrim: c("#0C0C0C").alpha(0.24),
             shadow: Color::BLACK.alpha(0.10),
@@ -189,10 +189,31 @@ impl Ink {
         if dark { Self::dark() } else { Self::light() }
     }
 
+    /// Applies macOS Increase Contrast (`NSWorkspace.accessibilityDisplayShouldIncreaseContrast`,
+    /// surfaced via Rune's `Cx::system_increased_contrast`): borders promote to `border_strong`,
+    /// muted text promotes to `text`, and quiet icons promote to `muted`.
+    pub fn with_increased_contrast(self, increased: bool) -> Self {
+        if !increased {
+            return self;
+        }
+        Self { border: self.border_strong, icon: self.muted, muted: self.text, ..self }
+    }
+
+    /// Resolves dark/light theme plus system Increase Contrast.
+    pub fn resolve(dark: bool, increased_contrast: bool) -> Self {
+        Self::for_dark(dark).with_increased_contrast(increased_contrast)
+    }
+
     /// Whether this palette is the dark theme.
     pub fn is_dark(&self) -> bool {
         self.bg.r < 0.5
     }
+}
+
+/// Whether Increase Contrast is active from the OS or the headless test override
+/// (`PENMAIL_INCREASE_CONTRAST=1`, in addition to Rune's `RUNE_INCREASE_CONTRAST=1`).
+pub fn effective_increased_contrast(system_increased: bool) -> bool {
+    system_increased || std::env::var_os("PENMAIL_INCREASE_CONTRAST").is_some_and(|v| v != "0" && !v.is_empty())
 }
 
 /// The default (dark) palette. Prefer [`Ink::for_dark`] or [`Appearance::ink`] in views.
@@ -350,8 +371,8 @@ mod tests {
         assert_eq!(i.accent, c("#3B5CF6"));
         assert_eq!(i.accent_soft, c("#3B5CF6").alpha(0.08));
         assert_eq!(i.on_accent, c("#FFFFFF"));
-        assert_eq!(i.success, c("#1F8A4C"));
-        assert_eq!(i.warning, c("#A86B00"));
+        assert_eq!(i.success, c("#1B7A43"));
+        assert_eq!(i.warning, c("#9A6200"));
         assert_eq!(i.danger, c("#D0372A"));
         assert_eq!(i.scrim, c("#0C0C0C").alpha(0.24));
         assert_eq!(i.shadow, Color::BLACK.alpha(0.10));
@@ -375,5 +396,56 @@ mod tests {
         assert_eq!(parse_appearance_args(["penmail", "--scene", "inbox", "--appearance", "light"]), Some(Appearance::Light));
         assert_eq!(parse_appearance_args(["penmail", "--appearance=dark"]), Some(Appearance::Dark));
         assert_eq!(parse_appearance_args(["penmail", "--scene", "inbox"]), None);
+    }
+
+    fn contrast_ratio(a: Color, b: Color) -> f32 {
+        // Rune `Color` components are already in linear light.
+        let lum = |c: Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+        let (hi, lo) = {
+            let (la, lb) = (lum(a), lum(b));
+            if la >= lb { (la, lb) } else { (lb, la) }
+        };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn every_text_token_meets_wcag_aa_on_all_surfaces() {
+        for (name, palette) in [
+            ("dark", Ink::dark()),
+            ("light", Ink::light()),
+            ("dark-hc", Ink::dark().with_increased_contrast(true)),
+            ("light-hc", Ink::light().with_increased_contrast(true)),
+        ] {
+            let surfaces = [("bg", palette.bg), ("surface", palette.surface), ("subtle", palette.subtle)];
+            let text_colors = [
+                ("muted", palette.muted),
+                ("text", palette.text),
+                ("emphasis", palette.emphasis),
+                ("ink", palette.ink),
+                ("accent", palette.accent),
+                ("success", palette.success),
+                ("warning", palette.warning),
+                ("danger", palette.danger),
+            ];
+            for (fg_name, fg) in text_colors {
+                for (bg_name, bg) in surfaces {
+                    let ratio = contrast_ratio(fg, bg);
+                    assert!(ratio >= 4.5, "{name}: text token `{fg_name}` on `{bg_name}` has contrast {ratio:.2}:1 (< 4.5:1)");
+                }
+            }
+            let on_ink_ratio = contrast_ratio(palette.on_ink, palette.ink);
+            assert!(on_ink_ratio >= 4.5, "{name}: on_ink on ink has contrast {on_ink_ratio:.2}:1 (< 4.5:1)");
+        }
+    }
+
+    #[test]
+    fn increased_contrast_promotes_borders_and_muted_text() {
+        for base in [Ink::dark(), Ink::light()] {
+            let hc = base.with_increased_contrast(true);
+            assert_eq!(hc.border, base.border_strong);
+            assert_eq!(hc.muted, base.text);
+            assert_eq!(hc.is_dark(), base.is_dark());
+            assert_eq!(base.with_increased_contrast(false), base);
+        }
     }
 }

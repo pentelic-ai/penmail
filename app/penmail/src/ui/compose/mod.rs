@@ -47,7 +47,10 @@ pub fn standalone_window_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     if std::env::var_os("PENMAIL_REDUCE_MOTION").is_some() {
         cx.reduced_motion(true);
     }
-    let i = Ink::for_dark(s.effective_dark(cx.system_dark()));
+    let zoom = s.effective_zoom(cx.system_text_scale());
+    cx.zoom(zoom);
+    let increased_contrast = crate::theme::effective_increased_contrast(cx.system_increased_contrast());
+    let i = Ink::resolve(s.effective_dark(cx.system_dark()), increased_contrast);
     cx.help_look(crate::ui::tooltip::look(&i, false));
     let Some(c) = s.compose.as_ref() else {
         return col().w_full().h_full().fill(i.bg);
@@ -367,25 +370,42 @@ pub fn toast(s: &AppState, i: &Ink) -> Option<El> {
                     .on_press(|s: &mut AppState| s.outcome = None)
                     .child(icon(&icons::CLOSE, 12.0).color(i.icon)),
             ),
-        Outcome::Failed { from, error } => row()
-            .key("failed-toast")
-            .role("alert")
-            .label(format!("Couldn't send from {from}: {error}"))
-            .max_w(720.0)
-            .min_h(40.0)
-            .pl(16.0)
-            .pr(12.0)
-            .py(6.0)
-            .gap(12.0)
-            .center_y()
-            .fill(i.surface)
-            .border(1.0, i.danger)
-            .shadow(12.0, 32.0, i.shadow)
-            .enter(motion::rise(8.0), motion::PANE)
-            .child(icon(&icons::ALERT, 14.0).color(i.danger))
-            .child(text(format!("Couldn't send from {from}: {error}")).font(sans(size::SM, 400.0)).color(i.emphasis).truncate())
-            .child(ui_parts::button(i, "retry-send", "Open draft", None, Tone::Danger, Size::Sm).on_press(AppState::retry_failed))
-            .child(
+        Outcome::Failed { from, error } => {
+            let acct = s.accounts.iter().find(|a| a.email.eq_ignore_ascii_case(from));
+            let provider = acct.map(crate::system::provider_short_name);
+            let friendly = crate::system::friendly_provider_error(provider.as_deref(), error);
+            let reconnect_id = friendly.reconnect.then(|| acct.map(|a| a.id.clone())).flatten();
+            let mut bar = row()
+                .key("failed-toast")
+                .role("alert")
+                .label(friendly.summary.clone())
+                .max_w(720.0)
+                .min_h(40.0)
+                .pl(16.0)
+                .pr(12.0)
+                .py(6.0)
+                .gap(10.0)
+                .center_y()
+                .fill(i.surface)
+                .border(1.0, i.danger)
+                .shadow(12.0, 32.0, i.shadow)
+                .enter(motion::rise(8.0), motion::PANE)
+                .child(icon(&icons::ALERT, 14.0).color(i.danger))
+                .child(text(friendly.summary).font(sans(size::SM, 400.0)).color(i.emphasis).min_w(0.0).truncate());
+            if let Some(aid) = reconnect_id {
+                bar = bar
+                    .child(ui_parts::button(i, "failed-toast-reconnect", "Reconnect", None, Tone::Danger, Size::Sm).on_press(
+                        move |s: &mut AppState| {
+                            s.outcome = None;
+                            s.open_reauth(&aid);
+                        },
+                    ))
+                    .child(ui_parts::button(i, "retry-send", "Open draft", None, Tone::Ghost, Size::Sm).on_press(AppState::retry_failed));
+            } else {
+                bar = bar
+                    .child(ui_parts::button(i, "retry-send", "Open draft", None, Tone::Danger, Size::Sm).on_press(AppState::retry_failed));
+            }
+            bar.child(
                 row()
                     .key("dismiss-toast")
                     .role("button")
@@ -397,7 +417,8 @@ pub fn toast(s: &AppState, i: &Ink) -> Option<El> {
                     .hover_fill(i.hover)
                     .on_press(|s: &mut AppState| s.outcome = None)
                     .child(icon(&icons::CLOSE, 12.0).color(i.icon)),
-            ),
+            )
+        }
     };
     Some(row().pin(Some(left_pin), None, Some(0.0), Some(bottom)).justify_center().child(card))
 }

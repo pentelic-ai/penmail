@@ -166,7 +166,7 @@ fn compose_body_shell(s: &AppState, i: &Ink, c: &Compose, native_chrome: bool) -
                 .single_line()
                 .key("compose-subject")
                 .label("Subject")
-                .placeholder("Add a subject", i.icon)
+                .placeholder("Add a subject", i.muted)
                 .caret_color(i.accent)
                 .color(i.ink)
                 .grow(1.0)
@@ -196,7 +196,7 @@ fn compose_body_shell(s: &AppState, i: &Ink, c: &Compose, native_chrome: bool) -
                     .fill(i.subtle)
                     .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
                     .child(text("Raw markdown").font(LABEL).text_case(TextCase::Uppercase).color(i.muted))
-                    .child(text(format!("UTF-8 · {lines} line{}", if lines == 1 { "" } else { "s" })).font(mono(size::XS)).color(i.icon)),
+                    .child(text(format!("UTF-8 · {lines} line{}", if lines == 1 { "" } else { "s" })).font(mono(size::XS)).color(i.muted)),
             )
             .child(
                 col().w_full().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).child(
@@ -205,7 +205,7 @@ fn compose_body_shell(s: &AppState, i: &Ink, c: &Compose, native_chrome: bool) -
                             text_input(&c.body, mono(size::SM).lh(19.0))
                                 .key("compose-body")
                                 .label("Raw markdown body")
-                                .placeholder("## Heading\n\nWrite Markdown here...", i.icon)
+                                .placeholder("## Heading\n\nWrite Markdown here...", i.muted)
                                 .caret_color(i.accent)
                                 .color(i.emphasis)
                                 .w_full()
@@ -237,7 +237,7 @@ fn compose_body_shell(s: &AppState, i: &Ink, c: &Compose, native_chrome: bool) -
                     .fill(i.subtle)
                     .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
                     .child(text("Live preview").font(LABEL).text_case(TextCase::Uppercase).color(i.muted))
-                    .child(text("HTML + Plaintext").font(mono(size::XS)).color(i.icon)),
+                    .child(text("HTML + Plaintext").font(mono(size::XS)).color(i.muted)),
             )
             .child(markdown_preview(i, &c.body.text));
 
@@ -249,7 +249,7 @@ fn compose_body_shell(s: &AppState, i: &Ink, c: &Compose, native_chrome: bool) -
                     text_input(&c.body, mono(size::SM).lh(20.0))
                         .key("compose-body")
                         .label("Raw markdown body")
-                        .placeholder("## Heading\n\nWrite Markdown here...", i.icon)
+                        .placeholder("## Heading\n\nWrite Markdown here...", i.muted)
                         .caret_color(i.accent)
                         .color(i.emphasis)
                         .w_full()
@@ -268,7 +268,7 @@ fn compose_body_shell(s: &AppState, i: &Ink, c: &Compose, native_chrome: bool) -
             text_input(&c.body, sans(size::BASE, 400.0).lh(25.0))
                 .key("compose-body")
                 .label("Message body")
-                .placeholder("Write a message, or press ; to insert a template", i.icon)
+                .placeholder("Write a message, or press ; to insert a template", i.muted)
                 .caret_color(i.accent)
                 .color(i.emphasis)
                 .w_full()
@@ -411,7 +411,7 @@ pub fn focus_canvas(s: &AppState, i: &Ink, c: &Compose) -> El {
             .single_line()
             .key("compose-subject")
             .label("Subject")
-            .placeholder("Add a subject", i.icon)
+            .placeholder("Add a subject", i.muted)
             .caret_color(i.accent)
             .color(i.ink)
             .w_full()
@@ -423,7 +423,7 @@ pub fn focus_canvas(s: &AppState, i: &Ink, c: &Compose) -> El {
         text_input(&c.body, sans(size::BASE, 400.0).lh(26.0))
             .key("compose-body")
             .label("Message body")
-            .placeholder("Write a message...", i.icon)
+            .placeholder("Write a message...", i.muted)
             .caret_color(i.accent)
             .color(i.emphasis)
             .w_full()
@@ -453,7 +453,7 @@ pub fn focus_canvas(s: &AppState, i: &Ink, c: &Compose) -> El {
                         .gap(3.0)
                         .transition(rune::Transition::roll(in_edge))
                         .transition_motion(motion::out(motion::ROW), motion::out(motion::ROW))
-                        .child(text("--").font(mono(size::XS)).color(i.icon))
+                        .child(text("--").font(mono(size::XS)).color(i.muted))
                         .child(text(sig_first).font(sans(size::SM, 400.0)).color(i.text))
                         .child(text(sig_rest).font(mono(size::XS)).color(i.muted)),
                 ),
@@ -673,7 +673,7 @@ pub fn send_states_board(s: &AppState, i: &Ink) -> El {
                             .child(text(num.to_owned()).font(LABEL).color(num_color))
                             .child(text(format!("· {title}")).font(LABEL).text_case(TextCase::Uppercase).color(i.muted)),
                     )
-                    .child(text(timing.to_owned()).font(mono(size::XS)).color(i.icon)),
+                    .child(text(timing.to_owned()).font(mono(size::XS)).color(i.muted)),
             )
             .child(stage)
             .child(
@@ -917,7 +917,7 @@ pub fn send_states_board(s: &AppState, i: &Ink) -> El {
                 .center_y()
                 .child(parts::dot(i.warning, Some(motion::PULSE_QUEUE)).key("ss-08-dot"))
                 .child(text("Will send when online").font(sans(size::SM, 400.0)).color(i.emphasis))
-                .child(text("· Outbox").font(mono(size::XS)).color(i.icon)),
+                .child(text("· Outbox").font(mono(size::XS)).color(i.muted)),
             row().gap(10.0).center_y().child(text("offline").font(mono(size::XS)).color(i.warning)).child(parts::button(
                 i,
                 "ss-08-queue",
@@ -1017,7 +1017,7 @@ pub fn send_states_board(s: &AppState, i: &Ink) -> El {
                         .py(6.0)
                         .px(12.0)
                         .gap(2.0)
-                        .child(text("Easing").font(LABEL).text_case(TextCase::Uppercase).color(i.icon))
+                        .child(text("Easing").font(LABEL).text_case(TextCase::Uppercase).color(i.muted))
                         .child(text("cubic-bezier(0.32, 0.72, 0, 1)").font(mono(size::XS)).color(i.emphasis)),
                 )
                 .child(
@@ -1026,7 +1026,7 @@ pub fn send_states_board(s: &AppState, i: &Ink) -> El {
                         .px(12.0)
                         .gap(2.0)
                         .border_sides([0.0, 0.0, 0.0, 1.0], i.border)
-                        .child(text("Timing").font(LABEL).text_case(TextCase::Uppercase).color(i.icon))
+                        .child(text("Timing").font(LABEL).text_case(TextCase::Uppercase).color(i.muted))
                         .child(text("120ms press · 180ms morph · 240ms toast").font(mono(size::XS)).color(i.emphasis)),
                 )
                 .child(
@@ -1035,7 +1035,7 @@ pub fn send_states_board(s: &AppState, i: &Ink) -> El {
                         .px(12.0)
                         .gap(2.0)
                         .border_sides([0.0, 0.0, 0.0, 1.0], i.border)
-                        .child(text("Reduced motion").font(LABEL).text_case(TextCase::Uppercase).color(i.icon))
+                        .child(text("Reduced motion").font(LABEL).text_case(TextCase::Uppercase).color(i.muted))
                         .child(text("crossfade only · 0px shift").font(mono(size::XS)).color(i.emphasis)),
                 ),
         );

@@ -89,10 +89,11 @@ pub fn document_with_options(body_html: &str, opts: DocumentOptions) -> String {
     };
     format!(
         "<!doctype html><html><head><meta charset=\"utf-8\">\
+<title>Message body</title>\
 <meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\">\
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
 <meta name=\"color-scheme\" content=\"{scheme}\">\
-<style>{css}</style></head><body>{body_html}</body></html>"
+<style>{css}</style></head><body role=\"document\" aria-label=\"Message body\">{body_html}</body></html>"
     )
 }
 

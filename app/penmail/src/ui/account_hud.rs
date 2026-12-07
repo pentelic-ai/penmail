@@ -157,9 +157,9 @@ pub fn hud(s: &AppState, i: &Ink) -> El {
                         .child(row().gap(3.0).child(kbd_cap(i, "↑", false, 20.0)).child(kbd_cap(i, "↓", false, 20.0)))
                         .child(text("move").font(mono(size::XS)).color(i.muted)),
                 )
-                .child(text("·").font(mono(size::XS)).color(i.border_strong))
+                .child(text("·").font(mono(size::XS)).color(i.muted))
                 .child(foot_item("↵", "open"))
-                .child(text("·").font(mono(size::XS)).color(i.border_strong))
+                .child(text("·").font(mono(size::XS)).color(i.muted))
                 .child(
                     row()
                         .gap(5.0)

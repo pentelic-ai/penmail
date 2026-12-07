@@ -462,6 +462,202 @@ pub fn provider_short_name(account: &Account) -> String {
     }
 }
 
+/// Plain-language mapping of a provider/transport error with whether a `Reconnect` action applies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FriendlyError {
+    pub summary: String,
+    pub reconnect: bool,
+    pub code: Option<String>,
+}
+
+fn extract_error_code(lc: &str) -> Option<String> {
+    for code in ["535", "530", "550", "552", "554", "421", "450", "451", "452", "401", "403", "429", "500", "502", "503", "504"] {
+        if lc.contains(code) {
+            return Some(code.to_owned());
+        }
+    }
+    None
+}
+
+/// Maps raw SMTP, IMAP, HTTP, TLS, or network provider errors into calm plain English and flags
+/// whether the user should be offered a `Reconnect` action.
+pub fn friendly_provider_error(provider: Option<&str>, raw: &str) -> FriendlyError {
+    let who = provider.map(str::trim).filter(|p| !p.is_empty()).unwrap_or("Your mail provider");
+    let lc = raw.to_ascii_lowercase();
+    let code = extract_error_code(&lc);
+    let is_resend = who.eq_ignore_ascii_case("Resend") || lc.contains("api key");
+
+    if lc.contains("535")
+        || lc.contains("5.7.8")
+        || lc.contains("5.7.3")
+        || lc.contains("authentication failed")
+        || lc.contains("authenticationfailed")
+        || lc.contains("invalid credentials")
+        || lc.contains("wrong password")
+        || lc.contains("bad username")
+        || lc.contains("app password")
+        || lc.contains("app-specific password")
+    {
+        let summary = if is_resend {
+            format!("{who} rejected your API key. Reconnect to keep syncing and sending.")
+        } else {
+            format!("{who} rejected your sign-in. Reconnect to keep syncing and sending.")
+        };
+        return FriendlyError { summary, reconnect: true, code };
+    }
+
+    if lc.contains("401")
+        || lc.contains("403")
+        || lc.contains("invalid_grant")
+        || lc.contains("unauthorized")
+        || lc.contains("token expired")
+        || lc.contains("token revoked")
+        || lc.contains("session expired")
+        || lc.contains("no credentials")
+        || lc.contains("access denied")
+        || lc.contains("re-auth")
+        || lc.contains("reauth")
+        || lc.contains("sign in required")
+        || lc.contains("sign-in required")
+        || (lc.contains("expired") && (lc.contains("auth") || lc.contains("token") || lc.contains("session")))
+    {
+        let summary = if is_resend {
+            format!("{who} rejected your API key. Reconnect to resume.")
+        } else {
+            format!("{who} session expired. Reconnect to resume.")
+        };
+        return FriendlyError { summary, reconnect: true, code };
+    }
+
+    if lc.contains("530") || lc.contains("authentication required") || lc.contains("must issue a starttls") {
+        return FriendlyError { summary: format!("{who} requires sign-in. Reconnect to continue."), reconnect: true, code };
+    }
+
+    if lc.contains("429")
+        || lc.contains("rate limit")
+        || lc.contains("rate-limit")
+        || lc.contains("too many requests")
+        || lc.contains("throttl")
+    {
+        return FriendlyError {
+            summary: format!("{who} paused requests for a moment. We'll retry automatically."),
+            reconnect: false,
+            code,
+        };
+    }
+
+    if lc.contains("550")
+        || lc.contains("5.1.1")
+        || lc.contains("user unknown")
+        || lc.contains("no such user")
+        || lc.contains("mailbox unavailable")
+        || lc.contains("recipient rejected")
+        || lc.contains("does not exist")
+        || lc.contains("invalid recipient")
+    {
+        return FriendlyError {
+            summary: "The recipient address wasn't found. Check the address and try again.".into(),
+            reconnect: false,
+            code,
+        };
+    }
+
+    if lc.contains("552")
+        || lc.contains("5.2.2")
+        || lc.contains("5.3.4")
+        || lc.contains("too large")
+        || lc.contains("message size")
+        || lc.contains("exceeds maximum")
+        || lc.contains("mailbox full")
+        || lc.contains("over quota")
+    {
+        return FriendlyError { summary: "This message is too large or the recipient's mailbox is full.".into(), reconnect: false, code };
+    }
+
+    if lc.contains("554")
+        || lc.contains("5.7.1")
+        || lc.contains("relay")
+        || lc.contains("rejected")
+        || lc.contains("spam")
+        || lc.contains("policy")
+    {
+        return FriendlyError {
+            summary: format!("{who} refused to deliver this message. Check the recipients and try again."),
+            reconnect: false,
+            code,
+        };
+    }
+
+    if lc.contains("421")
+        || lc.contains("450")
+        || lc.contains("451")
+        || lc.contains("452")
+        || lc.contains("temporarily")
+        || lc.contains("try again later")
+    {
+        return FriendlyError { summary: format!("{who} is temporarily busy. Try again in a moment."), reconnect: false, code };
+    }
+
+    if lc.contains("certificate") || lc.contains("tls") || lc.contains("ssl") || lc.contains("x509") || lc.contains("self-signed") {
+        return FriendlyError {
+            summary: format!("{who} presented an untrusted security certificate. Reconnect to review."),
+            reconnect: true,
+            code,
+        };
+    }
+
+    if lc.contains("timed out") || lc.contains("timeout") {
+        return FriendlyError {
+            summary: format!("{who} took too long to respond. Check your connection and try again."),
+            reconnect: false,
+            code,
+        };
+    }
+
+    if lc.contains("connection refused")
+        || lc.contains("connection reset")
+        || lc.contains("broken pipe")
+        || lc.contains("dns")
+        || lc.contains("unreachable")
+        || lc.contains("network")
+        || lc.contains("offline")
+        || lc.contains("unexpected eof")
+    {
+        return FriendlyError { summary: format!("Couldn't reach {who}. Check your connection and try again."), reconnect: false, code };
+    }
+
+    if lc.contains("500")
+        || lc.contains("502")
+        || lc.contains("503")
+        || lc.contains("504")
+        || lc.contains("internal server error")
+        || lc.contains("bad gateway")
+        || lc.contains("service unavailable")
+        || lc.contains("gateway timeout")
+    {
+        return FriendlyError { summary: format!("{who} is having a temporary outage. Try again in a moment."), reconnect: false, code };
+    }
+
+    let mut cleaned = raw.trim();
+    for prefix in
+        ["SMTP:", "smtp:", "IMAP:", "imap:", "JMAP:", "jmap:", "HTTP:", "http:", "Graph:", "Resend:", "network:", "Error:", "error:"]
+    {
+        if let Some(rest) = cleaned.strip_prefix(prefix) {
+            cleaned = rest.trim();
+        }
+    }
+    if cleaned.is_empty() {
+        FriendlyError { summary: format!("{who} returned an unexpected error. Try again in a moment."), reconnect: false, code }
+    } else {
+        let mut chars = cleaned.chars();
+        let summary = match chars.next() {
+            Some(c) => format!("{}{}", c.to_uppercase(), chars.as_str()),
+            None => format!("{who} returned an unexpected error."),
+        };
+        FriendlyError { summary, reconnect: false, code }
+    }
+}
+
 /// Per-identity attachment size limit in MB (`states-05` #03, hook for Package C).
 #[allow(dead_code)]
 pub fn attachment_limit_mb(provider: ProviderKind, host_or_email: &str) -> u32 {
@@ -697,7 +893,9 @@ impl AppState {
                 self.sys.disk_dismissed = false;
             }
             ErrorKind::SendFailed { response, .. } | ErrorKind::Other(response) => {
-                self.sync_error(&account.id, response);
+                let prov = provider_short_name(account);
+                let friendly = friendly_provider_error(Some(&prov), &response);
+                self.sync_error(&account.id, friendly.summary);
             }
         }
     }
@@ -780,14 +978,11 @@ impl AppState {
         if auth_error {
             self.record_sync_error(account, err);
         }
+        let friendly = friendly_provider_error(Some(&prov), &response);
         if let Some(c) = self.compose.as_mut()
             && c.id == draft_id
         {
-            c.send_state = SendState::Failed {
-                message: if auth_error { format!("SMTP auth failed on {} · {code}", account.email) } else { response.clone() },
-                code: Some(code),
-                is_auth: auth_error,
-            };
+            c.send_state = SendState::Failed { message: friendly.summary, code: Some(code), is_auth: auth_error || friendly.reconnect };
         }
         self.send_finished(draft_id, Outcome::Failed { from: account.email.clone(), error: response });
     }
@@ -1980,8 +2175,9 @@ pub fn scene_compose_failed(s: &mut AppState) {
         c.to = TextEdit::new("Sam Okafor <sam@oakline.example>");
         c.subject = TextEdit::new("Q4 renewal schedule");
         c.body = TextEdit::new("Hi Sam,\n\nSharing the updated schedule ahead of Monday.").with_return_inserts_newline(true);
-        c.send_state =
-            SendState::Failed { message: format!("SMTP auth failed on {} · 535", fm.email), code: Some("535".into()), is_auth: true };
+        let prov = provider_short_name(&fm);
+        let friendly = friendly_provider_error(Some(&prov), "SMTP: 535 authentication failed");
+        c.send_state = SendState::Failed { message: friendly.summary, code: Some("535".into()), is_auth: true };
     }
 }
 

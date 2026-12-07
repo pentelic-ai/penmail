@@ -112,34 +112,10 @@ pub enum SendState {
 }
 
 impl SendState {
-    /// Classifies a send error so auth failures offer a one-click Re-auth button alongside Retry.
-    pub fn failed_from_error(from: &str, err: &str) -> Self {
-        let lower = err.to_ascii_lowercase();
-        let is_auth = lower.contains("535")
-            || lower.contains("auth")
-            || lower.contains("401")
-            || lower.contains("credential")
-            || lower.contains("password")
-            || lower.contains("token")
-            || lower.contains("sign in");
-        let code = if lower.contains("535") {
-            Some("535".into())
-        } else if lower.contains("401") {
-            Some("401".into())
-        } else if lower.contains("429") {
-            Some("429".into())
-        } else {
-            None
-        };
-        let message = if is_auth && !err.contains(from) {
-            match &code {
-                Some(c) => format!("SMTP auth failed on {from} · {c}"),
-                None => format!("Authentication failed on {from}: {err}"),
-            }
-        } else {
-            err.to_owned()
-        };
-        Self::Failed { message, code, is_auth }
+    /// Classifies a send error into calm plain language so auth failures offer a one-click Reconnect action alongside Retry.
+    pub fn failed_from_error(_from: &str, err: &str) -> Self {
+        let friendly = crate::system::friendly_provider_error(None, err);
+        Self::Failed { message: friendly.summary, code: friendly.code, is_auth: friendly.reconnect }
     }
 }
 

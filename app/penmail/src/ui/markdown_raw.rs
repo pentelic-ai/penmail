@@ -136,7 +136,7 @@ pub fn highlight(raw: &str, i: &Ink) -> RawMarkdownStyle {
         }
 
         if is_horizontal_rule(trimmed) {
-            out.spans.push(Span::new(line_start, line_end).color(i.icon));
+            out.spans.push(Span::new(line_start, line_end).color(i.muted));
             idx += 1;
             continue;
         }
@@ -272,13 +272,13 @@ fn highlight_inline(slice: &str, base: usize, i: &Ink, base_color: Option<Color>
         {
             push_base(spans, base + plain_start, base + pos, base_color);
             // `[` dimmed
-            spans.push(Span::new(base + pos, base + pos + 1).color(i.icon));
+            spans.push(Span::new(base + pos, base + pos + 1).color(i.muted));
             // `label` in accent
             if pos + 1 < rb {
                 spans.push(Span::new(base + pos + 1, base + rb).color(i.accent));
             }
             // `](url)` dimmed
-            spans.push(Span::new(base + rb, base + rp + 1).color(i.icon));
+            spans.push(Span::new(base + rb, base + rp + 1).color(i.muted));
             pos = rp + 1;
             plain_start = pos;
             continue;
@@ -295,9 +295,9 @@ fn highlight_inline(slice: &str, base: usize, i: &Ink, base_color: Option<Color>
             let inner_start = pos + 2;
             let inner_end = inner_start + rel_end;
             let close_end = inner_end + 2;
-            spans.push(Span::new(base + pos, base + inner_start).color(i.icon));
+            spans.push(Span::new(base + pos, base + inner_start).color(i.muted));
             spans.push(Span::new(base + inner_start, base + inner_end).color(i.ink));
-            spans.push(Span::new(base + inner_end, base + close_end).color(i.icon));
+            spans.push(Span::new(base + inner_end, base + close_end).color(i.muted));
             pos = close_end;
             plain_start = pos;
             continue;
@@ -312,13 +312,13 @@ fn highlight_inline(slice: &str, base: usize, i: &Ink, base_color: Option<Color>
             let inner_start = pos + 1;
             let inner_end = inner_start + rel_end;
             let close_end = inner_end + 1;
-            spans.push(Span::new(base + pos, base + inner_start).color(i.icon));
+            spans.push(Span::new(base + pos, base + inner_start).color(i.muted));
             let mut inner = Span::new(base + inner_start, base + inner_end).italic();
             if let Some(c) = base_color {
                 inner = inner.color(c);
             }
             spans.push(inner);
-            spans.push(Span::new(base + inner_end, base + close_end).color(i.icon));
+            spans.push(Span::new(base + inner_end, base + close_end).color(i.muted));
             pos = close_end;
             plain_start = pos;
             continue;
@@ -449,7 +449,7 @@ mod tests {
         assert!(pairs.contains(&("-", Some(i.accent))));
         assert!(pairs.contains(&(">", Some(i.accent))));
         assert!(pairs.contains(&("hooks.harbor.example/v1", Some(i.accent))));
-        assert!(pairs.contains(&("](https://hooks.harbor.example/v1)", Some(i.icon))));
+        assert!(pairs.contains(&("](https://hooks.harbor.example/v1)", Some(i.muted))));
         assert_eq!(res.code_blocks.len(), 1);
         assert_eq!(res.code_blocks[0].line_count, 5);
         assert_eq!(res.line_fills.len(), 1);
@@ -463,11 +463,11 @@ mod tests {
         let res = highlight(raw, &i);
         let pairs = span_colors(raw, &res);
 
-        assert!(pairs.contains(&("**", Some(i.icon))));
+        assert!(pairs.contains(&("**", Some(i.muted))));
         assert!(pairs.contains(&("Alex Rivera", Some(i.ink))));
-        assert!(pairs.contains(&("[", Some(i.icon))));
+        assert!(pairs.contains(&("[", Some(i.muted))));
         assert!(pairs.contains(&("northwind.example", Some(i.accent))));
-        assert!(pairs.contains(&("](https://northwind.example)", Some(i.icon))));
+        assert!(pairs.contains(&("](https://northwind.example)", Some(i.muted))));
         assert!(pairs.contains(&("github.com/arivera", Some(i.accent))));
         assert!(pairs.contains(&("`+1 (555) 014-2890`", Some(i.accent))));
         assert!(res.code_blocks.is_empty());

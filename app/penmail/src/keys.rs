@@ -120,11 +120,15 @@ pub enum Command {
     DeselectAll,
     ExtendSelectionDown,
     ExtendSelectionUp,
+    // WP-8 accessibility additions (appended, never reordered):
+    TextSizeIncrease,
+    TextSizeDecrease,
+    TextSizeReset,
 }
 
 impl Command {
     /// Every command, for Settings > Keyboard and saved overrides (keyed by [`Command::id`]).
-    pub const ALL: [Command; 61] = [
+    pub const ALL: [Command; 64] = [
         Command::Archive,
         Command::Reply,
         Command::ReplyAll,
@@ -186,6 +190,9 @@ impl Command {
         Command::DeselectAll,
         Command::ExtendSelectionDown,
         Command::ExtendSelectionUp,
+        Command::TextSizeIncrease,
+        Command::TextSizeDecrease,
+        Command::TextSizeReset,
     ];
 
     pub fn from_id(id: &str) -> Option<Self> {
@@ -255,6 +262,9 @@ impl Command {
             Command::DeselectAll => "deselect-all",
             Command::ExtendSelectionDown => "extend-selection-down",
             Command::ExtendSelectionUp => "extend-selection-up",
+            Command::TextSizeIncrease => "text-size-increase",
+            Command::TextSizeDecrease => "text-size-decrease",
+            Command::TextSizeReset => "text-size-reset",
         }
     }
 
@@ -314,6 +324,9 @@ impl Command {
             Command::DeselectAll => "Deselect all",
             Command::ExtendSelectionDown => "Extend selection down",
             Command::ExtendSelectionUp => "Extend selection up",
+            Command::TextSizeIncrease => "Increase text size",
+            Command::TextSizeDecrease => "Decrease text size",
+            Command::TextSizeReset => "Reset text size",
         }
     }
 
@@ -373,6 +386,9 @@ impl Command {
             Command::DeselectAll => "Clear the active multi-selection",
             Command::ExtendSelectionDown => "Extend or shrink multi-select toward the next conversation",
             Command::ExtendSelectionUp => "Extend or shrink multi-select toward the previous conversation",
+            Command::TextSizeIncrease => "Scale UI and message text up by 10% (up to 150%)",
+            Command::TextSizeDecrease => "Scale UI and message text down by 10% (down to 90%)",
+            Command::TextSizeReset => "Reset UI and message text size back to 100%",
         }
     }
 
@@ -426,13 +442,20 @@ impl Command {
             | Command::ToggleShortcuts
             | Command::SyncAll
             | Command::ToggleTheme
-            | Command::ToggleSummary => Category::Penmail,
+            | Command::ToggleSummary
+            | Command::TextSizeIncrease
+            | Command::TextSizeDecrease
+            | Command::TextSizeReset => Category::Penmail,
         }
     }
 
     pub const fn scope(self) -> Scope {
         match self {
-            Command::OpenSettings | Command::ToggleTheme => Scope::Global,
+            Command::OpenSettings
+            | Command::ToggleTheme
+            | Command::TextSizeIncrease
+            | Command::TextSizeDecrease
+            | Command::TextSizeReset => Scope::Global,
             _ => Scope::Inbox,
         }
     }
@@ -665,6 +688,13 @@ pub const DEFAULT_BINDINGS: &[Entry] = &[
     Entry::new(Command::ExtendSelectionDown, Binding::plain('J')),
     Entry::new(Command::ExtendSelectionUp, Binding::shift_up()),
     Entry::new(Command::ExtendSelectionUp, Binding::plain('K')),
+    // WP-8 text size zoom (global):
+    Entry::new(Command::TextSizeIncrease, Binding::cmd('+')),
+    Entry::new(Command::TextSizeIncrease, Binding::cmd('=')),
+    Entry::new(Command::TextSizeIncrease, Binding::cmd_shift('=')),
+    Entry::new(Command::TextSizeIncrease, Binding::cmd_shift('+')),
+    Entry::new(Command::TextSizeDecrease, Binding::cmd('-')),
+    Entry::new(Command::TextSizeReset, Binding::cmd('0')),
 ];
 
 /// Superhuman-style preset: identical core triage with `h` snooze, `s` star, `g e` archive.
@@ -739,6 +769,13 @@ pub const SUPERHUMAN_BINDINGS: &[Entry] = &[
     Entry::new(Command::ExtendSelectionDown, Binding::plain('J')),
     Entry::new(Command::ExtendSelectionUp, Binding::shift_up()),
     Entry::new(Command::ExtendSelectionUp, Binding::plain('K')),
+    // WP-8 text size zoom (global):
+    Entry::new(Command::TextSizeIncrease, Binding::cmd('+')),
+    Entry::new(Command::TextSizeIncrease, Binding::cmd('=')),
+    Entry::new(Command::TextSizeIncrease, Binding::cmd_shift('=')),
+    Entry::new(Command::TextSizeIncrease, Binding::cmd_shift('+')),
+    Entry::new(Command::TextSizeDecrease, Binding::cmd('-')),
+    Entry::new(Command::TextSizeReset, Binding::cmd('0')),
 ];
 
 /// Gmail-style preset: `b` snoozes, `g b` goes to Snoozed, `g a` goes to Archive.
@@ -813,6 +850,13 @@ pub const GMAIL_BINDINGS: &[Entry] = &[
     Entry::new(Command::ExtendSelectionDown, Binding::plain('J')),
     Entry::new(Command::ExtendSelectionUp, Binding::shift_up()),
     Entry::new(Command::ExtendSelectionUp, Binding::plain('K')),
+    // WP-8 text size zoom (global):
+    Entry::new(Command::TextSizeIncrease, Binding::cmd('+')),
+    Entry::new(Command::TextSizeIncrease, Binding::cmd('=')),
+    Entry::new(Command::TextSizeIncrease, Binding::cmd_shift('=')),
+    Entry::new(Command::TextSizeIncrease, Binding::cmd_shift('+')),
+    Entry::new(Command::TextSizeDecrease, Binding::cmd('-')),
+    Entry::new(Command::TextSizeReset, Binding::cmd('0')),
 ];
 
 pub fn preset_entries(preset: Preset) -> &'static [Entry] {
@@ -1170,6 +1214,9 @@ pub fn execute(cmd: Command, s: &mut AppState, tx: &mut Tx) -> bool {
             }
             s.extend_bulk_select(-1);
         }
+        Command::TextSizeIncrease => s.increase_text_size(),
+        Command::TextSizeDecrease => s.decrease_text_size(),
+        Command::TextSizeReset => s.reset_text_size(),
     }
     true
 }
@@ -1211,6 +1258,21 @@ pub fn handle_with(keymap: &Keymap, s: &mut AppState, ev: &KeyEvent, tx: &mut Tx
     }
     if s.phase == Phase::Inbox
         && let Some(cmd) = keymap.lookup(ev, Scope::Global)
+    {
+        // At default 100 % text size in the main inbox, let ⌘0 fall through to OpenAccountHud.
+        let fallthrough_hud = cmd == Command::TextSizeReset
+            && s.text_scale_pct() == crate::settings::TEXT_SCALE_DEFAULT
+            && s.settings.is_none()
+            && s.compose.is_none()
+            && s.sheet.is_none()
+            && s.palette.is_none()
+            && s.account_hud.is_none();
+        if !fallthrough_hud {
+            return execute(cmd, s, tx);
+        }
+    } else if s.phase != Phase::Inbox
+        && let Some(cmd @ (Command::TextSizeIncrease | Command::TextSizeDecrease | Command::TextSizeReset)) =
+            keymap.lookup(ev, Scope::Global)
     {
         return execute(cmd, s, tx);
     }

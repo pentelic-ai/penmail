@@ -218,7 +218,7 @@ fn fmt_btn(i: &Ink, key: &str, title: &str, ic: &'static rune::Icon, snippet: &'
         .child(icon(ic, 14.0).color(i.muted))
 }
 
-pub(super) fn signatures(s: &AppState, i: &Ink) -> El {
+pub(super) fn signatures(s: &AppState, i: &Ink, narrow: bool) -> El {
     let Some(st) = &s.settings else { return el() };
     let active_sig =
         st.sig_selected.as_ref().and_then(|id| s.prefs.signatures.iter().find(|sg| &sg.id == id)).or_else(|| s.prefs.signatures.first());
@@ -302,7 +302,7 @@ pub(super) fn signatures(s: &AppState, i: &Ink) -> El {
     no_sig = no_sig.child(un_rows);
 
     let left_col = col()
-        .w(244.0)
+        .w(if narrow { 164.0 } else { 244.0 })
         .pr(10.0)
         .pb(14.0)
         .gap(16.0)
@@ -360,7 +360,8 @@ pub(super) fn signatures(s: &AppState, i: &Ink) -> El {
             .w_full()
             .justify_between()
             .center_y()
-            .gap(12.0)
+            .gaps(8.0, 12.0)
+            .flex_wrap()
             .child(
                 row()
                     .grow(1.0)
@@ -393,7 +394,7 @@ pub(super) fn signatures(s: &AppState, i: &Ink) -> El {
 
         let mut ln_col = col().w(20.0).gap(0.0).pt(12.0).pl(10.0);
         for n in 1..=line_count.max(3) {
-            ln_col = ln_col.child(text(n.to_string()).font(mono(size::XS).lh(20.0)).color(i.icon));
+            ln_col = ln_col.child(text(n.to_string()).font(mono(size::XS).lh(20.0)).color(i.muted));
         }
 
         let editor = col()
@@ -426,7 +427,7 @@ pub(super) fn signatures(s: &AppState, i: &Ink) -> El {
                     text_input(&st.sig_body, mono(size::XS).lh(20.0))
                         .key("sig-markdown-input")
                         .label("Signature markdown")
-                        .placeholder("**Your Name** · Role", i.icon)
+                        .placeholder("**Your Name** · Role", i.muted)
                         .caret_color(i.accent)
                         .color(i.emphasis)
                         .grow(1.0)
@@ -455,7 +456,7 @@ pub(super) fn signatures(s: &AppState, i: &Ink) -> El {
         // Build live rendered signature lines
         let mut rendered_sig = col().w_full().gap(4.0);
         if s.prefs.sig_delimiter {
-            rendered_sig = rendered_sig.child(text("--").font(mono(size::XS)).color(i.icon));
+            rendered_sig = rendered_sig.child(text("--").font(mono(size::XS)).color(i.muted));
         }
         for line in body_text.lines() {
             rendered_sig = rendered_sig.child(render_markdown_line(i, line));
@@ -466,7 +467,7 @@ pub(super) fn signatures(s: &AppState, i: &Ink) -> El {
             .pl(10.0)
             .gap(2.0)
             .border_sides([0.0, 0.0, 0.0, 2.0], i.border_strong)
-            .child(text("On Mon, Dec 5 at 8:47 AM, Jordan Lee wrote:").font(mono(size::XS)).color(i.icon))
+            .child(text("On Mon, Dec 5 at 8:47 AM, Jordan Lee wrote:").font(mono(size::XS)).color(i.muted))
             .child(
                 text("Thanks Alex, the two new hires start Monday. Could you set them up with the same permissions as Casey?")
                     .font(sans(size::XS, 400.0).lh(17.0))
@@ -500,12 +501,13 @@ pub(super) fn signatures(s: &AppState, i: &Ink) -> El {
                     .w_full()
                     .h(32.0)
                     .px(12.0)
+                    .gap(8.0)
                     .justify_between()
                     .center_y()
                     .fill(i.bg)
                     .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
-                    .child(label("WYSIWYG preview", i.emphasis))
-                    .child(text("Inter 14px · Dark & light safe").font(mono(size::XS)).color(i.muted)),
+                    .child(label("WYSIWYG preview", i.emphasis).shrink_by(0.0))
+                    .child(text("Inter 14px · Dark & light safe").font(mono(size::XS)).color(i.muted).min_w(0.0).truncate()),
             )
             .child(preview_body);
 

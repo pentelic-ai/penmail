@@ -51,6 +51,7 @@ type Scene = (&'static str, fn(&mut AppState));
 
 fn scenes() -> &'static [Scene] {
     &[
+        ("loading", |s| s.phase = Phase::Loading),
         ("welcome", |s| s.phase = Phase::Welcome),
         ("waiting", |s| {
             s.phase = Phase::Waiting;
@@ -1112,9 +1113,11 @@ fn main() -> std::process::ExitCode {
             })
             .on_frame_drawn(|rt| {
                 pm_render::reader::set_theme(reader_theme(rt.state.effective_dark(rt.env.system_dark)));
-                let clip = reader_state::compute_reader_clip(|k| rt.presented(k));
+                let z = rt.zoom();
+                pm_render::reader::set_zoom(z);
+                let clip = reader_state::compute_reader_clip(|k| rt.presented(k)).map(|v| v * z);
                 match rt.presented("reader-slot") {
-                    Some((r, _)) => pm_render::reader::set_frame(r, clip),
+                    Some((r, _)) => pm_render::reader::set_frame(r.map(|v| v * z), clip),
                     None => pm_render::reader::set_frame([0.0; 4], [0.0; 4]),
                 }
             });

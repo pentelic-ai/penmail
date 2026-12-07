@@ -30,6 +30,7 @@ pub struct MenuSignature {
     pub keep_menu_bar: bool,
     pub updater_linked: bool,
     pub preset: keys::Preset,
+    pub text_scale: u16,
 }
 
 impl MenuSignature {
@@ -69,6 +70,7 @@ impl MenuSignature {
             keep_menu_bar: s.macos.notify.keep_menu_bar_running,
             updater_linked,
             preset: s.keymap.preset(),
+            text_scale: s.text_scale_pct(),
         }
     }
 }
@@ -273,6 +275,28 @@ pub fn build_app_menus(keymap: &Keymap, sig: &MenuSignature) -> Vec<MenuItem<App
     items.push(with_key(
         MenuItem::with_action("Toggle Dark / Light Appearance", run_cmd(Command::ToggleTheme)).id("view-toggle-theme").menu("View"),
         sc(Command::ToggleTheme).or_else(|| accel("cmd+shift+l")),
+    ));
+    items.push(MenuItem::separator().menu("View"));
+    items.push(with_key(
+        MenuItem::new("Bigger Text", |s: &mut AppState, _| s.increase_text_size())
+            .id("view-text-size-inc")
+            .menu("View")
+            .enabled(sig.text_scale < settings::TEXT_SCALE_MAX),
+        accel("cmd+plus"),
+    ));
+    items.push(with_key(
+        MenuItem::new("Smaller Text", |s: &mut AppState, _| s.decrease_text_size())
+            .id("view-text-size-dec")
+            .menu("View")
+            .enabled(sig.text_scale > settings::TEXT_SCALE_MIN),
+        accel("cmd+minus"),
+    ));
+    items.push(with_key(
+        MenuItem::new("Actual Text Size", |s: &mut AppState, _| s.reset_text_size())
+            .id("view-text-size-reset")
+            .menu("View")
+            .enabled(sig.text_scale != settings::TEXT_SCALE_DEFAULT),
+        (sig.text_scale != settings::TEXT_SCALE_DEFAULT).then(|| accel("cmd+0")).flatten(),
     ));
     items.push(MenuItem::separator().menu("View"));
     items.push(MenuItem::with_action("Next Message", run_cmd(Command::NextMessage)).id("view-next").menu("View").enabled(inbox));

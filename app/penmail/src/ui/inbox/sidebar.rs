@@ -4,7 +4,7 @@
 
 use pm_core::{Account, MailboxRole};
 use pm_store::SmartView;
-use rune::{Align, Color, El, ScrollSpec, Side, Transition, col, el, icon, row, text};
+use rune::{Align, Color, El, Key, KeyEvent, ScrollSpec, Side, Transition, Tx, col, el, icon, row, text};
 
 use crate::icons;
 use crate::inbox_view::{RailHover, TreeNode, build_account_tree};
@@ -15,17 +15,18 @@ use crate::theme::{Ink, LABEL, account_hue, mono, sans, size};
 use crate::ui::parts::{self, ProgressSize, TagTone, account_dot, avatar, icon_button, kbd, label};
 use crate::ui::tooltip;
 
-use super::{RAIL_W, SIDEBAR_W};
+use super::RAIL_W;
 
 pub(super) fn side_item(i: &Ink, key: String, lead: El, label_text: &str, count: Option<u32>, active: bool, folder: Folder) -> El {
     let f_ctx = folder.clone();
     let lbl_ctx = label_text.to_owned();
     let mut r = row()
         .key(key)
-        .role("listitem")
+        .role("treeitem")
         .label(label_text)
         .focusable(true)
         .focus_selected(active)
+        .level(1)
         .h(30.0)
         .mx(8.0)
         .px(12.0)
@@ -69,7 +70,7 @@ fn section_accounts(s: &AppState, i: &Ink) -> El {
     } else if paused > 0 {
         i.warning
     } else {
-        i.icon
+        i.muted
     };
     let add_btn = tooltip::cmd(
         row()
@@ -81,7 +82,7 @@ fn section_accounts(s: &AppState, i: &Ink) -> El {
             .center()
             .hover_fill(i.hover)
             .on_press(AppState::open_add_account)
-            .child(icon(&icons::PLUS, 11.0).color(i.icon.alpha(0.55))),
+            .child(icon(&icons::PLUS, 11.0).color(i.icon)),
         &s.keymap,
         Command::AddMailbox,
     )
@@ -101,6 +102,7 @@ fn section_smart(s: &AppState, i: &Ink, count: usize) -> El {
             .role("button")
             .label("Smart views")
             .focusable(true)
+            .expanded(false)
             .w_full()
             .pt(14.0)
             .pb(4.0)
@@ -112,12 +114,14 @@ fn section_smart(s: &AppState, i: &Ink, count: usize) -> El {
             .on_press(|s: &mut AppState| s.inbox.smart_views_collapsed = false)
             .child(icon(&icons::CHEVRON_RIGHT, 12.0).color(i.icon))
             .child(label("Smart views", i.muted).grow(1.0))
-            .child(text(count.to_string()).font(LABEL).color(i.icon));
+            .child(text(count.to_string()).font(LABEL).color(i.muted));
     }
     row()
         .key("toggle-smart-views")
         .role("button")
         .label("Smart views")
+        .focusable(true)
+        .expanded(true)
         .w_full()
         .pt(18.0)
         .pb(6.0)
@@ -153,8 +157,11 @@ fn account_sync_row(s: &AppState, i: &Ink, a: &Account) -> Option<El> {
             Some(
                 col()
                     .key(format!("f-acct-{}", a.id))
-                    .role("listitem")
+                    .role("treeitem")
                     .label(format!("{} {}", a.label(), pct_txt))
+                    .focusable(true)
+                    .focus_selected(false)
+                    .level(1)
                     .mx(8.0)
                     .pl(12.0)
                     .pr(12.0)
@@ -177,8 +184,11 @@ fn account_sync_row(s: &AppState, i: &Ink, a: &Account) -> Option<El> {
         crate::onboarding::Sync::Queued => Some(
             row()
                 .key(format!("f-acct-{}", a.id))
-                .role("listitem")
+                .role("treeitem")
                 .label(format!("{} queued", a.label()))
+                .focusable(true)
+                .focus_selected(false)
+                .level(1)
                 .h(30.0)
                 .mx(8.0)
                 .px(12.0)
@@ -256,12 +266,14 @@ fn account_row(s: &AppState, i: &Ink, a: &Account, tree_mode: bool) -> El {
 
     if tree_mode {
         let acct_id = a.id.clone();
+        let key_id = a.id.clone();
         let chev_id = a.id.clone();
         let chev_lbl = if expanded { "Collapse folders" } else { "Expand folders" };
         let chev = row()
             .key(format!("chev-{}", a.id))
             .role("button")
             .label(chev_lbl)
+            .expanded(expanded)
             .help(chev_lbl)
             .help_side(Side::Right)
             .size(16.0, 20.0)
@@ -274,11 +286,14 @@ fn account_row(s: &AppState, i: &Ink, a: &Account, tree_mode: bool) -> El {
             }));
         let mut r = row()
             .key(format!("f-acct-{}", a.id))
-            .role("listitem")
+            .role("treeitem")
             .label(row_label)
             .help(help_text)
             .help_side(Side::Right)
             .focusable(true)
+            .focus_selected(active)
+            .expanded(expanded)
+            .level(1)
             .h(30.0)
             .mx(8.0)
             .pl(if is_shared { 20.0 } else { 8.0 })
@@ -294,6 +309,18 @@ fn account_row(s: &AppState, i: &Ink, a: &Account, tree_mode: bool) -> El {
             })
             .hover_fill(if active { i.accent_soft } else { i.hover })
             .border_sides([0.0, 0.0, 0.0, 2.0], if active { i.accent } else { Color::TRANSPARENT })
+            .on_key(move |s: &mut AppState, ev: &KeyEvent, _: &mut Tx| {
+                let plain = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
+                if plain && ev.key == Key::Right && !s.inbox.expanded_accounts.contains(&key_id) {
+                    s.toggle_expand_account(key_id.clone());
+                    return true;
+                }
+                if plain && ev.key == Key::Left && s.inbox.expanded_accounts.contains(&key_id) {
+                    s.toggle_expand_account(key_id.clone());
+                    return true;
+                }
+                false
+            })
             .on_press(move |s: &mut AppState| {
                 if s.inbox.expanded_accounts.contains(&acct_id) {
                     s.set_folder(Folder::Account(acct_id.clone()));
@@ -316,21 +343,24 @@ fn account_row(s: &AppState, i: &Ink, a: &Account, tree_mode: bool) -> El {
         if let Some(n) = count {
             r = r.child(text(n.to_string()).font(mono(size::XS)).color(if active { i.accent } else { i.muted }));
         } else if is_shared {
-            r = r.child(text("-").font(mono(size::XS)).color(i.icon));
+            r = r.child(text("-").font(mono(size::XS)).color(i.muted));
         }
         let r = account_drop_and_menu(r, s, i, a);
         return if dimmed { r.opacity(0.5) } else { r };
     }
 
     let acct_id = a.id.clone();
+    let key_id = a.id.clone();
     let mut r = row()
         .key(format!("f-acct-{}", a.id))
-        .role("listitem")
+        .role("treeitem")
         .label(row_label)
         .help(help_text)
         .help_side(Side::Right)
         .focusable(true)
         .focus_selected(active)
+        .expanded(expanded)
+        .level(1)
         .h(30.0)
         .mx(8.0)
         .pl(if is_shared { 24.0 } else { 12.0 })
@@ -345,6 +375,18 @@ fn account_row(s: &AppState, i: &Ink, a: &Account, tree_mode: bool) -> El {
             Color::TRANSPARENT
         })
         .hover_fill(if active { i.accent_soft } else { i.hover })
+        .on_key(move |s: &mut AppState, ev: &KeyEvent, _: &mut Tx| {
+            let plain = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
+            if plain && ev.key == Key::Right && !s.inbox.expanded_accounts.contains(&key_id) {
+                s.toggle_expand_account(key_id.clone());
+                return true;
+            }
+            if plain && ev.key == Key::Left && s.inbox.expanded_accounts.contains(&key_id) {
+                s.toggle_expand_account(key_id.clone());
+                return true;
+            }
+            false
+        })
         .on_press(move |s: &mut AppState| {
             if !s.inbox.account_filter.is_empty() {
                 s.toggle_account_filter(acct_id.clone());
@@ -368,7 +410,7 @@ fn account_row(s: &AppState, i: &Ink, a: &Account, tree_mode: bool) -> El {
     if let Some(n) = count {
         r = r.child(text(n.to_string()).font(mono(size::XS)).color(if active { i.accent } else { i.muted }));
     } else if is_shared {
-        r = r.child(text("-").font(mono(size::XS)).color(i.icon));
+        r = r.child(text("-").font(mono(size::XS)).color(i.muted));
     }
     let r = account_drop_and_menu(r, s, i, a);
     if dimmed { r.opacity(0.5) } else { r }
@@ -418,12 +460,15 @@ fn account_warning_row(s: &AppState, i: &Ink, a: &Account) -> Option<El> {
     let aid = a.id.clone();
     let parent_id = a.parent.clone();
     let is_auth = auth_issue.is_some() && !is_shared;
+    let active = s.folder == Folder::Account(a.id.clone());
     Some(
         row()
             .key(format!("f-acct-{}", a.id))
-            .role("listitem")
+            .role("treeitem")
             .label(format!("{display}, {sub}"))
             .focusable(true)
+            .focus_selected(active)
+            .level(1)
             .h(42.0)
             .mx(8.0)
             .pl(if is_shared { 24.0 } else { 10.0 })
@@ -492,12 +537,14 @@ fn tree_item(s: &AppState, i: &Ink, a: &Account, node: &TreeNode, idx: usize) ->
         Color::TRANSPARENT
     };
 
+    let parent_id = a.id.clone();
     let mut r = row()
         .key(format!("tree-mb-{}", mb.id))
         .role("treeitem")
         .label(mb.name.clone())
         .focusable(true)
         .focus_selected(active)
+        .level(if node.indent >= 2 { 3 } else { 2 })
         .h(28.0)
         .mx(8.0)
         .pl(pl)
@@ -506,6 +553,17 @@ fn tree_item(s: &AppState, i: &Ink, a: &Account, node: &TreeNode, idx: usize) ->
         .center_y()
         .fill(fill)
         .hover_fill(if active || dragging { fill } else { i.hover })
+        .on_key(move |s: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
+            let plain = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
+            if plain && ev.key == Key::Left {
+                if s.inbox.expanded_accounts.contains(&parent_id) {
+                    s.toggle_expand_account(parent_id.clone());
+                }
+                tx.focus(format!("f-acct-{parent_id}"), true);
+                return true;
+            }
+            false
+        })
         .on_press(move |s: &mut AppState| {
             if let Some(msg_id) = s.inbox.dragging_message.take() {
                 s.inbox.drop_target_folder = None;
@@ -669,10 +727,11 @@ fn collapsed_rail(s: &AppState, i: &Ink) -> El {
         };
         let mut r = row()
             .key(key)
-            .role("listitem")
+            .role("treeitem")
             .label(hover_info.label.clone())
             .focusable(true)
             .focus_selected(active)
+            .level(1)
             .size(36.0, h)
             .center()
             .fill(fill)
@@ -929,11 +988,20 @@ fn collapsed_rail(s: &AppState, i: &Ink) -> El {
         .width_leads()
         .opacity_motion(motion::in_out(motion::PAGE))
         .child(new_btn)
-        .child(primary)
-        .child(el().w(24.0).h(1.0).my(6.0).fill(i.border))
-        .child(accts)
-        .child(el().w(24.0).h(1.0).my(8.0).fill(i.border))
-        .child(smarts)
+        .child(
+            col()
+                .key("sidebar-tree")
+                .role("tree")
+                .label("Mailboxes")
+                .focus_group()
+                .w_full()
+                .items_center()
+                .child(primary)
+                .child(el().w(24.0).h(1.0).my(6.0).fill(i.border))
+                .child(accts)
+                .child(el().w(24.0).h(1.0).my(8.0).fill(i.border))
+                .child(smarts),
+        )
         .child(el().grow(1.0))
         .child(footer)
 }
@@ -972,7 +1040,7 @@ pub(super) fn rail_tooltip(s: &AppState, i: &Ink) -> Option<El> {
     Some(tip)
 }
 
-pub(super) fn sidebar(s: &AppState, i: &Ink) -> El {
+pub(super) fn sidebar(s: &AppState, i: &Ink, sb_w: f32) -> El {
     if s.inbox.sidebar_collapsed {
         return collapsed_rail(s, i);
     }
@@ -1004,6 +1072,17 @@ pub(super) fn sidebar(s: &AppState, i: &Ink) -> El {
 
     let all_inboxes_count = (crate::onboarding::sync_panel_visible(s) && s.unread > 0).then_some(s.unread);
     let mut items = col()
+        .key("sidebar-tree")
+        .role("tree")
+        .label("Mailboxes")
+        .focus_group()
+        .on_key(|s: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
+            // Let single-letter app shortcuts (c, r, e, g, …) run before tree typeahead steals them.
+            if matches!(ev.key, Key::Text(_)) && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
+                return crate::keys::handle(s, ev, tx);
+            }
+            false
+        })
         .w_full()
         .child(side_item(
             i,
@@ -1037,10 +1116,11 @@ pub(super) fn sidebar(s: &AppState, i: &Ink) -> El {
         let outbox_count = s.sys.outbox_count() as u32;
         let outbox_row = row()
             .key("f-outbox")
-            .role("listitem")
+            .role("treeitem")
             .label("Outbox")
             .focusable(true)
             .focus_selected(outbox_active)
+            .level(1)
             .h(30.0)
             .mx(8.0)
             .px(12.0)
@@ -1218,7 +1298,7 @@ pub(super) fn sidebar(s: &AppState, i: &Ink) -> El {
                 .shrink_by(0.0)
                 .center()
                 .hover_fill(i.hover)
-                .child(icon(&icons::LOG_OUT, 13.0).color(i.icon.alpha(0.65)))
+                .child(icon(&icons::LOG_OUT, 13.0).color(i.icon))
                 .on_press(|s: &mut AppState| s.confirm_sign_out = true),
         );
 
@@ -1226,7 +1306,7 @@ pub(super) fn sidebar(s: &AppState, i: &Ink) -> El {
         .key("sidebar")
         .role("navigation")
         .label("Mailboxes")
-        .w(SIDEBAR_W)
+        .w(sb_w)
         .h_full()
         .min_h(0.0)
         .pt(12.0)

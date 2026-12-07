@@ -107,7 +107,7 @@ pub fn titlebar(s: &AppState, i: &Ink) -> El {
         .enter(motion::rise(-4.0), motion::PANE)
         .on_press(AppState::exit_reading_mode)
         .child(text("Reading mode").font(mono(size::XS)).color(i.emphasis))
-        .child(text("·").font(mono(size::XS)).color(i.icon))
+        .child(text("·").font(mono(size::XS)).color(i.muted))
         .child(text("Esc to exit").font(mono(size::XS)).color(i.muted));
 
     let star_lbl = if starred { "Unstar" } else { "Star" };
@@ -168,7 +168,7 @@ pub fn titlebar(s: &AppState, i: &Ink) -> El {
                         ["Esc"],
                     ))
                     .child(text(s.folder_title()).font(mono(size::XS)).color(i.muted))
-                    .child(text("/").font(mono(size::XS)).color(i.icon))
+                    .child(text("/").font(mono(size::XS)).color(i.muted))
                     .child(text(sender_crumb).font(mono(size::XS)).color(i.text).truncate()),
             ),
         )

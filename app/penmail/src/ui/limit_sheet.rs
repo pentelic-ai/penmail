@@ -35,7 +35,14 @@ pub fn meter(i: &Ink, name: &str, value: &str, fill: f32) -> El {
     col()
         .w_full()
         .gap(8.0)
-        .child(row().w_full().justify_between().child(label(name, i.muted)).child(text(value).font(mono(size::XS)).color(i.emphasis)))
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .justify_between()
+                .child(label(name, i.muted).shrink_by(0.0))
+                .child(text(value).font(mono(size::XS)).color(i.emphasis).min_w(0.0).truncate()),
+        )
         .child(row().w_full().h(2.0).fill(i.border).child(el().h_full().w_frac(fill.clamp(0.0, 1.0)).fill(i.ink)))
 }
 

@@ -445,11 +445,35 @@ fn every_triage_key_on_the_shortcuts_sheet_works() {
     key(&mut rt, "g");
     key(&mut rt, "i");
     assert_eq!(rt.state.folder, crate::state::Folder::AllInboxes);
-    // The sheet lists every key it promises (the canvas's 37 plus Starred, Follow-ups, merged threads, thread navigation, and multi-select, across 5 groups).
-    assert_eq!(crate::ui::shortcuts::count(), 47);
+    // The sheet lists every key it promises (the canvas's 37 plus Starred, Follow-ups, merged threads, thread navigation, multi-select, and text size across 5 groups).
+    assert_eq!(crate::ui::shortcuts::count(), 48);
     let all: Vec<&str> = crate::ui::shortcuts::SECTIONS.iter().flat_map(|(_, r)| r.iter().map(|(_, k)| *k)).collect();
-    for k in ["J", "K", "N", "P", "O", ";", "E", "#", "R", "A", "F", "S", "U", "Z", "H", "⌘K", "/", "⇧T", "⌘0", "⌘A", "⌘⇧A", "⇧↓", "⇧↑"]
-    {
+    for k in [
+        "J",
+        "K",
+        "N",
+        "P",
+        "O",
+        ";",
+        "E",
+        "#",
+        "R",
+        "A",
+        "F",
+        "S",
+        "U",
+        "Z",
+        "H",
+        "⌘K",
+        "/",
+        "⇧T",
+        "⌘0",
+        "⌘A",
+        "⌘⇧A",
+        "⇧↓",
+        "⇧↑",
+        "⌘+ ⌘− ⌘0",
+    ] {
         assert!(all.contains(&k), "{k} missing from the shortcuts sheet");
     }
 }
@@ -6866,4 +6890,290 @@ fn shared_consent_card_keeps_n_cancel_restart_and_abandonment_behaviour() {
         }
         other => panic!("expected fresh Waiting consent state after restart, got {other:?}"),
     }
+}
+
+#[test]
+fn w8_text_size_150_no_overlap_at_1080x640() {
+    use crate::settings::Section;
+    type SceneCase = (&'static str, fn(&mut AppState));
+    let cases: Vec<SceneCase> = vec![
+        ("inbox", crate::sample::inbox),
+        ("loading", |s| s.phase = crate::state::Phase::Loading),
+        ("settings-accounts", |s| crate::sample::settings(s, Section::Accounts)),
+        ("settings-account-detail", |s| crate::sample::settings(s, Section::AccountDetail)),
+        ("settings-identities", |s| crate::sample::settings(s, Section::Identities)),
+        ("settings-signatures", |s| crate::sample::settings(s, Section::Signatures)),
+        ("settings-appearance", |s| crate::sample::settings(s, Section::Appearance)),
+        ("settings-notifications", |s| crate::sample::settings(s, Section::Notifications)),
+        ("settings-keyboard", |s| crate::sample::settings(s, Section::Keyboard)),
+        ("settings-privacy", |s| crate::sample::settings(s, Section::Privacy)),
+        ("settings-account", |s| crate::sample::settings(s, Section::Account)),
+        ("settings-devices", |s| crate::sample::settings(s, Section::Devices)),
+        ("settings-plan", |s| crate::sample::settings(s, Section::Plan)),
+        ("settings-rules", |s| crate::sample::settings(s, Section::Rules)),
+    ];
+    let mut failures = Vec::new();
+    for (name, setup) in cases {
+        let mut s = AppState::new();
+        setup(&mut s);
+        s.prefs.appearance.text_scale = crate::settings::TEXT_SCALE_MAX;
+        let mut rt = Runtime::new(s, crate::ui::view, (1080.0, 640.0), Env { system_dark: true, scale: 2.0 });
+        rt.on_key = Some(crate::on_key);
+        rt.poll = Some(crate::poll);
+        settle(&mut rt);
+        assert!((rt.zoom() - 1.5).abs() < 1e-3, "{name}: expected zoom 1.5, got {}", rt.zoom());
+        let v = layout_violations(&rt);
+        if !v.is_empty() {
+            failures.push(format!("{name} @ 1080x640 (150%): {} violation(s):\n  {}", v.len(), v.join("\n  ")));
+        }
+    }
+    assert!(failures.is_empty(), "150% text size overlap violations at 1080x640:\n\n{}", failures.join("\n\n"));
+}
+
+#[test]
+fn w8_text_size_shortcuts_and_appearance_controls() {
+    use crate::settings::{Section, TEXT_SCALE_DEFAULT, TEXT_SCALE_MAX, TEXT_SCALE_MIN};
+
+    let cmd_k = |rt: &mut Runtime<AppState>, ch: char| {
+        rt.key(KeyEvent { key: Key::Command(ch), mods: Mods { cmd: true, ..Mods::default() } });
+        rt.frame(1.0 / 60.0);
+    };
+
+    let mut rt_in = rt(crate::sample::inbox);
+    assert_eq!(rt_in.state.text_scale_pct(), TEXT_SCALE_DEFAULT);
+    assert!((rt_in.zoom() - 1.0).abs() < 1e-3);
+
+    // ⌘+ zooms up in 10% steps and clamps at 150%.
+    cmd_k(&mut rt_in, '=');
+    assert_eq!(rt_in.state.text_scale_pct(), 110);
+    assert!((rt_in.zoom() - 1.1).abs() < 1e-3);
+    for _ in 0..10 {
+        cmd_k(&mut rt_in, '+');
+    }
+    assert_eq!(rt_in.state.text_scale_pct(), TEXT_SCALE_MAX);
+    assert!((rt_in.zoom() - 1.5).abs() < 1e-3);
+
+    // ⌘0 resets to 100% when zoomed instead of opening Account HUD.
+    cmd_k(&mut rt_in, '0');
+    assert_eq!(rt_in.state.text_scale_pct(), TEXT_SCALE_DEFAULT);
+    assert!(rt_in.state.account_hud.is_none());
+    assert!((rt_in.zoom() - 1.0).abs() < 1e-3);
+
+    // ⌘− zooms down and clamps at 90%.
+    cmd_k(&mut rt_in, '-');
+    assert_eq!(rt_in.state.text_scale_pct(), TEXT_SCALE_MIN);
+    assert!((rt_in.zoom() - 0.9).abs() < 1e-3);
+    cmd_k(&mut rt_in, '-');
+    assert_eq!(rt_in.state.text_scale_pct(), TEXT_SCALE_MIN);
+
+    // ⌘0 resets back to 100%.
+    cmd_k(&mut rt_in, '0');
+    assert_eq!(rt_in.state.text_scale_pct(), TEXT_SCALE_DEFAULT);
+
+    // System text scale is honored when user scale is 100%.
+    rt_in.set_system_text_scale(1.25);
+    rt_in.frame(1.0 / 60.0);
+    assert!((rt_in.zoom() - 1.25).abs() < 1e-3);
+
+    // Appearance settings buttons step and reset the text size.
+    let mut srt = {
+        let mut s = AppState::new();
+        crate::sample::settings(&mut s, Section::Appearance);
+        let mut r = Runtime::new(s, crate::ui::view, (1440.0, 1100.0), Env { system_dark: true, scale: 2.0 });
+        r.on_key = Some(crate::on_key);
+        r.poll = Some(crate::poll);
+        r.frame(0.0);
+        r
+    };
+    click(&mut srt, "app-text-scale-inc");
+    settle(&mut srt);
+    assert_eq!(srt.state.text_scale_pct(), 110);
+    click(&mut srt, "app-text-scale-dec");
+    settle(&mut srt);
+    assert_eq!(srt.state.text_scale_pct(), 100);
+    click(&mut srt, "app-text-scale-inc");
+    settle(&mut srt);
+    click(&mut srt, "app-text-scale-inc");
+    settle(&mut srt);
+    assert_eq!(srt.state.text_scale_pct(), 120);
+    click(&mut srt, "app-text-scale-reset");
+    settle(&mut srt);
+    assert_eq!(srt.state.text_scale_pct(), 100);
+}
+
+#[test]
+fn w8_increase_contrast_promotes_borders_and_muted_live() {
+    let mut rt = rt(crate::sample::inbox);
+    rt.set_system_increased_contrast(true);
+    settle(&mut rt);
+    assert!(layout_violations(&rt).is_empty(), "increased contrast must render cleanly without overlap");
+
+    let mut lrt = Runtime::new(
+        {
+            let mut s = AppState::new();
+            crate::sample::inbox(&mut s);
+            s
+        },
+        crate::ui::view,
+        (1440.0, 900.0),
+        Env { system_dark: false, scale: 2.0 },
+    );
+    lrt.set_system_increased_contrast(true);
+    settle(&mut lrt);
+    assert!(layout_violations(&lrt).is_empty(), "light increased contrast must render cleanly without overlap");
+}
+
+#[test]
+fn w8_sidebar_tree_a11y_and_keyboard_navigation() {
+    fn walk<'a>(node: &'a serde_json::Value, out: &mut Vec<&'a serde_json::Value>) {
+        out.push(node);
+        if let Some(children) = node.get("children").and_then(|c| c.as_array()) {
+            for ch in children {
+                walk(ch, out);
+            }
+        }
+    }
+
+    // 1. Audit inbox accessibility tree: 0 unlabeled interactive controls, tree-item selected/expanded, Message body document.
+    let mut rt_in = rt(crate::sample::inbox);
+    let tree_val = rt_in.accessibility_json();
+    let mut nodes = Vec::new();
+    walk(&tree_val, &mut nodes);
+    for n in &nodes {
+        let actions: Vec<&str> =
+            n.get("actions").and_then(|a| a.as_array()).map(|arr| arr.iter().filter_map(|v| v.as_str()).collect()).unwrap_or_default();
+        let interactive = actions.iter().any(|a| matches!(*a, "click" | "focus" | "increment" | "decrement" | "set-value"));
+        if interactive {
+            let name = n.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+            assert!(!name.is_empty(), "interactive control without accessible name: {n}");
+        }
+    }
+    let f_all = nodes.iter().find(|n| n.get("key").and_then(|v| v.as_str()) == Some("f-all")).expect("f-all node");
+    assert_eq!(f_all.get("role").and_then(|v| v.as_str()), Some("tree-item"));
+    let f_all_states: Vec<&str> =
+        f_all.get("states").and_then(|s| s.as_array()).map(|a| a.iter().filter_map(|v| v.as_str()).collect()).unwrap_or_default();
+    assert!(f_all_states.contains(&"selected"), "active sidebar item must report selected, got {f_all_states:?}");
+
+    let acct0 = nodes.iter().find(|n| n.get("key").and_then(|v| v.as_str()) == Some("f-acct-sample-0")).expect("account row");
+    assert_eq!(acct0.get("role").and_then(|v| v.as_str()), Some("tree-item"));
+    let acct0_states: Vec<&str> =
+        acct0.get("states").and_then(|s| s.as_array()).map(|a| a.iter().filter_map(|v| v.as_str()).collect()).unwrap_or_default();
+    assert!(acct0_states.contains(&"collapsed") && acct0_states.contains(&"unselected"), "account row states: {acct0_states:?}");
+
+    let body_doc = nodes.iter().find(|n| n.get("role").and_then(|v| v.as_str()) == Some("document")).expect("Message body document");
+    assert_eq!(body_doc.get("name").and_then(|v| v.as_str()), Some("Message body"));
+
+    // 2. Expanded sidebar tree reports expanded + nested tree-item levels.
+    let rt_tree = rt(crate::sample_inbox::inbox_sidebar_tree);
+    let tree_val2 = rt_tree.accessibility_json();
+    let mut nodes2 = Vec::new();
+    walk(&tree_val2, &mut nodes2);
+    let expanded_acct = nodes2.iter().find(|n| n.get("key").and_then(|v| v.as_str()) == Some("f-acct-acct-1")).expect("expanded account");
+    let exp_states: Vec<&str> =
+        expanded_acct.get("states").and_then(|s| s.as_array()).map(|a| a.iter().filter_map(|v| v.as_str()).collect()).unwrap_or_default();
+    assert!(exp_states.contains(&"expanded"), "expanded account must report expanded, got {exp_states:?}");
+    let nested = nodes2.iter().find(|n| n.get("key").and_then(|v| v.as_str()) == Some("tree-mb-acct-1/Clients")).expect("nested folder");
+    assert_eq!(nested.get("role").and_then(|v| v.as_str()), Some("tree-item"));
+    assert_eq!(nested.get("level").and_then(|v| v.as_u64()), Some(2));
+    let nested_states: Vec<&str> =
+        nested.get("states").and_then(|s| s.as_array()).map(|a| a.iter().filter_map(|v| v.as_str()).collect()).unwrap_or_default();
+    assert!(nested_states.contains(&"selected"), "active folder must report selected, got {nested_states:?}");
+
+    // 3. Keyboard-only navigation: sidebar -> list -> reader ("Message body") -> reply composer.
+    // Focus sidebar active item, verify Tab reaches list, reader, and reply.
+    click(&mut rt_in, "f-all");
+
+    let mut saw_list = false;
+    let mut saw_reader = false;
+    let mut saw_reply = false;
+    for _ in 0..40 {
+        press(&mut rt_in, Key::Tab);
+        let cur = rt_in.accessibility_json();
+        let mut flat = Vec::new();
+        walk(&cur, &mut flat);
+        if let Some(focused) = flat
+            .iter()
+            .find(|n| n.get("states").and_then(|s| s.as_array()).is_some_and(|a| a.iter().any(|v| v.as_str() == Some("focused"))))
+        {
+            let role = focused.get("role").and_then(|v| v.as_str()).unwrap_or("");
+            let key = focused.get("key").and_then(|v| v.as_str()).unwrap_or("");
+            if role == "list-item" {
+                saw_list = true;
+            }
+            if key == "reader-text" || focused.get("name").and_then(|v| v.as_str()) == Some("Message body") {
+                saw_reader = true;
+            }
+            if key == "docked-reply-trigger" {
+                saw_reply = true;
+                press(&mut rt_in, Key::Enter);
+                break;
+            }
+        }
+    }
+    assert!(saw_list, "Tab traversal from sidebar must reach message list");
+    assert!(saw_reader, "Tab traversal from list must reach Message body reader");
+    assert!(saw_reply, "Tab traversal from reader must reach reply trigger");
+    assert!(rt_in.state.compose.is_some(), "pressing Enter on docked reply trigger must open inline reply");
+}
+
+#[test]
+fn w8_provider_error_plain_language_and_reconnect_action() {
+    use crate::system::friendly_provider_error;
+
+    let auth_smtp = friendly_provider_error(Some("Fastmail"), "SMTP: 535 5.7.8 authentication failed");
+    assert!(auth_smtp.reconnect);
+    assert!(!auth_smtp.summary.contains("535"), "raw SMTP code must not leak into summary: {}", auth_smtp.summary);
+    assert!(auth_smtp.summary.contains("Fastmail") && auth_smtp.summary.contains("Reconnect"));
+
+    let resend_key = friendly_provider_error(Some("Resend"), "HTTP 401 unauthorized: invalid API key");
+    assert!(resend_key.reconnect);
+    assert!(resend_key.summary.contains("API key"));
+
+    let rate = friendly_provider_error(Some("Microsoft 365"), "HTTP 429 Too Many Requests");
+    assert!(!rate.reconnect);
+    assert!(rate.summary.contains("retry"));
+
+    let recip = friendly_provider_error(Some("Fastmail"), "SMTP 550 5.1.1 user unknown");
+    assert!(!recip.reconnect);
+    assert!(recip.summary.contains("recipient"));
+
+    let size = friendly_provider_error(Some("Fastmail"), "SMTP 552 5.3.4 message size exceeds maximum");
+    assert!(!size.reconnect);
+    assert!(size.summary.contains("too large"));
+
+    let timeout = friendly_provider_error(Some("iCloud"), "IMAP connection timed out");
+    assert!(!timeout.reconnect);
+    assert!(timeout.summary.contains("too long"));
+
+    let net = friendly_provider_error(Some("Fastmail"), "network: connection refused");
+    assert!(!net.reconnect);
+    assert!(net.summary.contains("Couldn't reach"));
+
+    // UI integration: failed-toast displays plain language and clicking Reconnect opens the reauth sheet.
+    let mut rt_err = rt(|s| {
+        crate::sample::inbox(s);
+        s.outcome = Some(crate::compose::Outcome::Failed {
+            from: "billing@northwind.example".into(),
+            error: "SMTP: 535 authentication failed".into(),
+        });
+    });
+    assert!(rt_err.find("failed-toast").is_some(), "failed toast should render");
+    assert!(rt_err.find("failed-toast-reconnect").is_some(), "auth error toast must offer Reconnect");
+    let tree_json = rt_err.accessibility_json().to_string();
+    assert!(!tree_json.contains("SMTP: 535"), "raw SMTP 535 must not appear in failed-toast accessibility label");
+    click(&mut rt_err, "failed-toast-reconnect");
+    assert!(rt_err.state.outcome.is_none(), "clicking Reconnect should dismiss the toast");
+    assert!(rt_err.state.sys.reauth.is_some(), "clicking Reconnect should open the reauth sheet");
+}
+
+#[test]
+fn w8_loading_phase_renders_skeleton_shell() {
+    let rt_load = rt(|s| s.phase = crate::state::Phase::Loading);
+    assert!(rt_load.find("loading-shell").is_some(), "Phase::Loading must render skeleton shell");
+    assert!(rt_load.find("loading-sidebar").is_some());
+    assert!(rt_load.find("loading-list").is_some());
+    assert!(rt_load.find("loading-reader").is_some());
+    assert!(rt_load.find("reader-skeleton").is_some());
+    assert!(rt_load.find("loading-status").is_some());
+    assert!(layout_violations(&rt_load).is_empty(), "loading shell at 1440x900 must have 0 layout violations");
 }

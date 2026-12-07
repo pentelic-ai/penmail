@@ -39,17 +39,35 @@ pub(crate) const HEADER_H: f32 = 30.0;
 pub(crate) const COMPACT_HEADER_H: f32 = 22.0;
 pub(crate) const SNOOZE_HEADER_H: f32 = 26.0;
 
-pub fn inbox(s: &AppState, _cx: &mut Cx<AppState>, i: &Ink) -> El {
+/// Responsive `(sidebar_w, list_w, reader_w)` for the current zoomed viewport width.
+/// Keeps exact Doop dimensions (`240 / 400`) at 100% (`>= 1040` view pt) and scales panes down
+/// proportionally when zoomed (e.g. 150% at 1080x640 = 720 view pt) so all three panes stay usable
+/// with zero overlap.
+pub(crate) fn pane_widths(viewport_w: f32, collapsed: bool) -> (f32, f32, f32) {
+    let vw = if viewport_w.is_finite() && viewport_w > 0.0 { viewport_w } else { 1440.0 };
+    if vw >= 1040.0 {
+        let sb = if collapsed { RAIL_W } else { SIDEBAR_W };
+        return (sb, LIST_W, (vw - sb - LIST_W).max(240.0));
+    }
+    let sb = if collapsed { RAIL_W } else { (vw * 0.22).clamp(158.0, SIDEBAR_W).round() };
+    let list = (vw * 0.328).clamp(236.0, LIST_W).round();
+    let reader = (vw - sb - list).max(240.0);
+    (sb, list, reader)
+}
+
+pub fn inbox(s: &AppState, cx: &mut Cx<AppState>, i: &Ink) -> El {
     let reading = s.reader.reading_mode.is_some();
     let focus_c = if reading { None } else { s.compose.as_ref().filter(|c| c.surface == crate::compose::ComposeSurface::Focus) };
     let focused = reading || focus_c.is_some();
+    let (vw, _) = cx.window_size();
+    let (sb_w, list_w, reader_w) = pane_widths(vw, s.inbox.sidebar_collapsed);
 
     let top_bar = if reading {
         crate::ui::reading_mode::titlebar(s, i)
     } else if let Some(c) = focus_c {
         crate::ui::compose::focus_titlebar(s, i, c)
     } else {
-        toolbar::toolbar(s, i)
+        toolbar::toolbar(s, i, sb_w, list_w, reader_w)
     };
 
     // `fm-sb`: keep the sidebar mounted at width 0 in Reading / Focus mode so entering and
@@ -67,7 +85,7 @@ pub fn inbox(s: &AppState, _cx: &mut Cx<AppState>, i: &Ink) -> El {
             .opacity_motion(motion::in_out(motion::PAGE))
             .inert()
     } else {
-        sidebar::sidebar(s, i)
+        sidebar::sidebar(s, i, sb_w)
     };
 
     let bottom_bar = if reading {
@@ -84,7 +102,7 @@ pub fn inbox(s: &AppState, _cx: &mut Cx<AppState>, i: &Ink) -> El {
         .fill(i.bg)
         .child(top_bar)
         .child(if focused { el() } else { offline_banner(s, i).unwrap_or_else(el) })
-        .child(hrow().w_full().grow(1.0).min_h(0.0).child(sb).child(panes(s, i, reading, focus_c)))
+        .child(hrow().w_full().grow(1.0).min_h(0.0).child(sb).child(panes(s, i, reading, focus_c, list_w, reader_w)))
         .child(bottom_bar);
     if !focused && let Some(tip) = sidebar::rail_tooltip(s, i) {
         shell = shell.child(tip);
@@ -94,7 +112,7 @@ pub fn inbox(s: &AppState, _cx: &mut Cx<AppState>, i: &Ink) -> El {
 
 /// The list and reader, or what takes their place: inbox zero (states-01), the first-sync queue
 /// (states-02), and Reading / Focus mode (with the list tucked to width 0 on `spring(PAGE)`).
-fn panes(s: &AppState, i: &Ink, reading: bool, focus_c: Option<&crate::compose::Compose>) -> El {
+fn panes(s: &AppState, i: &Ink, reading: bool, focus_c: Option<&crate::compose::Compose>, list_w: f32, reader_w: f32) -> El {
     use crate::ui::onboarding::first_inbox;
     let focused = reading || focus_c.is_some();
     if !focused && crate::onboarding::zero_visible(s) {
@@ -113,7 +131,7 @@ fn panes(s: &AppState, i: &Ink, reading: bool, focus_c: Option<&crate::compose::
             .opacity_motion(motion::in_out(motion::PAGE))
             .inert()
     } else {
-        list::list(s, i)
+        list::list(s, i, list_w)
     };
     let right = if reading {
         crate::ui::reading_mode::canvas(s, i)
@@ -124,7 +142,7 @@ fn panes(s: &AppState, i: &Ink, reading: bool, focus_c: Option<&crate::compose::
     } else if s.searching() && s.items.is_empty() {
         crate::ui::search::no_results_pane(s, i)
     } else {
-        reader::reader(s, i)
+        reader::reader(s, i, reader_w)
     };
     hrow().grow(1.0).min_w(0.0).h_full().child(list_el).child(right)
 }

@@ -104,7 +104,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     }
     let system_dark = cx.system_dark();
     s.record_system_dark(system_dark);
-    let i = Ink::for_dark(s.effective_dark(system_dark));
+    let zoom = s.effective_zoom(cx.system_text_scale());
+    cx.zoom(zoom);
+    let increased_contrast = crate::theme::effective_increased_contrast(cx.system_increased_contrast());
+    let i = Ink::resolve(s.effective_dark(system_dark), increased_contrast);
     cx.help_look(tooltip::look(&i, s.inbox.forced_tooltip.is_some()));
     let idle_active = s.window_active && !cx.is_reduced_motion();
     crate::motion::with_idle_loops(idle_active, || view_body(s, cx, &i))
@@ -133,13 +136,13 @@ fn view_body(s: &AppState, cx: &mut Cx<AppState>, i: &Ink) -> El {
         }
     } else {
         match s.phase {
-            Phase::Loading => parts::window(&i, "Penmail", None, col().grow(1.0), parts::status_plain(&i, "", "")),
+            Phase::Loading => skeleton::loading_shell(cx, &i),
             Phase::Welcome => welcome::welcome(s, &i),
             Phase::Waiting => welcome::waiting(s, &i),
             Phase::Inbox if matches!(s.vault, crate::encryption::Vault::Setup(_)) => encryption::setup(s, &i),
             Phase::Inbox if matches!(s.vault, crate::encryption::Vault::Unlock(_)) => encryption::unlock(s, &i),
             Phase::Inbox if s.onboarding.screen() => onboarding::view(s, &i),
-            Phase::Inbox if s.settings.is_some() => settings::view(s, &i),
+            Phase::Inbox if s.settings.is_some() => settings::view(s, cx, &i),
             Phase::Inbox if s.reader.reading_mode.is_some() => inbox::inbox(s, cx, &i),
             Phase::Inbox if s.triage.is_some() => triage::view(s, &i),
             Phase::Inbox if s.search_ui.open && (!s.searching() || !s.items.is_empty()) => search::workspace(s, &i),
@@ -202,7 +205,7 @@ fn view_body(s: &AppState, cx: &mut Cx<AppState>, i: &Ink) -> El {
             root = root.child(quick_look::overlay(s, &i));
         }
         if s.reader.overflow_open {
-            root = root.child(reader_overflow_menu(s, &i));
+            root = root.child(reader_overflow_menu(s, cx, &i));
         }
         root = root.children(onboarding::first_inbox::coach(s, cx, &i));
         if s.sys.cert_inspect.is_some() {
@@ -243,9 +246,11 @@ fn view_body(s: &AppState, cx: &mut Cx<AppState>, i: &Ink) -> El {
 }
 
 /// Anchored `...` overflow menu from the reading-pane toolbar: Quick Look, Reading mode,
-/// Expand/collapse thread, and Load remote images.
-fn reader_overflow_menu(s: &AppState, i: &crate::theme::Ink) -> El {
+/// Expand/collapse thread, Load remote images, and (when narrow) collapsed message actions.
+fn reader_overflow_menu(s: &AppState, cx: &mut Cx<AppState>, i: &crate::theme::Ink) -> El {
     use rune::{Align, Side, el, icon, row, text};
+    let (_, _, reader_w) = inbox::pane_widths(cx.window_size().0, s.inbox.sidebar_collapsed);
+    let compact_tb = reader_w < 430.0;
     let mut menu = col()
         .key("reader-overflow-menu")
         .role("menu")
@@ -274,6 +279,46 @@ fn reader_overflow_menu(s: &AppState, i: &crate::theme::Ink) -> El {
             .child(text(lbl).font(crate::theme::sans(crate::theme::size::SM, 400.0)).color(i.emphasis).grow(1.0))
             .child(text(hint).font(crate::theme::mono(crate::theme::size::XS)).color(i.muted))
     };
+
+    if compact_tb && s.selected_item().is_some() {
+        let ra_k = s.keymap.shortcut_string(crate::keys::Command::ReplyAll);
+        let fwd_k = s.keymap.shortcut_string(crate::keys::Command::Forward);
+        let unread_k = s.keymap.shortcut_string(crate::keys::Command::ToggleRead);
+        let move_k = s.keymap.shortcut_string(crate::keys::Command::Move);
+        menu = menu
+            .child(tooltip::cmd(
+                item("ov-reply-all", "Reply all", &crate::icons::REPLY_ALL, &ra_k).on_press(|s: &mut AppState| {
+                    s.reader.overflow_open = false;
+                    s.open_answer(pm_core::DraftKind::ReplyAll);
+                }),
+                &s.keymap,
+                crate::keys::Command::ReplyAll,
+            ))
+            .child(tooltip::cmd(
+                item("ov-forward", "Forward", &crate::icons::FORWARD, &fwd_k).on_press(|s: &mut AppState| {
+                    s.reader.overflow_open = false;
+                    s.open_answer(pm_core::DraftKind::Forward);
+                }),
+                &s.keymap,
+                crate::keys::Command::Forward,
+            ))
+            .child(tooltip::cmd(
+                item("ov-unread", "Mark unread", &crate::icons::MAIL, &unread_k).on_press(|s: &mut AppState| {
+                    s.reader.overflow_open = false;
+                    s.toggle_read();
+                }),
+                &s.keymap,
+                crate::keys::Command::ToggleRead,
+            ))
+            .child(tooltip::cmd(
+                item("ov-move", "Move to", &crate::icons::FOLDER, &move_k).on_press(|s: &mut AppState| {
+                    s.reader.overflow_open = false;
+                    s.open_move();
+                }),
+                &s.keymap,
+                crate::keys::Command::Move,
+            ));
+    }
 
     let reading_k = s.keymap.shortcut_string(crate::keys::Command::ToggleReadingMode);
     menu = menu.child(tooltip::cmd(

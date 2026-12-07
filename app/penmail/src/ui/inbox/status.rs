@@ -7,8 +7,6 @@ use crate::state::AppState;
 use crate::theme::{Ink, mono, size};
 use crate::ui::parts;
 
-use super::LIST_W;
-
 /// "1,240 of 3,812 messages on this Mac · fetching older" while backfill runs; `None` once
 /// everything is stored.
 pub fn coverage_label(c: &pm_store::Coverage) -> Option<String> {
@@ -32,7 +30,7 @@ fn thousands(n: u32) -> String {
 }
 
 /// The 2 pt coverage bar under the list header while a visible sync or initial backfill runs.
-pub(super) fn coverage_bar(s: &AppState, i: &Ink) -> Option<El> {
+pub(super) fn coverage_bar(s: &AppState, i: &Ink, list_w: f32) -> Option<El> {
     if !s.sync_visible() {
         return None;
     }
@@ -50,12 +48,12 @@ pub(super) fn coverage_bar(s: &AppState, i: &Ink) -> Option<El> {
                 .h(2.0)
                 .fill(i.border)
                 // `sync-bar-*`: the fill springs to each new fraction.
-                .child(el().key("coverage-fill").h_full().w(LIST_W * frac).fill(i.accent).frame_motion(motion::spring(motion::PAGE))),
+                .child(el().key("coverage-fill").h_full().w(list_w * frac).fill(i.accent).frame_motion(motion::spring(motion::PAGE))),
         );
     }
     // Visible sync with no count yet: the indeterminate sweep (canvas `StProgress`).
     if !s.items.is_empty() && !s.onboarding.backfill_paused {
-        return Some(parts::progress_sweep(i, "coverage", LIST_W));
+        return Some(parts::progress_sweep(i, "coverage", list_w));
     }
     None
 }
@@ -93,7 +91,7 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
             .child(
                 row()
                     .grow(1.0)
-                    .min_w(200.0)
+                    .min_w(0.0)
                     .gap(6.0)
                     .center_y()
                     .child(status_dot(i.success, None))
@@ -103,7 +101,7 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
             .child(
                 row()
                     .grow(1.0)
-                    .min_w(200.0)
+                    .min_w(0.0)
                     .justify_end()
                     .child(text("⌘K commands · esc clear search").font(mono(size::XS)).color(i.muted).truncate()),
             );
@@ -155,8 +153,25 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
         let ok = total.saturating_sub(s.sys.account_unreachable.len());
         (i.warning, format!("{ok} of {total} synced · {} can't connect", acct.label()), i.muted)
     } else if let Some((id, msg)) = err {
-        let who = s.account(id).map(|a| a.label().to_owned()).unwrap_or_default();
-        (i.warning, format!("{who}: {msg}"), i.muted)
+        let acct = s.account(id);
+        let prov = acct.map(crate::system::provider_short_name);
+        let lc = msg.to_ascii_lowercase();
+        let raw_proto = lc.contains("smtp")
+            || lc.contains("imap")
+            || lc.contains("http")
+            || lc.contains("535")
+            || lc.contains("401")
+            || lc.contains("403")
+            || lc.contains("429")
+            || lc.contains("550")
+            || lc.contains("552")
+            || lc.contains("554")
+            || lc.contains("invalid_grant")
+            || lc.contains("authenticationfailed");
+        let display = if raw_proto { crate::system::friendly_provider_error(prov.as_deref(), msg).summary } else { msg.clone() };
+        let who = acct.map(|a| a.label().to_owned()).unwrap_or_default();
+        let summary = if who.is_empty() { display } else { format!("{who}: {display}") };
+        (i.warning, summary, i.muted)
     } else if cov_active {
         if paused {
             let server = s.coverage.server.unwrap_or(0);
@@ -363,17 +378,46 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
         .child(
             row()
                 .grow(1.0)
-                .min_w(200.0)
+                .min_w(0.0)
                 .gap(6.0)
                 .center_y()
                 .child(status_dot(dot, live))
-                .child(text(left).font(mono(size::XS)).color(left_color).truncate()),
+                .child(text(left).font(mono(size::XS)).color(left_color).truncate())
+                .children({
+                    let show_err_status = !mail_offline && !initial_sync && s.offline.is_none() && s.notice.is_none();
+                    let reconnect_aid = if !show_err_status {
+                        None
+                    } else if let Some(auth) = s.sys.auth_expired.first() {
+                        Some(auth.account.clone())
+                    } else if let Some((id, msg)) = err {
+                        let prov = s.account(id).map(crate::system::provider_short_name);
+                        crate::system::friendly_provider_error(prov.as_deref(), msg).reconnect.then(|| id.clone())
+                    } else {
+                        None
+                    };
+                    reconnect_aid.map(|aid| {
+                        row()
+                            .key("status-reconnect")
+                            .role("button")
+                            .label("Reconnect")
+                            .focusable(true)
+                            .h(18.0)
+                            .px(6.0)
+                            .shrink_by(0.0)
+                            .center_y()
+                            .fill(i.subtle)
+                            .hover_fill(i.hover)
+                            .border(1.0, i.border_strong)
+                            .on_press(move |s: &mut AppState| s.open_reauth(&aid))
+                            .child(text("Reconnect").font(mono(size::XS)).color(i.emphasis))
+                    })
+                }),
         )
-        .child(text(center).font(mono(size::XS)).color(center_color).truncate())
+        .child(row().grow(1.0).min_w(0.0).justify_center().child(text(center).font(mono(size::XS)).color(center_color).truncate()))
         .child(
             row()
                 .grow(1.0)
-                .min_w(200.0)
+                .min_w(0.0)
                 .justify_end()
                 .gap(10.0)
                 .center_y()

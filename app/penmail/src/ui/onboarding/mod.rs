@@ -87,7 +87,7 @@ fn titlebar(s: &AppState, i: &Ink, step: Step) -> El {
                 .child(text(format!("{n:02}")).font(mono(size::XS)).color(i.emphasis))
                 .child(text("/ 06").font(mono(size::XS)).color(i.muted)),
         )
-        .child(text("·").font(mono(size::XS)).color(i.icon))
+        .child(text("·").font(mono(size::XS)).color(i.muted))
         .child(label(title, i.muted));
     let skip = text("Skip for now")
         .key("onb-skip")

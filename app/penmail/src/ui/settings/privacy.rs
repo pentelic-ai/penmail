@@ -114,13 +114,13 @@ fn code_line(i: &Ink, ln: usize, raw: &str) -> El {
             {
                 pos += 1;
             }
-            body = body.child(text(&raw[start..pos]).font(mono(size::XS).lh(19.0)).color(i.icon));
+            body = body.child(text(&raw[start..pos]).font(mono(size::XS).lh(19.0)).color(i.muted));
         }
     }
     row()
         .w_full()
         .gap(10.0)
-        .child(row().w(22.0).justify_end().child(text(ln.to_string()).font(mono(size::XS).lh(19.0)).color(i.icon)))
+        .child(row().w(22.0).justify_end().child(text(ln.to_string()).font(mono(size::XS).lh(19.0)).color(i.muted)))
         .child(body)
 }
 
@@ -151,7 +151,7 @@ pub(super) fn privacy(s: &AppState, i: &Ink) -> El {
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(2.0)
-                .child(text("Your mail never touches our servers").font(sans(size::MD, 500.0)).color(i.ink))
+                .child(text("Your mail never touches our servers").font(sans(size::MD, 500.0)).color(i.ink).wrap())
                 .child(
                     text("Penmail talks directly to Microsoft, Resend, Fastmail, iCloud, and IMAP. Credentials stay in macOS Keychain, and your setup syncs end-to-end encrypted with keys Pentelic never holds.")
                         .font(sans(size::SM, 400.0).lh(18.0))

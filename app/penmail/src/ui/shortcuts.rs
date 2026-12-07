@@ -88,6 +88,7 @@ pub const SECTIONS: [(&str, &[ShortcutEntry]); 5] = [
             (Command::ToggleReadingMode.label(), "⌘⇧R"),
             (Command::ToggleDensity.label(), "⇧V"),
             (Command::ToggleTheme.label(), "⌘⇧L"),
+            ("Text size (bigger / smaller / reset)", "⌘+ ⌘− ⌘0"),
             (Command::ToggleThreadMessage.label(), "O"),
             (Command::ToggleExpandThread.label(), ";"),
         ],
@@ -167,7 +168,7 @@ fn shortcut_row(i: &Ink, what: &str, keys: &str, query: &str, bottom_sep: bool) 
 }
 
 fn column(i: &Ink, title: &str, rows: &[(&str, String)], query: &str, with_row_seps: bool) -> El {
-    let mut c = col().grow(1.0).w(0.0).min_w(0.0).pt(12.0).pr(14.0).pb(12.0).pl(12.0).child(
+    let mut c = col().grow(1.0).w(0.0).min_w(0.0).pt(10.0).pr(14.0).pb(10.0).pl(12.0).child(
         row()
             .w_full()
             .px(8.0)
@@ -175,10 +176,10 @@ fn column(i: &Ink, title: &str, rows: &[(&str, String)], query: &str, with_row_s
             .justify_between()
             .center_y()
             .child(label(title, i.muted))
-            .child(text(rows.len().to_string()).font(mono(size::XS)).color(i.icon)),
+            .child(text(rows.len().to_string()).font(mono(size::XS)).color(i.muted)),
     );
     if rows.is_empty() {
-        c = c.child(text("No matching shortcuts").font(mono(size::XS)).color(i.icon).px(8.0).py(8.0));
+        c = c.child(text("No matching shortcuts").font(mono(size::XS)).color(i.muted).px(8.0).py(8.0));
     } else {
         for (idx, (what, keys)) in rows.iter().enumerate() {
             let sep = with_row_seps && idx + 1 < rows.len();
@@ -332,7 +333,7 @@ pub fn sheet(s: &AppState, i: &Ink) -> [El; 2] {
                 .gap(12.0)
                 .center_y()
                 .child(text(count_label).font(mono(size::XS)).color(i.text))
-                .child(text("·").font(mono(size::XS)).color(i.border_strong))
+                .child(text("·").font(mono(size::XS)).color(i.muted))
                 .child(row().gap(6.0).center_y().child(kbd(i, "esc")).child(text("close").font(mono(size::XS)).color(i.text))),
         );
 

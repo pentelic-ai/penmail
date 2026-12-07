@@ -483,7 +483,7 @@ fn generic_file_preview(i: &Ink, att: &Attachment, idx: usize, zoom: u16) -> El 
         .child(
             text(format!("{} · {} · {}% zoom", att.ext_label(), pm_core::format_size(att.size), zoom)).font(mono(size::XS)).color(i.muted),
         )
-        .child(text(att.content_type.clone()).font(mono(size::XS)).color(i.icon))
+        .child(text(att.content_type.clone()).font(mono(size::XS)).color(i.muted))
         .child(
             row()
                 .key("ql-native-open")

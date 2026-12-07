@@ -58,7 +58,7 @@ pub(super) fn plan_refresh_status(s: &AppState, i: &Ink, key_prefix: &str, fallb
     } else if let Some(checked) = s.plan_refresh.checked_label(s.now_secs()) {
         Some(text(checked).key(format!("{key_prefix}-refresh-status")).font(mono(size::XS)).color(i.muted).shrink_by(0.0))
     } else {
-        fallback_meta.map(|meta| text(meta).font(mono(size::XS)).color(i.icon).truncate())
+        fallback_meta.map(|meta| text(meta).font(mono(size::XS)).color(i.muted).truncate())
     }
 }
 

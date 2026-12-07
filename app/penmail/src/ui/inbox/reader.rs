@@ -124,7 +124,8 @@ fn earlier_row(s: &AppState, i: &Ink, m: &MessageMeta, now: i64) -> El {
         .child(text(body_text).font(sans(size::MD, 400.0).lh(22.0)).color(i.emphasis).pl(44.0).wrap().selectable(true))
 }
 
-pub(super) fn reader(s: &AppState, i: &Ink) -> El {
+pub(super) fn reader(s: &AppState, i: &Ink, reader_w: f32) -> El {
+    let compact_w = reader_w < 430.0;
     if s.folder == crate::state::Folder::Outbox {
         return outbox_reader(s, i);
     }
@@ -280,9 +281,9 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
                 .shrink()
                 .center_y()
                 .min_w(0.0)
-                .child(text("Landed in").font(sans(size::XS, 400.0)).color(i.text).shrink_by(0.0))
+                .children((!compact_w).then(|| text("Landed in").font(sans(size::XS, 400.0)).color(i.text).shrink_by(0.0)))
                 .child(text(it.account_email.clone()).font(mono(size::XS)).color(i.emphasis).truncate())
-                .child(text(format!("· {provider}")).font(sans(size::XS, 400.0)).color(i.muted).truncate()),
+                .children((!compact_w).then(|| text(format!("· {provider}")).font(sans(size::XS, 400.0)).color(i.muted).truncate())),
         )
         .child(el().grow(1.0).min_w(0.0))
         .child(auth_badge);
@@ -333,7 +334,7 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
                 Command::LoadRemoteImages,
             ));
         if let Some(dom) = domain {
-            bar = bar.child(text("·").font(mono(size::XS)).color(i.icon)).child(
+            bar = bar.child(text("·").font(mono(size::XS)).color(i.muted)).child(
                 row()
                     .key("always-load-images")
                     .role("button")
@@ -497,7 +498,7 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
     } else if s.body.html.is_some() && !rune::is_headless() {
         // HTML mail: the sandboxed WKWebView (themed to match, clipped to `reader-scroll`) sits
         // inside this 1 pt bordered canvas frame (`reading-06-html-email`, see `main.rs`).
-        let mut slot = el().key("reader-slot").role("document").label("Message body").w_full().fill(i.surface);
+        let mut slot = el().key("reader-slot").role("document").label("Message body").focusable(true).w_full().fill(i.surface);
         if let Some(h) = s.reader.html_content_height {
             slot = slot.h(h.clamp(crate::reader_state::HTML_SLOT_MIN_H, crate::reader_state::HTML_SLOT_MAX_H));
         } else {
@@ -626,7 +627,7 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
         .min_h(0.0)
         .items_center()
         .pt(if dense { 14.0 } else { 18.0 })
-        .px(32.0)
+        .px(if compact_w { 16.0 } else { 32.0 })
         .pb(28.0)
         .scroll(ScrollSpec { stick_bottom: false })
         .on_scroll_offset(move |pos: ScrollPos| {
@@ -654,7 +655,7 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
     } else {
         match merged.and_then(|conv| super::panels::merged_reply_bar(s, i, conv)) {
             Some(bar) => Some(bar),
-            None => docked_reply_slot(s, i, it.account_color, &it.account_email),
+            None => docked_reply_slot(s, i, it.account_color, &it.account_email, compact_w),
         }
     };
 
@@ -757,7 +758,7 @@ pub fn forwarded_card(i: &Ink, f: &ForwardedExcerpt, accent_hue: u8, expanded: b
 
 /// Docked-reply slot at the bottom of the reader (Package C replaces/expands this for live inline
 /// reply/forward; in resting state it shows the compact reply/forward trigger bar from Doop).
-fn docked_reply_slot(s: &AppState, i: &Ink, hue: u8, account_email: &str) -> Option<El> {
+fn docked_reply_slot(s: &AppState, i: &Ink, hue: u8, account_email: &str, compact_w: bool) -> Option<El> {
     if let Some(fwd) = &s.reader.forwarded_excerpt {
         let strip = col()
             .key("reader-docked-slot")
@@ -815,6 +816,7 @@ fn docked_reply_slot(s: &AppState, i: &Ink, hue: u8, account_email: &str) -> Opt
         .role("button")
         .label(format!("{prompt_prefix} {account_email}"))
         .focusable(true)
+        .press_on_return()
         .w_full()
         .max_w(736.0)
         .h(36.0)
@@ -832,8 +834,8 @@ fn docked_reply_slot(s: &AppState, i: &Ink, hue: u8, account_email: &str) -> Opt
                 .min_w(0.0)
                 .gap(5.0)
                 .center_y()
-                .child(text(prompt_prefix.to_owned()).font(sans(size::SM, 400.0)).color(i.muted))
-                .child(text(format!("{account_email}…")).font(mono(size::XS)).color(i.emphasis).truncate()),
+                .child(text(prompt_prefix.to_owned()).font(sans(size::SM, 400.0)).color(i.muted).shrink_by(0.0))
+                .child(text(format!("{account_email}…")).font(mono(size::XS)).color(i.emphasis).grow(1.0).min_w(0.0).truncate()),
         );
 
     let fwd_k = s.keymap.shortcut_string(Command::Forward);
@@ -872,51 +874,56 @@ fn docked_reply_slot(s: &AppState, i: &Ink, hue: u8, account_email: &str) -> Opt
                 Command::Archive,
             ));
     } else {
-        trigger = trigger
-            .child(tooltip::cmd(
-                row()
-                    .key("docked-hint-reply")
-                    .role("button")
-                    .label("Reply")
-                    .focusable(true)
-                    .gap(6.0)
-                    .center_y()
-                    .on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::Reply))
-                    .child(kbd(i, &reply_k))
-                    .child(text("Reply").font(sans(size::XS, 400.0)).color(i.muted)),
-                &s.keymap,
-                Command::Reply,
-            ))
-            .child(tooltip::cmd(
-                row()
-                    .key("docked-hint-reply-all")
-                    .role("button")
-                    .label("Reply all")
-                    .focusable(true)
-                    .ml(6.0)
-                    .gap(6.0)
-                    .center_y()
-                    .on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::ReplyAll))
-                    .child(kbd(i, &reply_all_k))
-                    .child(text("Reply all").font(sans(size::XS, 400.0)).color(i.muted)),
-                &s.keymap,
-                Command::ReplyAll,
-            ))
-            .child(tooltip::cmd(
-                row()
-                    .key("docked-hint-forward")
-                    .role("button")
-                    .label("Forward")
-                    .focusable(true)
-                    .ml(6.0)
-                    .gap(6.0)
-                    .center_y()
-                    .on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::Forward))
-                    .child(kbd(i, &fwd_k))
-                    .child(text("Forward").font(sans(size::XS, 400.0)).color(i.muted)),
-                &s.keymap,
-                Command::Forward,
-            ));
+        trigger = trigger.child(tooltip::cmd(
+            row()
+                .key("docked-hint-reply")
+                .role("button")
+                .label("Reply")
+                .focusable(true)
+                .shrink_by(0.0)
+                .gap(6.0)
+                .center_y()
+                .on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::Reply))
+                .child(kbd(i, &reply_k))
+                .child(text("Reply").font(sans(size::XS, 400.0)).color(i.muted)),
+            &s.keymap,
+            Command::Reply,
+        ));
+        if !compact_w {
+            trigger = trigger
+                .child(tooltip::cmd(
+                    row()
+                        .key("docked-hint-reply-all")
+                        .role("button")
+                        .label("Reply all")
+                        .focusable(true)
+                        .shrink_by(0.0)
+                        .ml(6.0)
+                        .gap(6.0)
+                        .center_y()
+                        .on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::ReplyAll))
+                        .child(kbd(i, &reply_all_k))
+                        .child(text("Reply all").font(sans(size::XS, 400.0)).color(i.muted)),
+                    &s.keymap,
+                    Command::ReplyAll,
+                ))
+                .child(tooltip::cmd(
+                    row()
+                        .key("docked-hint-forward")
+                        .role("button")
+                        .label("Forward")
+                        .focusable(true)
+                        .shrink_by(0.0)
+                        .ml(6.0)
+                        .gap(6.0)
+                        .center_y()
+                        .on_press(|s: &mut AppState| s.open_answer(pm_core::DraftKind::Forward))
+                        .child(kbd(i, &fwd_k))
+                        .child(text("Forward").font(sans(size::XS, 400.0)).color(i.muted)),
+                    &s.keymap,
+                    Command::Forward,
+                ));
+        }
     }
 
     Some(
@@ -927,7 +934,7 @@ fn docked_reply_slot(s: &AppState, i: &Ink, hue: u8, account_email: &str) -> Opt
             .pt(8.0)
             // Minimized draft pills dock bottom-right (`compose-08`); the bar sits above them.
             .pb(if s.docked_drafts.is_empty() { 8.0 } else { 44.0 })
-            .px(32.0)
+            .px(if compact_w { 16.0 } else { 32.0 })
             .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
             .fill(i.bg)
             .child(trigger),
@@ -940,7 +947,8 @@ fn plain_body(s: &AppState, i: &Ink, msg_id: &MessageId, raw_text: &str) -> El {
     let (visible, quoted) = split_quoted_text(raw_text);
     let blocks = parse_plain_blocks(&visible);
     let compact = !s.reader.inline_previews.is_empty() || s.reader.invite.is_some();
-    let mut c = col().key("reader-text").w_full().gap(if compact { 8.0 } else { 12.0 });
+    let mut c =
+        col().key("reader-text").role("document").label("Message body").focusable(true).w_full().gap(if compact { 8.0 } else { 12.0 });
     let mut para_idx = 0usize;
     for block in blocks {
         match block {
@@ -1129,7 +1137,7 @@ fn render_code_block(i: &Ink, header: Option<&str>, status: Option<&str>, lines:
         };
         let mut r = row().w_full().gap(8.0).items_start();
         if let Some(ts) = &line.timestamp {
-            r = r.child(text(ts.clone()).font(mono(size::XS).lh(19.0)).color(i.icon).w(56.0));
+            r = r.child(text(ts.clone()).font(mono(size::XS).lh(19.0)).color(i.muted).w(56.0));
         }
         let content_el: El = if let Some(em) = &line.highlight_prefix {
             text(format!("{em} {}", line.text)).font(mono(size::XS).lh(19.0)).color(i.emphasis).wrap().grow(1.0)
@@ -1144,16 +1152,26 @@ fn render_code_block(i: &Ink, header: Option<&str>, status: Option<&str>, lines:
 /// Dark-framed white-paper HTML email canvas for headless/sample preview (`reading-06-html-email`).
 fn html_canvas_preview(i: &Ink, preview: &HtmlCanvasPreview, show_blocked_banner: bool) -> El {
     let p = paper_ink();
-    let mut inner = col().key("html-email-canvas").w_full().fill(p.surface).pt(22.0).px(26.0).pb(18.0).child(
-        row()
-            .w_full()
-            .pb(14.0)
-            .justify_between()
-            .center_y()
-            .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
-            .child(text(preview.brand.clone()).font(sans(size::XL, 600.0).tracking(-0.4)).color(p.accent))
-            .child(text(preview.ref_id.clone()).font(mono(size::XS)).color(p.muted)),
-    );
+    let mut inner = col()
+        .key("html-email-canvas")
+        .role("document")
+        .label("Message body")
+        .focusable(true)
+        .w_full()
+        .fill(p.surface)
+        .pt(22.0)
+        .px(26.0)
+        .pb(18.0)
+        .child(
+            row()
+                .w_full()
+                .pb(14.0)
+                .justify_between()
+                .center_y()
+                .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
+                .child(text(preview.brand.clone()).font(sans(size::XL, 600.0).tracking(-0.4)).color(p.accent))
+                .child(text(preview.ref_id.clone()).font(mono(size::XS)).color(p.muted)),
+        );
 
     if show_blocked_banner && let Some(name) = &preview.blocked_banner_name {
         let dims = preview.blocked_banner_dims.as_deref().unwrap_or("external");
@@ -1344,7 +1362,7 @@ fn inline_image_grid(i: &Ink, msg_id: &MessageId, previews: &[InlineImagePreview
                                 row()
                                     .gap(6.0)
                                     .child(row().w(14.0).center().child(icon(&icons::CHECK, 10.0).color(i.success)))
-                                    .child(row().w(14.0).center().child(text("-").font(mono(10.0)).color(i.icon))),
+                                    .child(row().w(14.0).center().child(text("-").font(mono(10.0)).color(i.muted))),
                             ),
                         ),
                 ),
@@ -1384,7 +1402,7 @@ fn inline_image_grid(i: &Ink, msg_id: &MessageId, previews: &[InlineImagePreview
                                         .border_sides([0.0, 0.0, 0.0, 2.0], i.accent)
                                         .child(text("Queue").font(sans(10.0, 400.0)).color(i.emphasis)),
                                 )
-                                .child(text("Docs").font(sans(10.0, 400.0)).color(i.icon).pl(6.0)),
+                                .child(text("Docs").font(sans(10.0, 400.0)).color(i.muted).pl(6.0)),
                         )
                         .child(
                             row()
@@ -1847,7 +1865,7 @@ fn deploy_alert_view(i: &Ink, a: &crate::reader_state::DeployAlert) -> El {
                     LogTone::Ink => i.ink,
                     LogTone::Emphasis => i.emphasis,
                     LogTone::Danger => i.danger,
-                    _ => i.icon,
+                    _ => i.muted,
                 };
                 text(line.clone()).font(font).color(c).selectable(true).truncate()
             }

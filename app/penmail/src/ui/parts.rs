@@ -33,7 +33,7 @@ pub fn titlebar(i: &Ink, title: &str, meta: Option<&str>) -> El {
         .window_drag()
         .child(side(el()))
         .child(label(title, i.muted).truncate())
-        .child(side(meta.map(|m| label(m, i.icon).truncate()).unwrap_or_else(el)).justify_end())
+        .child(side(meta.map(|m| label(m, i.muted).truncate()).unwrap_or_else(el)).justify_end())
 }
 
 /// A full-window screen: titlebar, content, 24 pt status bar.
@@ -295,7 +295,7 @@ fn field_styled(
         .single_line()
         .key(key)
         .label(label_text)
-        .placeholder(placeholder, i.icon)
+        .placeholder(placeholder, i.muted)
         .caret_color(i.accent)
         .color(i.ink)
         .w_full()
@@ -733,7 +733,7 @@ pub fn menu_item(i: &Ink, item: MenuItem<'_>) -> El {
         MenuItemState::Default => (Color::TRANSPARENT, i.hover, i.emphasis, i.icon),
         MenuItemState::Hover => (i.hover, i.hover, i.ink, i.ink),
         MenuItemState::Danger => (Color::TRANSPARENT, crate::theme::srgb_mix(i.surface, i.danger, 0.12), i.danger, i.danger),
-        MenuItemState::Disabled => (Color::TRANSPARENT, Color::TRANSPARENT, i.icon, i.icon),
+        MenuItemState::Disabled => (Color::TRANSPARENT, Color::TRANSPARENT, i.muted, i.icon),
     };
     let mut r = row()
         .key(item.key)
