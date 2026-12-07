@@ -47,18 +47,24 @@ fn local_offset() -> time::UtcOffset {
     })
 }
 
-pub(super) fn day_bucket(ts: i64, now: i64) -> &'static str {
-    let (Ok(t), Ok(n)) = (time::OffsetDateTime::from_unix_timestamp(ts), time::OffsetDateTime::from_unix_timestamp(now)) else {
-        return "Earlier";
-    };
-    let off = local_offset();
-    let days = (n.to_offset(off).date() - t.to_offset(off).date()).whole_days();
-    match days {
+pub(super) fn local_offset_secs() -> i64 {
+    i64::from(local_offset().whole_seconds())
+}
+
+#[inline]
+pub(super) fn day_bucket_with_offset(ts: i64, now_day: i64, off_secs: i64) -> &'static str {
+    match now_day - (ts + off_secs).div_euclid(86_400) {
         ..=0 => "Today",
         1 => "Yesterday",
         2..=6 => "Earlier this week",
         _ => "Earlier",
     }
+}
+
+pub(super) fn day_bucket(ts: i64, now: i64) -> &'static str {
+    let off_secs = local_offset_secs();
+    let now_day = (now + off_secs).div_euclid(86_400);
+    day_bucket_with_offset(ts, now_day, off_secs)
 }
 
 pub fn now(s: &AppState) -> i64 {
@@ -652,9 +658,10 @@ pub(super) fn msg_row(s: &AppState, i: &Ink, vis: &[usize], vis_pos: usize, idx:
     let arrived = s.fx.arrived.contains(&m.id).then_some(s.fx.seq);
     let dragging = s.macos.drag.is_dragging_message(&m.id);
     let queued = s.sys.queued_reply_for(&m.id).map(crate::system::SystemState::is_draft_retrying);
+    let queued_idle = queued.is_some() && motion::idle_loops_active();
     let version = (
         (s.selected == Some(idx), m.unread(), m.flags.bits(), s.replied_ids.contains(&m.id), it.thread_count, vis_pos, i.is_dark()),
-        (star_fx, read_fx, arrived, dragging, queued),
+        (star_fx, read_fx, arrived, dragging, queued, queued_idle),
         (s.inbox.density, s.inbox.show_preview, s.inbox.group_by, bulk, checked, range),
         (&s.folder, merged, s.inbox.row_tags.get(&m.id), s.inbox.snoozed_until.get(&m.id)),
         (group.clone(), header),
@@ -758,5 +765,29 @@ mod tests {
         assert_eq!(short_time(now - 3 * 86_400, now).len(), 3);
         assert!(short_time(now - 40 * 86_400, now).contains(' '));
         assert!(short_time(now - 400 * 86_400, now).starts_with("2025"));
+    }
+
+    #[test]
+    fn day_bucket_matches_offset_date_math() {
+        let now = 1_796_395_260; // Fri 4 Dec 2026 14:41 UTC
+        for off_hours in [-11, -5, 0, 5, 12] {
+            let Ok(off) = time::UtcOffset::from_hms(off_hours, 0, 0) else { panic!("valid offset") };
+            let off_secs = i64::from(off.whole_seconds());
+            let now_day = (now + off_secs).div_euclid(86_400);
+            let Ok(n_dt) = time::OffsetDateTime::from_unix_timestamp(now) else { panic!("valid now") };
+            let n_date = n_dt.to_offset(off).date();
+            for delta_h in [-24, -1, 0, 1, 12, 23, 24, 25, 48, 72, 144, 168, 240, 2400] {
+                let ts = now - delta_h * 3600;
+                let Ok(t_dt) = time::OffsetDateTime::from_unix_timestamp(ts) else { panic!("valid ts") };
+                let t_date = t_dt.to_offset(off).date();
+                let expected = match (n_date - t_date).whole_days() {
+                    ..=0 => "Today",
+                    1 => "Yesterday",
+                    2..=6 => "Earlier this week",
+                    _ => "Earlier",
+                };
+                assert_eq!(day_bucket_with_offset(ts, now_day, off_secs), expected, "off={off_hours}h delta={delta_h}h");
+            }
+        }
     }
 }

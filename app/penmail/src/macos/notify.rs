@@ -392,24 +392,61 @@ pub fn current_local_mins() -> u16 {
     u16::from(local.hour()) * 60 + u16::from(local.minute())
 }
 
+const AUTOMATED_PREFIXES: [&[u8]; 8] =
+    [b"noreply@", b"no-reply@", b"donotreply@", b"notifications@", b"mailer-daemon@", b"postmaster@", b"newsletter@", b"bounce@"];
+
+#[inline]
+fn starts_with_ascii_ci(haystack: &[u8], prefix: &[u8]) -> bool {
+    haystack.len() >= prefix.len() && haystack[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+#[inline]
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some(&first) = needle.first() else {
+        return true;
+    };
+    let len = needle.len();
+    if haystack.len() < len {
+        return false;
+    }
+    let upper = first.to_ascii_uppercase();
+    let limit = haystack.len() - len;
+    let mut i = 0;
+    while i <= limit {
+        let b = haystack[i];
+        if (b == first || b == upper) && haystack[i..i + len].eq_ignore_ascii_case(needle) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Deterministic heuristic for whether a message likely needs a human reply (not AI).
 /// Matches the design audit heuristic: unread/unanswered, not from self, addressed to us,
 /// and not an automated/noreply/notification sender.
 pub fn looks_needs_reply(msg: &MessageMeta, own_emails: &[String]) -> bool {
+    looks_needs_reply_with_own(msg, own_emails.iter().map(String::as_str))
+}
+
+/// Allocation-free core of [`looks_needs_reply`] accepting any iterator of owned addresses.
+pub fn looks_needs_reply_with_own<'a>(msg: &MessageMeta, own_emails: impl IntoIterator<Item = &'a str>) -> bool {
     if msg.flags.answered || msg.flags.draft || msg.flags.deleted {
         return false;
     }
     let Some(from) = &msg.from else { return false };
-    let email = from.email.trim().to_ascii_lowercase();
-    if own_emails.iter().any(|o| o.eq_ignore_ascii_case(&email)) {
+    let email = from.email.trim();
+    if own_emails.into_iter().any(|o| o.eq_ignore_ascii_case(email)) {
         return false;
     }
-    let automated = ["noreply@", "no-reply@", "donotreply@", "notifications@", "mailer-daemon@", "postmaster@", "newsletter@", "bounce@"];
-    if automated.iter().any(|p| email.starts_with(p)) {
+    let email_bytes = email.as_bytes();
+    if AUTOMATED_PREFIXES.iter().any(|p| starts_with_ascii_ci(email_bytes, p)) {
         return false;
     }
-    let subj = msg.subject.to_ascii_lowercase();
-    if subj.contains("your payout of") || subj.contains("ssl certificate renews") || subj.contains("domain ") && subj.contains(" verified")
+    let subj = msg.subject.as_bytes();
+    if contains_ascii_ci(subj, b"your payout of")
+        || contains_ascii_ci(subj, b"ssl certificate renews")
+        || (contains_ascii_ci(subj, b"domain ") && contains_ascii_ci(subj, b" verified"))
     {
         return false;
     }

@@ -488,7 +488,11 @@ pub fn spinner(key: &str, sz: Spin, c: Color) -> El {
         Spin::Lg => (24.0, 3.0),
     };
     let cell = (d - gap) / 2.0;
-    let sq = |n: usize| el().key(format!("{key}-{n}")).size(cell, cell).fill(c).cycle(motion::spin_cell(n));
+    let active = motion::idle_loops_active();
+    let sq = |n: usize| {
+        let e = el().key(format!("{key}-{n}")).size(cell, cell).fill(c);
+        if active { e.cycle(motion::spin_cell(n)) } else { e.opacity(if n == 0 { 1.0 } else { 0.7 }) }
+    };
     col()
         .key(key)
         .role("progressbar")
@@ -515,7 +519,11 @@ pub fn live_label(key: &str, c: Color, t: impl Into<String>, beats: &'static [ru
 
 /// A skeleton bone (canvas `StSkeletonRow`): a flat block with a highlight sweeping across.
 pub fn bone(i: &Ink, w: f32, h: f32, delay: f64) -> El {
-    el().w(w).h(h).fill(i.border).clip_soft(0.0).child(
+    let base = el().w(w).h(h).fill(i.border).clip_soft(0.0);
+    if !motion::idle_loops_active() {
+        return base;
+    }
+    base.child(
         el().pin(Some(0.0), Some(0.0), None, Some(0.0))
             .w(w * 0.55)
             .linear_gradient(
@@ -586,7 +594,7 @@ pub fn progress(i: &Ink, key: &str, label_text: &str, fill_frac: f32, bar_color:
 /// An indeterminate progress bar (canvas `StProgress`): a 30 % segment sweeps across.
 /// Pass `w <= 0.0` to fill the parent width (`w_full`).
 pub fn progress_indeterminate(i: &Ink, key: &str, w: f32, bar_color: Color, sz: ProgressSize) -> El {
-    let bar = if rune::is_headless() {
+    let bar = if rune::is_headless() || !motion::idle_loops_active() {
         row().w_full().h_full().child(el().w_frac(0.32).h_full()).child(el().w_frac(0.30).h_full().fill(bar_color))
     } else {
         row().w_full().h_full().child(el().h_full().w_frac(0.30).fill(bar_color).looping(motion::progress_sweep()))

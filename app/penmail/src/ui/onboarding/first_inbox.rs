@@ -578,7 +578,10 @@ fn illustration(i: &Ink) -> El {
             .clip_soft(0.0)
             // The drawing is 260×140 inside a square 260 pt icon box, centred: lift it 60 pt.
             .child(rune::icon(art(i), 260.0).pin(Some(0.0), Some(-60.0), None, None))
-            .child(motion::looped(el().pin(Some(169.0), Some(113.0), None, None).size(3.0, 3.0).fill(i.accent), NIB))
+            .child(motion::once_if_active(
+                el().key("inbox-zero-nib").pin(Some(169.0), Some(113.0), None, None).size(3.0, 3.0).fill(i.accent),
+                NIB,
+            ))
             .child(
                 text("00")
                     .font(pixel(size::XL4))

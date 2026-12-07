@@ -53,13 +53,15 @@ pub fn standalone_window_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         return col().w_full().h_full().fill(i.bg);
     };
     let (hover_in, hover_out) = (motion::out(motion::FAST), motion::out(motion::ROW));
-    col()
-        .key("compose-standalone-root")
-        .w_full()
-        .h_full()
-        .fill(i.surface)
-        .hover_motion_within(hover_in, hover_out)
-        .child(window::standalone_window(s, &i, c))
+    motion::with_idle_loops(!cx.is_reduced_motion(), || {
+        col()
+            .key("compose-standalone-root")
+            .w_full()
+            .h_full()
+            .fill(i.surface)
+            .hover_motion_within(hover_in, hover_out)
+            .child(window::standalone_window(s, &i, c))
+    })
 }
 
 /// Top-level key handler for the detached secondary native Compose window.

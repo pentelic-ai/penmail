@@ -14,6 +14,9 @@ use crate::ui::parts::{account_dot, icon_button, label, toggle};
 
 /// Shared-window root view for the native macOS Menu Bar Extra popover window.
 pub fn window_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+    if !s.macos.menubar.open && !cfg!(test) {
+        return col().key("menubar-window-root").w(POPOVER_W).fill(Color::TRANSPARENT);
+    }
     let system_dark = cx.system_dark();
     s.record_system_dark(system_dark);
     let i = Ink::for_dark(s.effective_dark(system_dark));
@@ -24,21 +27,26 @@ pub fn window_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 
 /// The exact 320 pt Menu Bar Extra dropdown popover (`states-08-macos-notifications-menu-bar`).
 pub fn popover(s: &AppState, i: &Ink) -> El {
-    let all_items = s.needs_reply_items();
-    let total_count = all_items.len();
     let active_filter = s.macos.menubar.account_filter.clone();
-
+    let mut total_count = 0usize;
+    let mut filtered_count = 0usize;
+    let mut shown: Vec<&pm_store::ListItem> = Vec::with_capacity(4);
     // Distinct accounts represented in Needs reply (preserving account order).
     let mut filter_accounts: Vec<(AccountId, u8, String)> = Vec::new();
-    for it in &all_items {
+    for it in s.iter_needs_reply() {
+        total_count += 1;
         if !filter_accounts.iter().any(|(id, _, _)| id == &it.meta.account) {
             filter_accounts.push((it.meta.account.clone(), it.account_color, it.account_email.clone()));
         }
+        if active_filter.as_ref().is_none_or(|a| &it.meta.account == a) {
+            filtered_count += 1;
+            if shown.len() < 4 {
+                shown.push(it);
+            }
+        }
     }
-
-    let filtered: Vec<_> = all_items.iter().filter(|it| active_filter.as_ref().is_none_or(|a| &it.meta.account == a)).collect();
-    let shown = filtered.iter().take(4);
-    let remaining = filtered.len().saturating_sub(4);
+    let shown = shown.into_iter();
+    let remaining = filtered_count.saturating_sub(4);
 
     let compose_btn = crate::ui::tooltip::cmd(
         icon_button(i, "mb-compose", "New message", &icons::PEN).on_press(|s: &mut AppState| {
@@ -129,7 +137,7 @@ pub fn popover(s: &AppState, i: &Ink) -> El {
 
     let now_ts = now(s);
     let mut rows = col().w_full();
-    if filtered.is_empty() {
+    if filtered_count == 0 {
         rows = rows.child(
             row()
                 .w_full()
@@ -418,7 +426,7 @@ pub fn notification_card(i: &Ink, spec: NotificationCard<'_>) -> El {
 
 /// Headless showcase view for `--scene menubar` matching `states-08-macos-notifications-menu-bar.html`.
 pub fn preview_screen(s: &AppState, i: &Ink) -> El {
-    let needs_count = s.needs_reply_items().len();
+    let needs_count = s.count_needs_reply() as usize;
     let badge_text = needs_count.to_string();
 
     // Top macOS menu bar (28 pt) with active Penmail item pinned flush-right above col 2 popover (x = 948..996)

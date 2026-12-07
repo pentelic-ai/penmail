@@ -36,7 +36,7 @@ s("qpulse", "done", "offline", "status-bar dot: `motion::PULSE_QUEUE` (2.2 s, .3
 s("progpulse mshpulse onb-arow-shimmer", "done", "progress", "`motion::PULSE_PROGRESS` (1.8 s)")
 s("sk-sweep st-shimmer", "done", "first sync", "`parts::skeleton_row` / `parts::bone`: `LoopSpec::slide` −100 %→220 %, 1.65 s, `--ease-in-out`, 120 ms row stagger")
 s("st-prog-sweep", "done", "indeterminate progress", "`parts::progress_sweep`: 30 % segment, `LoopSpec::slide` −110 %→340 %, 1.35 s")
-s("nib-glow", "done", "empty list", "`motion::NIB_GLOW` on the mark in the empty list")
+s("nib-glow", "done", "empty list", "`motion::NIB_GLOW` plays once on the mark in the empty list (`motion::once_if_active`)")
 s("zero-in", "done", "empty list", "`motion::rise(6)` over 380 ms, 90 ms stagger (`enter_delay`)")
 s("dotpulse", "done", "loading", "covered by the spinner (the dot wave is a loading-board alternative)")
 
@@ -258,8 +258,9 @@ hold full). `PENMAIL_REDUCE_MOTION=1` forces it, for recording the reduced varia
 
 **Principles (motion-01).** React inside 120 ms; never block queued input (every handler
 commits at once, motion runs on the render thread, `E E E` archives three rows); containers
-never overshoot, only micro icons under 16 pt do; animate transform and opacity only; the only
-idle loop is the sync dot.
+never overshoot, only micro icons under 16 pt do; animate transform and opacity only; idle loops
+run only while the window is key (holding their Reduce Motion calm pose otherwise), and the
+inbox-zero nib plays once.
 
 ## Recordings
 

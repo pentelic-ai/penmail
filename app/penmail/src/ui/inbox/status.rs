@@ -176,9 +176,12 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
         let accts = format!("{} account{}", s.accounts.len(), if s.accounts.len() == 1 { "" } else { "s" });
         (i.success, format!("{when} · {accts}"), i.muted)
     };
-    // The only idle loops: the syncing dot breathes (`sync-glow`) when sync is visibly active,
-    // and the offline dot pulses (`qpulse`). Invisible background syncs run zero loops.
-    let live = if (mail_offline || s.offline.is_some()) && s.notice.is_none() {
+    // Idle loops run only while the window is key and the state is visibly active:
+    // the syncing dot breathes (`sync-glow`) during visible sync, and the offline dot
+    // pulses (`qpulse`). Unfocused windows and invisible background syncs run zero loops.
+    let live = if !s.window_active {
+        None
+    } else if (mail_offline || s.offline.is_some()) && s.notice.is_none() {
         Some(motion::PULSE_QUEUE)
     } else if !paused
         && s.notice.is_none()

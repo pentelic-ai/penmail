@@ -66,22 +66,24 @@ fn convergence(i: &Ink) -> El {
             None,
         ));
     }
-    // Envelopes on four of the lanes, as the frame shows four in flight.
-    for (slot, k) in [0usize, 2, 3, 5].into_iter().enumerate() {
-        let pts = wire(k, n);
-        let at = [-7.0, ROW_H * (k as f32 + 0.5) - 5.5];
-        let beats = envelope_beats(k, &pts, at);
-        c = c.child(
-            row()
-                .key(format!("envelope-{k}"))
-                .pin(Some(at[0]), Some(at[1]), None, None)
-                .size(14.0, 11.0)
-                .center()
-                .fill(i.surface)
-                .border(1.0, account_hue(SOURCES[k].2))
-                .child(icon(&crate::icons::MAIL, 9.0).color(i.ink))
-                .sequence(rune::Sequence::new(beats).repeating().delay(slot as f64 * FLIGHT / 4.0)),
-        );
+    // Envelopes on four of the lanes, as the frame shows four in flight (idle loop, key only).
+    if motion::idle_loops_active() {
+        for (slot, k) in [0usize, 2, 3, 5].into_iter().enumerate() {
+            let pts = wire(k, n);
+            let at = [-7.0, ROW_H * (k as f32 + 0.5) - 5.5];
+            let beats = envelope_beats(k, &pts, at);
+            c = c.child(
+                row()
+                    .key(format!("envelope-{k}"))
+                    .pin(Some(at[0]), Some(at[1]), None, None)
+                    .size(14.0, 11.0)
+                    .center()
+                    .fill(i.surface)
+                    .border(1.0, account_hue(SOURCES[k].2))
+                    .child(icon(&crate::icons::MAIL, 9.0).color(i.ink))
+                    .sequence(rune::Sequence::new(beats).repeating().delay(slot as f64 * FLIGHT / 4.0)),
+            );
+        }
     }
     c.child(el().key("hero-hub").pin(Some(hub[0] - 3.0), Some(hub[1] - 3.0), None, None).size(6.0, 6.0).radius(3.0).fill(i.accent))
 }

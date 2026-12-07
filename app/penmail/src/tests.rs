@@ -6622,3 +6622,181 @@ fn gmail_rules_missing_filter_scope_banner_reauthorises_with_consent() {
     assert_eq!(q.get("login_hint").map(String::as_str), Some("alex@northwind.example"));
     assert!(ui.find("reauth-sheet").is_some(), "reauth sheet renders over Settings -> Rules");
 }
+
+#[test]
+fn looks_needs_reply_matches_case_insensitively_without_allocating() {
+    let own = vec!["alex@northwind.example".to_owned(), "team@harbor.example".to_owned()];
+    let make = |from: Option<&str>, subject: &str, flags: pm_core::Flags| pm_core::MessageMeta {
+        id: pm_core::MessageId::imap(&pm_core::MailboxId::new("mb-1"), 1, 1),
+        account: pm_core::AccountId::new("acct-1"),
+        mailbox: pm_core::MailboxId::new("mb-1"),
+        uid: 1,
+        remote_id: None,
+        thread: pm_core::ThreadId::new("t-1"),
+        message_id: None,
+        in_reply_to: None,
+        references: Vec::new(),
+        from: from.map(|e| pm_core::Address::new(None, e)),
+        to: Vec::new(),
+        cc: Vec::new(),
+        subject: subject.to_owned(),
+        date: 1_700_000_000,
+        flags,
+        snippet: String::new(),
+        has_attachments: false,
+        size: 0,
+    };
+    let clean = pm_core::Flags::default();
+
+    assert!(crate::macos::notify::looks_needs_reply(&make(Some("Jordan@lakeside.example"), "Q4 budget review", clean), &own));
+    assert!(crate::macos::notify::looks_needs_reply(&make(Some("mira@studio.example"), "Café invoice - follow up", clean), &own));
+    assert!(!crate::macos::notify::looks_needs_reply(&make(None, "No sender", clean), &own));
+    assert!(!crate::macos::notify::looks_needs_reply(&make(Some("  ALEX@Northwind.Example  "), "From self", clean), &own));
+    assert!(!crate::macos::notify::looks_needs_reply(&make(Some("  NoReply@vendor.example "), "Update", clean), &own));
+    assert!(!crate::macos::notify::looks_needs_reply(&make(Some("MAILER-DAEMON@mail.example"), "Delivery", clean), &own));
+    assert!(!crate::macos::notify::looks_needs_reply(&make(Some("mira@studio.example"), "YOUR PAYOUT OF $420", clean), &own));
+    assert!(!crate::macos::notify::looks_needs_reply(&make(Some("mira@studio.example"), "SSL Certificate Renews soon", clean), &own));
+    assert!(!crate::macos::notify::looks_needs_reply(&make(Some("mira@studio.example"), "DOMAIN harbor.example VERIFIED", clean), &own));
+    assert!(crate::macos::notify::looks_needs_reply(&make(Some("mira@studio.example"), "Domain renewal question", clean), &own));
+    assert!(!crate::macos::notify::looks_needs_reply(
+        &make(Some("mira@studio.example"), "Already answered", pm_core::Flags { answered: true, ..clean }),
+        &own,
+    ));
+    assert!(!crate::macos::notify::looks_needs_reply(
+        &make(Some("mira@studio.example"), "Draft note", pm_core::Flags { draft: true, ..clean }),
+        &own,
+    ));
+    assert!(!crate::macos::notify::looks_needs_reply(
+        &make(Some("mira@studio.example"), "Deleted note", pm_core::Flags { deleted: true, ..clean }),
+        &own,
+    ));
+}
+
+#[test]
+fn needs_reply_count_cache_recomputes_only_on_list_or_account_changes() {
+    let mut s = AppState::new();
+    crate::sample::inbox(&mut s);
+
+    let initial = s.needs_reply_count();
+    assert_eq!(initial, s.needs_reply_items().len() as u32);
+    assert!(initial > 0);
+
+    // Selection and filter toggles do not alter the cached count.
+    s.select(1);
+    s.unread_only = true;
+    assert_eq!(s.needs_reply_count(), initial);
+    s.unread_only = false;
+
+    // Archiving a needs-reply item updates the cached count immediately.
+    let target_idx = s
+        .items
+        .iter()
+        .position(|it| crate::macos::notify::looks_needs_reply_with_own(&it.meta, s.accounts.iter().map(|a| a.email.as_str())))
+        .expect("at least one needs-reply sample item");
+    s.select(target_idx);
+    s.archive();
+    assert_eq!(s.needs_reply_count(), initial - 1);
+    assert_eq!(s.needs_reply_count(), s.needs_reply_items().len() as u32);
+
+    // Undo restores it.
+    assert!(s.undo_last());
+    assert_eq!(s.needs_reply_count(), initial);
+
+    // Direct vector replacement (without bump_list_version) is also caught by the cache guard.
+    s.items.clear();
+    assert_eq!(s.needs_reply_count(), 0);
+}
+
+#[test]
+fn idle_loops_rest_when_window_is_not_key_and_nib_plays_once() {
+    let check_quiet_after_2s = |name: &str, setup: fn(&mut AppState)| {
+        let mut s = AppState::new();
+        setup(&mut s);
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
+        rt.on_key = Some(crate::on_key);
+        rt.poll = Some(crate::poll);
+        rt.frame(0.0);
+        rt.window_focus(false);
+        // Step 2.0 s so entrance animations and any loop cooling finish.
+        for _ in 0..120 {
+            rt.frame(1.0 / 60.0);
+        }
+        let mut animating_after_2s = 0usize;
+        for _ in 0..120 {
+            if rt.frame(1.0 / 60.0) {
+                animating_after_2s += 1;
+            }
+        }
+        assert_eq!(animating_after_2s, 0, "{name}: expected 0 animating frames after 2 s when not key");
+    };
+
+    check_quiet_after_2s("offline", |s| {
+        crate::sample::inbox(s);
+        s.offline = Some((9, 21));
+    });
+    check_quiet_after_2s("states-03", crate::system::scene_states_03);
+    check_quiet_after_2s("syncing", |s| {
+        crate::sample::inbox(s);
+        if let Some(a) = s.accounts.first().cloned() {
+            s.start_sync(&a.id, crate::state::SyncReason::User);
+            s.sys.sync_user_visible = true;
+        }
+    });
+    check_quiet_after_2s("inbox-zero", crate::onboarding::samples::inbox_zero);
+    check_quiet_after_2s("first-sync", |s| {
+        crate::sample::inbox(s);
+        s.items.clear();
+        s.sample_items.clear();
+        if let Some(a) = s.accounts.first().cloned() {
+            s.start_sync(&a.id, crate::state::SyncReason::Initial);
+        }
+        s.onboarding.sync_panel = true;
+    });
+
+    // When key, a visibly active sync resumes animating; when unfocused, it rests.
+    let mut s = AppState::new();
+    crate::sample::inbox(&mut s);
+    if let Some(a) = s.accounts.first().cloned() {
+        s.start_sync(&a.id, crate::state::SyncReason::User);
+        s.sys.sync_user_visible = true;
+    }
+    let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
+    rt.frame(0.0);
+    rt.window_focus(false);
+    for _ in 0..120 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(!rt.frame(1.0 / 60.0), "syncing must rest while unfocused");
+    rt.window_focus(true);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.frame(1.0 / 60.0), "syncing must animate again while key");
+
+    // Even when key, an invisible background sync runs zero loops (U's rule).
+    let mut bs = AppState::new();
+    crate::sample::inbox(&mut bs);
+    if let Some(a) = bs.accounts.first().cloned() {
+        bs.start_sync(&a.id, crate::state::SyncReason::Background);
+    }
+    let mut brt = Runtime::new(bs, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
+    brt.frame(0.0);
+    for _ in 0..120 {
+        brt.frame(1.0 / 60.0);
+    }
+    assert!(!brt.frame(1.0 / 60.0), "invisible background sync must not animate even while key");
+
+    // Inbox-zero nib plays once even while key, then rests.
+    let mut zs = AppState::new();
+    crate::onboarding::samples::inbox_zero(&mut zs);
+    let mut zrt = Runtime::new(zs, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
+    zrt.frame(0.0);
+    for _ in 0..240 {
+        zrt.frame(1.0 / 60.0);
+    }
+    let mut after_4s = 0usize;
+    for _ in 0..60 {
+        if zrt.frame(1.0 / 60.0) {
+            after_4s += 1;
+        }
+    }
+    assert_eq!(after_4s, 0, "inbox-zero nib must play once and rest even while key");
+}
