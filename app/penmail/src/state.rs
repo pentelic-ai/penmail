@@ -657,6 +657,8 @@ pub struct AppState {
     pub macos: crate::macos::MacosState,
     /// System states: offline reachability, Outbox, auth-expired, error cards, check-all, skeletons.
     pub sys: crate::system::SystemState,
+    /// Optional version string override for headless layout tests (defaults to `PENMAIL_VERSION`).
+    pub version_override: Option<String>,
 }
 
 impl AppState {
@@ -739,7 +741,13 @@ impl AppState {
             prefs: crate::settings::Prefs::default(),
             keymap: crate::keys::Keymap::default(),
             macos: crate::macos::MacosState::default(),
+            version_override: None,
         }
+    }
+
+    /// Version string displayed in chrome (e.g. settings footer); defaults to `PENMAIL_VERSION`.
+    pub fn display_version(&self) -> &str {
+        self.version_override.as_deref().unwrap_or(env!("PENMAIL_VERSION"))
     }
 
     pub fn set_me(&mut self, me: Me) {

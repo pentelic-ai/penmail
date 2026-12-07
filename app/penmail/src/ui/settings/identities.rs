@@ -83,7 +83,15 @@ fn commit_routing_rule(s: &mut AppState) {
 }
 
 fn cond_chip(i: &Ink, tok: &str) -> El {
-    row().h(24.0).px(8.0).center_y().fill(i.subtle).border(1.0, i.border_strong).child(text(tok).font(mono(size::XS)).color(i.emphasis))
+    row()
+        .h(24.0)
+        .px(8.0)
+        .shrink()
+        .min_w(0.0)
+        .center_y()
+        .fill(i.subtle)
+        .border(1.0, i.border_strong)
+        .child(text(tok).font(mono(size::XS)).color(i.emphasis).truncate())
 }
 
 fn test_panel(s: &AppState, i: &Ink) -> El {
@@ -94,13 +102,15 @@ fn test_panel(s: &AppState, i: &Ink) -> El {
     } else if let Some((idx, rule)) = evaluate_routing(&s.prefs.routing_rules, q, q) {
         let hue = hue_for_email(s, &rule.identity_email);
         row()
+            .w_full()
+            .min_w(0.0)
             .gap(8.0)
             .center_y()
             .child(text(format!("Matched rule {:02}", idx + 1)).font(mono(size::XS)).color(i.accent))
             .child(icon(&icons::ARROW_RIGHT, 13.0).color(i.icon))
             .child(account_dot(hue, 6.0))
-            .child(text(rule.identity_email.clone()).font(mono(size::XS)).color(i.ink))
-            .child(text(format!("· {}", rule.signature_name)).font(sans(size::XS, 400.0)).color(i.muted))
+            .child(text(rule.identity_email.clone()).font(mono(size::XS)).color(i.ink).truncate())
+            .child(text(format!("· {}", rule.signature_name)).font(sans(size::XS, 400.0)).color(i.muted).truncate())
     } else {
         let fallback = s
             .prefs
@@ -109,11 +119,13 @@ fn test_panel(s: &AppState, i: &Ink) -> El {
             .or_else(|| s.accounts.first().map(|a| a.email.clone()))
             .unwrap_or_else(|| "default mailbox".into());
         row()
+            .w_full()
+            .min_w(0.0)
             .gap(8.0)
             .center_y()
             .child(text("No rule override").font(mono(size::XS)).color(i.muted))
             .child(icon(&icons::ARROW_RIGHT, 13.0).color(i.icon))
-            .child(text(format!("Automatic reply match or fallback ({fallback})")).font(sans(size::XS, 400.0)).color(i.emphasis))
+            .child(text(format!("Automatic reply match or fallback ({fallback})")).font(sans(size::XS, 400.0)).color(i.emphasis).truncate())
     };
 
     col()
@@ -167,7 +179,7 @@ fn builder_box(s: &AppState, i: &Ink) -> El {
     let sel_sig = sigs.get(b.sig_idx).cloned().unwrap_or_else(|| "None".into());
     let next_num = s.prefs.routing_rules.len() + 1;
 
-    let mut if_tokens = row().gap(8.0).center_y().wrap();
+    let mut if_tokens = row().grow(1.0).min_w(0.0).gap(8.0).center_y().flex_wrap();
     if_tokens = if_tokens.child(select_btn(i, "rb-kind", b.kind.short_label(), None, true).on_press(|s: &mut AppState| {
         if let Some(st) = &mut s.settings {
             st.routing_builder.open_menu =
@@ -250,6 +262,8 @@ fn builder_box(s: &AppState, i: &Ink) -> El {
         .h(26.0)
         .px(8.0)
         .gap(8.0)
+        .shrink()
+        .min_w(0.0)
         .center_y()
         .fill(i.bg)
         .hover_fill(i.hover)
@@ -261,7 +275,7 @@ fn builder_box(s: &AppState, i: &Ink) -> El {
             }
         })
         .child(account_dot(sel_hue, 6.0))
-        .child(text(sel_email).font(mono(size::XS)).color(i.emphasis))
+        .child(text(sel_email).font(mono(size::XS)).color(i.emphasis).truncate())
         .child(icon(&icons::CHEVRON_DOWN, 13.0).color(i.icon));
 
     let sig_btn = select_btn(i, "rb-sig", &sel_sig, None, true).fill(i.bg).border(1.0, i.border_strong).on_press(|s: &mut AppState| {
@@ -344,7 +358,7 @@ fn builder_box(s: &AppState, i: &Ink) -> El {
             box_el = box_el.child(opts);
         }
         Some(RoutingMenu::Identity) => {
-            let mut opts = row().gap(6.0).pl(40.0).wrap();
+            let mut opts = row().w_full().min_w(0.0).gap(6.0).pl(40.0).flex_wrap();
             for (n, (email, hue)) in ids.into_iter().enumerate() {
                 let active = b.identity_idx == n;
                 opts = opts.child(
@@ -373,7 +387,7 @@ fn builder_box(s: &AppState, i: &Ink) -> El {
             box_el = box_el.child(opts);
         }
         Some(RoutingMenu::Signature) => {
-            let mut opts = row().gap(6.0).pl(40.0).wrap();
+            let mut opts = row().w_full().min_w(0.0).gap(6.0).pl(40.0).flex_wrap();
             for (n, name) in sigs.into_iter().enumerate() {
                 let active = b.sig_idx == n;
                 opts = opts.child(
@@ -479,12 +493,14 @@ pub(super) fn identities(s: &AppState, i: &Ink) -> El {
             let mut lines = col().grow(1.45).w(1.0).min_w(0.0).gap(5.0).opacity(dim);
             lines = lines.child(
                 row()
+                    .w_full()
+                    .min_w(0.0)
                     .gap(6.0)
                     .center_y()
-                    .child(text(r.kind.table_prefix()).font(sans(size::SM, 400.0)).color(i.muted))
+                    .child(text(r.kind.table_prefix()).font(sans(size::SM, 400.0)).color(i.muted).shrink_by(0.0))
                     .child(cond_chip(i, &r.tokens[0])),
             );
-            let mut rest = row().gap(6.0).center_y().wrap();
+            let mut rest = row().w_full().min_w(0.0).gaps(4.0, 6.0).center_y().flex_wrap();
             for tok in &r.tokens[1..] {
                 rest = rest.child(text("or").font(mono(size::XS)).color(i.icon)).child(cond_chip(i, tok));
             }
@@ -494,9 +510,9 @@ pub(super) fn identities(s: &AppState, i: &Ink) -> El {
                 .grow(1.45)
                 .w(1.0)
                 .min_w(0.0)
-                .gap(6.0)
+                .gaps(4.0, 6.0)
                 .center_y()
-                .wrap()
+                .flex_wrap()
                 .opacity(dim)
                 .child(text(r.kind.table_prefix()).font(sans(size::SM, 400.0)).color(i.muted));
             for (ti, tok) in r.tokens.iter().enumerate() {
@@ -517,6 +533,8 @@ pub(super) fn identities(s: &AppState, i: &Ink) -> El {
             .opacity(dim)
             .child(
                 row()
+                    .w_full()
+                    .min_w(0.0)
                     .gap(8.0)
                     .center_y()
                     .child(account_dot(hue, 6.0))
@@ -610,6 +628,7 @@ pub(super) fn identities(s: &AppState, i: &Ink) -> El {
         })
         .child(
             row()
+                .grow(1.0)
                 .gap(8.0)
                 .center_y()
                 .min_w(0.0)

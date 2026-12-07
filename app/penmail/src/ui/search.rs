@@ -403,7 +403,7 @@ fn suggest_screen(s: &AppState, i: &Ink) -> El {
 
     let op_cell = |(op, desc, examples): (&str, &str, &[&str]), right_border: bool, bottom_border: bool| {
         let op_insert = op.to_owned();
-        let mut ex_row = row().gap(4.0).mt(2.0).wrap();
+        let mut ex_row = row().w_full().min_w(0.0).gap(4.0).mt(2.0).flex_wrap();
         for &ex in examples {
             let ex_str = ex.to_owned();
             ex_row = ex_row.child(
@@ -1042,14 +1042,16 @@ fn preview_pane(s: &AppState, i: &Ink, terms: &[String], chip_count: usize, now:
         .w_full()
         .h(36.0)
         .px(36.0)
+        .gap(12.0)
         .justify_between()
         .center_y()
         .fill(i.bg)
         .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
-        .child(text(matched_label).font(mono(size::XS)).color(i.muted))
+        .child(text(matched_label).font(mono(size::XS)).color(i.muted).truncate())
         .child(
             row()
                 .gap(10.0)
+                .shrink_by(0.0)
                 .center_y()
                 .child(
                     row().gap(4.0).center_y().child(kbd(i, "J")).child(kbd(i, "K")).child(text("step").font(mono(size::XS)).color(i.muted)),
@@ -1077,13 +1079,20 @@ fn preview_pane(s: &AppState, i: &Ink, terms: &[String], chip_count: usize, now:
         .fill(i.subtle)
         .border(1.0, i.border)
         .child(provider_badge(i, prov_choice, ProviderBadgeSize::Sm))
-        .child(text("Landed in").font(sans(size::SM, 400.0)).color(i.text))
-        .child(text(it.account_email.clone()).font(mono(size::SM)).color(i.emphasis))
-        .child(text(format!("· {prov}")).font(sans(size::SM, 400.0)).color(i.text).truncate())
-        .child(el().grow(1.0))
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .child(text("Landed in").font(sans(size::SM, 400.0)).color(i.text).shrink_by(0.0))
+                .child(text(it.account_email.clone()).font(mono(size::SM)).color(i.emphasis).truncate())
+                .child(text(format!("· {prov}")).font(sans(size::SM, 400.0)).color(i.text).truncate()),
+        )
         .child(
             row()
                 .gap(6.0)
+                .shrink_by(0.0)
                 .center_y()
                 .child(icon(&icons::CHECK, 14.0).color(i.success))
                 .child(text("SPF · DKIM pass").font(mono(size::XS)).color(i.success)),
@@ -1120,28 +1129,36 @@ fn preview_pane(s: &AppState, i: &Ink, terms: &[String], chip_count: usize, now:
                 .gap(2.0)
                 .child(
                     row()
+                        .w_full()
+                        .min_w(0.0)
                         .gap(8.0)
                         .center_y()
-                        .child(highlighted_text(
-                            from.display().to_owned(),
-                            &from_ranges,
-                            sans(size::MD, 600.0),
-                            i.ink,
-                            i.ink,
-                            None,
-                            Some(i.accent_soft),
-                        ))
-                        .child(text(from.email.clone()).font(mono(size::XS)).color(i.muted).truncate()),
+                        .child(
+                            highlighted_text(
+                                from.display().to_owned(),
+                                &from_ranges,
+                                sans(size::MD, 600.0),
+                                i.ink,
+                                i.ink,
+                                None,
+                                Some(i.accent_soft),
+                            )
+                            .truncate(),
+                        )
+                        .child(text(from.email.clone()).font(mono(size::XS)).color(i.muted).grow(1.0).truncate()),
                 )
-                .child(row().gap(4.0).center_y().child(text("to").font(sans(size::SM, 400.0)).color(i.muted)).child(highlighted_text(
-                    to_addr,
-                    &to_ranges,
-                    sans(size::SM, 400.0),
-                    i.text,
-                    i.ink,
-                    None,
-                    Some(i.accent_soft),
-                ))),
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .center_y()
+                        .child(text("to").font(sans(size::SM, 400.0)).color(i.muted).shrink_by(0.0))
+                        .child(
+                            highlighted_text(to_addr, &to_ranges, sans(size::SM, 400.0), i.text, i.ink, None, Some(i.accent_soft))
+                                .truncate(),
+                        ),
+                ),
         )
         .child(text(full_preview_time(m.date, now)).font(mono(size::XS)).color(i.muted));
 
@@ -1247,19 +1264,42 @@ fn preview_pane(s: &AppState, i: &Ink, terms: &[String], chip_count: usize, now:
         .w_full()
         .py(12.0)
         .px(36.0)
-        .gap(8.0)
+        .gaps(8.0, 8.0)
         .center_y()
+        .flex_wrap()
         .fill(i.bg)
         .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
-        .child(button(i, "search-open-thread", "Open thread", Some("↵"), Tone::Ink, Size::Sm).on_press(AppState::open_thread_from_search))
         .child(
-            button(i, "search-reply", &format!("Reply as {}", it.account_email), Some("R"), Tone::Ghost, Size::Sm)
-                .on_press(|s: &mut AppState| s.open_answer(DraftKind::Reply)),
+            row()
+                .shrink()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    button(i, "search-open-thread", "Open thread", Some("↵"), Tone::Ink, Size::Sm)
+                        .on_press(AppState::open_thread_from_search),
+                )
+                .child(
+                    button(i, "search-reply", &format!("Reply as {}", it.account_email), Some("R"), Tone::Ghost, Size::Sm)
+                        .shrink()
+                        .min_w(120.0)
+                        .on_press(|s: &mut AppState| s.open_answer(DraftKind::Reply)),
+                ),
         )
-        .child(button(i, "search-archive-btn", "Archive", Some("E"), Tone::Quiet, Size::Sm).on_press(AppState::archive))
-        .child(el().grow(1.0))
         .child(
-            text(format!("{} message{}", it.thread_count, if it.thread_count == 1 { "" } else { "s" })).font(mono(size::XS)).color(i.muted),
+            row()
+                .grow(1.0)
+                .min_w(160.0)
+                .gap(8.0)
+                .center_y()
+                .child(button(i, "search-archive-btn", "Archive", Some("E"), Tone::Quiet, Size::Sm).on_press(AppState::archive))
+                .child(el().grow(1.0).min_w(0.0))
+                .child(
+                    text(format!("{} message{}", it.thread_count, if it.thread_count == 1 { "" } else { "s" }))
+                        .font(mono(size::XS))
+                        .color(i.muted)
+                        .shrink_by(0.0),
+                ),
         );
 
     col()
@@ -1694,14 +1734,14 @@ fn search_status_bar(i: &Ink, left: String, center: String, right: String) -> El
         .child(
             row()
                 .grow(1.0)
-                .min_w(0.0)
+                .min_w(200.0)
                 .gap(6.0)
                 .center_y()
                 .child(parts::dot(i.success, None))
                 .child(text(left).font(mono(size::XS)).color(i.muted).truncate()),
         )
         .child(text(center).font(mono(size::XS)).color(i.muted).truncate())
-        .child(row().grow(1.0).min_w(0.0).justify_end().child(text(right).font(mono(size::XS)).color(i.muted)))
+        .child(row().grow(1.0).min_w(200.0).justify_end().child(text(right).font(mono(size::XS)).color(i.muted).truncate()))
 }
 
 fn full_short_time(ts: i64, now: i64) -> String {

@@ -3452,3 +3452,521 @@ fn o_overlays_never_sit_under_webview() {
     });
     assert!(!crate::reader_state::reader_webview_should_show(&rt.state));
 }
+
+const LONG_NAME: &str = "Alexandra Riviera-Montgomery";
+const LONG_EMAIL: &str = "alexandra.riviera-montgomery@northwind-industries.example";
+const LONG_EMAIL_2: &str = "enterprise.billing.operations@northwind-industries.example";
+const LONG_VERSION: &str = "0.1.0-beta.1";
+
+fn apply_long_strings(s: &mut AppState) {
+    s.version_override = Some(LONG_VERSION.into());
+    if let Some(me) = &mut s.me {
+        me.user.name = Some(LONG_NAME.into());
+        me.user.email = LONG_EMAIL.into();
+    }
+    if let Some(a) = s.accounts.first_mut() {
+        a.display_name = Some(LONG_NAME.into());
+        a.email = LONG_EMAIL.into();
+    }
+    if let Some(a) = s.accounts.get_mut(1) {
+        a.display_name = Some("Northwind Enterprise Billing Department".into());
+        a.email = LONG_EMAIL_2.into();
+    }
+    for (idx, it) in s.items.iter_mut().enumerate().take(4) {
+        if idx % 2 == 0 {
+            it.meta.from = Some(pm_core::Address::new(Some(LONG_NAME), LONG_EMAIL));
+            it.account_email = LONG_EMAIL.into();
+            it.thread_count = it.thread_count.max(12);
+        } else {
+            it.meta.from = Some(pm_core::Address::new(Some("Northwind Enterprise Billing Department"), LONG_EMAIL_2));
+            it.account_email = LONG_EMAIL_2.into();
+        }
+    }
+    if let Some(st) = &mut s.settings {
+        if let Some(devs) = &mut st.loaded.devices {
+            if let Some(d) = devs.first_mut() {
+                d.name = format!("{LONG_NAME}'s MacBook Pro 16\"");
+                d.app_version = Some(LONG_VERSION.into());
+            }
+            if let Some(d) = devs.get_mut(1) {
+                d.name = "Northwind Engineering Studio Mac mini".into();
+                d.app_version = Some(LONG_VERSION.into());
+            }
+        }
+        if let Some(d) = st.loaded.signed_out_devices.first_mut() {
+            d.name = format!("{LONG_NAME}'s Retired iMac 24\"");
+            d.app_version = Some("0.9.4-beta.2".into());
+        }
+        for r in &mut st.loaded.rules {
+            r.address = LONG_EMAIL.into();
+        }
+    }
+    for rr in &mut s.prefs.routing_rules {
+        rr.identity_email = LONG_EMAIL.into();
+    }
+    s.prefs.default_identity = Some(LONG_EMAIL.into());
+    for sig in &mut s.prefs.signatures {
+        sig.name = format!("{LONG_NAME} · Northwind");
+        sig.account_email = LONG_EMAIL.into();
+    }
+    for v in &mut s.macos.notify.vips {
+        v.name = LONG_NAME.into();
+        v.address = LONG_EMAIL.into();
+    }
+}
+
+fn layout_violations(rt: &Runtime<AppState>) -> Vec<String> {
+    use std::collections::HashMap;
+    let elems = rt.elements();
+    let by_path: HashMap<&str, usize> = elems.iter().enumerate().map(|(i, e)| (e.path.as_str(), i)).collect();
+    let parent_of = |i: usize| -> Option<usize> {
+        let p = elems[i].path.rsplit_once('/')?.0;
+        by_path.get(p).copied()
+    };
+    let is_ancestor = |anc: usize, mut cur: usize| -> bool {
+        while let Some(p) = parent_of(cur) {
+            if p == anc {
+                return true;
+            }
+            cur = p;
+        }
+        false
+    };
+    let overlay_root = |mut cur: usize| -> usize {
+        loop {
+            let e = &elems[cur];
+            let is_layer = matches!(e.role, "dialog" | "alertdialog" | "menu" | "tooltip")
+                || e.key
+                    .as_deref()
+                    .is_some_and(|k| k.ends_with("-layer") || k.ends_with("-overlay") || k.ends_with("-toast") || k == "bulk-dock");
+            if is_layer {
+                return cur;
+            }
+            match parent_of(cur) {
+                Some(p) => cur = p,
+                None => return cur,
+            }
+        }
+    };
+    let visible = |e: &rune::ElementInfo| -> bool {
+        !e.exiting
+            && e.opacity > 0.01
+            && e.layer_opacity > 0.01
+            && e.rect[2] > 0.5
+            && e.rect[3] > 0.5
+            && e.visible[2] > 0.5
+            && e.visible[3] > 0.5
+            && !e.virtual_extent
+            && e.role != "mark"
+    };
+    let eff_rect = |e: &rune::ElementInfo| -> [f32; 4] {
+        let [x, y, mut w, mut h] = e.rect;
+        if let Some([tw, th]) = e.text_size
+            && e.text.as_deref().is_some_and(|t| !t.is_empty())
+            && !e.truncate
+            && !e.clips
+        {
+            w = w.max(e.inset[0] + tw + e.inset[2]);
+            h = h.max(e.inset[1] + th + e.inset[3]);
+        }
+        [x, y, w, h]
+    };
+    // Clamp the vertical span to `e.visible` when checking cross-element intersections so rows
+    // partially clipped by a vertical scroll viewport do not falsely collide with bars outside it,
+    // while keeping full horizontal `eff_rect` to catch horizontal text overflow into siblings.
+    let vis_y_span = |e: &rune::ElementInfo, r: [f32; 4]| -> (f32, f32) {
+        let y0 = r[1].max(e.visible[1]);
+        let y1 = (r[1] + r[3]).min(e.visible[1] + e.visible[3]);
+        (y0, y1)
+    };
+
+    // Mark containers that hold text/icon badges or controls (for sibling collision checks).
+    let mut has_child = vec![false; elems.len()];
+    let mut child_has_text = vec![false; elems.len()];
+    for (i, e) in elems.iter().enumerate() {
+        if e.role == "mark" {
+            continue;
+        }
+        if let Some(p) = parent_of(i) {
+            has_child[p] = true;
+            if e.text.as_deref().is_some_and(|t| !t.is_empty()) {
+                child_has_text[p] = true;
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let eps = 1.5_f32;
+
+    // 1. Every visible text element must stay inside its non-clipping ancestors' horizontal bounds.
+    for (i, e) in elems.iter().enumerate() {
+        if !visible(e) || e.role == "textbox" {
+            continue;
+        }
+        let Some(txt) = e.text.as_deref().filter(|t| !t.trim().is_empty()) else { continue };
+        let [tx, _ty, tw, _th] = eff_rect(e);
+        let tr = tx + tw;
+        let mut cur = i;
+        while let Some(p) = parent_of(cur) {
+            let pe = &elems[p];
+            if pe.scroll_axes[0] {
+                break;
+            }
+            let pl = pe.rect[0];
+            let pr = pe.rect[0] + pe.rect[2];
+            if tx < pl - eps || tr > pr + eps {
+                out.push(format!(
+                    "OVERFLOW text {:?} (key={:?}, eff=[{:.1}..{:.1}], rect_w={:.1}, text_size={:?}, trunc={}) outside ancestor {:?} (path={}, [{:.1}..{:.1}])",
+                    txt, e.key, tx, tr, e.rect[2], e.text_size, e.truncate, pe.key, pe.path, pl, pr
+                ));
+                break;
+            }
+            if pe.clips {
+                break;
+            }
+            cur = p;
+        }
+    }
+
+    // 2. No visible text element may intersect another visible text element or sibling badge/keycap/control in the same layer.
+    let text_indices: Vec<usize> = elems
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| visible(e) && e.role != "textbox" && e.text.as_deref().is_some_and(|t| !t.trim().is_empty()))
+        .map(|(i, _)| i)
+        .collect();
+
+    let badge_or_ctrl: Vec<usize> = elems
+        .iter()
+        .enumerate()
+        .filter(|&(i, e)| {
+            if !visible(e) || e.rect[2] <= 2.5 || e.rect[3] <= 2.5 {
+                return false;
+            }
+            // Bordered/filled badge/keycap/pill wrapper holding text, or switch/checkbox/button leaf.
+            let is_pill = child_has_text[i] && (e.border_color.is_some() || e.fill.a > 0.01);
+            let is_switch = matches!(e.role, "switch" | "checkbox");
+            let is_leaf_btn = e.role == "button" && !child_has_text[i] && !has_child[i];
+            is_pill || is_switch || is_leaf_btn
+        })
+        .map(|(i, _)| i)
+        .collect();
+
+    for (ai, &i) in text_indices.iter().enumerate() {
+        let a = &elems[i];
+        let ar = eff_rect(a);
+        let [ax, _ay, aw, _ah] = ar;
+        let (ay0, ay1) = vis_y_span(a, ar);
+        if ay1 - ay0 <= eps {
+            continue;
+        }
+        let root_a = overlay_root(i);
+
+        // Text vs Text
+        for &j in &text_indices[ai + 1..] {
+            if overlay_root(j) != root_a || is_ancestor(i, j) || is_ancestor(j, i) {
+                continue;
+            }
+            let b = &elems[j];
+            let br = eff_rect(b);
+            let [bx, _by, bw, _bh] = br;
+            let (by0, by1) = vis_y_span(b, br);
+            let ox = (ax + aw).min(bx + bw) - ax.max(bx);
+            let oy = ay1.min(by1) - ay0.max(by0);
+            if ox > eps && oy > eps {
+                out.push(format!(
+                    "TEXT-TEXT OVERLAP {:?} [{:.1},{:.1},{:.1}x{:.1}] vs {:?} [{:.1},{:.1},{:.1}x{:.1}] (ox={:.1}, oy={:.1})",
+                    a.text,
+                    ax,
+                    ay0,
+                    aw,
+                    ay1 - ay0,
+                    b.text,
+                    bx,
+                    by0,
+                    bw,
+                    by1 - by0,
+                    ox,
+                    oy
+                ));
+            }
+        }
+
+        // Text vs sibling badge/keycap/switch container
+        for &j in &badge_or_ctrl {
+            if i == j || overlay_root(j) != root_a || is_ancestor(i, j) || is_ancestor(j, i) {
+                continue;
+            }
+            let b = &elems[j];
+            let br = b.rect;
+            let [bx, _by, bw, _bh] = br;
+            let (by0, by1) = vis_y_span(b, br);
+            let ox = (ax + aw).min(bx + bw) - ax.max(bx);
+            let oy = ay1.min(by1) - ay0.max(by0);
+            if ox > eps && oy > eps {
+                out.push(format!(
+                    "TEXT-BADGE OVERLAP {:?} [{:.1},{:.1},{:.1}x{:.1}] vs badge/ctrl (key={:?}, role={}, label={:?}, path={}) [{:.1},{:.1},{:.1}x{:.1}] (ox={:.1}, oy={:.1})",
+                    a.text,
+                    ax,
+                    ay0,
+                    aw,
+                    ay1 - ay0,
+                    b.key,
+                    b.role,
+                    b.label,
+                    b.path,
+                    bx,
+                    by0,
+                    bw,
+                    by1 - by0,
+                    ox,
+                    oy
+                ));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn settings_and_inbox_sidebar_footers_no_overlap_with_long_strings() {
+    use crate::settings::Section;
+
+    // Settings sidebar footer: long display name + "v0.1.0-beta.1 · synced" next to FREE badge.
+    let mut s = AppState::new();
+    crate::sample::settings(&mut s, Section::Accounts);
+    apply_long_strings(&mut s);
+    let mut rt = Runtime::new(s, crate::ui::view, (1100.0, 700.0), Env { system_dark: true, scale: 2.0 });
+    rt.on_key = Some(crate::on_key);
+    rt.poll = Some(crate::poll);
+    settle(&mut rt);
+
+    let footer = rt.presented("settings-footer").expect("settings footer rendered").0;
+    let name_r = rt.presented("settings-footer-name").expect("settings footer name").0;
+    let ver_r = rt.presented("settings-footer-version").expect("settings footer version").0;
+    let plan_r = rt.presented("settings-footer-plan").expect("settings footer plan badge").0;
+
+    let ver_el = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("settings-footer-version")).expect("version info");
+    assert!(ver_el.truncate, "settings footer version line must truncate");
+    assert!(plan_r[2] >= 44.0, "FREE plan badge must keep natural width, got {:.1}", plan_r[2]);
+    assert!(plan_r[0] + plan_r[2] <= footer[0] + footer[2] + 0.5, "plan badge stays inside footer");
+    assert!(ver_r[0] + ver_r[2] <= plan_r[0] - 9.5, "version line keeps 10 pt gap before plan badge");
+    assert!(name_r[0] + name_r[2] <= plan_r[0] - 9.5, "name line keeps 10 pt gap before plan badge");
+    assert!(layout_violations(&rt).is_empty(), "settings footer violations: {:?}", layout_violations(&rt));
+
+    // Also check an even longer prerelease+build metadata version string on Settings -> Account.
+    let mut s = AppState::new();
+    crate::sample::settings(&mut s, Section::Account);
+    apply_long_strings(&mut s);
+    s.version_override = Some("0.1.0-beta.1+20261206".into());
+    let mut rt = Runtime::new(s, crate::ui::view, (1100.0, 700.0), Env { system_dark: true, scale: 2.0 });
+    rt.on_key = Some(crate::on_key);
+    rt.poll = Some(crate::poll);
+    settle(&mut rt);
+
+    let ver_r = rt.presented("settings-footer-version").expect("settings footer version").0;
+    let plan_r = rt.presented("settings-footer-plan").expect("settings footer plan badge").0;
+    assert!(plan_r[2] >= 44.0, "plan badge keeps natural width with build metadata version");
+    assert!(ver_r[0] + ver_r[2] <= plan_r[0] - 9.5, "version keeps 10 pt gap before plan badge");
+    assert!(layout_violations(&rt).is_empty(), "settings account long version violations: {:?}", layout_violations(&rt));
+
+    // Main inbox sidebar footer: long display name next to Settings + Sign-out icons.
+    let mut s = AppState::new();
+    crate::sample::inbox(&mut s);
+    apply_long_strings(&mut s);
+    let mut rt = Runtime::new(s, crate::ui::view, (1100.0, 700.0), Env { system_dark: true, scale: 2.0 });
+    rt.on_key = Some(crate::on_key);
+    rt.poll = Some(crate::poll);
+    settle(&mut rt);
+
+    let me = rt.presented("me").expect("main sidebar footer rendered").0;
+    let gear = rt.presented("open-settings").expect("settings icon button").0;
+    let sign_out = rt.presented("sign-out").expect("sign-out icon button").0;
+    assert!(gear[2] >= 19.5 && sign_out[2] >= 17.5, "trailing footer icons must not shrink");
+    assert!(sign_out[0] + sign_out[2] <= me[0] + me[2] + 0.5, "sign-out icon stays inside footer");
+    assert!(layout_violations(&rt).is_empty(), "inbox footer violations: {:?}", layout_violations(&rt));
+}
+
+#[test]
+fn long_strings_no_text_or_badge_overlap_1100x700_and_1440x900() {
+    use crate::settings::Section;
+    type SceneCase = (&'static str, fn(&mut AppState));
+    let cases: Vec<SceneCase> = vec![
+        ("settings-accounts", |s| {
+            crate::sample::settings(s, Section::Accounts);
+            apply_long_strings(s);
+        }),
+        ("settings-account-detail", |s| {
+            crate::sample::settings(s, Section::AccountDetail);
+            apply_long_strings(s);
+        }),
+        ("settings-identities", |s| {
+            crate::sample::settings(s, Section::Identities);
+            apply_long_strings(s);
+        }),
+        ("settings-signatures", |s| {
+            crate::sample::settings(s, Section::Signatures);
+            apply_long_strings(s);
+        }),
+        ("settings-appearance", |s| {
+            crate::sample::settings(s, Section::Appearance);
+            apply_long_strings(s);
+        }),
+        ("settings-notifications", |s| {
+            crate::sample::settings(s, Section::Notifications);
+            apply_long_strings(s);
+        }),
+        ("settings-keyboard", |s| {
+            crate::sample::settings(s, Section::Keyboard);
+            apply_long_strings(s);
+        }),
+        ("settings-privacy", |s| {
+            crate::sample::settings(s, Section::Privacy);
+            apply_long_strings(s);
+        }),
+        ("settings-account", |s| {
+            crate::sample::settings(s, Section::Account);
+            apply_long_strings(s);
+        }),
+        ("settings-devices", |s| {
+            crate::sample::settings(s, Section::Devices);
+            apply_long_strings(s);
+        }),
+        ("settings-plan", |s| {
+            crate::sample::settings(s, Section::Plan);
+            apply_long_strings(s);
+        }),
+        ("settings-rules", |s| {
+            crate::sample::settings(s, Section::Rules);
+            apply_long_strings(s);
+        }),
+        ("settings-filtered", |s| {
+            crate::sample::settings(s, Section::Accounts);
+            apply_long_strings(s);
+            if let Some(st) = &mut s.settings {
+                st.search = rune::TextEdit::new("sync");
+            }
+        }),
+        ("inbox", |s| {
+            crate::sample::inbox(s);
+            apply_long_strings(s);
+        }),
+        ("inbox-compact-by-account", |s| {
+            crate::sample::inbox(s);
+            s.inbox.density = crate::inbox_view::Density::Compact;
+            s.inbox.group_by = crate::inbox_view::GroupBy::Account;
+            apply_long_strings(s);
+        }),
+        ("inbox-account-filter", |s| {
+            crate::sample::inbox(s);
+            apply_long_strings(s);
+            let a = s.accounts[0].id.clone();
+            let b = s.accounts[1].id.clone();
+            s.toggle_account_filter(a);
+            s.toggle_account_filter(b);
+        }),
+        ("inbox-bulk", |s| {
+            crate::sample_inbox::inbox_bulk_select(s);
+            apply_long_strings(s);
+        }),
+        ("inbox-snoozed", |s| {
+            crate::sample_inbox::inbox_snoozed(s);
+            apply_long_strings(s);
+        }),
+        ("inbox-merged", |s| {
+            crate::sample_inbox::inbox_merged(s);
+            apply_long_strings(s);
+        }),
+        ("inbox-sidebar-tree", |s| {
+            crate::sample_inbox::inbox_sidebar_tree(s);
+            apply_long_strings(s);
+        }),
+        ("inbox-morning-briefing", |s| {
+            crate::sample_inbox::inbox_morning_briefing(s);
+            apply_long_strings(s);
+        }),
+        ("inbox-offline", |s| {
+            crate::system::scene_states_03(s);
+            apply_long_strings(s);
+        }),
+        ("palette", |s| {
+            crate::sample::inbox(s);
+            apply_long_strings(s);
+            s.palette = Some(crate::palette::Palette::new());
+        }),
+        ("palette-filtered", |s| {
+            crate::sample::inbox(s);
+            apply_long_strings(s);
+            let mut p = crate::palette::Palette::new();
+            p.input = rune::TextEdit::new("snooze");
+            s.palette = Some(p);
+        }),
+        ("palette-submenu", |s| {
+            crate::sample::inbox(s);
+            apply_long_strings(s);
+            let mut p = crate::palette::Palette::new();
+            p.submenu = Some(crate::palette::Submenu::new(crate::palette::SubmenuKind::Snooze));
+            s.palette = Some(p);
+        }),
+        ("go-to-account", |s| {
+            crate::sample::inbox(s);
+            apply_long_strings(s);
+            s.account_hud = Some(1);
+        }),
+        ("search", |s| {
+            crate::cmd_scenes::search(s);
+            apply_long_strings(s);
+        }),
+        ("triage", |s| {
+            crate::cmd_scenes::triage(s);
+            apply_long_strings(s);
+        }),
+        ("reading-mode", |s| {
+            crate::sample::reading_05(s);
+            apply_long_strings(s);
+        }),
+        ("inline-reply", |s| {
+            crate::sample_inbox::reading_02(s);
+            apply_long_strings(s);
+        }),
+        ("reading-mismatch", |s| {
+            crate::sample::reading_04(s);
+            apply_long_strings(s);
+        }),
+        ("reading-privacy", |s| {
+            crate::sample::reading_06(s);
+            apply_long_strings(s);
+        }),
+        ("compose-focus", |s| {
+            crate::sample::inbox(s);
+            apply_long_strings(s);
+            s.open_new_message();
+            if let Some(c) = s.compose.as_mut() {
+                c.surface = crate::compose::ComposeSurface::Focus;
+            }
+        }),
+    ];
+
+    let mut all_msgs = Vec::new();
+    for (w, h) in [(1100.0_f32, 700.0_f32), (1440.0_f32, 900.0_f32)] {
+        for (name, setup) in &cases {
+            let mut s = AppState::new();
+            setup(&mut s);
+            let mut rt = Runtime::new(s, crate::ui::view, (w, h), Env { system_dark: true, scale: 2.0 });
+            rt.on_key = Some(crate::on_key);
+            rt.poll = Some(crate::poll);
+            settle(&mut rt);
+            let v = layout_violations(&rt);
+            if !v.is_empty() {
+                all_msgs.push(format!(
+                    "=== {name} @ {}x{} ({} violations) ===\n{}",
+                    w as u32,
+                    h as u32,
+                    v.len(),
+                    v.iter().take(12).cloned().collect::<Vec<_>>().join("\n")
+                ));
+            }
+        }
+    }
+    assert!(all_msgs.is_empty(), "\n{}", all_msgs.join("\n\n"));
+}

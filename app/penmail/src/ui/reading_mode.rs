@@ -358,14 +358,20 @@ pub fn status(s: &AppState, i: &Ink) -> El {
         .child(
             row()
                 .grow(1.0)
-                .min_w(0.0)
+                .min_w(200.0)
                 .gap(6.0)
                 .center_y()
-                .child(el().size(6.0, 6.0).radius(3.0).fill(i.success))
+                .child(el().size(6.0, 6.0).shrink_by(0.0).radius(3.0).fill(i.success))
                 .child(text(format!("synced just now · {accts}")).font(mono(size::XS)).color(i.muted).truncate()),
         )
         .child(text(format!("Reading mode · {} · {pct_int}%", rm.short_title)).font(mono(size::XS)).color(i.muted).truncate())
-        .child(row().grow(1.0).min_w(0.0).justify_end().child(text("⌘K commands · ? shortcuts").font(mono(size::XS)).color(i.muted)))
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(200.0)
+                .justify_end()
+                .child(text("⌘K commands · ? shortcuts").font(mono(size::XS)).color(i.muted).truncate()),
+        )
 }
 
 fn short_date_label(ts: i64) -> String {

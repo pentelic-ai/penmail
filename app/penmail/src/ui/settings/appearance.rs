@@ -222,6 +222,7 @@ fn theme_card(i: &Ink, key: &str, choice: ThemeChoice, title: &str, note: &str, 
         .focusable(true)
         .grow(1.0)
         .w(1.0)
+        .min_w(0.0)
         .fill(i.bg)
         .border(1.0, if active { i.accent } else { i.border })
         .border_layout()
@@ -233,11 +234,12 @@ fn theme_card(i: &Ink, key: &str, choice: ThemeChoice, title: &str, note: &str, 
                 .w_full()
                 .px(12.0)
                 .py(9.0)
+                .gap(8.0)
                 .justify_between()
                 .center_y()
                 .fill(i.bg)
                 .child(foot_left)
-                .child(text(note).font(mono(size::XS)).color(i.muted)),
+                .child(text(note).font(mono(size::XS)).color(i.muted).truncate()),
         )
 }
 
@@ -250,6 +252,7 @@ fn app_icon_card(i: &Ink, key: &str, choice: AppIcon, title: &str, sub: &str, ac
         .focusable(true)
         .grow(1.0)
         .w(1.0)
+        .min_w(0.0)
         .px(14.0)
         .py(12.0)
         .gap(14.0)
@@ -275,8 +278,8 @@ fn app_icon_card(i: &Ink, key: &str, choice: AppIcon, title: &str, sub: &str, ac
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(2.0)
-                .child(text(title).font(sans(size::MD, 500.0)).color(if active { i.ink } else { i.emphasis }))
-                .child(text(sub).font(mono(size::XS)).color(i.muted)),
+                .child(text(title).font(sans(size::MD, 500.0)).color(if active { i.ink } else { i.emphasis }).truncate())
+                .child(text(sub).font(mono(size::XS)).color(i.muted).truncate()),
         );
     if active {
         card = card.child(icon(&icons::CHECK, 15.0).color(i.accent));

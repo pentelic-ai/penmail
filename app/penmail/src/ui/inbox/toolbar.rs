@@ -129,6 +129,7 @@ pub(super) fn toolbar(s: &AppState, i: &Ink) -> El {
     let mut search = row()
         .key("search-box")
         .grow(1.0)
+        .min_w(0.0)
         .h(26.0)
         .px(8.0)
         .gap(8.0)

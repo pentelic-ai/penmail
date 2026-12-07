@@ -58,11 +58,13 @@ pub(super) fn devices(s: &AppState, i: &Ink) -> El {
                 .child(
                     meter(i, "Devices", &format!("{used} of {l} devices on {plan}"), if l == 0 { 1.0 } else { used as f32 / l as f32 })
                         .grow(1.0)
-                        .min_w(240.0),
+                        .min_w(180.0),
                 )
                 .child(el().w(1.0).h(32.0).fill(i.border))
                 .child(
                     row()
+                        .grow(1.0)
+                        .min_w(0.0)
                         .gap(12.0)
                         .center_y()
                         .child(
@@ -72,7 +74,10 @@ pub(super) fn devices(s: &AppState, i: &Ink) -> El {
                                 "Each device keeps its own mailbox passwords in its Keychain."
                             })
                             .font(sans(size::SM, 400.0))
-                            .color(i.muted),
+                            .color(i.muted)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .wrap(),
                         )
                         .child(
                             button(i, "see-plus", "See Plus", None, Tone::Ghost, Size::Sm)
@@ -162,26 +167,34 @@ pub(super) fn devices(s: &AppState, i: &Ink) -> El {
                         .grow(1.0)
                         .min_w(0.0)
                         .gap(4.0)
-                        .child(row().gap(8.0).center_y().child(text(d.name.clone()).font(sans(size::BASE, 400.0)).color(i.ink)).child(
-                            if d.current {
-                                row()
-                                    .h(18.0)
-                                    .px(6.0)
-                                    .center()
-                                    .fill(i.accent_soft)
-                                    .border(1.0, i.accent)
-                                    .child(text("This Mac").font(mono(size::XS)).color(i.accent))
-                            } else {
-                                el()
-                            },
-                        ))
-                        .child(text(model_text).font(mono(size::XS)).color(i.muted)),
+                        .child(
+                            row()
+                                .w_full()
+                                .min_w(0.0)
+                                .gap(8.0)
+                                .center_y()
+                                .child(text(d.name.clone()).font(sans(size::BASE, 400.0)).color(i.ink).truncate())
+                                .child(if d.current {
+                                    row()
+                                        .h(18.0)
+                                        .px(6.0)
+                                        .shrink_by(0.0)
+                                        .center()
+                                        .fill(i.accent_soft)
+                                        .border(1.0, i.accent)
+                                        .child(text("This Mac").font(mono(size::XS)).color(i.accent))
+                                } else {
+                                    el()
+                                }),
+                        )
+                        .child(text(model_text).font(mono(size::XS)).color(i.muted).truncate()),
                 )
                 .child(
                     text(if d.current { "Active now".to_owned() } else { ago(d.last_seen_at.as_deref(), now) })
                         .font(mono(size::XS))
                         .color(if d.current { i.success } else { i.muted })
-                        .w(180.0),
+                        .w(180.0)
+                        .truncate(),
                 )
                 .child(row().w(180.0).justify_end().child(control)),
         );
@@ -218,10 +231,10 @@ pub(super) fn devices(s: &AppState, i: &Ink) -> El {
                             .grow(1.0)
                             .min_w(0.0)
                             .gap(4.0)
-                            .child(text(d.name).font(sans(size::BASE, 400.0)).color(i.ink))
-                            .child(text(model_text).font(mono(size::XS)).color(i.muted)),
+                            .child(text(d.name).font(sans(size::BASE, 400.0)).color(i.ink).truncate())
+                            .child(text(model_text).font(mono(size::XS)).color(i.muted).truncate()),
                     )
-                    .child(text(d.signed_out_at).font(mono(size::XS)).color(i.muted).w(180.0))
+                    .child(text(d.signed_out_at).font(mono(size::XS)).color(i.muted).w(180.0).truncate())
                     .child(row().w(180.0).justify_end().child(text("Removed").font(mono(size::XS)).color(i.muted))),
             );
         }

@@ -20,19 +20,20 @@ pub fn label(s: impl Into<String>, c: Color) -> El {
 /// The 38 pt titlebar (canvas `AccTitlebar`): room for the traffic lights, a centred uppercase
 /// title and an optional step on the right. The whole bar drags the window.
 pub fn titlebar(i: &Ink, title: &str, meta: Option<&str>) -> El {
-    let side = |e: El| row().grow(1.0).h_full().center_y().child(e);
+    let side = |e: El| row().grow(1.0).min_w(0.0).h_full().center_y().child(e);
     row()
         .key("titlebar")
         .h(38.0)
         .w_full()
         .px(16.0)
+        .gap(12.0)
         .center_y()
         .fill(i.bg)
         .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
         .window_drag()
         .child(side(el()))
-        .child(label(title, i.muted))
-        .child(side(meta.map(|m| label(m, i.icon)).unwrap_or_else(el)).justify_end())
+        .child(label(title, i.muted).truncate())
+        .child(side(meta.map(|m| label(m, i.icon).truncate()).unwrap_or_else(el)).justify_end())
 }
 
 /// A full-window screen: titlebar, content, 24 pt status bar.
@@ -42,21 +43,22 @@ pub fn window(i: &Ink, title: &str, meta: Option<&str>, content: El, status: El)
 
 /// The status bar with a lock icon on the left (onboarding screens).
 pub fn status_plain(i: &Ink, left: &str, right: &str) -> El {
-    let mut l = row().center_y().gap(6.0);
+    let mut l = row().grow(1.0).min_w(0.0).center_y().gap(6.0);
     if !left.is_empty() {
-        l = l.child(icon(&crate::icons::LOCK, 12.0).color(i.icon)).child(text(left).font(mono(size::XS)).color(i.muted));
+        l = l.child(icon(&crate::icons::LOCK, 12.0).color(i.icon)).child(text(left).font(mono(size::XS)).color(i.muted).truncate());
     }
     row()
         .key("status")
         .h(24.0)
         .w_full()
         .px(16.0)
+        .gap(16.0)
         .center_y()
         .justify_between()
         .fill(i.bg)
         .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
         .child(l)
-        .child(text(right).font(mono(size::XS)).color(i.muted))
+        .child(text(right).font(mono(size::XS)).color(i.muted).truncate())
 }
 
 /// Button tones (canvas `Button`).
@@ -106,6 +108,7 @@ pub fn button(i: &Ink, key: &str, label_text: &str, hint: Option<&str>, tone: To
         .h(h)
         .px(px)
         .gap(8.0)
+        .shrink_by(0.0)
         .center_y()
         .fill(fill)
         .hover_fill(hover)
@@ -114,18 +117,19 @@ pub fn button(i: &Ink, key: &str, label_text: &str, hint: Option<&str>, tone: To
         // `btn-press`: `:active` scale(0.98) inside the resting frame, back on --ease-out.
         .press_scale(0.98)
         .press_motion(motion::out(motion::FAST), motion::out(motion::FAST))
-        .child(text(label_text).font(sans(fs, 500.0)).color(fg));
+        .child(text(label_text).font(sans(fs, 500.0)).color(fg).truncate());
     if let Some(hint) = hint {
         let hint_el = if hint == "↵" {
             icon(&icons::ENTER, 14.0).color(fg.alpha(0.8))
         } else if hint == "⌘ ↵" || hint == "⌘↵" {
             row()
                 .gap(2.0)
+                .shrink_by(0.0)
                 .center_y()
                 .child(text("⌘").font(mono(size::XS)).color(fg.alpha(0.72)))
                 .child(icon(&icons::ENTER, 11.0).color(fg.alpha(0.72)))
         } else {
-            text(hint).font(mono(size::XS)).color(fg.alpha(0.72))
+            text(hint).font(mono(size::XS)).color(fg.alpha(0.72)).shrink_by(0.0)
         };
         b = b.child(hint_el);
     }
@@ -154,6 +158,7 @@ pub fn copy_button(i: &Ink, key: &str, idle: &str, copied: bool, hint: Option<&s
         .h(h)
         .px(px)
         .gap(8.0)
+        .shrink_by(0.0)
         .center_y()
         .fill(fill)
         .hover_fill(hover)
@@ -337,6 +342,7 @@ pub fn kbd(i: &Ink, k: &str) -> El {
         .h(20.0)
         .min_w(20.0)
         .px(6.0)
+        .shrink_by(0.0)
         .center()
         .fill(if i.is_dark() { i.hover } else { i.surface })
         .border_sides([1.0, 1.0, 2.0, 1.0], i.border_strong)
@@ -349,13 +355,14 @@ pub fn kbd(i: &Ink, k: &str) -> El {
 
 /// The 8 pt account dot.
 pub fn account_dot(hue: u8, d: f32) -> El {
-    el().size(d, d).radius(d / 2.0).fill(crate::theme::account_hue(hue))
+    el().size(d, d).shrink_by(0.0).radius(d / 2.0).fill(crate::theme::account_hue(hue))
 }
 
 /// A round avatar with initials (canvas `Avatar`).
 pub fn avatar(i: &Ink, initials: &str, d: f32) -> El {
     row()
         .size(d, d)
+        .shrink_by(0.0)
         .radius(d / 2.0)
         .center()
         .fill(i.hover)
@@ -378,6 +385,7 @@ fn chip_colored(i: &Ink, label_text: &str, count: Option<u32>, dot: Option<Color
         .h(24.0)
         .px(8.0)
         .gap(6.0)
+        .shrink_by(0.0)
         .center_y()
         .fill(if selected { i.accent_soft } else { i.subtle })
         .border(1.0, if selected { i.accent } else { i.border });
@@ -421,6 +429,7 @@ pub fn icon_button_active(i: &Ink, key: &str, label_text: &str, ic: &'static Ico
         .label(label_text)
         .focusable(true)
         .size(28.0, 28.0)
+        .shrink_by(0.0)
         .center()
         .hover_fill(if active { i.accent_soft } else { i.hover })
         .press_scale(0.94)
@@ -442,6 +451,7 @@ pub fn toggle(i: &Ink, key: &str, label_text: &str, on: bool) -> El {
         .checked(on)
         .focusable(true)
         .size(32.0, 18.0)
+        .shrink_by(0.0)
         .px(2.0)
         .center_y()
         .radius(9.0)
@@ -652,7 +662,7 @@ pub fn banner(i: &Ink, spec: Banner<'_>) -> El {
     let head = if spec.layout == BannerLayout::Banner {
         row().w_full().min_w(0.0).gap(8.0).items_start().child(title_el.grow(1.0).min_w(0.0)).children(code_el)
     } else {
-        row().w_full().min_w(0.0).gap(8.0).center_y().wrap().child(title_el).children(code_el)
+        row().w_full().min_w(0.0).gap(8.0).center_y().flex_wrap().child(title_el).children(code_el)
     };
     let mut body = col().grow(1.0).min_w(0.0).h_full().gap(if spec.layout == BannerLayout::Banner { 4.0 } else { 6.0 }).child(head);
     if let Some(detail) = spec.detail {
@@ -665,7 +675,7 @@ pub fn banner(i: &Ink, spec: Banner<'_>) -> El {
         if spec.layout == BannerLayout::Card {
             body = body.child(el().grow(1.0));
         }
-        let mut act = row().w_full().gap(8.0).center_y().wrap().mt(if spec.layout == BannerLayout::Banner { 4.0 } else { 6.0 });
+        let mut act = row().w_full().gap(8.0).center_y().flex_wrap().mt(if spec.layout == BannerLayout::Banner { 4.0 } else { 6.0 });
         for a in spec.actions {
             act = act.child(a);
         }
@@ -801,11 +811,11 @@ pub fn tag(i: &Ink, label_text: &str, tone: TagTone, show_dot: bool, removable: 
         TagTone::Success => (i.success, i.subtle, i.border_strong, i.success, i.muted),
         TagTone::Account(hue) => (i.emphasis, i.subtle, i.border, account_hue(hue), i.muted),
     };
-    let mut r = row().h(20.0).px(6.0).gap(5.0).center_y().fill(bg).border(1.0, border);
+    let mut r = row().h(20.0).px(6.0).gap(5.0).shrink_by(0.0).center_y().fill(bg).border(1.0, border);
     if show_dot {
-        r = r.child(el().size(6.0, 6.0).radius(3.0).fill(dot_color));
+        r = r.child(el().size(6.0, 6.0).shrink_by(0.0).radius(3.0).fill(dot_color));
     }
-    r = r.child(text(label_text).font(mono(size::XS)).color(fg));
+    r = r.child(text(label_text).font(mono(size::XS)).color(fg).truncate());
     if removable {
         r = r.child(icon(&icons::CLOSE, 10.0).color(x_color).ml(1.0));
     }
@@ -849,7 +859,7 @@ pub fn provider_badge(i: &Ink, p: ProviderChoice, sz: ProviderBadgeSize) -> El {
     if let Some(t) = tint {
         g = g.color(t);
     }
-    row().size(box_sz, box_sz).center().fill(i.surface).border(1.0, i.border).child(g)
+    row().size(box_sz, box_sz).shrink_by(0.0).center().fill(i.surface).border(1.0, i.border).child(g)
 }
 
 /// Provider badge from a stored account's [`pm_core::ProviderKind`] (for route bars and settings).

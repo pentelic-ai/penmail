@@ -86,7 +86,7 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
             .child(
                 row()
                     .grow(1.0)
-                    .min_w(0.0)
+                    .min_w(200.0)
                     .gap(6.0)
                     .center_y()
                     .child(status_dot(i.success, None))
@@ -94,7 +94,11 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
             )
             .child(text(format!("Search · 0 results in {scope}")).font(mono(size::XS)).color(i.muted).truncate())
             .child(
-                row().grow(1.0).min_w(0.0).justify_end().child(text("⌘K commands · esc clear search").font(mono(size::XS)).color(i.muted)),
+                row()
+                    .grow(1.0)
+                    .min_w(200.0)
+                    .justify_end()
+                    .child(text("⌘K commands · esc clear search").font(mono(size::XS)).color(i.muted).truncate()),
             );
     }
     let syncing = !s.syncing_accounts.is_empty();
@@ -341,7 +345,7 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
         .child(
             row()
                 .grow(1.0)
-                .min_w(0.0)
+                .min_w(200.0)
                 .gap(6.0)
                 .center_y()
                 .child(status_dot(dot, live))
@@ -351,7 +355,7 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
         .child(
             row()
                 .grow(1.0)
-                .min_w(0.0)
+                .min_w(200.0)
                 .justify_end()
                 .gap(10.0)
                 .center_y()
@@ -363,6 +367,7 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
                         .focusable(true)
                         .h(18.0)
                         .px(6.0)
+                        .shrink_by(0.0)
                         .center_y()
                         .fill(if paused { i.accent_soft } else { i.subtle })
                         .hover_fill(i.hover)
@@ -374,7 +379,7 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
                             i.emphasis
                         }))
                 }))
-                .child(text(right).font(mono(size::XS)).color(i.muted)),
+                .child(text(right).font(mono(size::XS)).color(i.muted).truncate()),
         )
 }
 

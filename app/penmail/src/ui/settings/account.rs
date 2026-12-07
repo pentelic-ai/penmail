@@ -66,6 +66,7 @@ pub(super) fn account(s: &AppState, i: &Ink) -> El {
     let left = col()
         .grow(1.0)
         .w(1.0)
+        .min_w(0.0)
         .child(sec_head(i, "Sign-in methods", "Managed at pentelic.ai"))
         .child(set_row_dense(i, "Sign in with Apple", &email, text("Connected").font(mono(size::XS)).color(i.success)))
         .child(set_row_dense(i, "Email code", "A one-time code sent to your email", text("On").font(mono(size::XS)).color(i.muted)))
@@ -106,6 +107,7 @@ pub(super) fn account(s: &AppState, i: &Ink) -> El {
     let right = col()
         .grow(1.0)
         .w(1.0)
+        .min_w(0.0)
         .child(sec_head(i, "Plan", "Billed by Polar"))
         .child(
             row()
@@ -182,9 +184,19 @@ pub(super) fn account(s: &AppState, i: &Ink) -> El {
         .child(
             row().w_full().py(18.0).gap(16.0).center_y().child(avatar(i, &initials, 40.0)).child(
                 col()
+                    .grow(1.0)
+                    .min_w(0.0)
                     .gap(4.0)
-                    .child(row().gap(10.0).center_y().child(text(name).font(mono(size::XL)).color(i.ink)).child(plan_badge(i, plan)))
-                    .child(text(email_line).font(mono(size::SM)).color(i.muted)),
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(10.0)
+                            .center_y()
+                            .child(text(name).font(mono(size::XL)).color(i.ink).truncate())
+                            .child(plan_badge(i, plan)),
+                    )
+                    .child(text(email_line).font(mono(size::SM)).color(i.muted).truncate()),
             ),
         )
         .child(row().w_full().gap(32.0).items_start().child(left).child(right))

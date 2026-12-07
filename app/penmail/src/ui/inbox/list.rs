@@ -153,12 +153,19 @@ fn account_filter_row(s: &AppState, i: &Ink) -> El {
 fn account_filter_strip(s: &AppState, i: &Ink) -> El {
     let n_sel = s.inbox.account_filter.len();
     let n_tot = s.accounts.len();
-    let mut labels = row().gap(10.0).center_y();
+    let mut labels = row().grow(1.0).min_w(0.0).gap(10.0).justify_end().center_y();
     for id in s.inbox.account_filter.iter().take(2) {
         if let Some(a) = s.account(id) {
             let local = a.email.split_once('@').map(|(l, _)| format!("{l}@")).unwrap_or_else(|| a.email.clone());
-            labels = labels
-                .child(row().gap(4.0).center_y().child(account_dot(a.color, 6.0)).child(text(local).font(mono(size::XS)).color(i.muted)));
+            labels = labels.child(
+                row()
+                    .shrink()
+                    .min_w(0.0)
+                    .gap(4.0)
+                    .center_y()
+                    .child(account_dot(a.color, 6.0))
+                    .child(text(local).font(mono(size::XS)).color(i.muted).truncate()),
+            );
         }
     }
     row()
@@ -166,6 +173,7 @@ fn account_filter_strip(s: &AppState, i: &Ink) -> El {
         .w_full()
         .py(7.0)
         .px(16.0)
+        .gap(8.0)
         .center_y()
         .justify_between()
         .fill(i.bg)
@@ -176,6 +184,7 @@ fn account_filter_strip(s: &AppState, i: &Ink) -> El {
                 .key("filter-clear-tag")
                 .role("button")
                 .label("Clear mailbox filter")
+                .shrink_by(0.0)
                 .on_press(AppState::clear_account_filter)
                 .child(parts::tag(i, &format!("Showing {n_sel} of {n_tot} mailboxes"), TagTone::Accent, false, true)),
         )
@@ -331,7 +340,8 @@ fn bulk_floating_bar(s: &AppState, i: &Ink) -> El {
                 .child(
                     text(format!("{n} selected · {n_accts} account{}", if n_accts == 1 { "" } else { "s" }))
                         .font(mono(size::XS))
-                        .color(i.ink),
+                        .color(i.ink)
+                        .truncate(),
                 )
                 .child(el().grow(1.0))
                 .child(
@@ -757,6 +767,7 @@ fn mailbox_folder_header(s: &AppState, i: &Ink, account: &pm_core::AccountId, na
         .child(
             row()
                 .w_full()
+                .gap(10.0)
                 .justify_between()
                 .items_end()
                 .child(text(name.to_owned()).font(mono(size::XL).tracking(-0.4)).color(i.ink).truncate())
@@ -994,6 +1005,7 @@ pub(super) fn list(s: &AppState, i: &Ink) -> El {
                 .child(
                     row()
                         .w_full()
+                        .gap(10.0)
                         .justify_between()
                         .items_end()
                         .child(text(s.folder_title()).font(mono(size::XL).tracking(-0.4)).color(i.ink).truncate())
@@ -1133,7 +1145,7 @@ fn search_list(s: &AppState, i: &Ink, q: &str) -> El {
         return crate::ui::search::no_results_list(s, i, q);
     }
     let parsed = pm_store::query::parse(q);
-    let mut chips = row().mt(12.0).gap(6.0).wrap();
+    let mut chips = row().w_full().min_w(0.0).mt(12.0).gap(6.0).flex_wrap();
     for c in parsed.chips() {
         let (op, val) = c.split_once(':').unwrap_or((c.as_str(), ""));
         chips = chips.child(

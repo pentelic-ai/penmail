@@ -233,13 +233,14 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
         .child(
             row()
                 .gap(5.0)
+                .shrink()
                 .center_y()
                 .min_w(0.0)
-                .child(text("Landed in").font(sans(size::XS, 400.0)).color(i.text))
-                .child(text(it.account_email.clone()).font(mono(size::XS)).color(i.emphasis))
+                .child(text("Landed in").font(sans(size::XS, 400.0)).color(i.text).shrink_by(0.0))
+                .child(text(it.account_email.clone()).font(mono(size::XS)).color(i.emphasis).truncate())
                 .child(text(format!("· {provider}")).font(sans(size::XS, 400.0)).color(i.muted).truncate()),
         )
-        .child(el().grow(1.0))
+        .child(el().grow(1.0).min_w(0.0))
         .child(auth_badge);
     if let Some(hue) = s.reader.route_accent_hue {
         route = route.child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(2.0).fill(account_hue(hue)));
@@ -266,7 +267,7 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
             .border(1.0, i.border)
             .child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(2.0).fill(i.warning))
             .child(icon(&icons::IMAGE_OFF, 14.0).color(i.warning))
-            .child(text("Remote images blocked").font(sans(size::SM, 400.0)).color(i.emphasis).grow(1.0))
+            .child(text("Remote images blocked").font(sans(size::SM, 400.0)).color(i.emphasis).grow(1.0).min_w(0.0).truncate())
             .child(
                 row()
                     .key("load-images")
@@ -275,6 +276,7 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
                     .focusable(true)
                     .h(24.0)
                     .px(9.0)
+                    .shrink_by(0.0)
                     .center()
                     .fill(i.hover)
                     .hover_fill(i.border)
@@ -291,10 +293,12 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
                     .focusable(true)
                     .h(24.0)
                     .px(6.0)
+                    .shrink()
+                    .min_w(0.0)
                     .center()
                     .hover_fill(i.hover)
                     .on_press(AppState::always_allow_remote_images)
-                    .child(text(format!("Always for {dom}")).font(sans(size::XS, 500.0)).color(i.accent)),
+                    .child(text(format!("Always for {dom}")).font(sans(size::XS, 500.0)).color(i.accent).truncate()),
             );
         }
         bar
@@ -340,7 +344,8 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
                             .child(
                                 text(format!("{} earlier messages collapsed · {}", gap.count, gap.names))
                                     .font(mono(size::XS))
-                                    .color(i.muted),
+                                    .color(i.muted)
+                                    .truncate(),
                             )
                             .child(el().grow(1.0).h(1.0).fill(i.border))
                             .child(text(gap.dates.clone()).font(mono(size::XS)).color(i.muted)),
@@ -381,9 +386,10 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
                 .child(
                     row()
                         .w_full()
+                        .min_w(0.0)
                         .gap(8.0)
                         .center_y()
-                        .child(text(from.display().to_owned()).font(sans(size::MD, 600.0)).color(i.ink))
+                        .child(text(from.display().to_owned()).font(sans(size::MD, 600.0)).color(i.ink).truncate())
                         .child(text(from.email.clone()).font(sans(size::SM, 400.0)).color(i.muted).grow(1.0).truncate())
                         .child(text(full_time(m.date, now)).font(mono(size::XS)).color(i.muted)),
                 )
@@ -451,19 +457,27 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
     // Optional deployment meta footer (`reading-04`).
     let deploy_footer = s.reader.deploy_meta.as_ref().map(|(left, link_label, url)| {
         let url = url.clone();
-        row().w_full().mt(8.0).justify_between().center_y().child(text(left.clone()).font(mono(size::XS)).color(i.muted)).child(
-            row()
-                .key("deploy-open-link")
-                .role("button")
-                .label(link_label.clone())
-                .focusable(true)
-                .gap(4.0)
-                .center_y()
-                .hover_fill(i.hover)
-                .on_press_tx(move |_: &mut AppState, tx: &mut Tx| parts::open(tx, &url))
-                .child(text(link_label.clone()).font(mono(size::XS)).color(i.accent))
-                .child(icon(&icons::ARROW_UP_RIGHT, 12.0).color(i.accent)),
-        )
+        row()
+            .w_full()
+            .mt(8.0)
+            .gap(12.0)
+            .justify_between()
+            .center_y()
+            .child(text(left.clone()).font(mono(size::XS)).color(i.muted).truncate())
+            .child(
+                row()
+                    .key("deploy-open-link")
+                    .role("button")
+                    .label(link_label.clone())
+                    .focusable(true)
+                    .gap(4.0)
+                    .shrink_by(0.0)
+                    .center_y()
+                    .hover_fill(i.hover)
+                    .on_press_tx(move |_: &mut AppState, tx: &mut Tx| parts::open(tx, &url))
+                    .child(text(link_label.clone()).font(mono(size::XS)).color(i.accent))
+                    .child(icon(&icons::ARROW_UP_RIGHT, 12.0).color(i.accent)),
+            )
     });
 
     // Inline image preview 3-column grid (`reading-01`).
@@ -632,13 +646,15 @@ pub fn forwarded_card(i: &Ink, f: &ForwardedExcerpt, accent_hue: u8, expanded: b
                 .justify_between()
                 .center_y()
                 .gap(8.0)
-                .child(text(format!("Forwarded · {} · {}", f.sender, f.when)).font(mono(size::XS)).color(i.muted))
+                .child(text(format!("Forwarded · {} · {}", f.sender, f.when)).font(mono(size::XS)).color(i.muted).truncate())
                 .child(
                     row()
+                        .shrink()
+                        .min_w(0.0)
                         .gap(4.0)
                         .center_y()
-                        .child(text("arrived at").font(mono(size::XS)).color(i.muted))
-                        .child(text(f.arrived_at.clone()).font(mono(size::XS)).color(i.text)),
+                        .child(text("arrived at").font(mono(size::XS)).color(i.muted).shrink_by(0.0))
+                        .child(text(f.arrived_at.clone()).font(mono(size::XS)).color(i.text).truncate()),
                 ),
         );
     if expanded {
@@ -670,14 +686,17 @@ fn docked_reply_slot(s: &AppState, i: &Ink, hue: u8, account_email: &str) -> Opt
                     .child(
                         row()
                             .w_full()
+                            .gap(12.0)
                             .justify_between()
                             .center_y()
                             .child(
                                 row()
+                                    .grow(1.0)
+                                    .min_w(0.0)
                                     .gap(8.0)
                                     .center_y()
                                     .child(account_dot(hue, 6.0))
-                                    .child(text(format!("Forward as {account_email}")).font(mono(size::XS)).color(i.muted)),
+                                    .child(text(format!("Forward as {account_email}")).font(mono(size::XS)).color(i.muted).truncate()),
                             )
                             .child(
                                 button(i, "docked-forward-btn", "Forward", Some("F"), Tone::Ghost, Size::Sm)
@@ -960,15 +979,22 @@ fn render_paragraph(i: &Ink, spans: &[InlineSpan], compact: bool) -> El {
 fn render_code_block(i: &Ink, header: Option<&str>, status: Option<&str>, lines: &[CodeLine]) -> El {
     let mut box_el = col().key("reader-code-block").w_full().border(1.0, i.border).fill(i.bg);
     if header.is_some() || status.is_some() {
-        let mut h =
-            row().w_full().py(6.0).px(12.0).justify_between().center_y().fill(i.subtle).border_sides([0.0, 0.0, 1.0, 0.0], i.border);
+        let mut h = row()
+            .w_full()
+            .py(6.0)
+            .px(12.0)
+            .gap(12.0)
+            .justify_between()
+            .center_y()
+            .fill(i.subtle)
+            .border_sides([0.0, 0.0, 1.0, 0.0], i.border);
         if let Some(hdr) = header {
-            h = h.child(text(hdr.to_owned()).font(mono(size::XS)).color(i.muted));
+            h = h.child(text(hdr.to_owned()).font(mono(size::XS)).color(i.muted).truncate());
         }
         if let Some(st) = status {
             let st_color =
                 if st.to_ascii_lowercase().contains("exit code") || st.to_ascii_lowercase().contains("fail") { i.danger } else { i.muted };
-            h = h.child(text(st.to_owned()).font(mono(size::XS)).color(st_color));
+            h = h.child(text(st.to_owned()).font(mono(size::XS)).color(st_color).shrink_by(0.0));
         }
         box_el = box_el.child(h);
     }
@@ -1025,12 +1051,14 @@ fn html_canvas_preview(i: &Ink, preview: &HtmlCanvasPreview, show_blocked_banner
                 .border(1.0, p.border)
                 .child(
                     row()
+                        .grow(1.0)
+                        .min_w(0.0)
                         .gap(8.0)
                         .center_y()
                         .child(icon(&icons::IMAGE, 14.0).color(p.icon))
-                        .child(text(format!("Blocked remote image · {name}")).font(sans(size::XS, 400.0)).color(p.muted)),
+                        .child(text(format!("Blocked remote image · {name}")).font(sans(size::XS, 400.0)).color(p.muted).truncate()),
                 )
-                .child(text(dims.to_owned()).font(mono(size::XS)).color(p.muted)),
+                .child(text(dims.to_owned()).font(mono(size::XS)).color(p.muted).shrink_by(0.0)),
         );
     }
 
@@ -1674,13 +1702,17 @@ fn deploy_alert_view(i: &Ink, a: &crate::reader_state::DeployAlert) -> El {
         }
         strip = strip.child(cell);
     }
-    let mut log = col().key("deploy-log").w_full().mt(14.0).py(14.0).px(16.0).fill(i.bg).border(1.0, i.border);
+    let mut log = col().key("deploy-log").w_full().mt(14.0).py(14.0).px(16.0).fill(i.bg).border(1.0, i.border).clip_soft(0.0);
     for (tone, line) in &a.log {
         let font = mono(size::XS).lh(19.0);
         let el_ = match tone {
             LogTone::Pointer => {
                 let rest = line.strip_prefix('>').unwrap_or(line).to_owned();
-                row().child(text(">").font(font).color(i.danger)).child(text(rest).font(font).color(i.ink))
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .child(text(">").font(font).color(i.danger).shrink_by(0.0))
+                    .child(text(rest).font(font).color(i.ink).truncate())
             }
             t => {
                 let c = match t {
@@ -1690,7 +1722,7 @@ fn deploy_alert_view(i: &Ink, a: &crate::reader_state::DeployAlert) -> El {
                     LogTone::Danger => i.danger,
                     _ => i.icon,
                 };
-                text(line.clone()).font(font).color(c).selectable(true)
+                text(line.clone()).font(font).color(c).selectable(true).truncate()
             }
         };
         log = log.child(el_);
@@ -1708,8 +1740,8 @@ fn deploy_alert_view(i: &Ink, a: &crate::reader_state::DeployAlert) -> El {
         .child(button(i, "deploy-retry", "Retry deploy", None, Tone::Ghost, Size::Md).on_press(|s: &mut AppState| {
             s.notice = Some(("Retry requested from the deploy provider's dashboard".into(), false));
         }))
-        .child(el().grow(1.0))
-        .child(text(a.count_note.clone()).font(mono(size::XS)).color(i.muted));
+        .child(el().grow(1.0).min_w(0.0))
+        .child(text(a.count_note.clone()).font(mono(size::XS)).color(i.muted).truncate());
     col().key("deploy-alert").w_full().child(strip).child(log).child(actions)
 }
 
@@ -1722,6 +1754,7 @@ fn automated_alert_bar(i: &Ink) -> El {
             .label(lbl.to_owned())
             .focusable(true)
             .gap(6.0)
+            .shrink_by(0.0)
             .center_y()
             .hover_fill(i.hover)
             .child(text(lbl.to_owned()).font(sans(size::SM, 400.0)).color(i.emphasis))
@@ -1738,7 +1771,14 @@ fn automated_alert_bar(i: &Ink) -> El {
             .center_y()
             .fill(i.bg)
             .border(1.0, i.border)
-            .child(text("Automated deploy alert · replies disabled").font(sans(size::SM, 400.0)).color(i.muted).grow(1.0))
+            .child(
+                text("Automated deploy alert · replies disabled")
+                    .font(sans(size::SM, 400.0))
+                    .color(i.muted)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            )
             .child(quiet("alert-archive", "Archive", "E").on_press(AppState::archive))
             .child(el().w(1.0).h(14.0).fill(i.border))
             .child(quiet("alert-snooze", "Snooze", "H").on_press(AppState::open_snooze)),

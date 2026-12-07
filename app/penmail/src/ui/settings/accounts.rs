@@ -174,7 +174,8 @@ pub(super) fn accounts(s: &AppState, i: &Ink) -> El {
         let lead = row().w(64.0).gap(10.0).center_y().child(swatch).child(provider_badge(i, s.provider_choice(a), ProviderBadgeSize::Md));
 
         let display_name = a.display_name.as_deref().unwrap_or("");
-        let mut top_id = row().gap(8.0).center_y().min_w(0.0).child(text(a.email.clone()).font(mono(size::SM)).color(i.ink).truncate());
+        let mut top_id =
+            row().w_full().gap(8.0).center_y().min_w(0.0).child(text(a.email.clone()).font(mono(size::SM)).color(i.ink).truncate());
         if !display_name.is_empty() && display_name != a.email {
             top_id = top_id.child(text(display_name).font(sans(size::SM, 400.0)).color(i.muted).truncate());
         }

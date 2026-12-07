@@ -62,7 +62,7 @@ fn resting_quick_reply(s: &AppState, i: &Ink) -> El {
                     .min_w(0.0)
                     .gap(5.0)
                     .center_y()
-                    .child(text(format!("Reply to {first} as")).font(sans(size::SM, 400.0)).color(i.muted))
+                    .child(text(format!("Reply to {first} as")).font(sans(size::SM, 400.0)).color(i.muted).truncate())
                     .child(text(it.account_email.clone()).font(mono(size::SM)).color(i.text).truncate()),
             )
             .child(row().gap(6.0).center_y().child(kbd(i, "R")).child(text("reply").font(mono(size::XS)).color(i.icon))),
@@ -214,6 +214,8 @@ fn expanded_inline(s: &AppState, i: &Ink, c: &Compose) -> El {
                     .h(22.0)
                     .px(8.0)
                     .gap(6.0)
+                    .shrink()
+                    .min_w(0.0)
                     .center_y()
                     .fill(i.bg)
                     .hover_fill(i.hover)
@@ -224,8 +226,8 @@ fn expanded_inline(s: &AppState, i: &Ink, c: &Compose) -> El {
                         }
                     })
                     .child(account_dot(rec_hue, 6.0))
-                    .child(text("Use").font(sans(size::XS, 400.0)).color(i.emphasis))
-                    .child(text(rec.clone()).font(mono(size::XS)).color(i.ink)),
+                    .child(text("Use").font(sans(size::XS, 400.0)).color(i.emphasis).shrink_by(0.0))
+                    .child(text(rec.clone()).font(mono(size::XS)).color(i.ink).truncate()),
             );
         card = card.child(col().key("inline-warn-wrap").w_full().pt(10.0).px(12.0).child(warn_bar));
     }
@@ -367,8 +369,9 @@ fn expanded_inline(s: &AppState, i: &Ink, c: &Compose) -> El {
         .py(8.0)
         .pl(6.0)
         .pr(12.0)
-        .gap(4.0)
+        .gaps(6.0, 4.0)
         .center_y()
+        .flex_wrap()
         .fill(i.subtle)
         .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
         .child(
@@ -439,10 +442,14 @@ fn expanded_inline(s: &AppState, i: &Ink, c: &Compose) -> El {
     let status_txt = c.saved_label(s.now_secs());
     let status_col = if c.error.is_some() { i.danger } else { i.icon };
     let send_label = if is_forward { "Send forward" } else { "Send" };
-    footer = footer
-        .child(el().grow(1.0))
-        .child(status_chip(i, c, status_txt, status_col).mr(8.0))
-        .child(parts::button(i, "compose-send", send_label, Some("⌘↵"), Tone::Ink, Size::Sm).on_press(AppState::send_compose));
+    footer = footer.child(el().grow(1.0).min_w(0.0)).child(
+        row()
+            .gap(8.0)
+            .shrink_by(0.0)
+            .center_y()
+            .child(status_chip(i, c, status_txt, status_col))
+            .child(parts::button(i, "compose-send", send_label, Some("⌘↵"), Tone::Ink, Size::Sm).on_press(AppState::send_compose)),
+    );
     card = card.child(footer.key("inline-footer"));
 
     // Anchored upward schedule popover for inline composer (From menu anchors inside `hdr`).

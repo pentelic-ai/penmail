@@ -470,7 +470,7 @@ fn tree_item(s: &AppState, i: &Ink, a: &Account, node: &TreeNode, idx: usize) ->
     }
 
     if let Some(hue) = node.tag_hue {
-        let tag_el = parts::tag(i, &mb.name, TagTone::Account(hue), true, false);
+        let tag_el = parts::tag(i, &mb.name, TagTone::Account(hue), true, false).shrink().min_w(0.0);
         r = r.child(row().grow(1.0).min_w(0.0).child(tag_el));
     } else {
         let ic = if mb.role == MailboxRole::Inbox {
@@ -1039,6 +1039,7 @@ pub(super) fn sidebar(s: &AppState, i: &Ink) -> El {
                 .label("Settings")
                 .focusable(true)
                 .size(20.0, 20.0)
+                .shrink_by(0.0)
                 .center()
                 .hover_fill(i.hover)
                 .child(icon(&icons::GEAR, 14.0).color(i.icon))
@@ -1051,6 +1052,7 @@ pub(super) fn sidebar(s: &AppState, i: &Ink) -> El {
                 .label("Sign out")
                 .focusable(true)
                 .size(18.0, 18.0)
+                .shrink_by(0.0)
                 .center()
                 .hover_fill(i.hover)
                 .child(icon(&icons::LOG_OUT, 13.0).color(i.icon.alpha(0.65)))

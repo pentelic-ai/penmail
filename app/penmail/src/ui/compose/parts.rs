@@ -77,6 +77,8 @@ pub(super) fn from_pill(i: &Ink, c: &Compose, show_provider: bool) -> El {
         .h(26.0)
         .px(8.0)
         .gap(8.0)
+        .shrink()
+        .min_w(0.0)
         .center_y()
         .fill(if c.from_open { i.accent_soft } else { i.subtle })
         .hover_fill(if c.from_open { i.accent_soft } else { i.hover })
@@ -98,6 +100,8 @@ pub(super) fn from_pill(i: &Ink, c: &Compose, show_provider: bool) -> El {
             row()
                 .key("from-slot")
                 .h(18.0)
+                .shrink()
+                .min_w(0.0)
                 .center_y()
                 .clip_soft(0.0)
                 .animate_layout()
@@ -108,12 +112,13 @@ pub(super) fn from_pill(i: &Ink, c: &Compose, show_provider: bool) -> El {
                         .key(format!("from-{}", c.from))
                         .font(mono(size::XS))
                         .color(i.ink)
+                        .truncate()
                         .transition(rune::Transition::roll(if c.from_dir < 0 { rune::Edge::Top } else { rune::Edge::Bottom }))
                         .transition_motion(motion::out(motion::ROW), motion::out(motion::ROW)),
                 ),
         );
     if show_provider {
-        pill = pill.child(text(ch.provider_label.clone()).font(sans(size::XS, 400.0)).color(i.muted).pl(2.0));
+        pill = pill.child(text(ch.provider_label.clone()).font(sans(size::XS, 400.0)).color(i.muted).pl(2.0).truncate());
     }
     pill.child(icon(if c.from_open { &CHEVRON_UP } else { &icons::CHEVRON_DOWN }, 12.0).color(if c.from_open { i.accent } else { i.icon }))
 }

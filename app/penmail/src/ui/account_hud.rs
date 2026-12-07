@@ -85,11 +85,11 @@ pub fn hud(s: &AppState, i: &Ink) -> El {
         if idx > 0 {
             list = list.child(el().w_full().h(1.0).fill(i.border));
         }
-        let mut top = row().gap(8.0).center_y().min_w(0.0).child(
+        let mut top = row().w_full().gap(8.0).center_y().min_w(0.0).child(
             text(a.label()).font(sans(size::MD, if cur { 500.0 } else { 400.0 })).color(if cur { i.ink } else { i.emphasis }).truncate(),
         );
         if cur || active_folder {
-            top = top.child(label("ACTIVE", i.accent));
+            top = top.child(label("ACTIVE", i.accent).shrink_by(0.0));
         }
         let row_el = row()
             .key(format!("hud-slot-{slot}"))
@@ -115,7 +115,7 @@ pub fn hud(s: &AppState, i: &Ink) -> El {
                         .truncate(),
                 ),
             )
-            .child(row().w(24.0).justify_end().child(if unread > 0 {
+            .child(row().min_w(24.0).shrink_by(0.0).justify_end().child(if unread > 0 {
                 text(unread.to_string()).font(mono(size::XS)).color(if cur { i.ink } else { i.muted })
             } else {
                 el()
