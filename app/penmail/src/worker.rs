@@ -4,6 +4,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -33,6 +35,13 @@ const POST_SEND_SENT_DELAY: Duration = Duration::from_secs(3);
 const MAX_BACKPRESSURE_INTERVAL: Duration = Duration::from_secs(300);
 /// How often to re-poll IOKit battery state when idle.
 const POWER_POLL_INTERVAL: Duration = Duration::from_secs(300);
+/// Delay before retrying once when a doorbell ring returns an empty Graph inbox delta.
+const RING_EMPTY_RETRY_DELAY: Duration = Duration::from_secs(2);
+/// Cooldown before retrying an unavailable Graph doorbell (daily; bypassed on ⌘R).
+const DOORBELL_UNAVAILABLE_RETRY: Duration = Duration::from_secs(86_400);
+/// Initial reconnect backoff after a transient doorbell drop (doubles up to 60 s).
+const DOORBELL_BACKOFF_MIN: Duration = Duration::from_secs(1);
+const DOORBELL_BACKOFF_MAX: Duration = Duration::from_secs(60);
 
 /// Scope of one account sync pass inside the serial account loop.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,6 +94,14 @@ pub(crate) enum LoopPhase {
     Exited,
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DoorbellPhase {
+    Stopped,
+    Busy,
+    Parked { seq: u64, next_timer: Option<tokio::time::Instant> },
+}
+
 /// Per-account coordination handle owned by [`ActivityHub`].
 pub(crate) struct AccountControl {
     pub kick: tokio::sync::Notify,
@@ -98,6 +115,16 @@ pub(crate) struct AccountControl {
     phase_tx: tokio::sync::watch::Sender<LoopPhase>,
     #[cfg(test)]
     park_seq: AtomicU64,
+    #[cfg(test)]
+    doorbell_phase_tx: tokio::sync::watch::Sender<DoorbellPhase>,
+    #[cfg(test)]
+    doorbell_park_seq: AtomicU64,
+    #[cfg(test)]
+    doorbell_events_pending: AtomicUsize,
+    #[cfg(test)]
+    ring_tx_probe: Mutex<Option<tokio::sync::mpsc::Sender<()>>>,
+    #[cfg(test)]
+    busy_notify: tokio::sync::Notify,
 }
 
 impl AccountControl {
@@ -113,12 +140,23 @@ impl AccountControl {
             phase_tx: tokio::sync::watch::channel(LoopPhase::Busy).0,
             #[cfg(test)]
             park_seq: AtomicU64::new(0),
+            #[cfg(test)]
+            doorbell_phase_tx: tokio::sync::watch::channel(DoorbellPhase::Stopped).0,
+            #[cfg(test)]
+            doorbell_park_seq: AtomicU64::new(0),
+            #[cfg(test)]
+            doorbell_events_pending: AtomicUsize::new(0),
+            #[cfg(test)]
+            ring_tx_probe: Mutex::new(None),
+            #[cfg(test)]
+            busy_notify: tokio::sync::Notify::new(),
         })
     }
 
     #[cfg(test)]
     pub(crate) fn set_busy(&self) {
         let _ = self.phase_tx.send_replace(LoopPhase::Busy);
+        self.busy_notify.notify_one();
     }
 
     #[cfg(test)]
@@ -130,6 +168,142 @@ impl AccountControl {
     #[cfg(test)]
     pub(crate) fn set_exited(&self) {
         let _ = self.phase_tx.send_replace(LoopPhase::Exited);
+        self.busy_notify.notify_one();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_doorbell_busy(&self) {
+        let _ = self.doorbell_phase_tx.send_replace(DoorbellPhase::Busy);
+        self.busy_notify.notify_one();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_doorbell_parked(&self, next_timer: Option<tokio::time::Instant>) {
+        let seq = self.doorbell_park_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.doorbell_phase_tx.send_replace(DoorbellPhase::Parked { seq, next_timer });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_doorbell_stopped(&self) {
+        let _ = self.doorbell_phase_tx.send_replace(DoorbellPhase::Stopped);
+        self.busy_notify.notify_one();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inc_doorbell_events(&self) {
+        self.doorbell_events_pending.fetch_add(1, Ordering::SeqCst);
+        self.busy_notify.notify_one();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dec_doorbell_events(&self) {
+        self.doorbell_events_pending.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ring_probe(&self, tx: tokio::sync::mpsc::Sender<()>) {
+        if let Ok(mut g) = self.ring_tx_probe.lock() {
+            *g = Some(tx);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_unread_ring(&self) -> bool {
+        self.ring_tx_probe.lock().ok().and_then(|g| g.as_ref().map(|tx| tx.capacity() == 0)).unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_exited(&self) -> bool {
+        matches!(*self.phase_tx.borrow(), LoopPhase::Exited)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn any_busy(&self) -> bool {
+        let lp = *self.phase_tx.borrow();
+        if matches!(lp, LoopPhase::Exited) {
+            return false;
+        }
+        matches!(lp, LoopPhase::Busy)
+            || matches!(*self.doorbell_phase_tx.borrow(), DoorbellPhase::Busy)
+            || self.doorbell_events_pending.load(Ordering::SeqCst) > 0
+            || self.has_unread_ring()
+            || self.has_pending()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn busy_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.busy_notify.notified()
+    }
+
+    /// Waits until both the account loop and its doorbell supervisor (if running) are parked with
+    /// no pending passes, doorbell status events, or unread rings.
+    /// Returns `((loop_seq, loop_timer), (doorbell_seq, doorbell_timer))`.
+    #[cfg(test)]
+    pub(crate) async fn wait_all_parked(&self) -> ((u64, Option<tokio::time::Instant>), (u64, Option<tokio::time::Instant>)) {
+        let mut loop_rx = self.phase_tx.subscribe();
+        let mut db_rx = self.doorbell_phase_tx.subscribe();
+        loop {
+            let l_state = *loop_rx
+                .wait_for(|p| matches!(p, LoopPhase::Parked { .. } | LoopPhase::Exited))
+                .await
+                .expect("AccountControl phase channel closed");
+            let (lseq, ltimer) = match l_state {
+                LoopPhase::Parked { seq, next_timer } => (seq, next_timer),
+                LoopPhase::Exited => panic!("account loop exited unexpectedly while waiting to park"),
+                LoopPhase::Busy => unreachable!(),
+            };
+            let d_state = *db_rx
+                .wait_for(|p| matches!(p, DoorbellPhase::Parked { .. } | DoorbellPhase::Stopped))
+                .await
+                .expect("AccountControl doorbell phase channel closed");
+            let (dseq, dtimer) = match d_state {
+                DoorbellPhase::Parked { seq, next_timer } => (seq, next_timer),
+                DoorbellPhase::Stopped => (self.doorbell_park_seq.load(Ordering::SeqCst), None),
+                DoorbellPhase::Busy => unreachable!(),
+            };
+            tokio::task::yield_now().await;
+            if *loop_rx.borrow() == l_state && *db_rx.borrow() == d_state && !self.any_busy() {
+                return ((lseq, ltimer), (dseq, dtimer));
+            }
+        }
+    }
+
+    /// Waits until either the account loop parks with `seq > min_loop_seq` or the doorbell parks
+    /// with `seq > min_db_seq`, then waits until both are completely quiescent.
+    #[cfg(test)]
+    pub(crate) async fn wait_any_parked_after(
+        &self,
+        min_loop_seq: u64,
+        min_db_seq: u64,
+    ) -> ((u64, Option<tokio::time::Instant>), (u64, Option<tokio::time::Instant>)) {
+        let mut loop_rx = self.phase_tx.subscribe();
+        let mut db_rx = self.doorbell_phase_tx.subscribe();
+        tokio::select! {
+            res = loop_rx.wait_for(|p| matches!(p, LoopPhase::Parked { seq, .. } if *seq > min_loop_seq) || matches!(p, LoopPhase::Exited)) => {
+                if matches!(res.expect("phase channel closed").to_owned(), LoopPhase::Exited) {
+                    panic!("account loop exited unexpectedly while waiting to park");
+                }
+            }
+            res = db_rx.wait_for(|p| matches!(p, DoorbellPhase::Parked { seq, .. } if *seq > min_db_seq)) => {
+                let _ = res.expect("doorbell phase channel closed");
+            }
+        }
+        self.wait_all_parked().await
+    }
+
+    /// Waits until the doorbell parks with `seq > min_db_seq`, then waits until both loop and
+    /// doorbell are completely quiescent.
+    #[cfg(test)]
+    pub(crate) async fn wait_doorbell_parked_after(
+        &self,
+        min_db_seq: u64,
+    ) -> ((u64, Option<tokio::time::Instant>), (u64, Option<tokio::time::Instant>)) {
+        let mut db_rx = self.doorbell_phase_tx.subscribe();
+        let _ = db_rx
+            .wait_for(|p| matches!(p, DoorbellPhase::Parked { seq, .. } if *seq > min_db_seq))
+            .await
+            .expect("doorbell phase channel closed");
+        self.wait_all_parked().await
     }
 
     /// Waits until the account loop is parked in a quiescent wait (`select!`, `Asleep`, or
@@ -174,11 +348,15 @@ impl AccountControl {
         if stop_push {
             self.stop_push();
         }
+        #[cfg(test)]
+        self.busy_notify.notify_one();
         self.kick.notify_one();
     }
 
     pub(crate) fn stop_push(&self) {
         self.stop_push_tx.send_modify(|n| *n = n.wrapping_add(1));
+        #[cfg(test)]
+        self.busy_notify.notify_one();
     }
 
     pub(crate) fn take_pending(&self) -> Option<(PassKind, state::SyncReason)> {
@@ -403,6 +581,7 @@ impl ActivityHub {
 pub(crate) enum AccountProvider {
     Generic(Arc<dyn pm_sync::Provider>),
     Imap(Arc<pm_sync::imap::ImapProvider>),
+    Graph(Arc<pm_sync::graph::GraphProvider>),
 }
 
 impl AccountProvider {
@@ -410,13 +589,21 @@ impl AccountProvider {
         match self {
             Self::Generic(p) => p.clone(),
             Self::Imap(p) => p.clone(),
+            Self::Graph(p) => p.clone(),
         }
     }
 
     pub(crate) fn as_imap(&self) -> Option<&Arc<pm_sync::imap::ImapProvider>> {
         match self {
             Self::Imap(p) => Some(p),
-            Self::Generic(_) => None,
+            Self::Generic(_) | Self::Graph(_) => None,
+        }
+    }
+
+    pub(crate) fn as_graph(&self) -> Option<&Arc<pm_sync::graph::GraphProvider>> {
+        match self {
+            Self::Graph(p) => Some(p),
+            Self::Generic(_) | Self::Imap(_) => None,
         }
     }
 }
@@ -436,6 +623,7 @@ pub(crate) trait SyncUiSink: Send + Sync {
     fn record_sync_error(&self, account: &Account, err: &pm_sync::Error, retry_secs: Option<u64>);
     fn backfill_reloaded(&self);
     fn backfill_finished(&self, id: &AccountId, reason: state::SyncReason);
+    fn set_push_state(&self, _id: &AccountId, _state: Option<pm_core::PushState>) {}
 }
 
 struct ProdUiSink {
@@ -523,6 +711,12 @@ impl SyncUiSink for ProdUiSink {
         let id = id.clone();
         self.ctx.handle.update(move |s, _| s.finish_sync(&id, reason));
     }
+
+    fn set_push_state(&self, id: &AccountId, state: Option<pm_core::PushState>) {
+        self.ctx.notify_write();
+        let id = id.clone();
+        self.ctx.handle.update(move |s, _| s.set_push_state(&id, state));
+    }
 }
 
 fn recreate_error_for_ui(orig: &pm_sync::Error, kind: pm_sync::ErrorKind) -> pm_sync::Error {
@@ -547,11 +741,15 @@ fn recreate_error_for_ui(orig: &pm_sync::Error, kind: pm_sync::ErrorKind) -> pm_
     }
 }
 
+type DoorbellFactory = Arc<dyn Fn(&pm_sync::graph::GraphProvider) -> pm_sync::graph::doorbell::Doorbell + Send + Sync>;
+
 /// Dependencies for [`run_account_loop`], injectable in mocked tests.
 #[derive(Clone)]
 pub(crate) struct AccountLoopEnv {
     pub open_store: Arc<dyn Fn() -> Option<Store> + Send + Sync>,
     pub provider_factory: Arc<dyn Fn() -> pm_sync::Result<AccountProvider> + Send + Sync>,
+    /// Optional Exchange Online read-only IMAP doorbell builder for Graph accounts.
+    pub doorbell_factory: Option<DoorbellFactory>,
     pub hub: Arc<ActivityHub>,
     pub ui: Arc<dyn SyncUiSink>,
     pub backfill_paused: Arc<AtomicBool>,
@@ -2958,6 +3156,11 @@ enum OAuthOutcome<T> {
     ConsentNeeded(String),
     /// Google granular consent omitted `gmail.modify`: store nothing, let user retry (`consent=true`).
     MissingModifyScope(String),
+    /// Microsoft tenant blocks user consent for the requested scope ("Need admin approval").
+    AdminApprovalRequired {
+        account_id: Option<AccountId>,
+        admin_url: String,
+    },
     CancelledLocally,
     CancelledInBrowser,
     TimedOut,
@@ -3044,9 +3247,10 @@ async fn oauth_begin_attempt(
     match provider {
         OAuthProvider::Microsoft => {
             let lb = pm_sync::graph::oauth::Loopback::bind().await.map_err(|e| e.to_string())?;
-            let scopes = graph_scopes.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| pm_sync::graph::oauth::SCOPES.to_owned());
-            let attempt = pm_sync::graph::oauth::Attempt::new(&lb.redirect_uri, hint, &scopes).map_err(|e| e.to_string())?;
-            Ok((lb, OAuthAttempt::Microsoft { attempt, scopes }))
+            let exchange_scopes = graph_scopes.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| pm_sync::graph::oauth::SCOPES.to_owned());
+            let auth_scopes = if consent { pm_sync::graph::oauth::with_imap_scope(&exchange_scopes) } else { exchange_scopes.clone() };
+            let attempt = pm_sync::graph::oauth::Attempt::new(&lb.redirect_uri, hint, &auth_scopes).map_err(|e| e.to_string())?;
+            Ok((lb, OAuthAttempt::Microsoft { attempt, scopes: exchange_scopes }))
         }
         OAuthProvider::Google => {
             let client =
@@ -3210,6 +3414,26 @@ fn run_browser_oauth(provider: OAuthProvider, seq: u64, slot: OAuthSlotKind, mod
             let code = match attempt.accept_redirect(&query) {
                 Ok(RedirectOutcome::Code(code)) => code,
                 Ok(RedirectOutcome::Cancelled(_)) => return OAuthOutcome::CancelledInBrowser,
+                Ok(RedirectOutcome::AdminApprovalRequired(_)) => {
+                    let admin_url = pm_sync::graph::oauth::imap_admin_consent_url();
+                    let account_id = match &mode {
+                        OAuthMode::Reauth { account } => {
+                            let c2 = c.clone();
+                            let aid = account.id.clone();
+                            let now = crate::compose::now();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                if let Some(store) = open_store(&c2) {
+                                    let _ = store.set_account_push_state(&aid, Some(&pm_core::PushState::AdminApproval), Some(now));
+                                    c2.notify_write();
+                                }
+                            })
+                            .await;
+                            Some(account.id.clone())
+                        }
+                        OAuthMode::Add { .. } => None,
+                    };
+                    return OAuthOutcome::AdminApprovalRequired { account_id, admin_url };
+                }
                 Err(e) => return OAuthOutcome::Failed(e.to_string()),
             };
             let http = reqwest::Client::new();
@@ -3217,6 +3441,9 @@ fn run_browser_oauth(provider: OAuthProvider, seq: u64, slot: OAuthSlotKind, mod
                 OAuthOutcome::Done(t) => t,
                 OAuthOutcome::ConsentNeeded(m) => return OAuthOutcome::ConsentNeeded(m),
                 OAuthOutcome::MissingModifyScope(m) => return OAuthOutcome::MissingModifyScope(m),
+                OAuthOutcome::AdminApprovalRequired { account_id, admin_url } => {
+                    return OAuthOutcome::AdminApprovalRequired { account_id, admin_url };
+                }
                 OAuthOutcome::CancelledLocally => return OAuthOutcome::CancelledLocally,
                 OAuthOutcome::CancelledInBrowser => return OAuthOutcome::CancelledInBrowser,
                 OAuthOutcome::TimedOut => return OAuthOutcome::TimedOut,
@@ -3406,6 +3633,11 @@ fn run_browser_oauth(provider: OAuthProvider, seq: u64, slot: OAuthSlotKind, mod
                                 if gmail_settings_basic { "yes" } else { "no" },
                             );
                         }
+                        if matches!(provider, OAuthProvider::Microsoft) {
+                            // Clear any prior needs_consent / admin_approval state so the restarted
+                            // account loop immediately probes the Exchange Online doorbell.
+                            let _ = store.set_account_push_state(&account.id, None, None);
+                        }
                         let _ = store.requeue_account_drafts(&account.id, now);
                         if provider == OAuthProvider::Microsoft
                             && let Ok(all) = store.accounts()
@@ -3444,6 +3676,9 @@ fn run_browser_oauth(provider: OAuthProvider, seq: u64, slot: OAuthSlotKind, mod
                     c.handle.update(move |s, _| {
                         if let Some(meta) = shared_meta {
                             s.shared.parents.insert(id.clone(), meta);
+                        }
+                        if matches!(provider, OAuthProvider::Microsoft) {
+                            s.set_push_state(&id, None);
                         }
                         s.reauth_succeeded_for_seq(seq, &id);
                     });
@@ -3499,6 +3734,15 @@ fn run_browser_oauth(provider: OAuthProvider, seq: u64, slot: OAuthSlotKind, mod
                         s.reauth_consent_needed_for_seq(seq, msg, "Try again", true);
                     } else {
                         s.add.need_oauth_consent(seq, msg, "Try again", true);
+                    }
+                });
+            }
+            OAuthOutcome::AdminApprovalRequired { account_id, admin_url } => {
+                c.handle.update(move |s, _| {
+                    if let Some(id) = account_id {
+                        s.reauth_admin_approval_for_seq(seq, &id, admin_url);
+                    } else {
+                        s.add.fail_oauth(seq, "Your organisation requires an admin to approve this permission.".into());
                     }
                 });
             }
@@ -3726,6 +3970,8 @@ pub(crate) struct AccountLoopState {
     pub known_inbox_uid_next: Option<u32>,
     pub had_error: bool,
     pub backpressure_mult: u32,
+    pub push_state: Option<pm_core::PushState>,
+    pub push_checked_at: Option<i64>,
 }
 
 impl AccountLoopState {
@@ -3749,12 +3995,13 @@ impl AccountLoopState {
                     inbox_uid_next = store.sync_state(&m.id).ok().and_then(|st| st.uid_next);
                 }
             }
-            Some((synced, tokens, inbox_uid_next))
+            let (push_state, push_checked_at) = store.account_push_state(&aid).ok().unwrap_or((None, None));
+            Some((synced, tokens, inbox_uid_next, push_state, push_checked_at))
         })
         .await
         .ok()
         .flatten();
-        if let Some((synced, tokens, inbox_uid_next)) = loaded {
+        if let Some((synced, tokens, inbox_uid_next, push_state, push_checked_at)) = loaded {
             let now = tokio::time::Instant::now();
             self.cached_mailboxes = synced;
             for (id, tok) in tokens {
@@ -3765,8 +4012,193 @@ impl AccountLoopState {
                 self.persisted_tokens.insert(id, tok);
             }
             self.known_inbox_uid_next = inbox_uid_next;
+            self.push_state = push_state;
+            self.push_checked_at = push_checked_at;
         }
     }
+}
+
+enum DoorbellStatusEvent {
+    Healthy { after_drop: bool },
+    Dropped,
+    Unavailable(pm_sync::graph::doorbell::UnavailableReason),
+}
+
+struct DoorbellGuard(Option<tokio::task::AbortHandle>);
+
+impl DoorbellGuard {
+    fn clear(&mut self) {
+        if let Some(h) = self.0.take() {
+            h.abort();
+        }
+    }
+
+    fn set(&mut self, handle: tokio::task::AbortHandle) {
+        self.clear();
+        self.0 = Some(handle);
+    }
+
+    fn is_running(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
+impl Drop for DoorbellGuard {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+async fn run_doorbell_supervisor(
+    doorbell: pm_sync::graph::doorbell::Doorbell,
+    ring_tx: tokio::sync::mpsc::Sender<()>,
+    event_tx: tokio::sync::mpsc::UnboundedSender<DoorbellStatusEvent>,
+    ctrl: Arc<AccountControl>,
+    mut activity_rx: tokio::sync::watch::Receiver<Activity>,
+) {
+    use pm_sync::graph::doorbell::DoorbellEnd;
+
+    #[cfg(test)]
+    struct DoorbellExitGuard(Arc<AccountControl>);
+    #[cfg(test)]
+    impl Drop for DoorbellExitGuard {
+        fn drop(&mut self) {
+            self.0.set_doorbell_stopped();
+        }
+    }
+    #[cfg(test)]
+    let _exit_guard = DoorbellExitGuard(ctrl.clone());
+
+    #[cfg(test)]
+    let doorbell = {
+        let ctrl_obs = ctrl.clone();
+        doorbell.with_wait_observer(move |st| match st {
+            pm_sync::graph::doorbell::DoorbellWaitState::Busy => ctrl_obs.set_doorbell_busy(),
+            pm_sync::graph::doorbell::DoorbellWaitState::Parked(t) => ctrl_obs.set_doorbell_parked(t),
+        })
+    };
+
+    let mut stop_rx = ctrl.subscribe_stop_push();
+    let mut backoff = DOORBELL_BACKOFF_MIN;
+    let mut after_drop = false;
+
+    let send_ev = |ev: DoorbellStatusEvent| {
+        #[cfg(test)]
+        ctrl.inc_doorbell_events();
+        if event_tx.send(ev).is_err() {
+            #[cfg(test)]
+            ctrl.dec_doorbell_events();
+        }
+    };
+
+    loop {
+        if *activity_rx.borrow() == Activity::Asleep {
+            #[cfg(test)]
+            ctrl.set_doorbell_parked(None);
+            if activity_rx.changed().await.is_err() {
+                return;
+            }
+            #[cfg(test)]
+            ctrl.set_doorbell_busy();
+            after_drop = true;
+            continue;
+        }
+
+        let _ = stop_rx.borrow_and_update();
+        let ready_flag = Arc::new(AtomicBool::new(false));
+        let ready_flag_cb = ready_flag.clone();
+        let ev_ready = event_tx.clone();
+        #[cfg(test)]
+        let ctrl_ready = ctrl.clone();
+        let was_after_drop = after_drop;
+        let on_ready = move || {
+            ready_flag_cb.store(true, Ordering::Release);
+            #[cfg(test)]
+            ctrl_ready.inc_doorbell_events();
+            if ev_ready.send(DoorbellStatusEvent::Healthy { after_drop: was_after_drop }).is_err() {
+                #[cfg(test)]
+                ctrl_ready.dec_doorbell_events();
+            }
+        };
+
+        let mut stop_watch = stop_rx.clone();
+        let mut act_watch = activity_rx.clone();
+        let stop_fut = async move {
+            tokio::select! {
+                _ = stop_watch.changed() => {}
+                _ = async {
+                    while act_watch.changed().await.is_ok() {
+                        if *act_watch.borrow() == Activity::Asleep {
+                            return;
+                        }
+                    }
+                } => {}
+            }
+        };
+
+        let end = doorbell.run_with_ready_callback(ring_tx.clone(), stop_fut, Some(on_ready)).await;
+        if ready_flag.load(Ordering::Acquire) {
+            backoff = DOORBELL_BACKOFF_MIN;
+        }
+
+        match end {
+            DoorbellEnd::Stopped => {
+                send_ev(DoorbellStatusEvent::Dropped);
+                if *activity_rx.borrow() == Activity::Asleep {
+                    after_drop = true;
+                } else {
+                    backoff = DOORBELL_BACKOFF_MIN;
+                    after_drop = false;
+                }
+            }
+            DoorbellEnd::Dropped(_) => {
+                send_ev(DoorbellStatusEvent::Dropped);
+                after_drop = true;
+                let wait = backoff;
+                backoff = (backoff * 2).min(DOORBELL_BACKOFF_MAX);
+                let backoff_deadline = tokio::time::Instant::now() + wait;
+                #[cfg(test)]
+                ctrl.set_doorbell_parked(Some(backoff_deadline));
+                tokio::select! {
+                    () = tokio::time::sleep_until(backoff_deadline) => {}
+                    res = stop_rx.changed() => {
+                        if res.is_err() {
+                            return;
+                        }
+                        backoff = DOORBELL_BACKOFF_MIN;
+                    }
+                    res = activity_rx.changed() => {
+                        if res.is_err() {
+                            return;
+                        }
+                    }
+                }
+                #[cfg(test)]
+                ctrl.set_doorbell_busy();
+            }
+            DoorbellEnd::Unavailable(reason) => {
+                send_ev(DoorbellStatusEvent::Unavailable(reason));
+                return;
+            }
+            DoorbellEnd::TokenExpiring => {
+                backoff = DOORBELL_BACKOFF_MIN;
+                after_drop = false;
+            }
+        }
+    }
+}
+
+async fn persist_push_state(env: &AccountLoopEnv, account_id: &AccountId, state: Option<pm_core::PushState>, checked_at: Option<i64>) {
+    let open = env.open_store.clone();
+    let aid = account_id.clone();
+    let st_store = state.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Some(store) = open() {
+            let _ = store.set_account_push_state(&aid, st_store.as_ref(), checked_at);
+        }
+    })
+    .await;
+    env.ui.set_push_state(account_id, state);
 }
 
 async fn sleep_opt(deadline: Option<tokio::time::Instant>) {
@@ -3792,12 +4224,21 @@ fn next_deadline(
 }
 
 fn build_account_provider(c: &Ctx, account: &Account) -> pm_sync::Result<AccountProvider> {
-    if account.provider == ProviderKind::Imap {
-        let p = imap_provider(c, account).ok_or(pm_sync::Error::NoCredentials)?;
-        Ok(AccountProvider::Imap(Arc::new(p)))
-    } else {
-        let p = provider(c, account)?;
-        Ok(AccountProvider::Generic(Arc::from(p)))
+    match account.provider {
+        ProviderKind::Imap => {
+            let p = imap_provider(c, account).ok_or(pm_sync::Error::NoCredentials)?;
+            Ok(AccountProvider::Imap(Arc::new(p)))
+        }
+        ProviderKind::Graph if !account.is_shared() => {
+            // Goes through SM's process-wide parent TokenSource so the parent, its shared
+            // children, and the Exchange Online doorbell share one single-flight token cache.
+            let p = graph_provider(c, account)?;
+            Ok(AccountProvider::Graph(Arc::new(p)))
+        }
+        _ => {
+            let p = provider(c, account)?;
+            Ok(AccountProvider::Generic(Arc::from(p)))
+        }
     }
 }
 
@@ -3806,9 +4247,18 @@ fn prod_loop_env(c: &Arc<Ctx>, account: &Account) -> AccountLoopEnv {
     let c_prov = c.clone();
     let acct_prov = account.clone();
     let is_shared = account.is_shared();
+    // One read-only Exchange Online doorbell per Microsoft parent mailbox only. Shared children
+    // keep I1's cadence and never open their own IMAP IDLE connection.
+    let doorbell_factory: Option<DoorbellFactory> = if account.provider == ProviderKind::Graph && !is_shared {
+        let email = account.email.clone();
+        Some(Arc::new(move |g: &pm_sync::graph::GraphProvider| pm_sync::graph::doorbell::Doorbell::new(email.clone(), g.tokens().clone())))
+    } else {
+        None
+    };
     AccountLoopEnv {
         open_store: Arc::new(move || open_store(&c_store)),
         provider_factory: Arc::new(move || build_account_provider(&c_prov, &acct_prov)),
+        doorbell_factory,
         hub: c.activity.clone(),
         ui: Arc::new(ProdUiSink { ctx: c.clone() }),
         backfill_paused: c.backfill_paused.clone(),
@@ -3845,7 +4295,8 @@ fn earliest_deadline(timers: &[Option<tokio::time::Instant>]) -> Option<tokio::t
 
 /// Serial per-account loop: one long-lived provider (rebuilt only after an `Auth` or `Consent` error),
 /// activity-tiered timers, focus/wake/path/⌘R kicks, IMAP IDLE with `stop_push` + `UIDNEXT` race
-/// check, shared-mailbox stagger and 4-concurrent Graph cap, and backfill that yields on `sync_gate`.
+/// check, Exchange Online read-only doorbell for non-shared Graph parent accounts, shared-mailbox
+/// stagger and 4-concurrent Graph cap, and backfill that yields on `sync_gate`.
 pub(crate) async fn run_account_loop(account: Account, first_reason: state::SyncReason, env: AccountLoopEnv, ctrl: Arc<AccountControl>) {
     #[cfg(test)]
     struct ExitGuard<'a>(&'a AccountControl);
@@ -3865,7 +4316,7 @@ pub(crate) async fn run_account_loop(account: Account, first_reason: state::Sync
     loop_state.prime_from_store(&account, &env).await;
 
     let mut provider: Option<AccountProvider> = None;
-    let has_push = account.provider == ProviderKind::Imap;
+    let mut has_push = account.provider == ProviderKind::Imap;
     let mut activity_rx = env.hub.subscribe();
     let mut stop_rx = ctrl.subscribe_stop_push();
 
@@ -3883,7 +4334,24 @@ pub(crate) async fn run_account_loop(account: Account, first_reason: state::Sync
         ctrl.set_busy();
     }
 
+    let (ring_tx, mut ring_rx) = tokio::sync::mpsc::channel::<()>(1);
+    #[cfg(test)]
+    ctrl.set_ring_probe(ring_tx.clone());
+    let (doorbell_ev_tx, mut doorbell_ev_rx) = tokio::sync::mpsc::unbounded_channel::<DoorbellStatusEvent>();
+    let mut doorbell_guard = DoorbellGuard(None);
+    let mut pending_ring_pass = false;
+    let mut ring_retry_at: Option<tokio::time::Instant> = None;
+
     let now = tokio::time::Instant::now();
+    let mut doorbell_retry_at: Option<tokio::time::Instant> = match (&loop_state.push_state, loop_state.push_checked_at) {
+        (Some(pm_core::PushState::ImapDisabled | pm_core::PushState::AdminApproval | pm_core::PushState::Error(_)), Some(checked)) => {
+            let age = ((env.now_unix)() - checked).max(0) as u64;
+            let total = DOORBELL_UNAVAILABLE_RETRY.as_secs();
+            if age < total { Some(now + Duration::from_secs(total - age)) } else { None }
+        }
+        _ => None,
+    };
+
     let act = *activity_rx.borrow_and_update();
     let mut last_folders_at = now;
     let mut next_inbox = next_deadline(account.provider, has_push, act, SyncScope::InboxOnly, loop_state.backpressure_mult, now);
@@ -3903,8 +4371,72 @@ pub(crate) async fn run_account_loop(account: Account, first_reason: state::Sync
     }
 
     loop {
-        // 1. Drain any pending pass request (initial, timer tick, kick, IDLE change, ⌘R).
+        // 0. Drain any queued doorbell status updates so `has_push` and `push_state` stay current.
+        while let Ok(ev) = doorbell_ev_rx.try_recv() {
+            let cur_act = *activity_rx.borrow();
+            apply_doorbell_event(
+                ev,
+                &account,
+                &env,
+                &ctrl,
+                &mut loop_state,
+                &mut has_push,
+                &mut doorbell_guard,
+                &mut doorbell_retry_at,
+                &mut next_inbox,
+                cur_act,
+            )
+            .await;
+        }
+
+        // 0b. Ensure Graph doorbell supervisor is running whenever eligible (parent mailbox only).
+        if account.provider == ProviderKind::Graph
+            && !account.is_shared()
+            && let Some(ref factory) = env.doorbell_factory
+            && !doorbell_guard.is_running()
+            && *activity_rx.borrow() != Activity::Asleep
+            && loop_state.push_state != Some(pm_core::PushState::NeedsConsent)
+            && doorbell_retry_at.is_none_or(|t| tokio::time::Instant::now() >= t)
+        {
+            if provider.is_none()
+                && let Ok(p) = (env.provider_factory)()
+            {
+                provider = Some(p);
+            }
+            if let Some(graph) = provider.as_ref().and_then(AccountProvider::as_graph) {
+                let doorbell = factory(graph);
+                doorbell_retry_at = None;
+                #[cfg(test)]
+                ctrl.set_doorbell_busy();
+                let jh = tokio::spawn(run_doorbell_supervisor(
+                    doorbell,
+                    ring_tx.clone(),
+                    doorbell_ev_tx.clone(),
+                    ctrl.clone(),
+                    env.hub.subscribe(),
+                ));
+                doorbell_guard.set(jh.abort_handle());
+            }
+        }
+
+        // 1. Drain any pending pass request (initial, timer tick, kick, ring, IDLE change, ⌘R).
         if let Some((pass_kind, pass_reason)) = ctrl.take_pending() {
+            let from_ring = if pass_kind == PassKind::InboxOnly && pending_ring_pass {
+                pending_ring_pass = false;
+                true
+            } else {
+                false
+            };
+            // ⌘R ("Check all") retries an unavailable doorbell immediately (parent mailbox only).
+            if account.provider == ProviderKind::Graph
+                && !account.is_shared()
+                && pass_kind == PassKind::WithFolderList
+                && pass_reason == state::SyncReason::User
+                && !doorbell_guard.is_running()
+                && loop_state.push_state != Some(pm_core::PushState::NeedsConsent)
+            {
+                doorbell_retry_at = None;
+            }
             let built = match provider.as_ref() {
                 Some(_) => Ok(()),
                 None => match (env.provider_factory)() {
@@ -3919,16 +4451,48 @@ pub(crate) async fn run_account_loop(account: Account, first_reason: state::Sync
                 Ok(()) => {
                     let Some(p) = provider.as_ref() else { return };
                     let p_dyn = p.as_provider();
-                    run_sync_pass(&account, p_dyn.as_ref(), pass_kind.clone(), pass_reason, &mut loop_state, &env, &ctrl.sync_gate).await
+                    run_sync_pass_with_ring(
+                        &account,
+                        p_dyn.as_ref(),
+                        pass_kind.clone(),
+                        pass_reason,
+                        from_ring,
+                        &mut loop_state,
+                        &env,
+                        &ctrl.sync_gate,
+                    )
+                    .await
                 }
                 Err(e) => Err(e),
             };
 
+            // Pick up any doorbell status that arrived while the pass was in flight.
+            while let Ok(ev) = doorbell_ev_rx.try_recv() {
+                let cur_act = *activity_rx.borrow();
+                apply_doorbell_event(
+                    ev,
+                    &account,
+                    &env,
+                    &ctrl,
+                    &mut loop_state,
+                    &mut has_push,
+                    &mut doorbell_guard,
+                    &mut doorbell_retry_at,
+                    &mut next_inbox,
+                    cur_act,
+                )
+                .await;
+            }
+
             let now = tokio::time::Instant::now();
             match pass_res {
-                Ok(()) => {
+                Ok(changed) => {
                     backoff = Duration::from_secs(5);
                     no_access_failures = 0;
+                    if from_ring && !changed {
+                        // Graph index can lag Exchange store briefly after an IDLE ring: retry once after 2 s.
+                        ring_retry_at = Some(now + RING_EMPTY_RETRY_DELAY);
+                    }
                     let act = *activity_rx.borrow_and_update();
                     match pass_kind {
                         PassKind::WithFolderList => {
@@ -3987,7 +4551,9 @@ pub(crate) async fn run_account_loop(account: Account, first_reason: state::Sync
                     let is_no_access = matches!(kind, pm_sync::ErrorKind::NoAccess { .. } | pm_sync::ErrorKind::NotFound { .. });
                     let pause = is_auth || is_consent || matches!(kind, pm_sync::ErrorKind::TlsCertChanged { .. });
                     if is_auth || is_consent {
-                        // Rebuild provider only after an auth or consent error.
+                        // Rebuild provider (and doorbell) only after an auth or consent error.
+                        doorbell_guard.clear();
+                        has_push = account.provider == ProviderKind::Imap;
                         provider = None;
                     }
                     // A 401/invalid_grant on a Graph parent (or child sharing its token) pauses
@@ -4077,25 +4643,49 @@ pub(crate) async fn run_account_loop(account: Account, first_reason: state::Sync
             continue;
         }
 
-        // 2. While asleep: no timers and no push sockets; wait until awake.
+        // 2. While asleep: no timers and no push sockets; wait until awake (still draining
+        //    doorbell status events such as Dropped from WillSleep).
         if *activity_rx.borrow() == Activity::Asleep {
+            while ring_rx.try_recv().is_ok() {}
             #[cfg(test)]
             ctrl.set_parked(None);
-            if activity_rx.changed().await.is_err() {
-                return;
+            tokio::select! {
+                res = activity_rx.changed() => {
+                    #[cfg(test)]
+                    ctrl.set_busy();
+                    if res.is_err() {
+                        return;
+                    }
+                    let act = *activity_rx.borrow_and_update();
+                    let now = tokio::time::Instant::now();
+                    next_inbox = next_deadline(account.provider, has_push, act, SyncScope::InboxOnly, loop_state.backpressure_mult, now);
+                    next_slow = next_deadline(account.provider, has_push, act, SyncScope::AllSynced, 1, now);
+                    next_folders = if act == Activity::Asleep {
+                        None
+                    } else {
+                        next_deadline(account.provider, has_push, act, SyncScope::WithFolderList, 1, last_folders_at)
+                            .map(|t| t.max(now + Duration::from_secs(60)))
+                    };
+                }
+                Some(ev) = doorbell_ev_rx.recv() => {
+                    #[cfg(test)]
+                    ctrl.set_busy();
+                    let cur_act = *activity_rx.borrow();
+                    apply_doorbell_event(
+                        ev,
+                        &account,
+                        &env,
+                        &ctrl,
+                        &mut loop_state,
+                        &mut has_push,
+                        &mut doorbell_guard,
+                        &mut doorbell_retry_at,
+                        &mut next_inbox,
+                        cur_act,
+                    )
+                    .await;
+                }
             }
-            #[cfg(test)]
-            ctrl.set_busy();
-            let act = *activity_rx.borrow_and_update();
-            let now = tokio::time::Instant::now();
-            next_inbox = next_deadline(account.provider, has_push, act, SyncScope::InboxOnly, loop_state.backpressure_mult, now);
-            next_slow = next_deadline(account.provider, has_push, act, SyncScope::AllSynced, 1, now);
-            next_folders = if act == Activity::Asleep {
-                None
-            } else {
-                next_deadline(account.provider, has_push, act, SyncScope::WithFolderList, 1, last_folders_at)
-                    .map(|t| t.max(now + Duration::from_secs(60)))
-            };
             continue;
         }
 
@@ -4136,6 +4726,8 @@ pub(crate) async fn run_account_loop(account: Account, first_reason: state::Sync
             };
             match imap.idle(stop_fut, known_uid_next).await {
                 Ok(pm_sync::Change::MailboxChanged | pm_sync::Change::Ring) => {
+                    crate::latency::record_ring(&account.id);
+                    pending_ring_pass = true;
                     ctrl.request(PassKind::InboxOnly, state::SyncReason::Background, false);
                 }
                 Ok(pm_sync::Change::Timeout) | Err(pm_sync::Error::Timeout(_)) => {}
@@ -4175,11 +4767,43 @@ pub(crate) async fn run_account_loop(account: Account, first_reason: state::Sync
             continue;
         }
 
-        // 4. Polling path (Graph without doorbell, shared Graph mailboxes, Resend): select over tier timers, kick, activity.
+        // 4. Polling + Graph doorbell path (parent Graph doorbell, shared Graph mailboxes, Resend, Gmail):
+        //    select over doorbell rings/events, tier timers, kick, and activity.
         #[cfg(test)]
-        ctrl.set_parked(earliest_deadline(&[next_inbox, next_slow, next_folders]));
+        ctrl.set_parked(earliest_deadline(&[ring_retry_at, doorbell_retry_at, next_inbox, next_slow, next_folders]));
         tokio::select! {
             () = ctrl.kick.notified() => {}
+            Some(()) = ring_rx.recv() => {
+                crate::latency::record_ring(&account.id);
+                ring_retry_at = None;
+                pending_ring_pass = true;
+                ctrl.request(PassKind::InboxOnly, state::SyncReason::Background, false);
+            }
+            Some(ev) = doorbell_ev_rx.recv() => {
+                #[cfg(test)]
+                ctrl.set_busy();
+                let cur_act = *activity_rx.borrow();
+                apply_doorbell_event(
+                    ev,
+                    &account,
+                    &env,
+                    &ctrl,
+                    &mut loop_state,
+                    &mut has_push,
+                    &mut doorbell_guard,
+                    &mut doorbell_retry_at,
+                    &mut next_inbox,
+                    cur_act,
+                )
+                .await;
+            }
+            () = sleep_opt(ring_retry_at) => {
+                ring_retry_at = None;
+                ctrl.request(PassKind::InboxOnly, state::SyncReason::Background, false);
+            }
+            () = sleep_opt(doorbell_retry_at) => {
+                doorbell_retry_at = None;
+            }
             () = sleep_opt(next_inbox) => {
                 ctrl.request(PassKind::InboxOnly, state::SyncReason::Background, false);
             }
@@ -4208,6 +4832,62 @@ pub(crate) async fn run_account_loop(account: Account, first_reason: state::Sync
         #[cfg(test)]
         ctrl.set_busy();
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_doorbell_event(
+    ev: DoorbellStatusEvent,
+    account: &Account,
+    env: &AccountLoopEnv,
+    ctrl: &AccountControl,
+    loop_state: &mut AccountLoopState,
+    has_push: &mut bool,
+    doorbell_guard: &mut DoorbellGuard,
+    doorbell_retry_at: &mut Option<tokio::time::Instant>,
+    next_inbox: &mut Option<tokio::time::Instant>,
+    act: Activity,
+) {
+    use pm_sync::graph::doorbell::UnavailableReason;
+
+    let now_inst = tokio::time::Instant::now();
+    let now_unix = (env.now_unix)();
+    match ev {
+        DoorbellStatusEvent::Healthy { after_drop } => {
+            *has_push = true;
+            *doorbell_retry_at = None;
+            if loop_state.push_state != Some(pm_core::PushState::On) {
+                loop_state.push_state = Some(pm_core::PushState::On);
+                loop_state.push_checked_at = Some(now_unix);
+                persist_push_state(env, &account.id, Some(pm_core::PushState::On), Some(now_unix)).await;
+            }
+            *next_inbox = next_deadline(account.provider, true, act, SyncScope::InboxOnly, loop_state.backpressure_mult, now_inst);
+            if after_drop {
+                // One gap-covering inbox delta after reconnecting from BYE/EOF/sleep.
+                ctrl.request(PassKind::InboxOnly, state::SyncReason::Background, false);
+            }
+        }
+        DoorbellStatusEvent::Dropped => {
+            *has_push = false;
+            *next_inbox = next_deadline(account.provider, false, act, SyncScope::InboxOnly, loop_state.backpressure_mult, now_inst);
+        }
+        DoorbellStatusEvent::Unavailable(reason) => {
+            doorbell_guard.clear();
+            *has_push = false;
+            let (state, retry_daily) = match reason {
+                UnavailableReason::ImapDisabled => (pm_core::PushState::ImapDisabled, true),
+                UnavailableReason::NoConsent => (pm_core::PushState::NeedsConsent, false),
+                UnavailableReason::AdminApproval => (pm_core::PushState::AdminApproval, true),
+                UnavailableReason::Other(msg) => (pm_core::PushState::Error(msg), true),
+            };
+            loop_state.push_state = Some(state.clone());
+            loop_state.push_checked_at = Some(now_unix);
+            persist_push_state(env, &account.id, Some(state), Some(now_unix)).await;
+            *doorbell_retry_at = if retry_daily { Some(now_inst + DOORBELL_UNAVAILABLE_RETRY) } else { None };
+            *next_inbox = next_deadline(account.provider, false, act, SyncScope::InboxOnly, loop_state.backpressure_mult, now_inst);
+        }
+    }
+    #[cfg(test)]
+    ctrl.dec_doorbell_events();
 }
 
 fn imap_provider(c: &Ctx, account: &Account) -> Option<pm_sync::imap::ImapProvider> {
@@ -4361,6 +5041,22 @@ pub(crate) async fn run_sync_pass(
     env: &AccountLoopEnv,
     sync_gate: &tokio::sync::Mutex<()>,
 ) -> pm_sync::Result<()> {
+    run_sync_pass_with_ring(account, provider, kind, reason, false, loop_state, env, sync_gate).await.map(|_| ())
+}
+
+/// Same as [`run_sync_pass`], returning whether any synced mailbox changed and recording debug
+/// latency timestamps when `from_ring` is true.
+#[allow(clippy::too_many_arguments)]
+async fn run_sync_pass_with_ring(
+    account: &Account,
+    provider: &dyn pm_sync::Provider,
+    kind: PassKind,
+    reason: state::SyncReason,
+    from_ring: bool,
+    loop_state: &mut AccountLoopState,
+    env: &AccountLoopEnv,
+    sync_gate: &tokio::sync::Mutex<()>,
+) -> pm_sync::Result<bool> {
     if reason != state::SyncReason::Background {
         env.ui.start_sync(&account.id, reason);
     }
@@ -4396,7 +5092,7 @@ pub(crate) async fn run_sync_pass(
                 loop_state.had_error = false;
                 env.ui.finish_sync(account, reason, folders_changed, Vec::new(), 0);
             }
-            return Ok(());
+            return Ok(folders_changed);
         }
 
         let reqs = build_delta_requests(account, &targets, loop_state, env).await?;
@@ -4504,11 +5200,15 @@ pub(crate) async fn run_sync_pass(
         loop_state.last_token_persist.insert(mb_id, now_inst);
     }
 
+    if !fresh_inbox.is_empty() {
+        crate::latency::record_delta_returned(&account.id, &fresh_inbox, from_ring);
+    }
+
     if any_changed || reason != state::SyncReason::Background || loop_state.had_error {
         loop_state.had_error = false;
         env.ui.finish_sync(account, reason, any_changed, fresh_inbox, ruled);
     }
-    Ok(())
+    Ok(any_changed)
 }
 
 /// Runs a one-shot sync pass outside an account loop (fallback when an account has no active loop).
@@ -5178,9 +5878,10 @@ pub fn check_all_accounts() {
 }
 
 /// Microsoft Graph PKCE re-authentication for an existing account (prefills `login_hint`).
+/// When `extra_consent` is true, requests incremental `IMAP.AccessAsUser.All` for instant delivery.
 /// Cancellable via [`cancel_reauth_microsoft`]; stale `seq` results are ignored.
-pub fn reauth_microsoft(seq: u64, account: Account) {
-    run_browser_oauth(OAuthProvider::Microsoft, seq, OAuthSlotKind::ReauthMicrosoft, OAuthMode::Reauth { account }, false);
+pub fn reauth_microsoft(seq: u64, account: Account, extra_consent: bool) {
+    run_browser_oauth(OAuthProvider::Microsoft, seq, OAuthSlotKind::ReauthMicrosoft, OAuthMode::Reauth { account }, extra_consent);
 }
 
 /// Google PKCE re-authentication for an existing Gmail account (prefills `login_hint`, verifies
@@ -5648,7 +6349,7 @@ pub fn allow_shared(seq: u64, parent: Account, open_sheet_on_grant: bool) {
             let code = match attempt.accept_redirect(&query) {
                 Ok(RedirectOutcome::Code(code)) => code,
                 Ok(RedirectOutcome::Cancelled(_)) => return Outcome::Cancelled,
-                Err(pm_sync::Error::ConsentNeeded { admin: true }) => {
+                Ok(RedirectOutcome::AdminApprovalRequired(_)) | Err(pm_sync::Error::ConsentNeeded { admin: true }) => {
                     let c2 = c.clone();
                     let pid = parent_id.clone();
                     let tenant = tokio::task::spawn_blocking(move || {

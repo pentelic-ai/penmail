@@ -223,6 +223,55 @@ impl Account {
     }
 }
 
+/// Device-local push/doorbell delivery state for an account (stored in `accounts.push_state`,
+/// never synced to the vault).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PushState {
+    /// Push doorbell is connected and healthy (`"on"`).
+    On,
+    /// Organisation or mailbox has IMAP disabled (`"imap_disabled"`).
+    ImapDisabled,
+    /// User has not consented to the IMAP scope yet (`"needs_consent"`).
+    NeedsConsent,
+    /// Tenant requires an administrator to approve the IMAP scope (`"admin_approval"`).
+    AdminApproval,
+    /// Another refusal or transient-classified permanent error (`"error:<detail>"`).
+    Error(String),
+}
+
+impl PushState {
+    pub fn as_db_str(&self) -> String {
+        match self {
+            Self::On => "on".into(),
+            Self::ImapDisabled => "imap_disabled".into(),
+            Self::NeedsConsent => "needs_consent".into(),
+            Self::AdminApproval => "admin_approval".into(),
+            Self::Error(msg) => format!("error:{msg}"),
+        }
+    }
+
+    pub fn parse_db(s: &str) -> Option<Self> {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(match trimmed {
+            "on" => Self::On,
+            "imap_disabled" => Self::ImapDisabled,
+            "needs_consent" => Self::NeedsConsent,
+            "admin_approval" => Self::AdminApproval,
+            other => match other.strip_prefix("error:") {
+                Some(rest) => Self::Error(rest.to_owned()),
+                None => Self::Error(other.to_owned()),
+            },
+        })
+    }
+
+    pub fn is_on(&self) -> bool {
+        matches!(self, Self::On)
+    }
+}
+
 /// The Keychain service name for an account's secret (app password or OAuth refresh token).
 pub fn credential_service(id: &AccountId) -> String {
     format!("ai.pentelic.penmail.account.{}", id.as_str())

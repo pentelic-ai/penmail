@@ -176,6 +176,7 @@ pub struct CountsSnapshot {
     pub remote_image_allowlist: HashSet<String>,
     pub shared_parents: BTreeMap<AccountId, SharedParentMeta>,
     pub shared_collapsed: BTreeMap<AccountId, bool>,
+    pub push_states: HashMap<AccountId, pm_core::PushState>,
 }
 
 impl CountsSnapshot {
@@ -216,6 +217,7 @@ impl CountsSnapshot {
         let templates = store.templates().unwrap_or_default();
         let remote_image_allowlist = store.remote_image_allowlist().unwrap_or_default().into_iter().collect();
         let (shared_parents, shared_collapsed) = crate::worker::load_shared_meta(store, &accounts);
+        let push_states = store.all_push_states().unwrap_or_default().into_iter().map(|(id, (st, _))| (id, st)).collect();
         Self {
             accounts,
             mailboxes,
@@ -240,6 +242,7 @@ impl CountsSnapshot {
             remote_image_allowlist,
             shared_parents,
             shared_collapsed,
+            push_states,
         }
     }
 }
@@ -2240,6 +2243,55 @@ mod tests {
         state.set_folder(Folder::AllInboxes);
         assert!(drain_until(&cb_rx, &mut state, Duration::from_secs(2), |s| s.items.len() == 2 && s.inbox.folder_total == Some(2)));
         assert!(state.items.iter().all(|it| it.meta.account == parent_id));
+
+        svc.shutdown();
+    }
+
+    #[test]
+    fn push_states_flow_through_counts_snapshot_off_main_thread() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = StoreKey::from_bytes([77u8; 32]);
+        let acct_id = AccountId::new("push-parent");
+        {
+            let store = Store::open(tmp.path(), key.clone()).unwrap();
+            let acct = Account {
+                id: acct_id.clone(),
+                provider: ProviderKind::Graph,
+                email: "alex@northwind.example".into(),
+                display_name: Some("Alex".into()),
+                color: 0,
+                imap: None,
+                aliases: Vec::new(),
+                parent: None,
+                send_mode: pm_core::SendMode::Unknown,
+            };
+            store.upsert_account(&acct).unwrap();
+            store.set_account_push_state(&acct_id, Some(&pm_core::PushState::ImapDisabled), Some(1_700_000_000)).unwrap();
+        }
+
+        let (cb_tx, cb_rx) = mpsc::channel::<UiCallback>();
+        let sink = UiSink::from_fn(move |cb| {
+            let _ = cb_tx.send(cb);
+        });
+        let svc = StoreService::start(tmp.path().to_path_buf(), key.clone(), sink).unwrap();
+
+        let mut state = AppState::new();
+        state.test_store_service = Some(svc.clone());
+        state.request_snapshot(Scope::COUNTS);
+        assert!(drain_until(&cb_rx, &mut state, Duration::from_secs(2), |s| {
+            s.push_state_for(&acct_id) == Some(&pm_core::PushState::ImapDisabled)
+        }));
+
+        // Update push_state from a background store connection and notify the service.
+        {
+            let store = Store::open(tmp.path(), key).unwrap();
+            store.set_account_push_state(&acct_id, Some(&pm_core::PushState::On), Some(1_700_000_010)).unwrap();
+        }
+        svc.notify_write();
+        state.request_snapshot(Scope::COUNTS);
+        assert!(drain_until(&cb_rx, &mut state, Duration::from_secs(2), |s| {
+            s.push_state_for(&acct_id) == Some(&pm_core::PushState::On)
+        }));
 
         svc.shutdown();
     }

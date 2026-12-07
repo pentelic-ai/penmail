@@ -1947,3 +1947,65 @@ fn configure_service_connection_applies_cache_and_temp_store_pragmas() {
     assert_eq!(cache_size, -16000);
     assert_eq!(temp_store, 2); // 2 == MEMORY
 }
+
+#[test]
+fn migration_12_adds_push_state_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = StoreKey::from_bytes([12; 32]);
+    // Build a v11 database by applying migrations 0..11 only (skipping v10 backfill since table is empty).
+    {
+        let conn = rusqlite::Connection::open(dir.path().join("penmail.db")).unwrap();
+        let hex: String = key.0.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        conn.pragma_update(None, "key", format!("x'{hex}'")).unwrap();
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;").unwrap();
+        for (i, sql) in MIGRATIONS.iter().take(11).enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.execute_batch(&format!("PRAGMA user_version = {}", i + 1)).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO accounts (id, provider, email, display_name, color, settings, position, created_at)
+             VALUES ('p1', 'graph', 'alex@northwind.example', 'Alex', 0, NULL, 0, 100)",
+            [],
+        )
+        .unwrap();
+    }
+    let s = Store::open(dir.path(), key).unwrap();
+    assert_eq!(s.schema_version().unwrap(), MIGRATIONS.len());
+    assert_eq!(s.account_push_state(&AccountId::new("p1")).unwrap(), (None, None));
+    s.set_account_push_state(&AccountId::new("p1"), Some(&pm_core::PushState::On), Some(1_700_000_001)).unwrap();
+    assert_eq!(s.account_push_state(&AccountId::new("p1")).unwrap(), (Some(pm_core::PushState::On), Some(1_700_000_001)));
+}
+
+#[test]
+fn account_push_state_round_trips_and_survives_account_upsert() {
+    let s = Store::open_in_memory().unwrap();
+    let mut a = account("g1", "support@fernhill.example");
+    a.provider = ProviderKind::Graph;
+    s.upsert_account(&a).unwrap();
+
+    assert_eq!(s.account_push_state(&a.id).unwrap(), (None, None));
+    assert!(s.all_push_states().unwrap().is_empty());
+
+    s.set_account_push_state(&a.id, Some(&pm_core::PushState::ImapDisabled), Some(1_700_000_123)).unwrap();
+    assert_eq!(s.account_push_state(&a.id).unwrap(), (Some(pm_core::PushState::ImapDisabled), Some(1_700_000_123)));
+
+    // Updating account metadata (e.g. display name or colour) preserves device-local push_state.
+    a.display_name = Some("Fernhill Support".into());
+    a.color = 3;
+    s.upsert_account(&a).unwrap();
+    assert_eq!(s.account_push_state(&a.id).unwrap(), (Some(pm_core::PushState::ImapDisabled), Some(1_700_000_123)));
+
+    for state in [
+        pm_core::PushState::On,
+        pm_core::PushState::NeedsConsent,
+        pm_core::PushState::AdminApproval,
+        pm_core::PushState::Error("transient".into()),
+    ] {
+        s.set_account_push_state(&a.id, Some(&state), Some(1_700_000_999)).unwrap();
+        assert_eq!(s.account_push_state(&a.id).unwrap().0, Some(state.clone()));
+        assert_eq!(s.all_push_states().unwrap().get(&a.id), Some(&(state, Some(1_700_000_999))));
+    }
+
+    s.set_account_push_state(&a.id, None, None).unwrap();
+    assert_eq!(s.account_push_state(&a.id).unwrap(), (None, None));
+}

@@ -657,6 +657,8 @@ pub fn settings(s: &mut AppState, section: crate::settings::Section) {
     {
         st.open_detail(acct);
     }
+    s.set_push_state(&AccountId::new("set-3"), Some(pm_core::PushState::On));
+    s.set_push_state(&AccountId::new("set-4"), Some(pm_core::PushState::ImapDisabled));
     let rule = |id: &str, name: &str, mb: &str, c: C, a: A| Rule {
         id: id.into(),
         name: name.into(),

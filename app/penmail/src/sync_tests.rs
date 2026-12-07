@@ -50,6 +50,7 @@ struct TestUiSink {
     fresh_seen: Mutex<Vec<MessageMeta>>,
     errors: Mutex<Vec<String>>,
     error_kinds: Mutex<Vec<(pm_sync::ErrorKind, Option<u64>)>>,
+    push_states: Mutex<std::collections::HashMap<AccountId, Option<pm_core::PushState>>>,
     backfill_reloads: AtomicUsize,
 }
 
@@ -105,6 +106,10 @@ impl SyncUiSink for TestUiSink {
     }
 
     fn backfill_finished(&self, _id: &AccountId, _reason: SyncReason) {}
+
+    fn set_push_state(&self, id: &AccountId, state: Option<pm_core::PushState>) {
+        self.push_states.lock().unwrap().insert(id.clone(), state);
+    }
 }
 
 struct CountingSecrets {
@@ -290,6 +295,74 @@ async fn advance_loop_for(ctrl: &AccountControl, total: Duration) {
     }
 }
 
+/// Keeps Tokio's paused virtual clock frozen whenever `ctrl` or its doorbell supervisor is
+/// executing off-runtime I/O (`wiremock` loopback HTTP or `spawn_blocking` SQLCipher), so
+/// concurrent timers on the other task cannot auto-advance virtual time under heavy CPU load.
+struct IoClockGuard(tokio::task::AbortHandle);
+
+impl Drop for IoClockGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn spawn_io_clock_guard(ctrl: &Arc<AccountControl>) -> IoClockGuard {
+    let ctrl = ctrl.clone();
+    let jh = tokio::spawn(async move {
+        loop {
+            if ctrl.is_exited() {
+                return;
+            }
+            if !ctrl.any_busy() {
+                let notified = ctrl.busy_notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !ctrl.any_busy() {
+                    notified.await;
+                    continue;
+                }
+            }
+            while ctrl.any_busy() {
+                std::thread::yield_now();
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+    IoClockGuard(jh.abort_handle())
+}
+
+/// Advances Tokio's paused virtual clock by `total` while stepping across both the account loop's
+/// timers and the doorbell supervisor's timers (10 min re-IDLE, 55 min token rollover, reconnect
+/// backoff), waiting for both to park at every step. Zero wall-clock sleeps.
+async fn advance_doorbell_loop_for(ctrl: &AccountControl, total: Duration) {
+    let _ = ctrl.wait_all_parked().await;
+    let end = tokio::time::Instant::now() + total;
+    loop {
+        let ((lseq, ltimer), (dseq, dtimer)) = ctrl.wait_all_parked().await;
+        let now = tokio::time::Instant::now();
+        if now >= end {
+            return;
+        }
+        let next = match (ltimer, dtimer) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        match next {
+            Some(t) if t <= end => {
+                let _ = ctrl.wait_any_parked_after(lseq, dseq).await;
+            }
+            _ => {
+                let delta = end.saturating_duration_since(now);
+                if !delta.is_zero() {
+                    tokio::time::advance(delta).await;
+                }
+                let _ = ctrl.wait_all_parked().await;
+                return;
+            }
+        }
+    }
+}
+
 /// Switches test activity and waits for `run_account_loop` to process the change, re-arm its
 /// cadence timers (or enter the `Asleep` wait), and park again.
 async fn set_activity_and_settle(hub: &ActivityHub, ctrl: &AccountControl, act: Activity) {
@@ -417,6 +490,7 @@ async fn fresh_mail_graph() {
         hub,
         ui: ui.clone(),
         backfill_paused: Arc::new(AtomicBool::new(false)),
+        doorbell_factory: None,
         backfill_resume: Arc::new(tokio::sync::Notify::new()),
         run_initial_pass: false,
         spawn_backfill: false,
@@ -593,6 +667,7 @@ async fn fresh_mail_resend() {
         hub,
         ui: ui.clone(),
         backfill_paused: Arc::new(AtomicBool::new(false)),
+        doorbell_factory: None,
         backfill_resume: Arc::new(tokio::sync::Notify::new()),
         run_initial_pass: false,
         spawn_backfill: false,
@@ -725,6 +800,7 @@ async fn key_cadence_graph() {
         hub: hub.clone(),
         ui: ui.clone(),
         backfill_paused: Arc::new(AtomicBool::new(false)),
+        doorbell_factory: None,
         backfill_resume: Arc::new(tokio::sync::Notify::new()),
         run_initial_pass: false,
         spawn_backfill: false,
@@ -805,6 +881,7 @@ async fn background_cadence_graph() {
         hub: hub.clone(),
         ui,
         backfill_paused: Arc::new(AtomicBool::new(false)),
+        doorbell_factory: None,
         backfill_resume: Arc::new(tokio::sync::Notify::new()),
         run_initial_pass: false,
         spawn_backfill: false,
@@ -897,6 +974,7 @@ async fn focus_kick() {
         hub: hub.clone(),
         ui: TestUiSink::new(),
         backfill_paused: Arc::new(AtomicBool::new(false)),
+        doorbell_factory: None,
         backfill_resume: Arc::new(tokio::sync::Notify::new()),
         run_initial_pass: false,
         spawn_backfill: false,
@@ -958,6 +1036,7 @@ async fn wake_kick_imap() {
         hub: hub.clone(),
         ui: TestUiSink::new(),
         backfill_paused: Arc::new(AtomicBool::new(false)),
+        doorbell_factory: None,
         backfill_resume: Arc::new(tokio::sync::Notify::new()),
         run_initial_pass: true,
         spawn_backfill: false,
@@ -1010,6 +1089,7 @@ async fn path_change_kick() {
         hub: hub.clone(),
         ui: TestUiSink::new(),
         backfill_paused: Arc::new(AtomicBool::new(false)),
+        doorbell_factory: None,
         backfill_resume: Arc::new(tokio::sync::Notify::new()),
         run_initial_pass: true,
         spawn_backfill: false,
@@ -1166,6 +1246,7 @@ async fn resend_peek() {
         hub,
         ui: TestUiSink::new(),
         backfill_paused: Arc::new(AtomicBool::new(false)),
+        doorbell_factory: None,
         backfill_resume: Arc::new(tokio::sync::Notify::new()),
         run_initial_pass: true,
         spawn_backfill: false,
@@ -1350,6 +1431,7 @@ async fn graph_concurrency() {
         hub,
         ui: TestUiSink::new(),
         backfill_paused: Arc::new(AtomicBool::new(false)),
+        doorbell_factory: None,
         backfill_resume: Arc::new(tokio::sync::Notify::new()),
         run_initial_pass: true,
         spawn_backfill: true,
@@ -1447,6 +1529,7 @@ async fn token_reuse() {
         hub,
         ui: TestUiSink::new(),
         backfill_paused: Arc::new(AtomicBool::new(false)),
+        doorbell_factory: None,
         backfill_resume: Arc::new(tokio::sync::Notify::new()),
         run_initial_pass: false,
         spawn_backfill: false,
@@ -1673,6 +1756,7 @@ async fn idle_hour_https_budget_graph() {
         hub: hub.clone(),
         ui: ui.clone(),
         backfill_paused: Arc::new(AtomicBool::new(false)),
+        doorbell_factory: None,
         backfill_resume: Arc::new(tokio::sync::Notify::new()),
         run_initial_pass: false,
         spawn_backfill: false,
@@ -1697,7 +1781,13 @@ async fn idle_hour_https_budget_graph() {
         "Key idle hour exceeded 400 HTTPS: total={key_total} (inbox={key_inbox}, batch={key_batch}, folders={key_folders})"
     );
     assert_eq!(ui.update_count(), 0);
-    assert_eq!(token_hits.load(Ordering::SeqCst), 1);
+    // Token has expires_in=3600 and refreshes 60 s before expiry, so under virtual tokio::time::Instant
+    // an idle hour triggers at most 2 token refreshes (t=0 and t=3540 s), never once per poll.
+    assert!(
+        (1..=2).contains(&token_hits.load(Ordering::SeqCst)),
+        "expected 1..=2 token refreshes in 1 h, got {}",
+        token_hits.load(Ordering::SeqCst)
+    );
 
     // 2. Background AC idle hour (<= 75 HTTPS requests, 0 UI updates).
     set_activity_and_settle(&hub, &ctrl, Activity::Background { battery: false }).await;
@@ -1849,6 +1939,7 @@ async fn shared_mailbox_runs_in_i1_loop_with_users_path_shared_token_and_fresh_m
                 .for_mailbox(&child_fac.email)?;
             Ok(AccountProvider::Generic(Arc::new(p)))
         }),
+        doorbell_factory: None,
         hub: hub.clone(),
         ui: ui.clone(),
         backfill_paused: Arc::new(AtomicBool::new(false)),
@@ -1974,6 +2065,7 @@ async fn shared_mailbox_403_records_no_access_never_pauses_parent_and_ignores_pa
                 .for_mailbox(&child_fac.email)?;
             Ok(AccountProvider::Generic(Arc::new(p)))
         }),
+        doorbell_factory: None,
         hub: hub.clone(),
         ui: ui.clone(),
         backfill_paused: Arc::new(AtomicBool::new(false)),
@@ -2146,6 +2238,7 @@ async fn shared_mailbox_loop_respects_four_concurrent_graph_cap() {
                     .for_mailbox(&child_fac.email)?;
                 Ok(AccountProvider::Generic(Arc::new(p)))
             }),
+            doorbell_factory: None,
             hub: hub.clone(),
             ui: ui.clone(),
             backfill_paused: Arc::new(AtomicBool::new(false)),
@@ -2175,4 +2268,991 @@ async fn shared_mailbox_loop_respects_four_concurrent_graph_cap() {
         "concurrent Graph requests exceeded cap of 4: {}",
         max_in_flight.load(Ordering::SeqCst)
     );
+}
+
+// ───────────────────────────── Package I2 · Microsoft doorbell tests ─────────────────────────────
+
+async fn mount_dual_resource_token_endpoint(
+    server: &MockServer,
+    imap_expires_in: i64,
+    imap_error: Option<(&'static str, &'static str)>,
+) -> Arc<AtomicUsize> {
+    struct DualTokenResponder {
+        imap_expires_in: i64,
+        imap_error: Option<(&'static str, &'static str)>,
+        calls: Arc<AtomicUsize>,
+    }
+    impl Respond for DualTokenResponder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let body = std::str::from_utf8(&req.body).unwrap_or("");
+            let is_imap = body.contains("IMAP.AccessAsUser.All");
+            if is_imap && let Some((err, desc)) = self.imap_error {
+                return ResponseTemplate::new(400).set_body_json(json!({
+                    "error": err,
+                    "error_description": desc,
+                }));
+            }
+            if is_imap {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "token_type": "Bearer",
+                    "expires_in": self.imap_expires_in,
+                    "access_token": "at-imap",
+                    "refresh_token": format!("rt-{n}"),
+                    "scope": pm_sync::graph::oauth::IMAP_SCOPES,
+                }))
+            } else {
+                let granted = if body.contains("Mail.ReadWrite.Shared") {
+                    pm_sync::graph::oauth::scopes(true)
+                } else {
+                    pm_sync::graph::oauth::SCOPES.to_owned()
+                };
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "access_token": "at-graph",
+                    "refresh_token": format!("rt-{n}"),
+                    "scope": granted,
+                }))
+            }
+        }
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(DualTokenResponder { imap_expires_in, imap_error, calls: calls.clone() })
+        .mount(server)
+        .await;
+    calls
+}
+
+#[tokio::test]
+async fn doorbell_rings_on_exists() {
+    tokio::time::pause();
+    let server = MockServer::start().await;
+    let base = server.uri();
+    mount_dual_resource_token_endpoint(&server, 3600, None).await;
+
+    let delta_hits = Arc::new(AtomicUsize::new(0));
+    {
+        struct RingDeltaResponder(String, Arc<AtomicUsize>);
+        impl Respond for RingDeltaResponder {
+            fn respond(&self, _: &Request) -> ResponseTemplate {
+                let n = self.1.fetch_add(1, Ordering::SeqCst) + 1;
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "value": [{
+                        "id": format!("msg-ring-{n}"),
+                        "conversationId": format!("conv-ring-{n}"),
+                        "internetMessageId": format!("<ring-{n}@northwind.example>"),
+                        "subject": "Doorbell arrival",
+                        "bodyPreview": "Arrived via IDLE ring",
+                        "from": { "emailAddress": { "name": "Mira Santos", "address": "mira@lakeside.example" } },
+                        "toRecipients": [{ "emailAddress": { "address": "support@fernhill.example" } }],
+                        "receivedDateTime": "2026-12-07T15:00:00Z",
+                        "isRead": false,
+                        "flag": { "flagStatus": "notFlagged" },
+                        "hasAttachments": false,
+                        "isDraft": false
+                    }],
+                    "@odata.deltaLink": format!("{}/me/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-{n}", self.0)
+                }))
+            }
+        }
+        Mock::given(method("GET"))
+            .and(path("/me/mailFolders/AQMkAInbox/messages/delta"))
+            .respond_with(RingDeltaResponder(base.clone(), delta_hits.clone()))
+            .mount(&server)
+            .await;
+    }
+
+    let fake = FakeImap::new();
+    let (_dir, open_store) = temp_store_opener();
+    let account = graph_account();
+    seed_graph_folders(&open_store().unwrap(), &account, &base, true);
+
+    let secrets: pm_crypto::keychain::Shared = Arc::new(Memory::new());
+    secrets.set(&account.credential_service(), &account.email, b"rt-0", Scope::Device).unwrap();
+    let ui = TestUiSink::new();
+    let hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), true);
+    let ctrl = AccountControl::new();
+    let _clock_guard = spawn_io_clock_guard(&ctrl);
+    let acct_for_fac = account.clone();
+    let base_for_fac = base.clone();
+    let fake_for_db = fake.clone();
+    let email_for_db = account.email.clone();
+
+    let env = AccountLoopEnv {
+        open_store: open_store.clone(),
+        provider_factory: Arc::new(move || {
+            Ok(AccountProvider::Graph(Arc::new(build_graph_provider(&acct_for_fac, &base_for_fac, secrets.clone(), test_http_client()))))
+        }),
+        doorbell_factory: Some(Arc::new(move |g| {
+            pm_sync::graph::doorbell::Doorbell::new(email_for_db.clone(), g.tokens().clone())
+                .with_stream_factory(fake_for_db.stream_factory())
+        })),
+        hub: hub.clone(),
+        ui: ui.clone(),
+        backfill_paused: Arc::new(AtomicBool::new(false)),
+        backfill_resume: Arc::new(tokio::sync::Notify::new()),
+        run_initial_pass: false,
+        spawn_backfill: false,
+        now_unix: Arc::new(|| 1_796_655_660),
+        shared_graph_sem: None,
+        shared_first_sync_sem: None,
+        shared_backfill_sem: None,
+        initial_stagger: Duration::ZERO,
+    };
+
+    let task = tokio::spawn(run_account_loop(account.clone(), SyncReason::Background, env, ctrl.clone()));
+    let ((lseq, _), _) = ctrl.wait_all_parked().await;
+    assert_eq!(fake.idle_count(), 1);
+    assert_eq!(ui.push_states.lock().unwrap().get(&account.id), Some(&Some(pm_core::PushState::On)));
+    assert_eq!(fake.xoauth2_payloads(), vec!["user=support@fernhill.example\x01auth=Bearer at-imap\x01\x01"]);
+    assert_eq!(delta_hits.load(Ordering::SeqCst), 0);
+
+    // Inject `* 3 EXISTS` -> ring triggers one Graph inbox delta within 50 ms virtual time.
+    let t0 = tokio::time::Instant::now();
+    fake.inject_exists(3);
+    let _ = ctrl.wait_parked_after(lseq).await;
+    let _ = ctrl.wait_all_parked().await;
+    assert!(t0.elapsed() <= Duration::from_millis(50), "ring delta must fire within 50 ms virtual time, took {:?}", t0.elapsed());
+    assert_eq!(delta_hits.load(Ordering::SeqCst), 1, "expected exactly one Graph inbox delta within 50 ms");
+    assert_eq!(open_store().unwrap().account_push_state(&account.id).unwrap().0, Some(pm_core::PushState::On));
+
+    // Confirm no spurious 2 s retry since the delta was non-empty.
+    advance_doorbell_loop_for(&ctrl, Duration::from_secs(5)).await;
+    assert_eq!(delta_hits.load(Ordering::SeqCst), 1);
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn doorbell_ring_empty_delta_retries_once_after_2s() {
+    tokio::time::pause();
+    let server = MockServer::start().await;
+    let base = server.uri();
+    mount_dual_resource_token_endpoint(&server, 3600, None).await;
+
+    let delta_hits = Arc::new(AtomicUsize::new(0));
+    {
+        struct EmptyDeltaResponder(String, Arc<AtomicUsize>);
+        impl Respond for EmptyDeltaResponder {
+            fn respond(&self, _: &Request) -> ResponseTemplate {
+                let n = self.1.fetch_add(1, Ordering::SeqCst) + 1;
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "value": [],
+                    "@odata.deltaLink": format!("{}/me/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-{n}", self.0)
+                }))
+            }
+        }
+        Mock::given(method("GET"))
+            .and(path("/me/mailFolders/AQMkAInbox/messages/delta"))
+            .respond_with(EmptyDeltaResponder(base.clone(), delta_hits.clone()))
+            .mount(&server)
+            .await;
+    }
+
+    let fake = FakeImap::new();
+    let (_dir, open_store) = temp_store_opener();
+    let account = graph_account();
+    seed_graph_folders(&open_store().unwrap(), &account, &base, true);
+
+    let secrets: pm_crypto::keychain::Shared = Arc::new(Memory::new());
+    secrets.set(&account.credential_service(), &account.email, b"rt-0", Scope::Device).unwrap();
+    let ui = TestUiSink::new();
+    let hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), true);
+    let ctrl = AccountControl::new();
+    let _clock_guard = spawn_io_clock_guard(&ctrl);
+    let acct_for_fac = account.clone();
+    let base_for_fac = base.clone();
+    let fake_for_db = fake.clone();
+    let email_for_db = account.email.clone();
+
+    let env = AccountLoopEnv {
+        open_store,
+        provider_factory: Arc::new(move || {
+            Ok(AccountProvider::Graph(Arc::new(build_graph_provider(&acct_for_fac, &base_for_fac, secrets.clone(), test_http_client()))))
+        }),
+        doorbell_factory: Some(Arc::new(move |g| {
+            pm_sync::graph::doorbell::Doorbell::new(email_for_db.clone(), g.tokens().clone())
+                .with_stream_factory(fake_for_db.stream_factory())
+        })),
+        hub,
+        ui: ui.clone(),
+        backfill_paused: Arc::new(AtomicBool::new(false)),
+        backfill_resume: Arc::new(tokio::sync::Notify::new()),
+        run_initial_pass: false,
+        spawn_backfill: false,
+        now_unix: Arc::new(|| 1_796_655_660),
+        shared_graph_sem: None,
+        shared_first_sync_sem: None,
+        shared_backfill_sem: None,
+        initial_stagger: Duration::ZERO,
+    };
+
+    let task = tokio::spawn(run_account_loop(account.clone(), SyncReason::Background, env, ctrl.clone()));
+    let ((lseq, _), _) = ctrl.wait_all_parked().await;
+    assert_eq!(fake.idle_count(), 1);
+    assert_eq!(ui.push_states.lock().unwrap().get(&account.id), Some(&Some(pm_core::PushState::On)));
+    assert_eq!(delta_hits.load(Ordering::SeqCst), 0);
+
+    fake.inject_exists(1);
+    let _ = ctrl.wait_parked_after(lseq).await;
+    let _ = ctrl.wait_all_parked().await;
+    assert_eq!(delta_hits.load(Ordering::SeqCst), 1, "first ring delta");
+
+    // Empty delta schedules strictly ONE retry after 2 s.
+    advance_doorbell_loop_for(&ctrl, Duration::from_secs(2)).await;
+    assert_eq!(delta_hits.load(Ordering::SeqCst), 2, "expected one 2 s retry on empty ring delta");
+
+    // Advancing another 30 s must NOT trigger more retries (safety delta is 120 s).
+    advance_doorbell_loop_for(&ctrl, Duration::from_secs(30)).await;
+    assert_eq!(delta_hits.load(Ordering::SeqCst), 2, "must not retry more than once");
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn doorbell_bye_reconnect() {
+    tokio::time::pause();
+    let server = MockServer::start().await;
+    let base = server.uri();
+    mount_dual_resource_token_endpoint(&server, 3600, None).await;
+
+    let delta_hits = Arc::new(AtomicUsize::new(0));
+    {
+        struct CountDelta(String, Arc<AtomicUsize>);
+        impl Respond for CountDelta {
+            fn respond(&self, _: &Request) -> ResponseTemplate {
+                let n = self.1.fetch_add(1, Ordering::SeqCst) + 1;
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "value": [],
+                    "@odata.deltaLink": format!("{}/me/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-{n}", self.0)
+                }))
+            }
+        }
+        Mock::given(method("GET"))
+            .and(path("/me/mailFolders/AQMkAInbox/messages/delta"))
+            .respond_with(CountDelta(base.clone(), delta_hits.clone()))
+            .mount(&server)
+            .await;
+    }
+
+    let fake = FakeImap::new();
+    let (_dir, open_store) = temp_store_opener();
+    let account = graph_account();
+    seed_graph_folders(&open_store().unwrap(), &account, &base, true);
+
+    let secrets: pm_crypto::keychain::Shared = Arc::new(Memory::new());
+    secrets.set(&account.credential_service(), &account.email, b"rt-0", Scope::Device).unwrap();
+    let ui = TestUiSink::new();
+    let hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), true);
+    let ctrl = AccountControl::new();
+    let _clock_guard = spawn_io_clock_guard(&ctrl);
+    let acct_for_fac = account.clone();
+    let base_for_fac = base.clone();
+    let fake_for_db = fake.clone();
+    let email_for_db = account.email.clone();
+
+    let env = AccountLoopEnv {
+        open_store,
+        provider_factory: Arc::new(move || {
+            Ok(AccountProvider::Graph(Arc::new(build_graph_provider(&acct_for_fac, &base_for_fac, secrets.clone(), test_http_client()))))
+        }),
+        doorbell_factory: Some(Arc::new(move |g| {
+            pm_sync::graph::doorbell::Doorbell::new(email_for_db.clone(), g.tokens().clone())
+                .with_stream_factory(fake_for_db.stream_factory())
+        })),
+        hub,
+        ui: ui.clone(),
+        backfill_paused: Arc::new(AtomicBool::new(false)),
+        backfill_resume: Arc::new(tokio::sync::Notify::new()),
+        run_initial_pass: false,
+        spawn_backfill: false,
+        now_unix: Arc::new(|| 1_796_655_660),
+        shared_graph_sem: None,
+        shared_first_sync_sem: None,
+        shared_backfill_sem: None,
+        initial_stagger: Duration::ZERO,
+    };
+
+    let task = tokio::spawn(run_account_loop(account.clone(), SyncReason::Background, env, ctrl.clone()));
+    let (_, (dseq, _)) = ctrl.wait_all_parked().await;
+    assert_eq!(fake.idle_count(), 1);
+    assert_eq!(ui.push_states.lock().unwrap().get(&account.id), Some(&Some(pm_core::PushState::On)));
+    assert_eq!(fake.connection_count(), 1);
+    assert_eq!(delta_hits.load(Ordering::SeqCst), 0);
+
+    // Server sends * BYE -> doorbell parks in its 1 s backoff, then reconnects at 1 s virtual
+    // time and runs one gap-covering delta.
+    fake.inject_bye();
+    let _ = ctrl.wait_doorbell_parked_after(dseq).await;
+    advance_doorbell_loop_for(&ctrl, Duration::from_secs(1)).await;
+
+    assert_eq!(fake.connection_count(), 2, "expected reconnect within 1 s virtual time after * BYE");
+    assert_eq!(fake.idle_count(), 2);
+    assert_eq!(delta_hits.load(Ordering::SeqCst), 1, "expected one gap-covering Graph inbox delta on reconnect");
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn doorbell_imap_disabled() {
+    tokio::time::pause();
+    let server = MockServer::start().await;
+    let base = server.uri();
+    mount_dual_resource_token_endpoint(&server, 3600, None).await;
+
+    let delta_hits = Arc::new(AtomicUsize::new(0));
+    {
+        struct CountDelta(String, Arc<AtomicUsize>);
+        impl Respond for CountDelta {
+            fn respond(&self, _: &Request) -> ResponseTemplate {
+                let n = self.1.fetch_add(1, Ordering::SeqCst) + 1;
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "value": [],
+                    "@odata.deltaLink": format!("{}/me/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-{n}", self.0)
+                }))
+            }
+        }
+        Mock::given(method("GET"))
+            .and(path("/me/mailFolders/AQMkAInbox/messages/delta"))
+            .respond_with(CountDelta(base.clone(), delta_hits.clone()))
+            .mount(&server)
+            .await;
+    }
+    // Mount folder endpoints so ⌘R (WithFolderList) succeeds cleanly.
+    Mock::given(method("GET"))
+        .and(path("/me/mailFolders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [{ "id": "AQMkAInbox", "displayName": "Inbox", "totalItemCount": 0, "unreadItemCount": 0, "childFolderCount": 0 }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/me/mailFolders/inbox"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": "AQMkAInbox" })))
+        .mount(&server)
+        .await;
+
+    let fake = FakeImap::new();
+    fake.set_auth_reject(Some("AUTHENTICATE failed".into()));
+
+    let (_dir, open_store) = temp_store_opener();
+    let account = graph_account();
+    seed_graph_folders(&open_store().unwrap(), &account, &base, false);
+
+    let secrets: pm_crypto::keychain::Shared = Arc::new(Memory::new());
+    secrets.set(&account.credential_service(), &account.email, b"rt-0", Scope::Device).unwrap();
+    let ui = TestUiSink::new();
+    let hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), true);
+    let ctrl = AccountControl::new();
+    let _clock_guard = spawn_io_clock_guard(&ctrl);
+    let acct_for_fac = account.clone();
+    let base_for_fac = base.clone();
+    let fake_for_db = fake.clone();
+    let email_for_db = account.email.clone();
+
+    let env = AccountLoopEnv {
+        open_store: open_store.clone(),
+        provider_factory: Arc::new(move || {
+            Ok(AccountProvider::Graph(Arc::new(build_graph_provider(&acct_for_fac, &base_for_fac, secrets.clone(), test_http_client()))))
+        }),
+        doorbell_factory: Some(Arc::new(move |g| {
+            pm_sync::graph::doorbell::Doorbell::new(email_for_db.clone(), g.tokens().clone())
+                .with_stream_factory(fake_for_db.stream_factory())
+        })),
+        hub: hub.clone(),
+        ui: ui.clone(),
+        backfill_paused: Arc::new(AtomicBool::new(false)),
+        backfill_resume: Arc::new(tokio::sync::Notify::new()),
+        run_initial_pass: false,
+        spawn_backfill: false,
+        now_unix: Arc::new(|| 1_796_655_660),
+        shared_graph_sem: None,
+        shared_first_sync_sem: None,
+        shared_backfill_sem: None,
+        initial_stagger: Duration::ZERO,
+    };
+
+    let task = tokio::spawn(run_account_loop(account.clone(), SyncReason::Background, env, ctrl.clone()));
+    let _ = ctrl.wait_all_parked().await;
+
+    assert_eq!(fake.connection_count(), 1);
+    assert_eq!(
+        open_store().unwrap().account_push_state(&account.id).unwrap().0,
+        Some(pm_core::PushState::ImapDisabled),
+        "NO AUTHENTICATE failed must persist push_state = imap_disabled"
+    );
+    assert_eq!(ui.push_states.lock().unwrap().get(&account.id), Some(&Some(pm_core::PushState::ImapDisabled)));
+
+    // Cadence falls back to 10 s key: over 60 s expect 6 +/- 1 inbox deltas.
+    delta_hits.store(0, Ordering::SeqCst);
+    advance_doorbell_loop_for(&ctrl, Duration::from_secs(60)).await;
+    let hits_60s = delta_hits.load(Ordering::SeqCst);
+    assert!((5..=7).contains(&hits_60s), "expected 6 +/- 1 key deltas in 60 s fallback, got {hits_60s}");
+
+    // Must NOT retry doorbell within 24 h (switch to LowPower so advancing 12 h stays fast).
+    set_activity_and_settle(&hub, &ctrl, Activity::LowPower).await;
+    advance_doorbell_loop_for(&ctrl, Duration::from_secs(12 * 3600)).await;
+    assert_eq!(fake.connection_count(), 1, "doorbell must not retry within 24 h");
+
+    // ⌘R (WithFolderList + User) retries the doorbell immediately.
+    let ((lseq, _), _) = ctrl.wait_all_parked().await;
+    ctrl.request(PassKind::WithFolderList, SyncReason::User, true);
+    let _ = ctrl.wait_parked_after(lseq).await;
+    let _ = ctrl.wait_all_parked().await;
+    assert_eq!(fake.connection_count(), 2, "⌘R must retry an imap_disabled doorbell");
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn doorbell_no_consent() {
+    tokio::time::pause();
+    let server = MockServer::start().await;
+    let base = server.uri();
+    mount_dual_resource_token_endpoint(
+        &server,
+        3600,
+        Some(("invalid_grant", "AADSTS65001: The user or administrator has not consented to use the application.")),
+    )
+    .await;
+
+    let delta_hits = Arc::new(AtomicUsize::new(0));
+    {
+        struct CountDelta(String, Arc<AtomicUsize>);
+        impl Respond for CountDelta {
+            fn respond(&self, _: &Request) -> ResponseTemplate {
+                let n = self.1.fetch_add(1, Ordering::SeqCst) + 1;
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "value": [],
+                    "@odata.deltaLink": format!("{}/me/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-{n}", self.0)
+                }))
+            }
+        }
+        Mock::given(method("GET"))
+            .and(path("/me/mailFolders/AQMkAInbox/messages/delta"))
+            .respond_with(CountDelta(base.clone(), delta_hits.clone()))
+            .mount(&server)
+            .await;
+    }
+
+    let fake = FakeImap::new();
+    let (_dir, open_store) = temp_store_opener();
+    let account = graph_account();
+    seed_graph_folders(&open_store().unwrap(), &account, &base, false);
+
+    let secrets: pm_crypto::keychain::Shared = Arc::new(Memory::new());
+    secrets.set(&account.credential_service(), &account.email, b"rt-0", Scope::Device).unwrap();
+    let ui = TestUiSink::new();
+    let hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), true);
+    let ctrl = AccountControl::new();
+    let _clock_guard = spawn_io_clock_guard(&ctrl);
+    let acct_for_fac = account.clone();
+    let base_for_fac = base.clone();
+    let fake_for_db = fake.clone();
+    let email_for_db = account.email.clone();
+
+    let env = AccountLoopEnv {
+        open_store: open_store.clone(),
+        provider_factory: Arc::new(move || {
+            Ok(AccountProvider::Graph(Arc::new(build_graph_provider(&acct_for_fac, &base_for_fac, secrets.clone(), test_http_client()))))
+        }),
+        doorbell_factory: Some(Arc::new(move |g| {
+            pm_sync::graph::doorbell::Doorbell::new(email_for_db.clone(), g.tokens().clone())
+                .with_stream_factory(fake_for_db.stream_factory())
+        })),
+        hub,
+        ui: ui.clone(),
+        backfill_paused: Arc::new(AtomicBool::new(false)),
+        backfill_resume: Arc::new(tokio::sync::Notify::new()),
+        run_initial_pass: false,
+        spawn_backfill: false,
+        now_unix: Arc::new(|| 1_796_655_660),
+        shared_graph_sem: None,
+        shared_first_sync_sem: None,
+        shared_backfill_sem: None,
+        initial_stagger: Duration::ZERO,
+    };
+
+    let task = tokio::spawn(run_account_loop(account.clone(), SyncReason::Background, env, ctrl.clone()));
+    let _ = ctrl.wait_all_parked().await;
+
+    assert_eq!(fake.connection_count(), 0, "must never dial IMAP when token endpoint returns AADSTS65001");
+    assert_eq!(
+        open_store().unwrap().account_push_state(&account.id).unwrap().0,
+        Some(pm_core::PushState::NeedsConsent),
+        "AADSTS65001 must persist push_state = needs_consent"
+    );
+    assert_eq!(ui.push_states.lock().unwrap().get(&account.id), Some(&Some(pm_core::PushState::NeedsConsent)));
+
+    // Graph sync continues completely unaffected (zero sync errors, 10 s key polling works).
+    advance_doorbell_loop_for(&ctrl, Duration::from_secs(30)).await;
+    assert!(ui.errors.lock().unwrap().is_empty(), "Graph sync must not report auth errors on IMAP AADSTS65001");
+    assert!(delta_hits.load(Ordering::SeqCst) >= 2, "Graph inbox delta polling must continue normally");
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn doorbell_healthy_idle_hour_https_budget() {
+    tokio::time::pause();
+    let server = MockServer::start().await;
+    let base = server.uri();
+    let total_https = Arc::new(AtomicUsize::new(0));
+    let token_hits = mount_dual_resource_token_endpoint(&server, 3600, None).await;
+
+    {
+        struct InboxCounter(String, Arc<AtomicUsize>);
+        impl Respond for InboxCounter {
+            fn respond(&self, _: &Request) -> ResponseTemplate {
+                let n = self.1.fetch_add(1, Ordering::SeqCst) + 1;
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "value": [],
+                    "@odata.deltaLink": format!("{}/me/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-{n}", self.0)
+                }))
+            }
+        }
+        Mock::given(method("GET"))
+            .and(path("/me/mailFolders/AQMkAInbox/messages/delta"))
+            .respond_with(InboxCounter(base.clone(), total_https.clone()))
+            .mount(&server)
+            .await;
+    }
+    {
+        struct BatchCounter(String, Arc<AtomicUsize>);
+        impl Respond for BatchCounter {
+            fn respond(&self, req: &Request) -> ResponseTemplate {
+                let n = self.1.fetch_add(1, Ordering::SeqCst) + 1;
+                let body: serde_json::Value = req.body_json().unwrap();
+                let responses: Vec<serde_json::Value> = body["requests"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| {
+                        let id = r["id"].as_str().unwrap();
+                        let url = r["url"].as_str().unwrap();
+                        json!({ "id": id, "status": 200, "body": { "value": [], "@odata.deltaLink": format!("{}{url}&b={n}", self.0) } })
+                    })
+                    .collect();
+                ResponseTemplate::new(200).set_body_json(json!({ "responses": responses }))
+            }
+        }
+        Mock::given(method("POST")).and(path("/$batch")).respond_with(BatchCounter(base.clone(), total_https.clone())).mount(&server).await;
+    }
+    {
+        struct FolderCounter(Arc<AtomicUsize>);
+        impl Respond for FolderCounter {
+            fn respond(&self, _: &Request) -> ResponseTemplate {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "value": [
+                        { "id": "AQMkAInbox", "displayName": "Inbox", "totalItemCount": 0, "unreadItemCount": 0, "childFolderCount": 0 },
+                        { "id": "AQMkASent", "displayName": "Sent Items", "totalItemCount": 0, "unreadItemCount": 0, "childFolderCount": 0 },
+                        { "id": "AQMkADrafts", "displayName": "Drafts", "totalItemCount": 0, "unreadItemCount": 0, "childFolderCount": 0 },
+                        { "id": "AQMkAArchive", "displayName": "Archive", "totalItemCount": 0, "unreadItemCount": 0, "childFolderCount": 0 },
+                        { "id": "AQMkADeleted", "displayName": "Deleted Items", "totalItemCount": 0, "unreadItemCount": 0, "childFolderCount": 0 }
+                    ]
+                }))
+            }
+        }
+        Mock::given(method("GET")).and(path("/me/mailFolders")).respond_with(FolderCounter(total_https.clone())).mount(&server).await;
+    }
+    for (name, id) in [
+        ("inbox", "AQMkAInbox"),
+        ("sentitems", "AQMkASent"),
+        ("drafts", "AQMkADrafts"),
+        ("archive", "AQMkAArchive"),
+        ("deleteditems", "AQMkADeleted"),
+    ] {
+        struct WkCounter(&'static str, Arc<AtomicUsize>);
+        impl Respond for WkCounter {
+            fn respond(&self, _: &Request) -> ResponseTemplate {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(json!({ "id": self.0 }))
+            }
+        }
+        Mock::given(method("GET"))
+            .and(path(format!("/me/mailFolders/{name}")))
+            .respond_with(WkCounter(id, total_https.clone()))
+            .mount(&server)
+            .await;
+    }
+
+    let fake = FakeImap::new();
+    let (_dir, open_store) = temp_store_opener();
+    let account = graph_account();
+    seed_graph_folders(&open_store().unwrap(), &account, &base, true);
+    let secrets: pm_crypto::keychain::Shared = Arc::new(Memory::new());
+    secrets.set(&account.credential_service(), &account.email, b"rt-0", Scope::Device).unwrap();
+    let ui = TestUiSink::new();
+    let hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), true);
+    let ctrl = AccountControl::new();
+    let _clock_guard = spawn_io_clock_guard(&ctrl);
+    let acct_for_fac = account.clone();
+    let base_for_fac = base.clone();
+    let fake_for_db = fake.clone();
+    let email_for_db = account.email.clone();
+
+    let env = AccountLoopEnv {
+        open_store,
+        provider_factory: Arc::new(move || {
+            Ok(AccountProvider::Graph(Arc::new(build_graph_provider(&acct_for_fac, &base_for_fac, secrets.clone(), test_http_client()))))
+        }),
+        doorbell_factory: Some(Arc::new(move |g| {
+            pm_sync::graph::doorbell::Doorbell::new(email_for_db.clone(), g.tokens().clone())
+                .with_stream_factory(fake_for_db.stream_factory())
+        })),
+        hub,
+        ui: ui.clone(),
+        backfill_paused: Arc::new(AtomicBool::new(false)),
+        backfill_resume: Arc::new(tokio::sync::Notify::new()),
+        run_initial_pass: false,
+        spawn_backfill: false,
+        now_unix: Arc::new(|| 1_796_655_660),
+        shared_graph_sem: None,
+        shared_first_sync_sem: None,
+        shared_backfill_sem: None,
+        initial_stagger: Duration::ZERO,
+    };
+
+    let task = tokio::spawn(run_account_loop(account.clone(), SyncReason::Background, env, ctrl.clone()));
+    let _ = ctrl.wait_all_parked().await;
+    assert_eq!(fake.idle_count(), 1);
+    assert_eq!(ui.push_states.lock().unwrap().get(&account.id), Some(&Some(pm_core::PushState::On)));
+
+    // 1-hour idle run in Activity::Key with healthy doorbell:
+    // <= 60 Graph HTTPS requests, <= 8 IMAP connects (expected 2: initial + 55 min token rollover),
+    // and 0 UI updates.
+    advance_doorbell_loop_for(&ctrl, Duration::from_secs(3600)).await;
+    let graph_https = total_https.load(Ordering::SeqCst);
+    let tok_calls = token_hits.load(Ordering::SeqCst);
+    let total = graph_https + tok_calls;
+    assert!(total <= 60, "Key idle hour with healthy doorbell exceeded 60 HTTPS: graph={graph_https}, token={tok_calls}, total={total}");
+    assert!(fake.connection_count() <= 8, "doorbell reconnect storm: {} connects/hour", fake.connection_count());
+    assert_eq!(ui.update_count(), 0);
+
+    eprintln!(
+        "doorbell_healthy_idle_hour_https_budget: total={total} (graph={graph_https}, token={tok_calls}), imap_connects={}, idles={}",
+        fake.connection_count(),
+        fake.idle_count()
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn doorbell_wake_and_path_change_reconnect() {
+    tokio::time::pause();
+    let server = MockServer::start().await;
+    let base = server.uri();
+    mount_dual_resource_token_endpoint(&server, 3600, None).await;
+    let delta_hits = Arc::new(AtomicUsize::new(0));
+    {
+        struct CountDelta(String, Arc<AtomicUsize>);
+        impl Respond for CountDelta {
+            fn respond(&self, _: &Request) -> ResponseTemplate {
+                let n = self.1.fetch_add(1, Ordering::SeqCst) + 1;
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "value": [],
+                    "@odata.deltaLink": format!("{}/me/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-{n}", self.0)
+                }))
+            }
+        }
+        Mock::given(method("GET"))
+            .and(path("/me/mailFolders/AQMkAInbox/messages/delta"))
+            .respond_with(CountDelta(base.clone(), delta_hits.clone()))
+            .mount(&server)
+            .await;
+    }
+
+    let fake = FakeImap::new();
+    let (_dir, open_store) = temp_store_opener();
+    let account = graph_account();
+    seed_graph_folders(&open_store().unwrap(), &account, &base, false);
+    let secrets: pm_crypto::keychain::Shared = Arc::new(Memory::new());
+    secrets.set(&account.credential_service(), &account.email, b"rt-0", Scope::Device).unwrap();
+    let ui = TestUiSink::new();
+    let hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), true);
+    let ctrl = AccountControl::new();
+    let _clock_guard = spawn_io_clock_guard(&ctrl);
+    hub.register_loop(account.id.clone(), ctrl.clone());
+
+    let acct_for_fac = account.clone();
+    let base_for_fac = base.clone();
+    let fake_for_db = fake.clone();
+    let email_for_db = account.email.clone();
+    let env = AccountLoopEnv {
+        open_store,
+        provider_factory: Arc::new(move || {
+            Ok(AccountProvider::Graph(Arc::new(build_graph_provider(&acct_for_fac, &base_for_fac, secrets.clone(), test_http_client()))))
+        }),
+        doorbell_factory: Some(Arc::new(move |g| {
+            pm_sync::graph::doorbell::Doorbell::new(email_for_db.clone(), g.tokens().clone())
+                .with_stream_factory(fake_for_db.stream_factory())
+        })),
+        hub: hub.clone(),
+        ui: ui.clone(),
+        backfill_paused: Arc::new(AtomicBool::new(false)),
+        backfill_resume: Arc::new(tokio::sync::Notify::new()),
+        run_initial_pass: false,
+        spawn_backfill: false,
+        now_unix: Arc::new(|| 1_796_655_660),
+        shared_graph_sem: None,
+        shared_first_sync_sem: None,
+        shared_backfill_sem: None,
+        initial_stagger: Duration::ZERO,
+    };
+
+    let task = tokio::spawn(run_account_loop(account.clone(), SyncReason::Background, env, ctrl.clone()));
+    let ((lseq, _), (dseq, _)) = ctrl.wait_all_parked().await;
+    assert_eq!(fake.idle_count(), 1);
+    assert_eq!(ui.push_states.lock().unwrap().get(&account.id), Some(&Some(pm_core::PushState::On)));
+    assert_eq!(fake.connection_count(), 1);
+
+    // Path change -> stop_push reconnects doorbell + kicks Graph inbox delta.
+    assert!(hub.handle_path_event(PathEvent::PathChanged));
+    let _ = ctrl.wait_parked_after(lseq).await;
+    let _ = ctrl.wait_doorbell_parked_after(dseq).await;
+    let ((lseq, _), (dseq, _)) = ctrl.wait_all_parked().await;
+    assert_eq!(fake.connection_count(), 2, "PathChanged must reconnect doorbell");
+    assert_eq!(fake.idle_count(), 2);
+    assert!(delta_hits.load(Ordering::SeqCst) >= 1, "PathChanged must kick inbox delta");
+
+    // Sleep 10 min, then wake -> reconnects doorbell <= 1 s virtual and runs wake delta.
+    let handle = tokio::runtime::Handle::current();
+    hub.power(rune::PowerEvent::WillSleep, &handle);
+    let _ = ctrl.wait_parked_after(lseq).await;
+    let _ = ctrl.wait_doorbell_parked_after(dseq).await;
+    let _ = ctrl.wait_all_parked().await;
+    assert!(fake.done_count() >= 2, "WillSleep must gracefully DONE/close doorbell");
+    advance_doorbell_loop_for(&ctrl, Duration::from_secs(600)).await;
+    assert_eq!(fake.connection_count(), 2, "no reconnects while asleep");
+
+    let before_wake_deltas = delta_hits.load(Ordering::SeqCst);
+    let ((lseq, _), (dseq, _)) = ctrl.wait_all_parked().await;
+    hub.power(rune::PowerEvent::DidWake { user: true }, &handle);
+    let _ = ctrl.wait_parked_after(lseq).await;
+    let _ = ctrl.wait_doorbell_parked_after(dseq).await;
+    let _ = ctrl.wait_all_parked().await;
+    assert_eq!(fake.connection_count(), 3, "DidWake must reconnect doorbell");
+    assert_eq!(fake.idle_count(), 3);
+    assert!(delta_hits.load(Ordering::SeqCst) > before_wake_deltas, "DidWake must run inbox delta");
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn shared_child_never_opens_doorbell_and_shares_parent_token_source() {
+    tokio::time::pause();
+    let server = MockServer::start().await;
+    let base = server.uri();
+    let token_hits = mount_dual_resource_token_endpoint(&server, 3600, None).await;
+
+    let parent_deltas = Arc::new(AtomicUsize::new(0));
+    let child_deltas = Arc::new(AtomicUsize::new(0));
+    {
+        struct CountingDelta(String, String, Arc<AtomicUsize>);
+        impl Respond for CountingDelta {
+            fn respond(&self, _: &Request) -> ResponseTemplate {
+                let n = self.2.fetch_add(1, Ordering::SeqCst) + 1;
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "value": [],
+                    "@odata.deltaLink": format!("{}{}/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-{n}", self.0, self.1)
+                }))
+            }
+        }
+        Mock::given(method("GET"))
+            .and(path("/me/mailFolders/AQMkAInbox/messages/delta"))
+            .respond_with(CountingDelta(base.clone(), "/me".into(), parent_deltas.clone()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/users/support%40northwind.example/mailFolders/AQMkAInbox/messages/delta"))
+            .respond_with(CountingDelta(base.clone(), "/users/support%40northwind.example".into(), child_deltas.clone()))
+            .mount(&server)
+            .await;
+    }
+
+    let (_dir, open_store) = temp_store_opener();
+    let parent = Account {
+        id: AccountId::new("sm-db-parent"),
+        provider: ProviderKind::Graph,
+        email: "alex@northwind.example".into(),
+        display_name: Some("Alex".into()),
+        color: 0,
+        imap: None,
+        aliases: vec![],
+        parent: None,
+        send_mode: pm_core::SendMode::Unknown,
+    };
+    let child = Account {
+        id: AccountId::new("sm-db-child"),
+        provider: ProviderKind::Graph,
+        email: "support@northwind.example".into(),
+        display_name: Some("Support".into()),
+        color: 2,
+        imap: None,
+        aliases: vec![],
+        parent: Some(parent.id.clone()),
+        send_mode: pm_core::SendMode::SendAs,
+    };
+    {
+        let store = open_store().unwrap();
+        seed_graph_folders(&store, &parent, &base, false);
+        store.upsert_account(&child).unwrap();
+        let inbox = Mailbox {
+            id: MailboxId::for_remote(&child.id, "AQMkAInbox"),
+            account: child.id.clone(),
+            remote_name: "AQMkAInbox".into(),
+            name: "Inbox".into(),
+            role: MailboxRole::Inbox,
+            uid_validity: None,
+            unread: 0,
+            total: 0,
+        };
+        store.upsert_mailbox(&inbox).unwrap();
+        let tok = format!("{base}/users/support%40northwind.example/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-0");
+        store.set_sync_token(&inbox.id, Some(&tok)).unwrap();
+        store.set_backfill_done(&inbox.id, true).unwrap();
+    }
+
+    // Use SM's process-wide parent token cache keyed by parent id + token_url.
+    let secrets: pm_crypto::keychain::Shared = Arc::new(Memory::new());
+    secrets.set(&parent.credential_service(), &parent.email, b"rt-parent-0", Scope::Device).unwrap();
+    pm_sync::invalidate_token_source(&parent.id);
+    let token_url = format!("{base}/token");
+    let parent_tokens =
+        pm_sync::token_source_with_url_and_client(&parent, &secrets, &token_url, &pm_sync::graph::oauth::scopes(true), test_http_client())
+            .unwrap();
+    let same_tokens =
+        pm_sync::token_source_with_url_and_client(&parent, &secrets, &token_url, &pm_sync::graph::oauth::scopes(true), test_http_client())
+            .unwrap();
+    assert!(Arc::ptr_eq(&parent_tokens, &same_tokens), "process-wide cache must return the same TokenSource per parent");
+
+    let fake = FakeImap::new();
+    let parent_doorbell_builds = Arc::new(AtomicUsize::new(0));
+    let child_doorbell_builds = Arc::new(AtomicUsize::new(0));
+    let hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), true);
+    let ui = TestUiSink::new();
+
+    let parent_ctrl = AccountControl::new();
+    let _p_guard = spawn_io_clock_guard(&parent_ctrl);
+    let p_id = parent.id.clone();
+    let p_email = parent.email.clone();
+    let p_base = base.clone();
+    let p_toks = parent_tokens.clone();
+    let p_fake = fake.clone();
+    let p_builds = parent_doorbell_builds.clone();
+    let parent_env = AccountLoopEnv {
+        open_store: open_store.clone(),
+        provider_factory: Arc::new(move || {
+            Ok(AccountProvider::Graph(Arc::new(
+                GraphProvider::new(p_id.clone(), p_toks.clone(), test_http_client()).with_base(p_base.clone()),
+            )))
+        }),
+        doorbell_factory: Some(Arc::new(move |g| {
+            p_builds.fetch_add(1, Ordering::SeqCst);
+            pm_sync::graph::doorbell::Doorbell::new(p_email.clone(), g.tokens().clone()).with_stream_factory(p_fake.stream_factory())
+        })),
+        hub: hub.clone(),
+        ui: ui.clone(),
+        backfill_paused: Arc::new(AtomicBool::new(false)),
+        backfill_resume: Arc::new(tokio::sync::Notify::new()),
+        run_initial_pass: true,
+        spawn_backfill: false,
+        now_unix: Arc::new(|| 1_796_655_660),
+        shared_graph_sem: None,
+        shared_first_sync_sem: None,
+        shared_backfill_sem: None,
+        initial_stagger: Duration::ZERO,
+    };
+
+    let child_ctrl = AccountControl::new();
+    let _c_guard = spawn_io_clock_guard(&child_ctrl);
+    let c_id = child.id.clone();
+    let c_email = child.email.clone();
+    let c_email_db = child.email.clone();
+    let c_base = base.clone();
+    let c_toks = parent_tokens.clone();
+    let c_fake = fake.clone();
+    let c_builds = child_doorbell_builds.clone();
+    // Even if a doorbell_factory is present, run_account_loop must never open a doorbell for a shared child.
+    let child_env = AccountLoopEnv {
+        open_store,
+        provider_factory: Arc::new(move || {
+            let g = GraphProvider::new(c_id.clone(), c_toks.clone(), test_http_client()).with_base(c_base.clone()).for_mailbox(&c_email)?;
+            Ok(AccountProvider::Graph(Arc::new(g)))
+        }),
+        doorbell_factory: Some(Arc::new(move |g| {
+            c_builds.fetch_add(1, Ordering::SeqCst);
+            pm_sync::graph::doorbell::Doorbell::new(c_email_db.clone(), g.tokens().clone()).with_stream_factory(c_fake.stream_factory())
+        })),
+        hub,
+        ui: ui.clone(),
+        backfill_paused: Arc::new(AtomicBool::new(false)),
+        backfill_resume: Arc::new(tokio::sync::Notify::new()),
+        run_initial_pass: true,
+        spawn_backfill: false,
+        now_unix: Arc::new(|| 1_796_655_660),
+        shared_graph_sem: Some(Arc::new(tokio::sync::Semaphore::new(4))),
+        shared_first_sync_sem: Some(Arc::new(tokio::sync::Semaphore::new(2))),
+        shared_backfill_sem: Some(Arc::new(tokio::sync::Semaphore::new(1))),
+        initial_stagger: Duration::ZERO,
+    };
+
+    let p_task = tokio::spawn(run_account_loop(parent.clone(), SyncReason::Background, parent_env, parent_ctrl.clone()));
+    let c_task = tokio::spawn(run_account_loop(child.clone(), SyncReason::Background, child_env, child_ctrl.clone()));
+    let _ = parent_ctrl.wait_all_parked().await;
+    let _ = child_ctrl.wait_all_parked().await;
+
+    assert_eq!(parent_doorbell_builds.load(Ordering::SeqCst), 1, "parent opens exactly one doorbell");
+    assert_eq!(child_doorbell_builds.load(Ordering::SeqCst), 0, "shared child must never open its own doorbell");
+    assert_eq!(fake.connection_count(), 1, "only one IMAP doorbell connection for the parent");
+    assert_eq!(ui.push_states.lock().unwrap().get(&parent.id), Some(&Some(pm_core::PushState::On)));
+    assert_eq!(ui.push_states.lock().unwrap().get(&child.id), None);
+    // Single parent TokenSource minted 1 Graph token (shared by parent + child) + 1 IMAP token (parent doorbell).
+    assert_eq!(token_hits.load(Ordering::SeqCst), 2, "parent + child Graph + parent IMAP must use 2 token calls total");
+    assert_eq!(parent_deltas.load(Ordering::SeqCst), 1);
+    assert_eq!(child_deltas.load(Ordering::SeqCst), 1);
+
+    // Over 60 s in Key: shared child keeps I1's 10 s cadence (~6 deltas), while parent with
+    // healthy doorbell stays on its 120 s safety delta (0 additional deltas).
+    parent_deltas.store(0, Ordering::SeqCst);
+    child_deltas.store(0, Ordering::SeqCst);
+    advance_doorbell_loop_for(&child_ctrl, Duration::from_secs(60)).await;
+    let _ = parent_ctrl.wait_all_parked().await;
+    let child_60 = child_deltas.load(Ordering::SeqCst);
+    assert!((5..=7).contains(&child_60), "shared child must stay on I1 10 s cadence, got {child_60}");
+    assert_eq!(parent_deltas.load(Ordering::SeqCst), 0, "parent with healthy doorbell must stay on 120 s safety cadence");
+
+    p_task.abort();
+    c_task.abort();
+    pm_sync::invalidate_token_source(&parent.id);
+}
+
+#[test]
+fn instant_delivery_reconsent_and_admin_approval_flow() {
+    let mut s = crate::state::AppState::new();
+    crate::sample::settings(&mut s, crate::settings::Section::AccountDetail);
+    let acct = s.accounts.iter().find(|a| a.id.as_str() == "set-4").cloned().unwrap();
+    s.set_push_state(&acct.id, Some(pm_core::PushState::NeedsConsent));
+
+    // Clicking "Turn on instant delivery" opens the existing reauth flow with login_hint + IMAP_SCOPE.
+    s.open_reauth_microsoft_instant_delivery(&acct.id, Some(10.0));
+    let flow = s.sys.reauth.as_ref().expect("reauth flow open");
+    assert!(flow.oauth_consent);
+    let url = flow.oauth_url.as_deref().expect("headless authorize URL");
+    assert!(url.contains("IMAP.AccessAsUser.All"), "re-consent URL must include IMAP scope: {url}");
+    assert!(url.contains("login_hint=support%40fernhill.example"), "re-consent URL must include login_hint: {url}");
+
+    // Receiving "Need admin approval" records AdminApproval, shows admin-consent URL, and adds NO auth banner.
+    let seq = flow.oauth_seq;
+    let admin_url = pm_sync::graph::oauth::imap_admin_consent_url();
+    assert!(s.reauth_admin_approval_for_seq(seq, &acct.id, admin_url.clone()));
+    assert_eq!(s.push_state_for(&acct.id), Some(&pm_core::PushState::AdminApproval));
+    assert!(s.sys.auth_expired.is_empty(), "admin approval must never create a nagging auth banner");
+    let flow_after = s.sys.reauth.as_ref().unwrap();
+    assert_eq!(flow_after.admin_consent_url.as_deref(), Some(admin_url.as_str()));
+    assert!(flow_after.error.is_none());
 }

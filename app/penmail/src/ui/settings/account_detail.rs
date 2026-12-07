@@ -11,8 +11,8 @@ use crate::shared::{SharedConsentState, SharedWarningKind};
 use crate::state::AppState;
 use crate::theme::{Ink, account_hue, mono, sans, size};
 use crate::ui::parts::{
-    ProviderBadgeSize, Size, Spin, Tone, account_dot, button, chip, chip_warn, icon_button, icon_button_active, label, provider_badge,
-    spinner, toggle,
+    ProviderBadgeSize, Size, Spin, Tone, account_dot, button, chip, chip_warn, copy_button, icon_button, icon_button_active, label,
+    provider_badge, spinner, toggle,
 };
 
 use super::{open, open_account_detail, sec_head_sm, select_btn, set_row_compact, set_row_styled};
@@ -179,6 +179,194 @@ fn dropdown_list(i: &Ink, key: &str, items: Vec<DropdownItem>) -> El {
         );
     }
     c
+}
+
+fn delivery_row(s: &AppState, i: &Ink, a: &pm_core::Account, admin_copied: bool) -> El {
+    match a.provider {
+        pm_core::ProviderKind::Graph if a.is_shared() => set_row_compact(
+            i,
+            "Delivery",
+            "Every 10 s while Penmail is in front, every minute in the background.",
+            text("Every 10 s").font(mono(size::XS)).color(i.muted),
+        ),
+        pm_core::ProviderKind::Graph => {
+            let push_state = s.push_state_for(&a.id);
+            match push_state {
+                Some(pm_core::PushState::On) => set_row_compact(
+                    i,
+                    "Delivery",
+                    "New mail arrives immediately via Exchange Online IDLE, then syncs through Microsoft Graph.",
+                    row()
+                        .key("detail-delivery-instant")
+                        .gap(6.0)
+                        .center_y()
+                        .child(el().size(6.0, 6.0).radius(3.0).fill(i.success))
+                        .child(text("Instant").font(mono(size::XS)).color(i.success)),
+                ),
+                Some(pm_core::PushState::ImapDisabled) => set_row_compact(
+                    i,
+                    "Delivery",
+                    "Every 10 s while Penmail is in front (your organisation turned IMAP off). Checks every minute in the background.",
+                    row()
+                        .key("detail-delivery-noimap")
+                        .gap(6.0)
+                        .center_y()
+                        .child(el().size(6.0, 6.0).radius(3.0).fill(i.muted))
+                        .child(text("Every 10 s").font(mono(size::XS)).color(i.muted)),
+                ),
+                Some(pm_core::PushState::AdminApproval) => {
+                    let admin_url = pm_sync::graph::oauth::imap_admin_consent_url();
+                    let copy_url = admin_url.clone();
+                    col()
+                        .key("detail-delivery-admin-approval")
+                        .w_full()
+                        .py(7.0)
+                        .gap(8.0)
+                        .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(20.0)
+                                .center_y()
+                                .child(
+                                    col()
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .gap(2.0)
+                                        .child(text("Delivery").font(sans(size::MD, 500.0)).color(i.emphasis).truncate())
+                                        .child(
+                                            text("Every 10 s while Penmail is in front (admin approval required for IMAP). Share this link with an admin.")
+                                                .font(sans(size::SM, 400.0).lh(18.0))
+                                                .color(i.muted)
+                                                .wrap(),
+                                        ),
+                                )
+                                .child(
+                                    row()
+                                        .gap(6.0)
+                                        .center_y()
+                                        .shrink_by(0.0)
+                                        .child(el().size(6.0, 6.0).radius(3.0).fill(i.muted))
+                                        .child(text("Admin approval needed").font(mono(size::XS)).color(i.muted)),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .key("detail-admin-consent-box")
+                                .w_full()
+                                .px(10.0)
+                                .py(6.0)
+                                .gap(12.0)
+                                .center_y()
+                                .fill(i.subtle)
+                                .border(1.0, i.border)
+                                .child(
+                                    col()
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .gap(2.0)
+                                        .child(label("Admin consent URL", i.muted))
+                                        .child(text(admin_url).font(mono(size::XS)).color(i.emphasis).truncate()),
+                                )
+                                .child(
+                                    copy_button(i, "detail-copy-admin-consent", "Copy admin link", admin_copied, None, Size::Sm)
+                                        .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                                            tx.copy(copy_url.clone());
+                                            if let Some(st) = &mut s.settings {
+                                                st.detail_admin_url_copied = true;
+                                            }
+                                            s.toast("Copied Microsoft admin-consent URL");
+                                        }),
+                                ),
+                        )
+                }
+                Some(pm_core::PushState::Error(detail)) => {
+                    let retry_id = a.id.clone();
+                    set_row_compact(
+                        i,
+                        "Delivery",
+                        &format!("Every 10 s while Penmail is in front ({detail})."),
+                        row()
+                            .key("detail-delivery-error")
+                            .gap(8.0)
+                            .center_y()
+                            .child(text("Every 10 s").font(mono(size::XS)).color(i.muted))
+                            .child(button(i, "detail-retry-instant", "Retry", None, Tone::Ghost, Size::Sm).on_press(
+                                move |s: &mut AppState| {
+                                    if s.sample {
+                                        s.set_push_state(&retry_id, Some(pm_core::PushState::On));
+                                        s.notice = Some(("Instant delivery active".into(), false));
+                                    } else {
+                                        s.sync_account(&retry_id);
+                                    }
+                                },
+                            )),
+                    )
+                }
+                Some(pm_core::PushState::NeedsConsent) | None => {
+                    let enable_id = a.id.clone();
+                    set_row_compact(
+                        i,
+                        "Delivery",
+                        "Every 10 s while Penmail is in front. Grant read-only IMAP access to Microsoft for instant delivery.",
+                        button(i, "detail-enable-instant", "Turn on instant delivery", None, Tone::Ghost, Size::Sm).on_press_tx(
+                            move |s: &mut AppState, tx: &mut Tx| {
+                                if s.sample {
+                                    s.set_push_state(&enable_id, Some(pm_core::PushState::On));
+                                    s.notice = Some(("Instant delivery enabled".into(), false));
+                                } else {
+                                    s.open_reauth_microsoft_instant_delivery(&enable_id, Some(tx.clock()));
+                                }
+                            },
+                        ),
+                    )
+                }
+            }
+        }
+        pm_core::ProviderKind::Imap => set_row_compact(
+            i,
+            "Delivery",
+            "New mail arrives immediately via IMAP IDLE on Inbox.",
+            row()
+                .key("detail-delivery-imap")
+                .gap(6.0)
+                .center_y()
+                .child(el().size(6.0, 6.0).radius(3.0).fill(i.success))
+                .child(text("Instant").font(mono(size::XS)).color(i.success)),
+        ),
+        pm_core::ProviderKind::Resend | pm_core::ProviderKind::Gmail => set_row_compact(
+            i,
+            "Delivery",
+            "Every 10 s while Penmail is in front, every minute in the background.",
+            text("Every 10 s").font(mono(size::XS)).color(i.muted),
+        ),
+    }
+}
+
+fn privacy_diagnostics_sec(s: &AppState, i: &Ink, a: &pm_core::Account) -> El {
+    if a.provider != pm_core::ProviderKind::Graph || a.is_shared() {
+        return el();
+    }
+    let (status_lbl, status_color) = match s.push_state_for(&a.id) {
+        Some(pm_core::PushState::On) => ("Active", i.success),
+        Some(pm_core::PushState::ImapDisabled | pm_core::PushState::NeedsConsent | pm_core::PushState::AdminApproval) => ("Off", i.muted),
+        Some(pm_core::PushState::Error(_)) | None => ("Standby", i.muted),
+    };
+    col()
+        .key("detail-privacy-diagnostics")
+        .w_full()
+        .child(sec_head_sm(i, "Privacy diagnostics", "Device <-> Microsoft only"))
+        .child(set_row_compact(
+            i,
+            "IMAP connection to Microsoft: read-only, new-mail signal only",
+            "Uses EXAMINE and IDLE on outlook.office365.com:993 only to trigger a Microsoft Graph inbox delta. Never fetches, stores, or appends mail; nothing touches Pentelic servers.",
+            row()
+                .gap(6.0)
+                .center_y()
+                .shrink_by(0.0)
+                .child(icon(&icons::LOCK, 12.0).color(status_color))
+                .child(text(status_lbl).font(mono(size::XS)).color(status_color)),
+        ))
 }
 
 pub(super) fn account_detail(s: &AppState, i: &Ink) -> El {
@@ -819,6 +1007,7 @@ pub(super) fn account_detail(s: &AppState, i: &Ink) -> El {
             .w_full()
             .child(sec_head_sm(i, "Connection, sync & alerts", conn_meta))
             .child(conn_grid)
+            .child(delivery_row(s, i, a, st.detail_admin_url_copied))
             .child(set_row_compact(
                 i,
                 "Sync window",
@@ -882,6 +1071,8 @@ pub(super) fn account_detail(s: &AppState, i: &Ink) -> El {
         false,
     ));
 
+    let privacy_diag = privacy_diagnostics_sec(s, i, a);
+
     col()
         .w_full()
         .child(header)
@@ -890,6 +1081,7 @@ pub(super) fn account_detail(s: &AppState, i: &Ink) -> El {
         .child(shared_parent_sec)
         .child(compose_sec)
         .child(conn_sec)
+        .child(privacy_diag)
         .child(danger_sec)
 }
 

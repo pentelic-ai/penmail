@@ -11,11 +11,15 @@
 //! - **Backfill:** `messages?$filter=receivedDateTime lt <oldest>&$orderby=receivedDateTime desc`.
 //! - **Actions:** `PATCH isRead`/`flag`, `POST …/move` to well-known folders, `DELETE` from
 //!   Deleted Items. **Send:** `POST /me/sendMail` (Graph saves it to Sent Items itself).
-//! - **Change notifications** need a public HTTPS endpoint to receive webhooks, which would mean a
-//!   server; Penmail has none for mail, so Graph accounts run on the shared activity-tiered delta
-//!   cadence (10 s while key, 60 s background AC, 120 s battery, 300 s Low Power Mode) with
-//!   non-inbox folders folded into JSON `$batch` requests.
+//! - **Instant delivery (doorbell):** [`doorbell::Doorbell`] holds one read-only IMAP IDLE
+//!   connection to `outlook.office365.com:993` (`AUTHENTICATE XOAUTH2` with
+//!   `https://outlook.office.com/IMAP.AccessAsUser.All`, `EXAMINE INBOX`, `IDLE`) strictly as a
+//!   new-mail signal that triggers an immediate Graph inbox delta (with a 120 s key / 15 min
+//!   background safety delta). When IMAP is disabled or not yet consented, Graph falls back to the
+//!   shared activity-tiered delta cadence (10 s while key, 60 s background AC, 120 s battery, 300 s
+//!   Low Power Mode) with non-inbox folders folded into JSON `$batch` requests.
 
+pub mod doorbell;
 pub mod oauth;
 
 use std::sync::{Arc, Mutex};
@@ -342,6 +346,9 @@ impl GraphProvider {
         &self.owner
     }
 
+    /// Returns the shared OAuth [`oauth::TokenSource`] so shared children and the parent's
+    /// Exchange Online doorbell share the same single-flight refresh mutex and rotated Keychain
+    /// refresh token.
     pub fn tokens(&self) -> &Arc<oauth::TokenSource> {
         &self.tokens
     }

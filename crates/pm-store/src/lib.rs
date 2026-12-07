@@ -647,6 +647,42 @@ impl Store {
         Ok(())
     }
 
+    /// Reads the device-local push/doorbell state and last-checked unix timestamp for `id`.
+    pub fn account_push_state(&self, id: &AccountId) -> Result<(Option<pm_core::PushState>, Option<i64>)> {
+        let row: Option<(Option<String>, Option<i64>)> = self
+            .conn
+            .query_row("SELECT push_state, push_checked_at FROM accounts WHERE id = ?1", [id.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        Ok(match row {
+            Some((state, checked_at)) => (state.as_deref().and_then(pm_core::PushState::parse_db), checked_at),
+            None => (None, None),
+        })
+    }
+
+    /// Persists the device-local push/doorbell state for `id` (never synced to the vault).
+    pub fn set_account_push_state(&self, id: &AccountId, state: Option<&pm_core::PushState>, checked_at: Option<i64>) -> Result<()> {
+        let state_str = state.map(pm_core::PushState::as_db_str);
+        self.conn.execute(
+            "UPDATE accounts SET push_state = ?1, push_checked_at = ?2 WHERE id = ?3",
+            params![state_str, checked_at, id.as_str()],
+        )?;
+        Ok(())
+    }
+
+    /// Loads every account's device-local push/doorbell state and last-checked timestamp.
+    pub fn all_push_states(&self) -> Result<HashMap<AccountId, (pm_core::PushState, Option<i64>)>> {
+        let mut st = self.conn.prepare("SELECT id, push_state, push_checked_at FROM accounts WHERE push_state IS NOT NULL")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<i64>>(2)?)))?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (id, raw, checked_at) = row?;
+            if let Some(state) = pm_core::PushState::parse_db(&raw) {
+                out.insert(AccountId::new(id), (state, checked_at));
+            }
+        }
+        Ok(out)
+    }
+
     /// Summary metrics for an account: `(stored_messages, local_bytes, last_synced_at)`.
     pub fn account_stats(&self, id: &AccountId) -> Result<(u64, u64, Option<i64>)> {
         let (count, bytes): (i64, i64) = self.conn.query_row(

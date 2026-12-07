@@ -1998,6 +1998,7 @@ impl AppState {
     /// Applies a counts/metadata snapshot produced off the main thread.
     pub fn apply_counts_snapshot(&mut self, c: crate::store_service::CountsSnapshot) {
         self.accounts = c.accounts;
+        self.sys.push_states = c.push_states;
         self.bump_list_version();
         let prev_parents = std::mem::take(&mut self.shared.parents);
         for (pid, mut meta) in c.shared_parents {

@@ -21,6 +21,8 @@ pub enum RedirectOutcome {
     Code(Zeroizing<String>),
     /// The user cancelled or declined consent on the provider's sign-in page.
     Cancelled(String),
+    /// The tenant blocks user consent and requires an administrator to approve the requested scope.
+    AdminApprovalRequired(String),
 }
 
 /// Result of waiting on the local loopback listener.
@@ -160,9 +162,40 @@ enum TokenEndpoint {
     Google { token_url: String, client: crate::gmail::oauth::GoogleClient },
 }
 
-/// Access tokens for one OAuth account (Microsoft Graph + any shared mailboxes opened under it,
-/// or Google Gmail), refreshed from the Keychain's refresh token 60 s before expiry with
-/// single-flight locking. Rotated refresh tokens are written back.
+/// Target OAuth resource for Microsoft token refreshes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Resource {
+    /// Microsoft Graph (`/v1.0/me` mail, folders, send, rules, and shared mailboxes).
+    Graph,
+    /// Exchange Online IMAP (`https://outlook.office.com/IMAP.AccessAsUser.All`).
+    Imap,
+}
+
+/// An access token together with its monotonic expiry instant (tracks `tokio::time::Instant`).
+#[derive(Clone)]
+pub struct AccessToken {
+    pub token: Zeroizing<String>,
+    pub expires_at: tokio::time::Instant,
+    pub expires_in: i64,
+    /// True if served from the in-memory cache without contacting the token endpoint.
+    pub from_cache: bool,
+}
+
+impl std::fmt::Debug for AccessToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccessToken").field("expires_in", &self.expires_in).field("from_cache", &self.from_cache).finish_non_exhaustive()
+    }
+}
+
+#[derive(Default)]
+struct CachedTokens {
+    graph: Option<AccessToken>,
+    imap: Option<AccessToken>,
+}
+
+/// Access tokens for one OAuth account (Microsoft Graph + Exchange IMAP + any shared mailboxes
+/// opened under it, or Google Gmail), refreshed from the Keychain's refresh token 60 s before
+/// expiry with single-flight locking. Rotated refresh tokens are written back in order.
 pub struct TokenSource {
     http: reqwest::Client,
     endpoint: TokenEndpoint,
@@ -171,8 +204,9 @@ pub struct TokenSource {
     account: String,
     scopes: Mutex<String>,
     shared_lost: AtomicBool,
-    generation: AtomicU64,
-    cached: Mutex<Option<(Zeroizing<String>, i64)>>,
+    generation_graph: AtomicU64,
+    generation_imap: AtomicU64,
+    cached: Mutex<CachedTokens>,
     refresh_lock: tokio::sync::Mutex<()>,
 }
 
@@ -183,7 +217,7 @@ impl std::fmt::Debug for TokenSource {
 }
 
 impl TokenSource {
-    /// Creates a Microsoft Graph token source backed by the Keychain.
+    /// Creates a Microsoft Graph/IMAP token source backed by the Keychain.
     pub fn new(
         http: reqwest::Client,
         token_url: String,
@@ -201,8 +235,9 @@ impl TokenSource {
             account,
             scopes: Mutex::new(scopes),
             shared_lost: AtomicBool::new(false),
-            generation: AtomicU64::new(0),
-            cached: Mutex::new(None),
+            generation_graph: AtomicU64::new(0),
+            generation_imap: AtomicU64::new(0),
+            cached: Mutex::new(CachedTokens::default()),
             refresh_lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -224,8 +259,9 @@ impl TokenSource {
             account,
             scopes: Mutex::new(String::new()),
             shared_lost: AtomicBool::new(false),
-            generation: AtomicU64::new(0),
-            cached: Mutex::new(None),
+            generation_graph: AtomicU64::new(0),
+            generation_imap: AtomicU64::new(0),
+            cached: Mutex::new(CachedTokens::default()),
             refresh_lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -235,71 +271,114 @@ impl TokenSource {
         self.shared_lost.load(Ordering::SeqCst)
     }
 
-    /// Current scope string sent on Microsoft refresh.
+    /// Current Graph scope string sent on Microsoft refresh.
     pub fn current_scopes(&self) -> String {
         self.scopes.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// A valid access token, refreshing when it's within 60 s of expiry (or `force`).
-    /// Concurrent callers share one refresh (single flight).
-    pub async fn access(&self, force: bool) -> Result<Zeroizing<String>> {
-        if !force
-            && let Ok(c) = self.cached.lock()
-            && let Some((tok, exp)) = c.as_ref()
-            && *exp - 60 > now_unix()
-        {
-            return Ok(tok.clone());
+    fn generation_for(&self, resource: Resource) -> &AtomicU64 {
+        match resource {
+            Resource::Graph => &self.generation_graph,
+            Resource::Imap => &self.generation_imap,
         }
-        let gen_before = self.generation.load(Ordering::SeqCst);
-        let _guard = self.refresh_lock.lock().await;
-        // Double-check after acquiring the single-flight lock: another caller may have just refreshed.
-        if (!force || self.generation.load(Ordering::SeqCst) != gen_before)
-            && let Ok(c) = self.cached.lock()
-            && let Some((tok, exp)) = c.as_ref()
-            && *exp - 60 > now_unix()
+    }
+
+    fn try_cached(&self, resource: Resource) -> Option<AccessToken> {
+        let guard = self.cached.lock().ok()?;
+        let entry = match resource {
+            Resource::Graph => guard.graph.as_ref(),
+            Resource::Imap => guard.imap.as_ref(),
+        }?;
+        if entry.expires_at > tokio::time::Instant::now() + Duration::from_secs(60) {
+            let mut hit = entry.clone();
+            hit.from_cache = true;
+            Some(hit)
+        } else {
+            None
+        }
+    }
+
+    /// A valid access token for `resource`, refreshing when within 60 s of expiry (or `force`).
+    /// Concurrent callers across Graph, shared mailboxes, and Exchange IMAP share one
+    /// single-flight mutex so rotated refresh tokens are saved in order.
+    pub async fn access_for(&self, resource: Resource, force: bool) -> Result<AccessToken> {
+        if !force && let Some(hit) = self.try_cached(resource) {
+            return Ok(hit);
+        }
+        let gen_slot = self.generation_for(resource);
+        let gen_before = gen_slot.load(Ordering::SeqCst);
+        let _flight = self.refresh_lock.lock().await;
+        // Double-check after acquiring the single-flight lock: another caller for this resource
+        // may have just refreshed.
+        if (!force || gen_slot.load(Ordering::SeqCst) != gen_before)
+            && let Some(hit) = self.try_cached(resource)
         {
-            return Ok(tok.clone());
+            return Ok(hit);
         }
         let stored = self.secrets.get(&self.service, &self.account, pm_crypto::keychain::Scope::Device)?.ok_or(Error::NoCredentials)?;
         let rt = String::from_utf8(stored.to_vec()).map_err(|_| Error::NoCredentials)?;
-        let (access, refresh, expires_at) = match &self.endpoint {
-            TokenEndpoint::Microsoft { token_url } => {
-                let requested_scopes = self.current_scopes();
-                let wanted_shared = crate::graph::oauth::has_shared_scopes(&requested_scopes);
-                let t = match crate::graph::oauth::refresh(&self.http, token_url, &rt, &requested_scopes).await {
-                    Ok(t) => {
-                        if wanted_shared && !t.granted.is_empty() && !t.has_shared_scopes() {
+        let (access, refresh, expires_in) = match &self.endpoint {
+            TokenEndpoint::Microsoft { token_url } => match resource {
+                Resource::Graph => {
+                    let requested_scopes = self.current_scopes();
+                    let wanted_shared = crate::graph::oauth::has_shared_scopes(&requested_scopes);
+                    let t = match crate::graph::oauth::refresh(&self.http, token_url, &rt, &requested_scopes).await {
+                        Ok(t) => {
+                            if wanted_shared && !t.granted.is_empty() && !t.has_shared_scopes() {
+                                self.shared_lost.store(true, Ordering::SeqCst);
+                                if let Ok(mut s) = self.scopes.lock() {
+                                    *s = crate::graph::oauth::SCOPES.to_owned();
+                                }
+                            }
+                            t
+                        }
+                        Err(Error::ConsentNeeded { .. }) if wanted_shared => {
+                            let fallback = crate::graph::oauth::refresh(&self.http, token_url, &rt, crate::graph::oauth::SCOPES).await?;
                             self.shared_lost.store(true, Ordering::SeqCst);
                             if let Ok(mut s) = self.scopes.lock() {
                                 *s = crate::graph::oauth::SCOPES.to_owned();
                             }
+                            fallback
                         }
-                        t
-                    }
-                    Err(Error::ConsentNeeded { .. }) if wanted_shared => {
-                        let fallback = crate::graph::oauth::refresh(&self.http, token_url, &rt, crate::graph::oauth::SCOPES).await?;
-                        self.shared_lost.store(true, Ordering::SeqCst);
-                        if let Ok(mut s) = self.scopes.lock() {
-                            *s = crate::graph::oauth::SCOPES.to_owned();
-                        }
-                        fallback
-                    }
-                    Err(e) => return Err(e),
-                };
-                (t.access, t.refresh, t.expires_at)
-            }
+                        Err(e) => return Err(e),
+                    };
+                    (t.access, t.refresh, t.expires_in)
+                }
+                Resource::Imap => {
+                    let t = crate::graph::oauth::refresh_imap(&self.http, token_url, &rt).await?;
+                    (t.access, t.refresh, t.expires_in)
+                }
+            },
             TokenEndpoint::Google { token_url, client } => {
+                if resource != Resource::Graph {
+                    return Err(Error::Unsupported("IMAP OAuth for Gmail"));
+                }
                 let t = crate::gmail::oauth::refresh(&self.http, token_url, client, &rt).await?;
-                (t.access, t.refresh, t.expires_at)
+                let ttl = (t.expires_at - now_unix()).max(0);
+                (t.access, t.refresh, ttl)
             }
         };
         if let Some(new_rt) = &refresh {
             self.secrets.set(&self.service, &self.account, new_rt.as_bytes(), pm_crypto::keychain::Scope::Device)?;
         }
-        if let Ok(mut c) = self.cached.lock() {
-            *c = Some((access.clone(), expires_at));
+        let fresh = AccessToken {
+            token: access,
+            expires_at: tokio::time::Instant::now() + Duration::from_secs(expires_in.max(0) as u64),
+            expires_in,
+            from_cache: false,
+        };
+        if let Ok(mut guard) = self.cached.lock() {
+            match resource {
+                Resource::Graph => guard.graph = Some(fresh.clone()),
+                Resource::Imap => guard.imap = Some(fresh.clone()),
+            }
         }
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        Ok(access)
+        gen_slot.fetch_add(1, Ordering::SeqCst);
+        Ok(fresh)
+    }
+
+    /// A valid primary (Graph or Gmail) access token, refreshing when within 60 s of expiry (or `force`).
+    pub async fn access(&self, force: bool) -> Result<Zeroizing<String>> {
+        self.access_for(Resource::Graph, force).await.map(|t| t.token)
     }
 }
