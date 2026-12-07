@@ -112,7 +112,7 @@ pub struct AuthIssue {
     pub dismissed: bool,
 }
 
-/// Active re-authentication sheet for an existing account (Graph PKCE, IMAP password, or Resend key).
+/// Active re-authentication sheet for an existing account (Graph/Gmail PKCE, IMAP password, or Resend key).
 #[derive(Clone, Debug)]
 pub struct ReauthFlow {
     pub account: Account,
@@ -120,9 +120,9 @@ pub struct ReauthFlow {
     pub oauth_url: Option<String>,
     pub busy: bool,
     pub error: Option<String>,
-    /// Calm non-error note (e.g. sign-in timeout or user cancelled in Microsoft).
+    /// Calm non-error note (e.g. sign-in timeout or user cancelled in Microsoft/Google).
     pub note: Option<String>,
-    /// Monotonic id of the active Microsoft browser sign-in attempt (0 when idle).
+    /// Monotonic id of the active browser sign-in attempt (0 when idle).
     pub oauth_seq: u64,
     /// True once the loopback received a redirect and Penmail is exchanging tokens.
     pub oauth_received: bool,
@@ -132,11 +132,19 @@ pub struct ReauthFlow {
     pub oauth_focus_returned_at: Option<f64>,
     /// True once the grace period elapsed after returning to Penmail with no redirect.
     pub oauth_abandoned: bool,
+    /// Whether the active Google reconnect attempt requests `prompt=consent`.
+    pub oauth_consent: bool,
+    /// Prompt shown when Google requires explicit consent ("Continue" or "Try again").
+    pub oauth_consent_needed: Option<crate::state::OAuthConsentNeeded>,
 }
 
 impl ReauthFlow {
+    pub fn is_oauth_provider(&self) -> bool {
+        matches!(self.account.provider, ProviderKind::Graph | ProviderKind::Gmail)
+    }
+
     pub fn is_active_oauth(&self, seq: u64) -> bool {
-        seq != 0 && self.account.provider == ProviderKind::Graph && self.busy && self.oauth_seq == seq
+        seq != 0 && self.is_oauth_provider() && self.busy && self.oauth_seq == seq
     }
 
     pub fn reset_oauth_idle(&mut self) {
@@ -149,6 +157,8 @@ impl ReauthFlow {
         self.oauth_started_at = None;
         self.oauth_focus_returned_at = None;
         self.oauth_abandoned = false;
+        self.oauth_consent = false;
+        self.oauth_consent_needed = None;
     }
 }
 
@@ -769,7 +779,7 @@ impl AppState {
     /// Opens the provider-specific reconnect sheet for `id`.
     pub fn open_reauth(&mut self, id: &AccountId) {
         let Some(account) = self.account(id).cloned() else { return };
-        crate::worker::cancel_reauth_microsoft();
+        crate::worker::cancel_reauth_oauth();
         self.sys.reauth = Some(ReauthFlow {
             account,
             secret: TextEdit::new(""),
@@ -782,48 +792,59 @@ impl AppState {
             oauth_started_at: None,
             oauth_focus_returned_at: None,
             oauth_abandoned: false,
+            oauth_consent: false,
+            oauth_consent_needed: None,
         });
+    }
+
+    /// Opens the Gmail reconnect sheet for `id` and immediately starts Google OAuth with
+    /// `prompt=consent` (used by Settings -> Rules to grant `gmail.settings.basic`).
+    pub fn open_reauth_google_consent(&mut self, id: &AccountId, clock: Option<f64>) {
+        self.open_reauth(id);
+        if self.sys.reauth.as_ref().is_some_and(|r| r.account.provider == ProviderKind::Gmail) {
+            self.start_reauth_oauth(clock, true);
+        }
     }
 
     pub fn close_reauth(&mut self) {
         if let Some(r) = &self.sys.reauth {
-            if r.busy && r.account.provider != ProviderKind::Graph {
+            if r.busy && !r.is_oauth_provider() {
                 return;
             }
-            if r.account.provider == ProviderKind::Graph {
-                crate::worker::cancel_reauth_microsoft();
+            if r.is_oauth_provider() {
+                crate::worker::cancel_reauth_oauth();
             }
         }
         self.copied = false;
         self.sys.reauth = None;
     }
 
-    /// Escape on the reauth sheet: cancels a waiting Microsoft browser attempt back to idle;
+    /// Escape on the reauth sheet: cancels a waiting browser OAuth attempt back to idle;
     /// when idle, closes the sheet.
     pub fn reauth_escape(&mut self) {
-        if self.sys.reauth.as_ref().is_some_and(|r| r.busy && r.account.provider == ProviderKind::Graph) {
-            self.cancel_reauth_microsoft();
+        if self.sys.reauth.as_ref().is_some_and(|r| r.busy && r.is_oauth_provider()) {
+            self.cancel_reauth_oauth();
         } else {
             self.close_reauth();
         }
     }
 
-    /// Cancels an active Microsoft re-authentication attempt and returns the sheet to idle.
-    pub fn cancel_reauth_microsoft(&mut self) {
-        crate::worker::cancel_reauth_microsoft();
+    /// Cancels an active Microsoft or Google re-authentication attempt and returns the sheet to idle.
+    pub fn cancel_reauth_oauth(&mut self) {
+        crate::worker::cancel_reauth_oauth();
         self.copied = false;
         if let Some(r) = self.sys.reauth.as_mut() {
             r.reset_oauth_idle();
         }
     }
 
-    /// Starts or restarts the Microsoft Graph PKCE re-authentication attempt.
-    pub fn start_reauth_microsoft(&mut self, clock: Option<f64>) {
+    /// Starts or restarts a Microsoft Graph or Google Gmail PKCE re-authentication attempt.
+    pub fn start_reauth_oauth(&mut self, clock: Option<f64>, consent: bool) {
         let Some(flow) = self.sys.reauth.as_mut() else { return };
-        if flow.account.provider != ProviderKind::Graph {
+        if !flow.is_oauth_provider() {
             return;
         }
-        crate::worker::cancel_reauth_microsoft();
+        crate::worker::cancel_reauth_oauth();
         let account = flow.account.clone();
         let seq = crate::state::next_oauth_seq();
         flow.busy = true;
@@ -835,28 +856,67 @@ impl AppState {
         flow.oauth_started_at = clock;
         flow.oauth_focus_returned_at = None;
         flow.oauth_abandoned = false;
+        flow.oauth_consent = consent;
+        flow.oauth_consent_needed = None;
         self.copied = false;
-        if crate::worker::ctx().is_some() {
-            crate::worker::reauth_microsoft(seq, account);
-        } else if let Ok(attempt) = pm_sync::graph::oauth::Attempt::new("http://localhost:53682", Some(&account.email))
-            && let Some(r) = self.sys.reauth.as_mut()
-        {
-            r.oauth_url = Some(attempt.url);
+        match account.provider {
+            ProviderKind::Graph => {
+                if crate::worker::ctx().is_some() {
+                    crate::worker::reauth_microsoft(seq, account);
+                } else if let Ok(attempt) = pm_sync::graph::oauth::Attempt::new("http://localhost:53682", Some(&account.email))
+                    && let Some(r) = self.sys.reauth.as_mut()
+                {
+                    r.oauth_url = Some(attempt.url);
+                }
+            }
+            ProviderKind::Gmail => {
+                if crate::worker::ctx().is_some() {
+                    crate::worker::reauth_google(seq, account, consent);
+                } else {
+                    let client = pm_sync::gmail::oauth::GoogleClient::built_in()
+                        .unwrap_or_else(|| pm_sync::gmail::oauth::GoogleClient::new("test-google-client", "test-google-secret"));
+                    if let Ok(attempt) =
+                        pm_sync::gmail::oauth::Attempt::new(&client, "http://127.0.0.1:53682", Some(&account.email), consent)
+                        && let Some(r) = self.sys.reauth.as_mut()
+                    {
+                        r.oauth_url = Some(attempt.url);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
-    /// Restarts the Microsoft re-authentication attempt from UI with a clock timestamp.
-    pub fn restart_reauth_microsoft(&mut self, tx: &mut Tx) {
-        self.start_reauth_microsoft(Some(tx.clock()));
+    /// Restarts the active browser OAuth re-authentication attempt from UI, preserving `consent`.
+    pub fn restart_reauth_oauth(&mut self, tx: &mut Tx) {
+        let consent = self.sys.reauth.as_ref().is_some_and(|r| r.oauth_consent || r.oauth_consent_needed.is_some());
+        self.start_reauth_oauth(Some(tx.clock()), consent);
     }
 
-    /// Submits the active reconnect flow (Graph PKCE, IMAP password, or Resend API key).
+    /// Continues a Google reconnect with explicit `prompt=consent` after missing refresh token or scope.
+    pub fn continue_reauth_consent(&mut self, tx: &mut Tx) {
+        self.start_reauth_oauth(Some(tx.clock()), true);
+    }
+
+    /// Submits the active reconnect flow from a UI press with access to the UI clock.
+    pub fn submit_reauth_tx(&mut self, tx: &mut Tx) {
+        let is_oauth = self.sys.reauth.as_ref().is_some_and(|r| !r.busy && r.is_oauth_provider());
+        if is_oauth && !self.sample {
+            let consent = self.sys.reauth.as_ref().is_some_and(|r| r.oauth_consent_needed.is_some());
+            self.start_reauth_oauth(Some(tx.clock()), consent);
+        } else {
+            self.submit_reauth();
+        }
+    }
+
+    /// Submits the active reconnect flow (Graph/Gmail PKCE, IMAP password, or Resend API key).
     pub fn submit_reauth(&mut self) {
         let Some(flow) = self.sys.reauth.as_mut() else { return };
         if flow.busy {
             return;
         }
         let account = flow.account.clone();
+        let consent = flow.oauth_consent_needed.is_some();
         let secret = flow.secret.text.trim().to_owned();
         match account.provider {
             ProviderKind::Imap if secret.is_empty() => {
@@ -865,10 +925,6 @@ impl AppState {
             }
             ProviderKind::Resend if !secret.starts_with("re_") => {
                 flow.error = Some("Resend API keys start with re_.".into());
-                return;
-            }
-            ProviderKind::Gmail => {
-                flow.error = Some("Gmail is coming soon.".into());
                 return;
             }
             _ => {}
@@ -880,8 +936,8 @@ impl AppState {
             self.reauth_succeeded(&id);
             return;
         }
-        if account.provider == ProviderKind::Graph {
-            self.start_reauth_microsoft(None);
+        if matches!(account.provider, ProviderKind::Graph | ProviderKind::Gmail) {
+            self.start_reauth_oauth(None, consent);
             return;
         }
         flow.busy = true;
@@ -927,8 +983,23 @@ impl AppState {
         if !r.is_active_oauth(seq) {
             return false;
         }
+        let note = if r.account.provider == ProviderKind::Gmail {
+            crate::state::GOOGLE_OAUTH_CANCELLED_NOTE
+        } else {
+            crate::state::OAUTH_CANCELLED_NOTE
+        };
         r.reset_oauth_idle();
-        r.note = Some(crate::state::OAUTH_CANCELLED_NOTE.into());
+        r.note = Some(note.into());
+        true
+    }
+
+    pub fn reauth_consent_needed_for_seq(&mut self, seq: u64, msg: String, action_label: &'static str, is_error: bool) -> bool {
+        let Some(r) = self.sys.reauth.as_mut() else { return false };
+        if !r.is_active_oauth(seq) {
+            return false;
+        }
+        r.reset_oauth_idle();
+        r.oauth_consent_needed = Some(crate::state::OAuthConsentNeeded { message: msg, action_label, is_error });
         true
     }
 
@@ -951,7 +1022,7 @@ impl AppState {
     }
 
     pub fn reauth_succeeded(&mut self, id: &AccountId) {
-        crate::worker::cancel_reauth_microsoft();
+        crate::worker::cancel_reauth_oauth();
         let label = self.account(id).map(|a| a.label().to_owned()).unwrap_or_else(|| "Account".into());
         self.sys.reauth = None;
         self.clear_account_errors(id);
@@ -1250,9 +1321,9 @@ impl AppState {
             }
         }
 
-        // Microsoft re-auth browser abandonment check (2 s focus-return grace, 45 s fallback).
+        // Microsoft and Google re-auth browser abandonment check (2 s focus-return grace, 45 s fallback).
         if let Some(r) = self.sys.reauth.as_mut()
-            && r.account.provider == ProviderKind::Graph
+            && r.is_oauth_provider()
             && r.busy
             && !r.oauth_received
             && !r.oauth_abandoned
@@ -1637,6 +1708,23 @@ pub fn scene_reauth_microsoft(s: &mut AppState) {
     scene_states_04(s);
     let id = s.accounts[2].id.clone();
     s.open_reauth(&id);
+}
+
+/// Scene `reauth-gmail`: Google PKCE reconnect sheet for a sample Gmail account.
+pub fn scene_reauth_gmail(s: &mut AppState) {
+    seed_eight_inbox(s);
+    let gmail_id = AccountId::new("sample-gmail-reauth");
+    let gmail = Account {
+        id: gmail_id.clone(),
+        provider: ProviderKind::Gmail,
+        email: "alex@northwind.example".into(),
+        display_name: None,
+        color: 0,
+        imap: None,
+        aliases: vec![],
+    };
+    s.accounts.insert(0, gmail);
+    s.open_reauth(&gmail_id);
 }
 
 /// Scene `reauth-imap`: IMAP app-password reconnect sheet.

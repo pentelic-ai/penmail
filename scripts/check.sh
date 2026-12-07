@@ -68,9 +68,10 @@ run_step() {
 
 run_step rune-pins 'git show HEAD:Cargo.toml >/dev/null && rev=$(grep -m1 -o "rev = \"[0-9a-f]*\"" Cargo.toml | cut -d\" -f2) && curl -fsSL "https://raw.githubusercontent.com/anomalyco/rune/$rev/Cargo.toml" -o "$OUT/rune-Cargo.toml" && python3 scripts/check_rune_pins.py --rune-manifest "$OUT/rune-Cargo.toml"'
 run_step fmt 'cargo fmt --all --check'
-# Unset PENMAIL_VERSION for debug clippy/test so release version bumps do not invalidate the debug cache.
-run_step clippy 'env -u PENMAIL_VERSION cargo clippy --workspace --all-targets --locked -- -D warnings'
-run_step test 'env -u PENMAIL_VERSION cargo test --workspace --locked'
+# Unset build-time release env vars for debug clippy/test so release bumps and local Google
+# credentials do not invalidate the debug cache (and tests exercise the no-Google-client build).
+run_step clippy 'env -u PENMAIL_VERSION -u PENMAIL_GOOGLE_CLIENT_ID -u PENMAIL_GOOGLE_CLIENT_SECRET cargo clippy --workspace --all-targets --locked -- -D warnings'
+run_step test 'env -u PENMAIL_VERSION -u PENMAIL_GOOGLE_CLIENT_ID -u PENMAIL_GOOGLE_CLIENT_SECRET cargo test --workspace --locked'
 if [[ $RELEASE == 1 ]]; then
   run_step bundle "scripts/bundle.sh ${BUNDLE_ARGS[*]}"
 fi

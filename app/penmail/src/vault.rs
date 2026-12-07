@@ -455,4 +455,48 @@ mod tests {
         apply_remote(&b, &before, &db, 4).unwrap();
         assert!(b.accounts().unwrap().is_empty());
     }
+
+    #[test]
+    fn gmail_device_only_kv_and_default_identity_never_leak_to_vault() {
+        let store = Store::open_in_memory().unwrap();
+        let acct = Account {
+            id: AccountId::new("g-local-1"),
+            provider: ProviderKind::Gmail,
+            email: "alex@northwind.example".into(),
+            display_name: None,
+            color: 0,
+            imap: None,
+            aliases: vec![],
+        };
+        store.upsert_account(&acct).unwrap();
+        store
+            .upsert_identity(&Identity {
+                id: 0,
+                account: acct.id.clone(),
+                email: acct.email.clone(),
+                name: None,
+                signature: None,
+                is_default: true,
+            })
+            .unwrap();
+        // Device-only Gmail metadata stored under acct.{id}.gmail.* must never enter the vault.
+        store.set_kv(&pm_sync::gmail::oauth::sub_kv_key(&acct.id), "google-sub-999888").unwrap();
+        store.set_kv(&pm_sync::gmail::oauth::rules_scope_kv_key(&acct.id), "no").unwrap();
+        store
+            .set_kv(
+                &format!("acct.{}.gmail.sendas", acct.id),
+                r#"[{"sendAsEmail":"alias@northwind.example","displayName":"Alex From Google"}]"#,
+            )
+            .unwrap();
+
+        let snap = snapshot(&store).unwrap();
+        let serialized = serde_json::to_string(&snap).unwrap();
+        assert!(!serialized.contains("google-sub-999888"), "Google sub must stay device-only");
+        assert!(!serialized.contains("rules_scope"), "Gmail scope flag must stay device-only");
+        assert!(!serialized.contains("Alex From Google"), "Google displayName must not enter vault");
+        assert!(!serialized.contains("alias@northwind.example"), "Gmail send-as aliases must stay device-only");
+        let id_rec = &snap[C::IDENTITIES]["gmail:alex@northwind.example/alex@northwind.example"];
+        assert!(id_rec["name"].is_null(), "default Gmail identity name stays None until user types one");
+        assert!(id_rec["signature"].is_null());
+    }
 }

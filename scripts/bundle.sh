@@ -28,6 +28,9 @@
 #
 # Environment:
 #   IDENTITY, NOTARY_PROFILE, PROVISIONING_PROFILE
+#   PENTELIC_ENV      path to prod.env with GOOGLE_DESKTOP_CLIENT_ID / _SECRET (default ~/.config/pentelic/prod.env)
+#   PENMAIL_GOOGLE_CLIENT_ID, PENMAIL_GOOGLE_CLIENT_SECRET  build-time Google Desktop OAuth client (read from PENTELIC_ENV)
+#   ALLOW_NO_GMAIL    set to 1 to allow a production build without the Google OAuth client
 #   PENMAIL_VERSION   CFBundleShortVersionString and the version the app shows (default: the crate's)
 #   BUILD_NUMBER      CFBundleVersion, what Sparkle compares (default: commits on HEAD)
 #   UPDATE_CHANNEL    stable (default) or beta: a beta build also takes beta items from the appcast
@@ -51,6 +54,40 @@ for arg in "$@"; do
     *) echo "unknown option $arg" >&2; exit 2 ;;
   esac
 done
+
+# Read only the two Google Desktop OAuth keys from prod.env (never `source`, never echo).
+read_env_key() {
+  local file=$1 key=$2 line="" val=""
+  [[ -f "$file" ]] || return 0
+  line=$( (grep -m1 "^${key}=" "$file" 2>/dev/null || true) )
+  [[ -n "$line" ]] || return 0
+  val=$(printf '%s' "$line" | cut -d= -f2-)
+  val="${val%$'\r'}"
+  if [[ ( "$val" == \"*\" && "$val" == *\" ) || ( "$val" == \'*\' && "$val" == *\' ) ]]; then
+    val="${val:1:-1}"
+  fi
+  printf '%s' "$val"
+}
+
+PENTELIC_ENV_FILE="${PENTELIC_ENV:-$HOME/.config/pentelic/prod.env}"
+if [[ -z "${PENMAIL_GOOGLE_CLIENT_ID:-}" ]]; then
+  _penmail_g_id=$(read_env_key "$PENTELIC_ENV_FILE" GOOGLE_DESKTOP_CLIENT_ID)
+  [[ -n "$_penmail_g_id" ]] && export PENMAIL_GOOGLE_CLIENT_ID="$_penmail_g_id"
+  unset _penmail_g_id
+fi
+if [[ -z "${PENMAIL_GOOGLE_CLIENT_SECRET:-}" ]]; then
+  _penmail_g_sec=$(read_env_key "$PENTELIC_ENV_FILE" GOOGLE_DESKTOP_CLIENT_SECRET)
+  [[ -n "$_penmail_g_sec" ]] && export PENMAIL_GOOGLE_CLIENT_SECRET="$_penmail_g_sec"
+  unset _penmail_g_sec
+fi
+if [[ -z "${PENMAIL_GOOGLE_CLIENT_ID:-}" || -z "${PENMAIL_GOOGLE_CLIENT_SECRET:-}" ]]; then
+  if [[ $DEV == 0 && "${ALLOW_NO_GMAIL:-0}" != 1 ]]; then
+    echo "error: GOOGLE_DESKTOP_CLIENT_ID and GOOGLE_DESKTOP_CLIENT_SECRET are required for production builds (set in $PENTELIC_ENV_FILE, or pass ALLOW_NO_GMAIL=1)" >&2
+    exit 1
+  fi
+  echo "note: building without Google OAuth client (Gmail unavailable in this build)" >&2
+  unset PENMAIL_GOOGLE_CLIENT_ID PENMAIL_GOOGLE_CLIENT_SECRET
+fi
 
 TEAM=P3299KUW6U
 IDENTITY="${IDENTITY:-Developer ID Application: Dylan Johnston ($TEAM)}"

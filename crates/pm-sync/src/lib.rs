@@ -19,11 +19,18 @@ pub mod disk;
 pub mod dsn;
 #[doc(hidden)]
 pub mod fake_imap;
+pub mod gmail;
 pub mod graph;
 pub mod imap;
+pub mod oauth_loopback;
 pub mod parse;
 pub mod resend;
 pub mod tls;
+
+/// Whether this build can connect `kind` (Gmail requires the build-time Google OAuth client).
+pub const fn provider_available(kind: pm_core::ProviderKind) -> bool {
+    kind.available(gmail::oauth::built_in())
+}
 
 use async_trait::async_trait;
 use pm_core::{Account, Mailbox, MessageMeta};
@@ -432,8 +439,9 @@ pub enum ErrorKind {
 }
 
 /// Converts a `reqwest::Error` into `Error::Timeout` when the request timed out, otherwise a
-/// network-prefixed error.
+/// network-prefixed error. Strips the URL so queries, addresses, and tokens never leak.
 pub(crate) fn reqwest_err(service: &str, e: reqwest::Error) -> Error {
+    let e = e.without_url();
     if e.is_timeout() { Error::Timeout(format!("{service}: {e}")) } else { Error::Other(format!("network: {e}")) }
 }
 

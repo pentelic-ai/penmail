@@ -52,9 +52,10 @@ impl ProviderKind {
         })
     }
 
-    /// Whether Penmail can connect this kind of account in this build.
-    pub const fn available(self) -> bool {
-        matches!(self, Self::Imap | Self::Graph)
+    /// Whether Penmail can connect this kind of account when `gmail_built_in` reflects whether
+    /// the build-time Google OAuth client is compiled in.
+    pub const fn available(self, gmail_built_in: bool) -> bool {
+        matches!(self, Self::Imap | Self::Graph) || (matches!(self, Self::Gmail) && gmail_built_in)
     }
 }
 
@@ -654,7 +655,9 @@ mod tests {
         for p in [ProviderKind::Imap, ProviderKind::Graph, ProviderKind::Resend, ProviderKind::Gmail] {
             assert_eq!(ProviderKind::parse(p.as_str()), Some(p));
         }
-        assert!(ProviderKind::Imap.available());
-        assert!(!ProviderKind::Gmail.available());
+        assert!(ProviderKind::Imap.available(false));
+        assert!(ProviderKind::Graph.available(false));
+        assert!(!ProviderKind::Gmail.available(false));
+        assert!(ProviderKind::Gmail.available(true));
     }
 }

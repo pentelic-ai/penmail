@@ -51,8 +51,25 @@ pub fn host(store: &Store, a: &Account) -> Host {
     match a.provider {
         ProviderKind::Graph => Host::Graph,
         ProviderKind::Imap if store.kv(&sieve_key(a)).ok().flatten().as_deref() == Some("yes") => Host::Sieve,
+        // Gmail without `gmail.settings.basic` (`acct.{id}.gmail.rules_scope == "no"`) runs on
+        // device (`Host::None`); G4 adds `Host::Gmail` when the scope is `"yes"`.
         _ => Host::None,
     }
+}
+
+/// Connected Gmail accounts whose device-only scope flag recorded that `gmail.settings.basic` was
+/// not granted, so their rules stay on device until the user approves filter management.
+pub fn gmail_needs_filter_scope(store: &Store) -> Vec<pm_core::AccountId> {
+    store
+        .accounts()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| {
+            a.provider == ProviderKind::Gmail
+                && store.kv(&pm_sync::gmail::oauth::rules_scope_kv_key(&a.id)).ok().flatten().as_deref() == Some("no")
+        })
+        .map(|a| a.id)
+        .collect()
 }
 
 fn host_name(a: &Account) -> String {
@@ -225,12 +242,12 @@ pub fn refresh(check_providers: bool, repair: bool) {
         let rows = tokio::task::spawn_blocking(move || {
             let s = open_store(&c3)?;
             let d = drift.clone().unwrap_or_default();
-            Some((rows(&s, &d), drift.is_some()))
+            Some((rows(&s, &d), gmail_needs_filter_scope(&s), drift.is_some()))
         })
         .await
         .ok()
         .flatten();
-        if let Some((rows, checked)) = rows {
+        if let Some((rows, gmail_needs_scope, checked)) = rows {
             c2.handle.update(move |s: &mut AppState, _| {
                 if let Some(st) = &mut s.settings {
                     // Keep the last drift when only the list was re-read.
@@ -244,6 +261,7 @@ pub fn refresh(check_providers: bool, repair: bool) {
                             r
                         })
                         .collect();
+                    st.loaded.gmail_rules_needs_scope = gmail_needs_scope;
                     st.loaded.rules_busy = false;
                     if checked {
                         st.loaded.rules_checked = Some(now);
@@ -656,5 +674,26 @@ mod tests {
             s.undo_op(op, 305).unwrap();
         }
         assert_eq!(s.inbox_messages_for_account(&a.id).unwrap().len(), 3, "all moved mail restored");
+    }
+
+    #[test]
+    fn gmail_missing_filter_scope_marks_device_host_and_reports_account() {
+        let s = Store::open_in_memory().unwrap();
+        let g = Account {
+            id: AccountId::new("g1"),
+            provider: ProviderKind::Gmail,
+            email: "alex@northwind.example".into(),
+            display_name: None,
+            color: 0,
+            imap: None,
+            aliases: vec![],
+        };
+        s.upsert_account(&g).unwrap();
+        s.set_kv(&pm_sync::gmail::oauth::rules_scope_kv_key(&g.id), "no").unwrap();
+        assert_eq!(host(&s, &g), Host::None);
+        assert_eq!(gmail_needs_filter_scope(&s), vec![g.id.clone()]);
+
+        s.set_kv(&pm_sync::gmail::oauth::rules_scope_kv_key(&g.id), "yes").unwrap();
+        assert!(gmail_needs_filter_scope(&s).is_empty());
     }
 }

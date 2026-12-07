@@ -142,6 +142,7 @@ Because the universal binary grew by more than 15%, `[profile.dist]` (`--dist`) 
 | Developer ID Application cert | Login Keychain, "Developer ID Application: Dylan Johnston (P3299KUW6U)" | `IDENTITY` |
 | Notary credentials | Keychain profile `pentelic-notary` (`xcrun notarytool store-credentials`) | `NOTARY_PROFILE` |
 | Provisioning profile | `~/.config/pentelic/keys/Penmail_Developer_ID.provisionprofile` (expires 2044) | `PROVISIONING_PROFILE` |
+| Google Desktop OAuth client | `GOOGLE_DESKTOP_CLIENT_ID` and `GOOGLE_DESKTOP_CLIENT_SECRET` in `~/.config/pentelic/prod.env` (`PENTELIC_ENV`) | Exported by `scripts/bundle.sh` as `PENMAIL_GOOGLE_CLIENT_ID` and `PENMAIL_GOOGLE_CLIENT_SECRET` for both production and `--dev` builds (never in git). Production builds stop if either is missing unless `ALLOW_NO_GMAIL=1`. |
 | GitHub | `gh auth status` | Needs `repo` on `pentelic-ai/penmail` and push to `pentelic-ai/pentelic.ai` |
 
 **Keychain prompts:**

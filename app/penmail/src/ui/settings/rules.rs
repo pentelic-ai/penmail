@@ -297,6 +297,38 @@ pub(super) fn rules(s: &AppState, i: &Ink) -> El {
         }));
         content = content.child(bar);
     }
+    for acct_id in &st.loaded.gmail_rules_needs_scope {
+        let email = s.account(acct_id).map(|a| a.email.clone()).unwrap_or_default();
+        let reauth_id = acct_id.clone();
+        content = content.child(
+            row()
+                .key(format!("gmail-rules-scope-banner-{acct_id}"))
+                .mt(14.0)
+                .w_full()
+                .px(16.0)
+                .py(12.0)
+                .gap(12.0)
+                .center_y()
+                .fill(i.subtle)
+                .border(1.0, i.border_strong)
+                .child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(2.0).fill(i.accent))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(3.0)
+                        .child(
+                            text("Allow Penmail to manage Gmail filters to run rules 24/7").font(sans(size::SM, 500.0)).color(i.ink).wrap(),
+                        )
+                        .child(text(email).font(mono(size::XS)).color(i.muted).truncate()),
+                )
+                .child(button(i, &format!("gmail-rules-scope-allow-{acct_id}"), "Allow in Google", None, Tone::Ink, Size::Sm).on_press_tx(
+                    move |s: &mut AppState, tx: &mut Tx| {
+                        s.open_reauth_google_consent(&reauth_id, Some(tx.clock()));
+                    },
+                )),
+        );
+    }
     if let Some(f) = &st.form {
         content = content.child(rule_form(s, i, f));
     }

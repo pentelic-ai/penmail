@@ -664,9 +664,13 @@ pub fn reauth_sheet(s: &AppState, i: &Ink) -> [El; 2] {
             "Update password",
             "Verifying IMAP…",
         ),
-        ProviderKind::Gmail => {
-            ("Gmail · Coming soon", format!("Reconnect {}", acct.label()), "Gmail support is coming soon.", "Close", "Close")
-        }
+        ProviderKind::Gmail => (
+            "Gmail / Google Workspace · PKCE OAuth",
+            format!("Reconnect {}", acct.label()),
+            "Sign in with Google in your browser to refresh your token. Your mail and local cache stay untouched.",
+            flow.oauth_consent_needed.as_ref().map(|c| c.action_label).unwrap_or("Sign in with Google"),
+            "Waiting for Google…",
+        ),
     };
 
     let identity_well = row()
@@ -683,8 +687,10 @@ pub fn reauth_sheet(s: &AppState, i: &Ink) -> [El; 2] {
         .child(text(prov_name).font(mono(size::XS)).color(i.muted));
 
     let mut body = col().w_full().gap(16.0).child(identity_well);
+    let is_oauth = flow.is_oauth_provider();
     match acct.provider {
-        ProviderKind::Graph => {
+        ProviderKind::Graph | ProviderKind::Gmail => {
+            let prov_label = if acct.provider == ProviderKind::Gmail { "Google" } else { "Microsoft" };
             let mut info = col()
                 .w_full()
                 .py(12.0)
@@ -699,9 +705,9 @@ pub fn reauth_sheet(s: &AppState, i: &Ink) -> [El; 2] {
                 let mut status_box = col().w_full().mt(4.0).pt(8.0).border_sides([1.0, 0.0, 0.0, 0.0], i.border).child(
                     row().gap(8.0).center_y().child(crate::ui::parts::spinner("reauth-busy", crate::ui::parts::Spin::Sm, i.accent)).child(
                         text(if flow.oauth_received {
-                            "finishing sign-in with Microsoft"
+                            format!("finishing sign-in with {prov_label}")
                         } else {
-                            "waiting for Microsoft in your browser"
+                            format!("waiting for {prov_label} in your browser")
                         })
                         .font(mono(size::XS))
                         .color(i.accent),
@@ -725,7 +731,7 @@ pub fn reauth_sheet(s: &AppState, i: &Ink) -> [El; 2] {
                                     .grow(1.0)
                                     .gap(8.0)
                                     .child(
-                                        text("Still signing in? If you closed the browser, cancel or open Microsoft again.")
+                                        text(format!("Still signing in? If you closed the browser, cancel or open {prov_label} again."))
                                             .font(sans(size::SM, 400.0).lh(18.0))
                                             .color(i.text)
                                             .wrap(),
@@ -737,21 +743,22 @@ pub fn reauth_sheet(s: &AppState, i: &Ink) -> [El; 2] {
                                             .child(
                                                 button(i, "reauth-abandoned-cancel", "Cancel", None, Tone::Quiet, Size::Sm)
                                                     .ml(-12.0)
-                                                    .on_press(AppState::cancel_reauth_microsoft),
+                                                    .on_press(AppState::cancel_reauth_oauth),
                                             )
                                             .child(
                                                 button(i, "reauth-abandoned-open-again", "Open again", None, Tone::Ghost, Size::Sm)
-                                                    .on_press_tx(AppState::restart_reauth_microsoft),
+                                                    .on_press_tx(AppState::restart_reauth_oauth),
                                             ),
                                     ),
                             ),
                     );
                 }
                 info = info.child(status_box);
+                let open_label = format!("Open {prov_label} again");
                 let open_again = row()
                     .key("reauth-open-again")
                     .role("button")
-                    .label("Open Microsoft again")
+                    .label(open_label.clone())
                     .focusable(true)
                     .gap(5.0)
                     .center_y()
@@ -759,8 +766,8 @@ pub fn reauth_sheet(s: &AppState, i: &Ink) -> [El; 2] {
                     .py(2.0)
                     .hover_fill(i.subtle)
                     .focus_ring(2.0, 2.0, i.accent)
-                    .on_press_tx(AppState::restart_reauth_microsoft)
-                    .child(text("Open Microsoft again").font(sans(size::SM, 500.0)).color(i.accent))
+                    .on_press_tx(AppState::restart_reauth_oauth)
+                    .child(text(open_label).font(sans(size::SM, 500.0)).color(i.accent))
                     .child(icon(&icons::EXTERNAL, 13.0).color(i.accent));
                 let mut action_bar = row()
                     .w_full()
@@ -791,6 +798,28 @@ pub fn reauth_sheet(s: &AppState, i: &Ink) -> [El; 2] {
                     );
                 }
                 info = info.child(action_bar);
+            } else if let Some(consent_prompt) = &flow.oauth_consent_needed {
+                let bar_color = if consent_prompt.is_error { i.danger } else { i.accent };
+                let bg_color = if consent_prompt.is_error { srgb_mix(i.surface, i.danger, 0.08) } else { i.subtle };
+                info = info.child(
+                    row()
+                        .key("reauth-consent-needed")
+                        .w_full()
+                        .mt(6.0)
+                        .py(10.0)
+                        .px(12.0)
+                        .gap(10.0)
+                        .fill(bg_color)
+                        .border(1.0, if consent_prompt.is_error { i.danger } else { i.border })
+                        .child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(2.0).fill(bar_color))
+                        .child(
+                            text(consent_prompt.message.clone())
+                                .font(sans(size::SM, 400.0).lh(18.0))
+                                .color(if consent_prompt.is_error { i.danger } else { i.text })
+                                .wrap()
+                                .grow(1.0),
+                        ),
+                );
             } else if let Some(note) = &flow.note {
                 info = info.child(
                     row()
@@ -840,7 +869,6 @@ pub fn reauth_sheet(s: &AppState, i: &Ink) -> [El; 2] {
                 |s| &mut s.sys.reauth.as_mut().expect("reauth").secret,
             ));
         }
-        ProviderKind::Gmail => {}
     }
 
     if let Some(err) = &flow.error {
@@ -858,14 +886,18 @@ pub fn reauth_sheet(s: &AppState, i: &Ink) -> [El; 2] {
         );
     }
 
-    let submit_btn = if flow.busy && acct.provider == ProviderKind::Graph {
-        button(i, "reauth-cancel-oauth", "Cancel", Some("esc"), Tone::Ghost, Size::Md).on_press(AppState::cancel_reauth_microsoft)
+    let submit_btn = if flow.busy && is_oauth {
+        button(i, "reauth-cancel-oauth", "Cancel", Some("esc"), Tone::Ghost, Size::Md).on_press(AppState::cancel_reauth_oauth)
     } else if flow.busy {
         button_loading(i, "reauth-submit", cta_busy, Tone::Ink, Size::Md)
+    } else if is_oauth && flow.oauth_consent_needed.is_some() {
+        button(i, "reauth-submit", cta_idle, Some("↵"), Tone::Ink, Size::Md).on_press_tx(AppState::continue_reauth_consent).default_button()
+    } else if is_oauth {
+        button(i, "reauth-submit", cta_idle, Some("↵"), Tone::Ink, Size::Md).on_press_tx(AppState::submit_reauth_tx).default_button()
     } else {
         button(i, "reauth-submit", cta_idle, Some("↵"), Tone::Ink, Size::Md).on_press(AppState::submit_reauth).default_button()
     };
-    let cancel_label = if flow.busy && acct.provider == ProviderKind::Graph { "Close" } else { "Cancel" };
+    let cancel_label = if flow.busy && is_oauth { "Close" } else { "Cancel" };
     let cancel_btn = row()
         .key("reauth-cancel")
         .role("button")

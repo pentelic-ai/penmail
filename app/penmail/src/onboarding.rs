@@ -247,6 +247,8 @@ pub fn back(s: &mut AppState) {
     if s.add.busy {
         if s.add.choice == ProviderChoice::Microsoft {
             crate::ui::add_account::cancel_microsoft(s);
+        } else if s.add.choice == ProviderChoice::Gmail {
+            crate::ui::add_account::cancel_google(s);
         }
         return;
     }
@@ -278,6 +280,8 @@ pub fn skip(s: &mut AppState) {
     if s.add.busy {
         if s.add.choice == ProviderChoice::Microsoft {
             crate::ui::add_account::cancel_microsoft(s);
+        } else if s.add.choice == ProviderChoice::Gmail {
+            crate::ui::add_account::cancel_google(s);
         } else {
             return;
         }
