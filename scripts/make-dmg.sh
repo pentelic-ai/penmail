@@ -4,7 +4,7 @@
 #
 #   scripts/make-dmg.sh build/Penmail.app build/Penmail-0.1.0.dmg [--notarize]
 #
-# dmgbuild (pinned) runs from a venv in ~/Library/Caches/penmail/venv, made on first use.
+# dmgbuild (pinned) runs from a venv in build/cache/venv (overridable with PENMAIL_CACHE), made on first use.
 # Environment: IDENTITY, NOTARY_PROFILE (as scripts/bundle.sh).
 set -euo pipefail
 zmodload zsh/datetime
@@ -21,7 +21,7 @@ NOTARIZE=0
 [[ "${3:-}" == --notarize ]] && NOTARIZE=1
 [[ -d "$APP" ]] || { echo "error: $APP not found" >&2; exit 1; }
 
-VENV="${PENMAIL_CACHE:-$HOME/Library/Caches/penmail}/venv"
+VENV="${PENMAIL_CACHE:-$PWD/build/cache}/venv"
 if ! "$VENV/bin/python" -c "import dmgbuild, sys; sys.exit(dmgbuild.__version__ != '$DMGBUILD_VERSION')" 2>/dev/null; then
   python3 -m venv "$VENV"
   "$VENV/bin/pip" install -q "dmgbuild==$DMGBUILD_VERSION"

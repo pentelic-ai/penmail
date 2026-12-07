@@ -28,9 +28,12 @@ pm-rules.workspace = true
 pm-ai.workspace = true
 serde.workspace = true
 base64.workspace = true
+# `default-features = false`: drop unused Rune defaults (`audio-decode`, `ogg-audio`, `embedded-fonts`,
+# `hunspell`, `web-video`, Linux backends). Penmail bundles its own Inter faces in `theme::FONTS`, so
+# omitting `embedded-fonts` removes a 1.25 MB duplicate.
 # `native-file-dialog`: the real macOS Save panel for "Save as file" (recovery key). Without it
 # `Tx::save_file` has no native dialog and the button silently does nothing.
-rune = { workspace = true, features = ["native-file-dialog"] }
+rune = { workspace = true, default-features = false, features = ["accessibility", "metal-backend", "png", "svg", "native-file-dialog"] }
 rune-notify.workspace = true
 tokio.workspace = true
 reqwest.workspace = true

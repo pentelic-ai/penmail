@@ -50,7 +50,7 @@ The site's download page switches on by itself once a GitHub release with a `.dm
 
 `scripts/bundle.sh` builds `aarch64-apple-darwin` and `x86_64-apple-darwin` in parallel using separate target directories (`target/rel-aarch64` and `target/rel-x86_64`, or `$CARGO_TARGET_DIR/rel-*`) so Cargo's build-directory lock does not serialise them. Incremental artefacts are preserved across runs (no `cargo clean`, stable `MACOSX_DEPLOYMENT_TARGET=15.0` and feature set, and `scripts/check.sh` unsets `PENMAIL_VERSION` during debug `clippy` and `test` so version bumps do not invalidate the debug cache).
 
-By default, releases use `[profile.release]` (`lto = "thin"`, `codegen-units = 16`, `strip = true`, `panic = "abort"`). Pass `--dist` to `scripts/release.sh` or `scripts/bundle.sh` to build with `[profile.dist]` (`lto = "fat"`, `codegen-units = 1`) when maximum binary-size reduction is wanted.
+By default, releases use `[profile.release]` (`opt-level = "z"`, `lto = "thin"`, `codegen-units = 16`, `strip = true`, `panic = "abort"`), with `opt-level = 3` kept for hot rendering, text shaping, layout, PNG, crypto and SQLite crates and `opt-level = "s"` for `rune`. Pass `--dist` to `scripts/release.sh` or `scripts/bundle.sh` to build with `[profile.dist]` (`lto = "fat"`, `codegen-units = 1`) when maximum binary-size reduction is wanted.
 
 ### Expected wall times (local Mac)
 
@@ -75,6 +75,58 @@ Measured on `ca44a5f` (macOS arm64 host; runtime numbers are medians of 7 paired
 | 10k-message scroll @ 120 fps (8.33 ms budget) | 1.175 ms p50 / 1.788 ms p95 / 2.171 ms p99 (0/1,673 over budget) | 1.133 ms p50 / 1.833 ms p95 / 2.152 ms p99 (0/1,673 over budget) | 0 frame-budget misses |
 
 Because the universal binary grew by more than 15%, `[profile.dist]` (`--dist`) retains the fat-LTO option while default releases use the fast thin-LTO profile.
+
+### Binary size and `cargo bloat` (WP-7)
+
+Measured on `67a9403` (macOS arm64, `MACOSX_DEPLOYMENT_TARGET=15.0`) before and after trimming `rune` (`default-features = false`, keeping `accessibility`, `metal-backend`, `png`, `svg`, `native-file-dialog`) and `objc2-*` default features, dropping Rune's duplicate embedded Inter faces (~1.25 MB, byte-identical to `app/penmail/assets/fonts/Inter-*.ttf`), enabling `-Wl,-dead_strip_dylibs` and `-Wl,-no_exported_symbols` (with `-Wl,-needed_framework,WebKit` and `UserNotifications`) in `app/penmail/build.rs`, and switching `[profile.release]` to the hybrid size-optimised profile:
+
+| Metric | Before | After | Delta |
+|---|---|---|---|
+| arm64 `[profile.release]` (thin LTO, stripped) | 46,857,120 B (46.86 MB / 44.69 MiB) | 31,261,312 B (31.26 MB / 29.81 MiB) | -15.60 MB (-33.3%) |
+| arm64 `[profile.dist]` (fat LTO, stripped) | 39,469,296 B (39.47 MB / 37.64 MiB) | 26,814,512 B (26.81 MB / 25.57 MiB) | -12.65 MB (-32.1%) |
+| `.text` total (`cargo bloat --release --crates -p penmail`) | 29.9 MiB | 17.5 MiB | -12.4 MiB (-41.5%) |
+| Normal dependency crates (`cargo tree -p penmail -e normal`) | 502 | 474 | -28 crates |
+| Embedded `Inter-*.ttf` copies (thin LTO) | 2 | 1 | -1.25 MB |
+| Linked system frameworks/libs (`otool -L`, excl. Swift runtime) | 31 | 21 | -10 frameworks/libs |
+| 10k-message scroll @ 120 fps (`scroll-10k.json`, 8.33 ms budget) | 0.153 ms p50 / 0.651 ms p95 / 0.737 ms p99 (0/1,139 over) | 0.228 ms p50 / 0.839 ms p95 / 0.945 ms p99 (0/1,139 over) | 0 frame-budget misses |
+| 10k-message j/k @ 120 fps (`jk.json`, 8.33 ms budget) | 0.313 ms p50 / 0.580 ms p95 / 1.794 ms p99 (0/959 over) | 0.389 ms p50 / 0.618 ms p95 / 2.022 ms p99 (0/959 over) | 0 frame-budget misses |
+
+`otool -L` no longer lists `AudioToolbox`, `CoreAudio`, `CloudKit`, `CoreData`, `CoreImage`, `JavaScriptCore`, `ServiceManagement`, `ApplicationServices`, `IOSurface`, or `libiconv.2.dylib`. `AVFoundation` and `CoreMedia` remain linked (4 symbols each) because upstream Rune's windowed host unconditionally calls `rune_media::video::enable_playback()` at startup.
+
+Top crates from `cargo bloat --release --crates -p penmail` (unstripped `.text` analysis; `symphonia_*` and `opuscule` are removed completely):
+
+| Crate | Before `.text` | After `.text` |
+|---|---|---|
+| `rune` | 5.7 MiB | 4.2 MiB |
+| `penmail` | 5.2 MiB | 1.1 MiB |
+| `std` | 2.5 MiB | 1.4 MiB |
+| `[Unknown]` (SQLCipher C + Swift bridge) | 1.5 MiB | 2.0 MiB |
+| `rune_text` | 1.5 MiB | 1.4 MiB |
+| `naga` | 1.2 MiB | 595.6 KiB |
+| `wgpu_core` | 1.0 MiB | 461.6 KiB |
+| `tokio` | 1.0 MiB | 356.8 KiB |
+| `pm_sync` | 680.2 KiB | 312.3 KiB |
+| `pm_store` | 489.9 KiB | 235.8 KiB |
+| `read_fonts` | 483.4 KiB | 412.0 KiB |
+| `skrifa` | 391.2 KiB | 371.7 KiB |
+| `harfrust` | 382.2 KiB | 358.4 KiB |
+| `serde_json` | 370.5 KiB | 127.0 KiB |
+| `reqwest` | 331.1 KiB | 178.8 KiB |
+| `rune_edit` | 277.7 KiB | 131.2 KiB |
+| `rune_image` | 255.6 KiB | 154.2 KiB |
+| `rune_gpu` | 252.2 KiB | 214.5 KiB |
+| `usvg` | 206.4 KiB | 107.1 KiB |
+| `rune_motion` | 185.9 KiB | 171.8 KiB |
+| `winit` | 182.1 KiB | 64.7 KiB |
+| `h2` | 181.0 KiB | 87.8 KiB |
+| `wgpu_hal` | 167.3 KiB | 85.7 KiB |
+| `tiny_skia` | 158.4 KiB | 96.8 KiB |
+| `mail_parser` | 155.8 KiB | 84.3 KiB |
+| `lettre` | 149.8 KiB | 85.7 KiB |
+| `ammonia` | 140.4 KiB | 113.8 KiB |
+| `rune_media` | 140.0 KiB | 66.3 KiB |
+| `opuscule` + `symphonia_*` (11 crates) | ~680 KiB (+ ~544 KiB FFT tables in `__DATA`) | 0 B (removed) |
+| **Total `.text`** | **29.9 MiB** | **17.5 MiB** |
 
 ## Version numbers
 
@@ -105,7 +157,7 @@ Because the universal binary grew by more than 15%, `[profile.dist]` (`--dist`) 
 ## Sparkle
 
 - **Version:** Sparkle **2.10.1**, the official release tarball. It's pinned in `scripts/fetch-sparkle.sh` by version and SHA-256, which is the digest GitHub publishes for the asset.
-- **Cache:** the tarball is cached in `~/Library/Caches/penmail/sparkle/`, never in git. A wrong checksum deletes the download and stops the build.
+- **Cache:** the tarball is cached in `build/cache/sparkle/` (gitignored, alongside `build/cache/venv/` for `scripts/make-dmg.sh`; override with `PENMAIL_CACHE`), never in git or `~/Library/Caches/penmail`. A wrong checksum deletes the download and stops the build.
 - **Bumping it:** change both lines in one PR, then do a dry run.
 - **Linking:**
   - `scripts/bundle.sh` sets `PENMAIL_SPARKLE_FRAMEWORKS`. `build.rs` then links `-needed_framework Sparkle` with an rpath to `@executable_path/../Frameworks`.
