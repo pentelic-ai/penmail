@@ -724,10 +724,34 @@ impl AppState {
     /// `finish_check_all_account(id)` for `SyncReason::User`) so overlapping sync reasons stay
     /// accurate.
     pub fn record_sync_success(&mut self, id: &AccountId) -> bool {
-        self.last_sync = Some(std::time::SystemTime::now());
+        self.record_sync_success_at(id, std::time::SystemTime::now())
+    }
+
+    /// Records a successful network sync or send for `id` at `at`: updates `last_sync`, clears
+    /// per-account errors, and self-heals a stale global offline state.
+    pub fn record_sync_success_at(&mut self, id: &AccountId, at: std::time::SystemTime) -> bool {
+        self.last_sync = Some(at);
         self.sys.last_sync_ago_secs = None;
         self.clear_account_errors(id);
         if !self.sys.network_online { self.apply_reachability(true) } else { false }
+    }
+
+    /// Quietly records an unchanged background sync pass for `id` at `now` only when something
+    /// visible changes: the label's minute bucket, an error on `id` being cleared, or stale
+    /// offline state healing to online.
+    ///
+    /// Never starts or finishes sync indicators and never bumps `list_version`.
+    /// Returns `(updated, healed_offline)`.
+    #[cfg(test)]
+    pub fn record_quiet_sync_success(&mut self, id: &AccountId, now: std::time::SystemTime) -> (bool, bool) {
+        let bucket_changed = self.last_sync_bucket_at(now) != crate::state::SyncLabelBucket::JustNow;
+        let had_error = self.has_account_errors(id);
+        let offline = !self.sys.network_online;
+        if !bucket_changed && !had_error && !offline {
+            return (false, false);
+        }
+        let healed = self.record_sync_success_at(id, now);
+        (true, healed)
     }
 
     /// Classifies and records a sync error for `account`.
@@ -992,6 +1016,19 @@ impl AppState {
             c.send_state = SendState::Failed { message: friendly.summary, code: Some(code), is_auth: auth_error || friendly.reconnect };
         }
         self.send_finished(draft_id, Outcome::Failed { from: account.email.clone(), error: response });
+    }
+
+    /// Whether `id` currently has any visible per-account error or paused state.
+    #[cfg(test)]
+    pub fn has_account_errors(&self, id: &AccountId) -> bool {
+        self.sync_errors.iter().any(|(a, _)| a == id)
+            || self.sys.account_unreachable.contains_key(id)
+            || self.sys.auth_expired.iter().any(|a| &a.account == id)
+            || self.sys.tls_issues.iter().any(|t| &t.account == id)
+            || self.sys.rate_limits.iter().any(|r| &r.account == id)
+            || self.sys.shared_warnings.iter().any(|w| &w.account == id)
+            || self.sys.paused_accounts.contains(id)
+            || self.sys.send_failure.as_ref().is_some_and(|f| &f.account == id)
     }
 
     /// Clears sync/auth/TLS/rate-limit/unreachable/shared-warning errors for `id` after a successful sync or reconnect.
@@ -1753,8 +1790,8 @@ impl AppState {
     pub fn cached_sync_label(&self) -> String {
         let secs = if let Some(s) = self.sys.last_sync_ago_secs {
             s as i64
-        } else if let Some(t) = self.last_sync.and_then(|t| t.elapsed().ok()) {
-            t.as_secs() as i64
+        } else if let Some(t) = self.last_sync {
+            t.elapsed().map(|d| d.as_secs() as i64).unwrap_or(0)
         } else if let Some(since) = self.sys.offline_since {
             (self.now_secs() - since).max(0)
         } else {

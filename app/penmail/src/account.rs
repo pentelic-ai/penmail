@@ -51,6 +51,8 @@ pub mod keys {
     pub const BACKGROUND_SYNC: &str = "pref.background_sync";
     /// Locally recorded signed-out devices from the last 30 days (Settings -> Devices).
     pub const SIGNED_OUT_DEVICES: &str = "account.signed_out_devices";
+    /// Unix seconds of the last successful mail sync on this Mac (device-only; never synced).
+    pub const LAST_SYNC_AT: &str = "sync.last_success_at";
 }
 
 /// `/me` as last seen, and when.

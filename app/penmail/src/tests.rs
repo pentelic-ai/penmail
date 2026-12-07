@@ -7393,3 +7393,216 @@ fn error_knock_and_drag_auto_expand_advance_on_frame_clock() {
     }
     assert!(rt.state.inbox.expanded_accounts.contains(&acct), "must expand after 400 ms on frame clock");
 }
+
+// ───────────────────────────── Package SYNCLABEL tests ─────────────────────────────
+
+fn step_idle_animation_active(rt: &mut Runtime<AppState>, dt: f64) -> bool {
+    let animating = rt.frame(dt);
+    animating || rt.animating || rt.ambient.is_some()
+}
+
+#[test]
+fn synclabel_unchanged_background_pass_updates_label_quietly_with_zero_animation_frames() {
+    use crate::state::SyncReason;
+    use crate::worker::QuietSyncGate;
+
+    let mut rt = rt(|s| {
+        crate::sample::inbox(s);
+        s.sample = false;
+        s.clock_now = Some(crate::sample::now());
+        s.last_sync = None;
+        s.sys.last_sync_ago_secs = None;
+    });
+    settle(&mut rt);
+
+    // Before the first pass completes: status bar shows "not synced yet" and rests with 0 frames.
+    assert!(rt.state.last_sync.is_none());
+    assert!(all_texts(&rt).iter().any(|t| t.contains("not synced yet")), "expected 'not synced yet' before first pass");
+    assert!(!step_idle_animation_active(&mut rt, 1.0 / 60.0), "settled inbox must not animate");
+    assert!(rt.wake_deadline().is_none());
+
+    let ids: Vec<_> = rt.state.accounts.iter().map(|a| a.id.clone()).collect();
+    let list_ver_before = rt.state.list_version();
+    let gate = QuietSyncGate::default();
+    let now_unix = crate::compose::now();
+    let now_st = std::time::SystemTime::now();
+
+    // First unchanged Background pass: label transitions "not synced yet" -> "synced just now",
+    // list_version does not bump, no sync indicators run, and 0 animation frames are requested.
+    assert!(gate.take_quiet_update(&ids[0], now_unix, true), "first pass transitions Never -> JustNow");
+    let mut updated = false;
+    let mut healed = false;
+    let first_id = ids[0].clone();
+    rt.update(|s, tx| {
+        tx.instant();
+        (updated, healed) = s.record_quiet_sync_success(&first_id, now_st);
+    });
+    assert!(updated);
+    assert!(!healed);
+    assert!(rt.state.last_sync.is_some());
+    assert_eq!(rt.state.list_version(), list_ver_before, "quiet success must not bump list_version");
+    assert!(rt.state.syncing_accounts.is_empty(), "quiet success must not start sync indicators");
+    assert!(!rt.state.sync_visible());
+
+    let mut animation_frames_requested = 0usize;
+    if step_idle_animation_active(&mut rt, 1.0 / 60.0) {
+        animation_frames_requested += 1;
+    }
+    assert!(all_texts(&rt).iter().any(|t| t.contains("synced just now")), "label must transition to 'synced just now'");
+    assert!(rt.wake_deadline().is_none());
+    assert!(rt.find("coverage").is_none());
+    assert!(rt.find("status-dot-sync").is_none());
+
+    // Subsequent unchanged Background passes across all accounts inside the same minute:
+    // QuietSyncGate suppresses handle.update, state stays unchanged, 0 animation frames over 59 s.
+    for sec in 1..60u64 {
+        if sec % 10 == 0 {
+            for id in &ids {
+                assert!(
+                    !gate.take_quiet_update(id, now_unix + sec as i64, true),
+                    "pass at +{sec}s inside same minute must not emit handle.update"
+                );
+                let (u, h) = rt.state.record_quiet_sync_success(id, now_st + std::time::Duration::from_secs(sec));
+                assert!(!u && !h);
+            }
+        }
+        if step_idle_animation_active(&mut rt, 1.0) {
+            animation_frames_requested += 1;
+        }
+        assert!(rt.wake_deadline().is_none(), "no idle wake timer at +{sec}s");
+        assert!(rt.find("coverage").is_none(), "no sweep bar at +{sec}s");
+        assert!(rt.find("status-dot-sync").is_none(), "no SYNC_GLOW at +{sec}s");
+    }
+    assert_eq!(animation_frames_requested, 0, "expected 0 animation frames across unchanged background passes");
+
+    // Crossing the 60 s minute bucket refreshes last_sync quietly without bumping list_version
+    // or touching a concurrent User sync indicator.
+    rt.state.start_sync(&ids[0], SyncReason::User);
+    assert!(gate.take_quiet_update(&ids[0], now_unix + 60, true), "minute boundary must trigger quiet update");
+    let (u60, h60) = rt.state.record_quiet_sync_success(&ids[0], now_st + std::time::Duration::from_secs(60));
+    assert!(u60 && !h60);
+    assert_eq!(rt.state.list_version(), list_ver_before);
+    assert!(rt.state.has_user_sync(), "quiet success must not finish an active User sync indicator");
+    assert!(rt.state.syncing_accounts.contains(&ids[0]));
+}
+
+#[test]
+fn synclabel_unchanged_pass_clears_account_error_and_heals_offline() {
+    use crate::worker::QuietSyncGate;
+
+    let mut rt = rt(|s| {
+        crate::sample::inbox(s);
+        s.sample = false;
+        s.clock_now = Some(crate::sample::now());
+        s.sys.last_sync_ago_secs = None;
+    });
+    settle(&mut rt);
+
+    let acct0 = rt.state.accounts[0].clone();
+    let list_ver_before = rt.state.list_version();
+    let now_unix = crate::compose::now();
+    let now_st = std::time::SystemTime::now();
+    rt.state.last_sync = Some(now_st);
+    let gate = QuietSyncGate::default();
+    gate.seed_last_sync(Some(now_unix));
+
+    // Record a sync error on acct0 while still inside the JustNow minute bucket.
+    rt.state.record_sync_error_with_retry(&acct0, &pm_sync::Error::Timeout("imap.northwind.example".into()), Some(30));
+    rt.state.sync_error(&acct0.id, "connection timed out".into());
+    gate.note_error(&acct0.id);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.has_account_errors(&acct0.id));
+    assert!(all_texts(&rt).iter().any(|t| t.contains("connection timed out")));
+
+    // 5 s later (same minute bucket), an unchanged Background pass clears the error quietly.
+    assert!(gate.take_quiet_update(&acct0.id, now_unix + 5, true), "clearing an error must emit quiet update");
+    let mut updated = false;
+    let mut healed = false;
+    rt.update(|s, tx| {
+        tx.instant();
+        (updated, healed) = s.record_quiet_sync_success(&acct0.id, now_st + std::time::Duration::from_secs(5));
+    });
+    assert!(updated && !healed);
+    assert!(!rt.state.has_account_errors(&acct0.id));
+    assert!(rt.state.sync_errors.is_empty());
+    assert!(rt.state.sys.unreachable_for(&acct0.id).is_none());
+    assert_eq!(rt.state.list_version(), list_ver_before);
+    assert!(!step_idle_animation_active(&mut rt, 1.0 / 60.0));
+    assert!(all_texts(&rt).iter().any(|t| t.contains("synced just now")));
+
+    // Stale offline state inside the same minute bucket heals back to online on an unchanged pass.
+    assert!(!rt.state.apply_reachability(false));
+    gate.set_online(false);
+    assert!(!rt.state.sys.network_online);
+    assert!(gate.take_quiet_update(&acct0.id, now_unix + 10, false), "offline -> online must emit quiet update");
+    let (u_off, h_off) = rt.state.record_quiet_sync_success(&acct0.id, now_st + std::time::Duration::from_secs(10));
+    assert!(u_off && h_off);
+    assert!(rt.state.sys.network_online);
+    assert_eq!(rt.state.list_version(), list_ver_before);
+}
+
+#[test]
+fn synclabel_persisted_last_sync_shows_on_next_launch_and_stays_device_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = pm_store::Store::open(dir.path(), pm_store::StoreKey::from_bytes([7u8; 32])).unwrap();
+
+    // Persist a last sync timestamp 5m15s ago (safely inside the "synced 5m ago" bucket).
+    let now_unix = crate::compose::now();
+    let saved_unix = now_unix - 315;
+    store.set_kv(crate::account::keys::LAST_SYNC_AT, &saved_unix.to_string()).unwrap();
+
+    // Must never leak into encrypted cloud vault snapshots.
+    let snap = crate::vault::snapshot(&store).unwrap();
+    let serialized = serde_json::to_string(&snap).unwrap();
+    assert!(!serialized.contains(crate::account::keys::LAST_SYNC_AT), "LAST_SYNC_AT must stay device-only");
+
+    // Without accounts, boot restore leaves last_sync = None.
+    let mut empty_state = AppState::new();
+    assert_eq!(crate::worker::restore_boot_last_sync(&mut empty_state, &store, false), None);
+    assert!(empty_state.last_sync.is_none());
+
+    // On next launch with cached accounts, status bar shows "synced 5m ago" before any network pass.
+    let mut s = AppState::new();
+    crate::sample::inbox(&mut s);
+    s.sample = false;
+    s.clock_now = Some(crate::sample::now());
+    s.last_sync = None;
+    s.sys.last_sync_ago_secs = None;
+    let restored = crate::worker::restore_boot_last_sync(&mut s, &store, true);
+    assert_eq!(restored, Some(saved_unix));
+    let mut rt = new_runtime(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
+    rt.on_key = Some(crate::on_key);
+    rt.poll = Some(crate::poll);
+    settle(&mut rt);
+
+    assert!(rt.state.last_sync.is_some());
+    let texts = all_texts(&rt);
+    assert!(texts.iter().any(|t| t.contains("synced 5m ago")), "expected persisted 'synced 5m ago' on launch: {texts:?}");
+
+    // Deterministic bucket boundary checks via last_sync_label_at.
+    let base = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_796_500_000);
+    rt.state.last_sync = None;
+    assert_eq!(rt.state.last_sync_label_at(base), "not synced yet");
+    rt.state.last_sync = Some(base);
+    assert_eq!(rt.state.last_sync_label_at(base), "synced just now");
+    assert_eq!(rt.state.last_sync_label_at(base + std::time::Duration::from_secs(59)), "synced just now");
+    assert_eq!(rt.state.last_sync_label_at(base + std::time::Duration::from_secs(60)), "synced 1m ago");
+    assert_eq!(rt.state.last_sync_label_at(base + std::time::Duration::from_secs(300)), "synced 5m ago");
+    assert_eq!(rt.state.last_sync_label_at(base + std::time::Duration::from_secs(3600)), "synced 1h ago");
+
+    // First unchanged Background pass after launch transitions "synced 5m ago" -> "synced just now" quietly.
+    rt.state.last_sync = crate::worker::system_time_from_unix(saved_unix);
+    let gate = crate::worker::QuietSyncGate::default();
+    gate.seed_last_sync(Some(saved_unix));
+    let acct0 = rt.state.accounts[0].id.clone();
+    assert!(gate.take_quiet_update(&acct0, now_unix, true), "5m ago -> just now must trigger quiet update");
+    let mut updated = false;
+    rt.update(|s, tx| {
+        tx.instant();
+        (updated, _) = s.record_quiet_sync_success(&acct0, std::time::SystemTime::now());
+    });
+    assert!(updated);
+    assert!(!step_idle_animation_active(&mut rt, 1.0 / 60.0));
+    assert!(all_texts(&rt).iter().any(|t| t.contains("synced just now")));
+}

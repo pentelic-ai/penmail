@@ -32,6 +32,40 @@ pub struct OAuthConsentNeeded {
     pub is_error: bool,
 }
 
+/// Discrete relative-time bucket rendered by [`AppState::last_sync_label`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SyncLabelBucket {
+    Never,
+    JustNow,
+    Minutes(u64),
+    Hours(u64),
+}
+
+impl SyncLabelBucket {
+    pub(crate) fn from_ago_secs(ago: Option<u64>) -> Self {
+        match ago {
+            None => Self::Never,
+            Some(0..=59) => Self::JustNow,
+            Some(n) if n < 3600 => Self::Minutes(n / 60),
+            Some(n) => Self::Hours(n / 3600),
+        }
+    }
+
+    pub(crate) fn between_unix(last_unix: Option<i64>, now_unix: i64) -> Self {
+        let ago = last_unix.map(|prev| now_unix.saturating_sub(prev).max(0) as u64);
+        Self::from_ago_secs(ago)
+    }
+
+    pub(crate) fn label(self) -> String {
+        match self {
+            Self::Never => "not synced yet".into(),
+            Self::JustNow => "synced just now".into(),
+            Self::Minutes(m) => format!("synced {m}m ago"),
+            Self::Hours(h) => format!("synced {h}h ago"),
+        }
+    }
+}
+
 static NEXT_OAUTH_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Allocates a process-wide monotonic id for a browser sign-in attempt so stale callbacks
@@ -1710,15 +1744,20 @@ impl AppState {
             || (self.onboarding.first_inbox() && self.onboarding.sync_panel)
     }
 
+    /// Bucket of the last completed sync evaluated at `now`.
+    pub(crate) fn last_sync_bucket_at(&self, now: SystemTime) -> SyncLabelBucket {
+        let ago = self.sys.last_sync_ago_secs.or_else(|| self.last_sync.map(|t| now.duration_since(t).map(|d| d.as_secs()).unwrap_or(0)));
+        SyncLabelBucket::from_ago_secs(ago)
+    }
+
+    /// Relative time of the last completed sync evaluated at `now`.
+    pub(crate) fn last_sync_label_at(&self, now: SystemTime) -> String {
+        self.last_sync_bucket_at(now).label()
+    }
+
     /// Relative time of the last completed sync ("synced just now", "synced 2m ago", …).
     pub fn last_sync_label(&self) -> String {
-        let ago = self.sys.last_sync_ago_secs.or_else(|| self.last_sync.and_then(|t| t.elapsed().ok()).map(|d| d.as_secs()));
-        match ago {
-            None => "not synced yet".into(),
-            Some(0..=59) => "synced just now".into(),
-            Some(n) if n < 3600 => format!("synced {}m ago", n / 60),
-            Some(n) => format!("synced {}h ago", n / 3600),
-        }
+        self.last_sync_label_at(SystemTime::now())
     }
 
     pub fn account(&self, id: &AccountId) -> Option<&Account> {
@@ -5353,6 +5392,11 @@ impl AppState {
     pub fn bump_list_version(&mut self) {
         self.list_version = self.list_version.wrapping_add(1);
         self.needs_reply_cache = None;
+    }
+
+    #[cfg(test)]
+    pub fn list_version(&self) -> u64 {
+        self.list_version
     }
 
     /// Allocation-free count of `self.items` awaiting a human reply.

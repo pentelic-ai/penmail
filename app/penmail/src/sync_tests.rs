@@ -44,6 +44,10 @@ impl PowerProbe for FixedPowerProbe {
 #[derive(Default)]
 struct TestUiSink {
     updates: AtomicUsize,
+    quiet_updates: AtomicUsize,
+    quiet_successes: Mutex<Vec<(AccountId, i64)>>,
+    gate: crate::worker::QuietSyncGate,
+    offline: AtomicBool,
     should_notify_calls: AtomicUsize,
     ruled_total: AtomicUsize,
     notified: Mutex<Vec<MessageMeta>>,
@@ -64,8 +68,27 @@ impl TestUiSink {
         self.updates.load(Ordering::SeqCst)
     }
 
+    fn quiet_update_count(&self) -> usize {
+        self.quiet_updates.load(Ordering::SeqCst)
+    }
+
+    fn quiet_success_count(&self) -> usize {
+        self.quiet_successes.lock().unwrap().len()
+    }
+
+    fn seed_last_sync(&self, unix_secs: Option<i64>) {
+        self.gate.seed_last_sync(unix_secs);
+    }
+
+    fn set_offline(&self, offline: bool) {
+        self.offline.store(offline, Ordering::Release);
+        self.gate.set_online(!offline);
+    }
+
     fn reset_counts(&self) {
         self.updates.store(0, Ordering::SeqCst);
+        self.quiet_updates.store(0, Ordering::SeqCst);
+        self.quiet_successes.lock().unwrap().clear();
         self.should_notify_calls.store(0, Ordering::SeqCst);
         self.ruled_total.store(0, Ordering::SeqCst);
         self.notified.lock().unwrap().clear();
@@ -81,6 +104,8 @@ impl SyncUiSink for TestUiSink {
     }
 
     fn finish_sync(&self, account: &Account, _reason: SyncReason, _changed: bool, fresh_inbox: Vec<MessageMeta>, ruled: usize) {
+        self.gate.record_full_success(&account.id, 0);
+        self.offline.store(false, Ordering::Release);
         self.updates.fetch_add(1, Ordering::SeqCst);
         self.ruled_total.fetch_add(ruled, Ordering::SeqCst);
         let prefs = NotifyPrefs::default();
@@ -96,10 +121,26 @@ impl SyncUiSink for TestUiSink {
         self.fresh_seen.lock().unwrap().extend(fresh_inbox);
     }
 
-    fn record_sync_error(&self, _account: &Account, err: &pm_sync::Error, retry_secs: Option<u64>) {
+    fn record_quiet_success(&self, id: &AccountId, now_unix: i64) {
+        self.quiet_successes.lock().unwrap().push((id.clone(), now_unix));
+        let online = !self.offline.load(Ordering::Acquire);
+        if self.gate.take_quiet_update(id, now_unix, online) {
+            self.quiet_updates.fetch_add(1, Ordering::SeqCst);
+            self.offline.store(false, Ordering::Release);
+        }
+    }
+
+    fn record_sync_error(&self, account: &Account, err: &pm_sync::Error, retry_secs: Option<u64>) {
+        let kind = err.classify();
+        self.gate.note_error(&account.id);
+        if matches!(kind, pm_sync::ErrorKind::Auth { .. })
+            && let Some(parent_id) = &account.parent
+        {
+            self.gate.note_error(parent_id);
+        }
         self.updates.fetch_add(1, Ordering::SeqCst);
         self.errors.lock().unwrap().push(err.to_string());
-        self.error_kinds.lock().unwrap().push((err.classify(), retry_secs));
+        self.error_kinds.lock().unwrap().push((kind, retry_secs));
     }
 
     fn backfill_reloaded(&self) {
@@ -3771,4 +3812,467 @@ async fn doorbell_ring_inbox_pass_prefetches_unread_body() {
     assert_eq!(body_hits.load(Ordering::SeqCst), 1, "subsequent empty pass must not re-prefetch");
 
     task.abort();
+}
+
+// ───────────────────────────── SYNCLABEL: quiet success + persisted last sync ─────────────────────────────
+
+#[tokio::test]
+async fn synclabel_unchanged_background_passes_record_quiet_success_and_throttle_kv_persist() {
+    tokio::time::pause();
+    let server = MockServer::start().await;
+    let base = server.uri();
+    mount_token_endpoint(&server, Arc::new(AtomicUsize::new(0))).await;
+
+    let delta_hits = Arc::new(AtomicUsize::new(0));
+    {
+        struct EmptyDelta(String, Arc<AtomicUsize>);
+        impl Respond for EmptyDelta {
+            fn respond(&self, _: &Request) -> ResponseTemplate {
+                let n = self.1.fetch_add(1, Ordering::SeqCst) + 1;
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "value": [],
+                    "@odata.deltaLink": format!("{}/me/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-{n}", self.0)
+                }))
+            }
+        }
+        Mock::given(method("GET"))
+            .and(path("/me/mailFolders/AQMkAInbox/messages/delta"))
+            .respond_with(EmptyDelta(base.clone(), delta_hits.clone()))
+            .mount(&server)
+            .await;
+    }
+
+    let (_dir, open_store) = temp_store_opener();
+    let account = graph_account();
+    seed_graph_folders(&open_store().unwrap(), &account, &base, false);
+
+    let secrets: pm_crypto::keychain::Shared = Arc::new(Memory::new());
+    secrets.set(&account.credential_service(), &account.email, b"rt-0", Scope::Device).unwrap();
+    let ui = TestUiSink::new();
+    let hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), true);
+    let ctrl = AccountControl::new();
+    let t0 = tokio::time::Instant::now();
+    let start_unix: i64 = 1_796_500_000;
+    let acct_for_fac = account.clone();
+    let base_for_fac = base.clone();
+    let env = AccountLoopEnv {
+        open_store: open_store.clone(),
+        provider_factory: Arc::new(move || {
+            Ok(AccountProvider::Generic(Arc::new(build_graph_provider(&acct_for_fac, &base_for_fac, secrets.clone(), test_http_client()))))
+        }),
+        doorbell_factory: None,
+        hub,
+        ui: ui.clone(),
+        backfill_paused: Arc::new(AtomicBool::new(false)),
+        backfill_resume: Arc::new(tokio::sync::Notify::new()),
+        run_initial_pass: true,
+        spawn_backfill: false,
+        now_unix: Arc::new(move || start_unix + tokio::time::Instant::now().duration_since(t0).as_secs() as i64),
+        shared_graph_sem: None,
+        shared_first_sync_sem: None,
+        shared_backfill_sem: None,
+        initial_stagger: Duration::ZERO,
+        prefetch_sem: None,
+    };
+
+    // Already-synced launch starts with SyncReason::Background.
+    let task = tokio::spawn(run_account_loop(account.clone(), SyncReason::Background, env, ctrl.clone()));
+    let _ = ctrl.wait_parked().await;
+
+    assert_eq!(delta_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(ui.update_count(), 0, "unchanged Background pass must not emit start_sync/finish_sync");
+    assert_eq!(ui.quiet_success_count(), 1);
+    assert_eq!(ui.quiet_update_count(), 1, "first pass transitions not synced yet -> synced just now");
+    assert_eq!(
+        crate::worker::read_persisted_last_sync(&open_store().unwrap()),
+        Some(start_unix),
+        "first successful pass must persist LAST_SYNC_AT to kv"
+    );
+
+    // 45 s of subsequent unchanged 10 s polls inside the same minute: 0 extra UI updates and 0 kv rewrites.
+    advance_loop_for(&ctrl, Duration::from_secs(45)).await;
+    assert!(ui.quiet_success_count() >= 4, "expected multiple background polls in 45 s, got {}", ui.quiet_success_count());
+    assert_eq!(ui.update_count(), 0);
+    assert_eq!(ui.quiet_update_count(), 1, "polls within the same minute must emit 0 extra handle.update calls");
+    assert_eq!(
+        crate::worker::read_persisted_last_sync(&open_store().unwrap()),
+        Some(start_unix),
+        "kv must not be rewritten more than once per minute"
+    );
+
+    // Advancing another 30 s (75 s total, past 60 s + 10% jitter) crosses the minute bucket once.
+    advance_loop_for(&ctrl, Duration::from_secs(30)).await;
+    assert_eq!(ui.update_count(), 0);
+    assert_eq!(ui.quiet_update_count(), 2, "crossing 60 s minute boundary refreshes label once");
+    let persisted_after = crate::worker::read_persisted_last_sync(&open_store().unwrap()).unwrap();
+    assert!(persisted_after >= start_unix + 60, "expected persisted timestamp >= {}, got {persisted_after}", start_unix + 60);
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn synclabel_unchanged_background_pass_after_error_and_offline_emits_quiet_update() {
+    tokio::time::pause();
+    let server = MockServer::start().await;
+    let base = server.uri();
+    mount_token_endpoint(&server, Arc::new(AtomicUsize::new(0))).await;
+
+    let delta_hits = Arc::new(AtomicUsize::new(0));
+    {
+        struct FailOnceThenEmpty(String, Arc<AtomicUsize>);
+        impl Respond for FailOnceThenEmpty {
+            fn respond(&self, _: &Request) -> ResponseTemplate {
+                let n = self.1.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    return ResponseTemplate::new(500).set_body_string("internal server error");
+                }
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "value": [],
+                    "@odata.deltaLink": format!("{}/me/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-{n}", self.0)
+                }))
+            }
+        }
+        Mock::given(method("GET"))
+            .and(path("/me/mailFolders/AQMkAInbox/messages/delta"))
+            .respond_with(FailOnceThenEmpty(base.clone(), delta_hits.clone()))
+            .mount(&server)
+            .await;
+    }
+
+    let (_dir, open_store) = temp_store_opener();
+    let account = graph_account();
+    seed_graph_folders(&open_store().unwrap(), &account, &base, false);
+
+    let secrets: pm_crypto::keychain::Shared = Arc::new(Memory::new());
+    secrets.set(&account.credential_service(), &account.email, b"rt-0", Scope::Device).unwrap();
+    let t0 = tokio::time::Instant::now();
+    let start_unix: i64 = 1_796_500_000;
+    let ui = TestUiSink::new();
+    // Seed last_sync at start_unix so the minute bucket is already JustNow; ONLY error clearing
+    // or offline healing can trigger a quiet UI update inside the first 60 s.
+    ui.seed_last_sync(Some(start_unix));
+    let hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), true);
+    let ctrl = AccountControl::new();
+    let acct_for_fac = account.clone();
+    let base_for_fac = base.clone();
+    let env = AccountLoopEnv {
+        open_store,
+        provider_factory: Arc::new(move || {
+            Ok(AccountProvider::Generic(Arc::new(build_graph_provider(&acct_for_fac, &base_for_fac, secrets.clone(), test_http_client()))))
+        }),
+        doorbell_factory: None,
+        hub,
+        ui: ui.clone(),
+        backfill_paused: Arc::new(AtomicBool::new(false)),
+        backfill_resume: Arc::new(tokio::sync::Notify::new()),
+        run_initial_pass: false,
+        spawn_backfill: false,
+        now_unix: Arc::new(move || start_unix + tokio::time::Instant::now().duration_since(t0).as_secs() as i64),
+        shared_graph_sem: None,
+        shared_first_sync_sem: None,
+        shared_backfill_sem: None,
+        initial_stagger: Duration::ZERO,
+        prefetch_sem: None,
+    };
+
+    let task = tokio::spawn(run_account_loop(account, SyncReason::Background, env, ctrl.clone()));
+    let (seq0, _) = ctrl.wait_parked().await;
+    ctrl.request(PassKind::InboxOnly, SyncReason::Background, false);
+    let _ = ctrl.wait_parked_after(seq0).await;
+    assert_eq!(delta_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(ui.errors.lock().unwrap().len(), 1, "first pass recorded 500 error");
+    assert_eq!(ui.update_count(), 1, "only the error update fired");
+    assert_eq!(ui.quiet_update_count(), 0);
+
+    // 5 s backoff retry succeeds with an empty delta still inside the same minute bucket.
+    advance_loop_for(&ctrl, Duration::from_secs(6)).await;
+    assert_eq!(delta_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(ui.update_count(), 1, "unchanged recovery pass must use quiet path, not finish_sync");
+    assert_eq!(ui.quiet_success_count(), 1);
+    assert_eq!(ui.quiet_update_count(), 1, "unchanged pass after an error must dispatch quiet update to clear error");
+
+    // Next unchanged poll 12 s later (still same minute, no error): 0 extra UI updates.
+    advance_loop_for(&ctrl, Duration::from_secs(12)).await;
+    assert!(ui.quiet_success_count() >= 2);
+    assert_eq!(ui.quiet_update_count(), 1, "subsequent clean poll stays quiet");
+
+    // Simulate stale offline state inside the same minute -> next unchanged pass heals offline.
+    ui.set_offline(true);
+    advance_loop_for(&ctrl, Duration::from_secs(12)).await;
+    assert_eq!(ui.quiet_update_count(), 2, "unchanged pass while offline must dispatch quiet update to heal reachability");
+    assert!(!ui.offline.load(Ordering::Acquire));
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn synclabel_shared_child_and_doorbell_ring_record_quiet_success() {
+    tokio::time::pause();
+    let server = MockServer::start().await;
+    let base = server.uri();
+    mount_dual_resource_token_endpoint(&server, 3600, None).await;
+
+    let parent_deltas = Arc::new(AtomicUsize::new(0));
+    let child_deltas = Arc::new(AtomicUsize::new(0));
+    {
+        struct EmptyDelta(String, String, Arc<AtomicUsize>);
+        impl Respond for EmptyDelta {
+            fn respond(&self, _: &Request) -> ResponseTemplate {
+                let n = self.2.fetch_add(1, Ordering::SeqCst) + 1;
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "value": [],
+                    "@odata.deltaLink": format!("{}{}?$deltatoken=dt-{n}", self.0, self.1)
+                }))
+            }
+        }
+        Mock::given(method("GET"))
+            .and(path("/me/mailFolders/AQMkAInbox/messages/delta"))
+            .respond_with(EmptyDelta(base.clone(), "/me/mailFolders/AQMkAInbox/messages/delta".into(), parent_deltas.clone()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/users/support%40northwind.example/mailFolders/AQMkAInbox/messages/delta"))
+            .respond_with(EmptyDelta(
+                base.clone(),
+                "/users/support%40northwind.example/mailFolders/AQMkAInbox/messages/delta".into(),
+                child_deltas.clone(),
+            ))
+            .mount(&server)
+            .await;
+    }
+
+    let (_dir, open_store) = temp_store_opener();
+    let parent = Account {
+        id: AccountId::new("g-synclabel-parent"),
+        provider: ProviderKind::Graph,
+        email: "alex@northwind.example".into(),
+        display_name: Some("Alex Rivera".into()),
+        color: 0,
+        imap: None,
+        aliases: vec![],
+        parent: None,
+        send_mode: pm_core::SendMode::Unknown,
+    };
+    let child = Account {
+        id: AccountId::new("g-synclabel-child"),
+        provider: ProviderKind::Graph,
+        email: "support@northwind.example".into(),
+        display_name: Some("Support".into()),
+        color: 1,
+        imap: None,
+        aliases: vec![],
+        parent: Some(parent.id.clone()),
+        send_mode: pm_core::SendMode::SendAs,
+    };
+    seed_graph_folders(&open_store().unwrap(), &parent, &base, false);
+    {
+        let store = open_store().unwrap();
+        store.upsert_account(&child).unwrap();
+        let inbox = Mailbox {
+            id: MailboxId::for_remote(&child.id, "AQMkAInbox"),
+            account: child.id.clone(),
+            name: "Inbox".into(),
+            remote_name: "AQMkAInbox".into(),
+            role: MailboxRole::Inbox,
+            uid_validity: None,
+            unread: 0,
+            total: 0,
+        };
+        store.upsert_mailbox(&inbox).unwrap();
+        let tok = format!("{base}/users/support%40northwind.example/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-0");
+        store.set_sync_token(&inbox.id, Some(&tok)).unwrap();
+        store.set_backfill_done(&inbox.id, true).unwrap();
+    }
+
+    let secrets: pm_crypto::keychain::Shared = Arc::new(Memory::new());
+    secrets.set(&parent.credential_service(), &parent.email, b"rt-0", Scope::Device).unwrap();
+    pm_sync::invalidate_token_source(&parent.id);
+    let token_url = format!("{base}/token");
+    let parent_tokens =
+        pm_sync::token_source_with_url_and_client(&parent, &secrets, &token_url, &pm_sync::graph::oauth::scopes(true), test_http_client())
+            .unwrap();
+
+    let t0 = tokio::time::Instant::now();
+    let start_unix: i64 = 1_796_655_660;
+    let clock = Arc::new(move || start_unix + tokio::time::Instant::now().duration_since(t0).as_secs() as i64);
+
+    // Part 1: Shared child unchanged Background pass records quiet success and persists LAST_SYNC_AT.
+    let child_ui = TestUiSink::new();
+    let child_hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), true);
+    let child_ctrl = AccountControl::new();
+    let c_id = child.id.clone();
+    let c_email = child.email.clone();
+    let c_base = base.clone();
+    let c_toks = parent_tokens.clone();
+    let child_env = AccountLoopEnv {
+        open_store: open_store.clone(),
+        provider_factory: Arc::new(move || {
+            let g = GraphProvider::new(c_id.clone(), c_toks.clone(), test_http_client()).with_base(c_base.clone()).for_mailbox(&c_email)?;
+            Ok(AccountProvider::Graph(Arc::new(g)))
+        }),
+        doorbell_factory: None,
+        hub: child_hub,
+        ui: child_ui.clone(),
+        backfill_paused: Arc::new(AtomicBool::new(false)),
+        backfill_resume: Arc::new(tokio::sync::Notify::new()),
+        run_initial_pass: true,
+        spawn_backfill: false,
+        now_unix: clock.clone(),
+        shared_graph_sem: Some(Arc::new(tokio::sync::Semaphore::new(4))),
+        shared_first_sync_sem: Some(Arc::new(tokio::sync::Semaphore::new(2))),
+        shared_backfill_sem: Some(Arc::new(tokio::sync::Semaphore::new(1))),
+        initial_stagger: Duration::ZERO,
+        prefetch_sem: None,
+    };
+    let c_task = tokio::spawn(run_account_loop(child.clone(), SyncReason::Background, child_env, child_ctrl.clone()));
+    let _ = child_ctrl.wait_parked().await;
+    assert_eq!(child_deltas.load(Ordering::SeqCst), 1);
+    assert_eq!(child_ui.update_count(), 0);
+    assert_eq!(child_ui.quiet_success_count(), 1);
+    assert_eq!(child_ui.quiet_update_count(), 1);
+    assert_eq!(child_ui.quiet_successes.lock().unwrap()[0].0, child.id);
+    assert_eq!(crate::worker::read_persisted_last_sync(&open_store().unwrap()), Some(start_unix));
+    c_task.abort();
+
+    // Part 2: Doorbell ring returning an empty delta records quiet success once, and its 2 s retry stays quiet.
+    open_store().unwrap().delete_kv(crate::account::keys::LAST_SYNC_AT).unwrap();
+    let fake = FakeImap::new();
+    let parent_ui = TestUiSink::new();
+    let parent_hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), true);
+    let parent_ctrl = AccountControl::new();
+    let _p_guard = spawn_io_clock_guard(&parent_ctrl);
+    let p_id = parent.id.clone();
+    let p_email = parent.email.clone();
+    let p_base = base.clone();
+    let p_toks = parent_tokens.clone();
+    let p_fake = fake.clone();
+    let parent_env = AccountLoopEnv {
+        open_store: open_store.clone(),
+        provider_factory: Arc::new(move || {
+            Ok(AccountProvider::Graph(Arc::new(
+                GraphProvider::new(p_id.clone(), p_toks.clone(), test_http_client()).with_base(p_base.clone()),
+            )))
+        }),
+        doorbell_factory: Some(Arc::new(move |g| {
+            pm_sync::graph::doorbell::Doorbell::new(p_email.clone(), g.tokens().clone()).with_stream_factory(p_fake.stream_factory())
+        })),
+        hub: parent_hub,
+        ui: parent_ui.clone(),
+        backfill_paused: Arc::new(AtomicBool::new(false)),
+        backfill_resume: Arc::new(tokio::sync::Notify::new()),
+        run_initial_pass: false,
+        spawn_backfill: false,
+        now_unix: clock,
+        shared_graph_sem: None,
+        shared_first_sync_sem: None,
+        shared_backfill_sem: None,
+        initial_stagger: Duration::ZERO,
+        prefetch_sem: None,
+    };
+    let p_task = tokio::spawn(run_account_loop(parent.clone(), SyncReason::Background, parent_env, parent_ctrl.clone()));
+    let ((lseq, _), _) = parent_ctrl.wait_all_parked().await;
+    assert_eq!(parent_ui.quiet_success_count(), 0);
+
+    fake.inject_exists(1);
+    let _ = parent_ctrl.wait_parked_after(lseq).await;
+    let _ = parent_ctrl.wait_all_parked().await;
+    assert_eq!(parent_deltas.load(Ordering::SeqCst), 1, "doorbell ring delta");
+    assert_eq!(parent_ui.update_count(), 0);
+    assert_eq!(parent_ui.quiet_success_count(), 1);
+    assert_eq!(parent_ui.quiet_update_count(), 1, "first unchanged doorbell ring sets last_sync");
+    let ts_after_ring = crate::worker::read_persisted_last_sync(&open_store().unwrap()).expect("doorbell ring persists LAST_SYNC_AT");
+
+    // The 2 s empty-delta ring retry also succeeds quietly without an extra UI update or kv write.
+    advance_doorbell_loop_for(&parent_ctrl, Duration::from_secs(2)).await;
+    assert_eq!(parent_deltas.load(Ordering::SeqCst), 2, "single 2 s ring retry");
+    assert_eq!(parent_ui.update_count(), 0);
+    assert_eq!(parent_ui.quiet_success_count(), 2);
+    assert_eq!(parent_ui.quiet_update_count(), 1, "2 s retry inside same minute must not emit extra UI update");
+    assert_eq!(crate::worker::read_persisted_last_sync(&open_store().unwrap()), Some(ts_after_ring));
+
+    p_task.abort();
+    pm_sync::invalidate_token_source(&parent.id);
+}
+
+#[tokio::test]
+async fn synclabel_targets_empty_only_records_success_after_network_call() {
+    struct EmptyFolderProvider;
+    #[async_trait::async_trait]
+    impl pm_sync::Provider for EmptyFolderProvider {
+        async fn verify(&self) -> pm_sync::Result<()> {
+            Ok(())
+        }
+        async fn list_mailboxes(&self) -> pm_sync::Result<Vec<Mailbox>> {
+            Ok(Vec::new())
+        }
+        async fn fetch_recent(&self, _: &Mailbox, _: u32) -> pm_sync::Result<pm_sync::FetchBatch> {
+            unreachable!()
+        }
+        async fn fetch_raw(&self, _: &MessageMeta) -> pm_sync::Result<Vec<u8>> {
+            unreachable!()
+        }
+        async fn send(&self, _: &pm_sync::Outgoing) -> pm_sync::Result<String> {
+            unreachable!()
+        }
+        async fn sync_deltas(&self, _: &[pm_sync::DeltaRequest], _: u32) -> pm_sync::Result<Vec<pm_sync::Delta>> {
+            unreachable!()
+        }
+        async fn backfill(&self, _: &pm_sync::DeltaRequest, _: u32) -> pm_sync::Result<pm_sync::Delta> {
+            unreachable!()
+        }
+        async fn apply(&self, _: &[pm_store::Op]) -> Vec<pm_sync::Result<pm_sync::Applied>> {
+            unreachable!()
+        }
+    }
+
+    let (_dir, open_store) = temp_store_opener();
+    let account = graph_account();
+    let now_unix: i64 = 1_796_500_000;
+    let ui = TestUiSink::new();
+    let hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), true);
+    let env = AccountLoopEnv {
+        open_store: open_store.clone(),
+        provider_factory: Arc::new(|| Err(pm_sync::Error::Other("unused".into()))),
+        doorbell_factory: None,
+        hub,
+        ui: ui.clone(),
+        backfill_paused: Arc::new(AtomicBool::new(false)),
+        backfill_resume: Arc::new(tokio::sync::Notify::new()),
+        run_initial_pass: false,
+        spawn_backfill: false,
+        now_unix: Arc::new(move || now_unix),
+        shared_graph_sem: None,
+        shared_first_sync_sem: None,
+        shared_backfill_sem: None,
+        initial_stagger: Duration::ZERO,
+        prefetch_sem: None,
+    };
+    let gate = tokio::sync::Mutex::new(());
+
+    // 1. SlowTier on an inbox-only cache makes no network calls: must not record quiet success or write kv.
+    let inbox_only = Mailbox {
+        id: MailboxId::for_remote(&account.id, "AQMkAInbox"),
+        account: account.id.clone(),
+        name: "Inbox".into(),
+        remote_name: "AQMkAInbox".into(),
+        role: MailboxRole::Inbox,
+        uid_validity: None,
+        unread: 0,
+        total: 0,
+    };
+    let mut state = AccountLoopState { cached_mailboxes: vec![inbox_only], ..Default::default() };
+    run_sync_pass(&account, &EmptyFolderProvider, PassKind::SlowTier, SyncReason::Background, &mut state, &env, &gate).await.unwrap();
+    assert_eq!(ui.quiet_success_count(), 0, "no-op SlowTier with 0 targets must not fake sync success");
+    assert_eq!(crate::worker::read_persisted_last_sync(&open_store().unwrap()), None);
+
+    // 2. WithFolderList hits list_mailboxes() and succeeds with 0 folders: must record quiet success + persist kv.
+    open_store().unwrap().upsert_account(&account).unwrap();
+    let mut empty_state = AccountLoopState::default();
+    run_sync_pass(&account, &EmptyFolderProvider, PassKind::WithFolderList, SyncReason::Background, &mut empty_state, &env, &gate)
+        .await
+        .unwrap();
+    assert_eq!(ui.update_count(), 0);
+    assert_eq!(ui.quiet_success_count(), 1);
+    assert_eq!(ui.quiet_update_count(), 1);
+    assert_eq!(crate::worker::read_persisted_last_sync(&open_store().unwrap()), Some(now_unix));
 }

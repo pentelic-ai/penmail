@@ -35,6 +35,8 @@ const SEALED_BODY_OVERHEAD: u64 = 64;
 const FOCUS_KICK_DEBOUNCE: Duration = Duration::from_secs(5);
 /// Maximum time between persisting rotating Graph deltaLinks on empty deltas.
 const LAZY_TOKEN_PERSIST_INTERVAL: Duration = Duration::from_secs(300);
+/// Minimum interval between persisting `LAST_SYNC_AT` in the local `kv` table.
+const LAST_SYNC_PERSIST_INTERVAL_SECS: i64 = 60;
 /// Maximum time to wait for a satisfied network path after wake before kicking push channels.
 const WAKE_ONLINE_WAIT: Duration = Duration::from_secs(10);
 /// Delay before running a Sent-folder delta after sending a message.
@@ -404,6 +406,7 @@ pub(crate) struct ActivityHub {
     loops: Mutex<HashMap<AccountId, Arc<AccountControl>>>,
     os_online: Arc<AtomicBool>,
     online_tx: tokio::sync::watch::Sender<bool>,
+    last_sync_persisted_at: Mutex<Option<i64>>,
 }
 
 impl ActivityHub {
@@ -421,6 +424,7 @@ impl ActivityHub {
             loops: Mutex::new(HashMap::new()),
             os_online,
             online_tx,
+            last_sync_persisted_at: Mutex::new(None),
         })
     }
 
@@ -488,6 +492,44 @@ impl ActivityHub {
                 false
             }
         });
+    }
+
+    /// Seeds the persisted last-sync timestamp loaded at launch so rapid relaunches do not
+    /// redundantly rewrite `kv` inside the same 60 s window.
+    pub(crate) fn seed_last_sync_persisted(&self, ts: Option<i64>) {
+        let mut last = self.last_sync_persisted_at.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_none() {
+            *last = ts.filter(|&v| v > 0);
+        }
+    }
+
+    /// Clears the persisted last-sync throttle state (e.g. on sign-out).
+    pub(crate) fn clear_last_sync_persisted(&self) {
+        *self.last_sync_persisted_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Claims permission to persist `now_unix` to `kv` if at least 60 s have elapsed since the
+    /// last write across all accounts.
+    pub(crate) fn claim_last_sync_persist(&self, now_unix: i64) -> bool {
+        if now_unix <= 0 {
+            return false;
+        }
+        let mut last = self.last_sync_persisted_at.lock().unwrap_or_else(|e| e.into_inner());
+        let due = last.is_none_or(|prev| now_unix.saturating_sub(prev) >= LAST_SYNC_PERSIST_INTERVAL_SECS);
+        if due {
+            *last = Some(now_unix);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Rolls back a failed persist claim when `last_sync_persisted_at` still matches `ts`.
+    pub(crate) fn clear_last_sync_persist_if(&self, ts: i64) {
+        let mut last = self.last_sync_persisted_at.lock().unwrap_or_else(|e| e.into_inner());
+        if *last == Some(ts) {
+            *last = None;
+        }
     }
 
     pub(crate) fn refresh_power(&self) {
@@ -624,6 +666,122 @@ impl AccountProvider {
     }
 }
 
+/// Reads the device-local last successful sync timestamp (Unix seconds) from `kv`.
+pub(crate) fn read_persisted_last_sync(store: &Store) -> Option<i64> {
+    store.kv(crate::account::keys::LAST_SYNC_AT).ok().flatten()?.parse::<i64>().ok().filter(|&ts| ts > 0)
+}
+
+/// Converts a positive Unix-seconds timestamp into `SystemTime`.
+pub(crate) fn system_time_from_unix(ts: i64) -> Option<std::time::SystemTime> {
+    if ts <= 0 {
+        return None;
+    }
+    Some(std::time::UNIX_EPOCH + Duration::from_secs(ts as u64))
+}
+
+/// Reads the persisted last successful sync timestamp for boot when at least one mailbox exists.
+pub(crate) fn load_boot_last_sync(store: &Store, has_accounts: bool) -> Option<i64> {
+    if !has_accounts {
+        return None;
+    }
+    read_persisted_last_sync(store)
+}
+
+/// Applies a boot-restored last-sync timestamp to `AppState` before the first network pass.
+pub(crate) fn apply_boot_last_sync(s: &mut AppState, unix_secs: Option<i64>) {
+    if let Some(ts) = unix_secs.and_then(system_time_from_unix) {
+        s.last_sync = Some(ts);
+    }
+}
+
+/// Test helper mirroring `launch()`'s cached-store restore of `last_sync`.
+#[cfg(test)]
+pub(crate) fn restore_boot_last_sync(s: &mut AppState, store: &Store, has_accounts: bool) -> Option<i64> {
+    let ts = load_boot_last_sync(store, has_accounts);
+    apply_boot_last_sync(s, ts);
+    ts
+}
+
+/// Tracks sync status already visible on the UI thread so unchanged `Background` passes only
+/// dispatch `AppHandle::update` when something visible changes: the label's minute bucket, an
+/// account error being cleared, or stale offline state healing to online.
+#[derive(Default)]
+pub(crate) struct QuietSyncGate {
+    inner: Mutex<QuietSyncGateState>,
+}
+
+#[derive(Default)]
+struct QuietSyncGateState {
+    last_ui_sync: Option<i64>,
+    errored_accounts: HashSet<AccountId>,
+    ui_offline: bool,
+}
+
+impl QuietSyncGate {
+    /// Seeds the last successful sync timestamp loaded at startup.
+    pub(crate) fn seed_last_sync(&self, unix_secs: Option<i64>) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.last_ui_sync.is_none() {
+            g.last_ui_sync = unix_secs.filter(|&ts| ts > 0);
+        }
+    }
+
+    /// Resets tracked UI sync state (e.g. on sign-out).
+    pub(crate) fn clear(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.last_ui_sync = None;
+        g.errored_accounts.clear();
+        g.ui_offline = false;
+    }
+
+    /// Notes that a full sync-success UI update was queued for `id`.
+    pub(crate) fn record_full_success(&self, id: &AccountId, now_unix: i64) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if now_unix > 0 {
+            g.last_ui_sync = Some(g.last_ui_sync.map_or(now_unix, |prev| prev.max(now_unix)));
+        }
+        g.errored_accounts.remove(id);
+        g.ui_offline = false;
+    }
+
+    /// Notes that an account error was queued on the UI thread for `id`.
+    pub(crate) fn note_error(&self, id: &AccountId) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.errored_accounts.insert(id.clone());
+    }
+
+    /// Clears a tracked account error after re-auth or account removal.
+    pub(crate) fn clear_error(&self, id: &AccountId) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.errored_accounts.remove(id);
+    }
+
+    /// Mirrors reachability updates queued to the UI thread.
+    pub(crate) fn set_online(&self, online: bool) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.ui_offline = !online;
+    }
+
+    /// Returns `true` if an unchanged `Background` pass for `id` at `now_unix` should dispatch a
+    /// quiet `AppHandle::update`, atomically advancing tracked state so concurrent passes stay
+    /// quiet.
+    pub(crate) fn take_quiet_update(&self, id: &AccountId, now_unix: i64, os_online: bool) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let bucket_changed =
+            crate::state::SyncLabelBucket::between_unix(g.last_ui_sync, now_unix) != crate::state::SyncLabelBucket::JustNow;
+        let error_cleared = g.errored_accounts.remove(id);
+        let offline_healing = g.ui_offline || !os_online;
+        if !bucket_changed && !error_cleared && !offline_healing {
+            return false;
+        }
+        if now_unix > 0 {
+            g.last_ui_sync = Some(now_unix);
+        }
+        g.ui_offline = false;
+        true
+    }
+}
+
 /// Abstracts UI updates from the account loop so production calls `AppHandle::update` and tests
 /// can count empty-delta updates and inspect fresh notifications without a Rune window.
 pub(crate) trait SyncUiSink: Send + Sync {
@@ -636,6 +794,10 @@ pub(crate) trait SyncUiSink: Send + Sync {
         fresh_inbox: Vec<pm_core::MessageMeta>,
         ruled: usize,
     );
+    /// Quietly records a successful unchanged `Background` pass without starting or finishing
+    /// sync indicators or bumping the list version. Dispatches a UI update only when the label's
+    /// minute bucket changes, an error on `id` is cleared, or stale offline state heals.
+    fn record_quiet_success(&self, id: &AccountId, now_unix: i64);
     fn record_sync_error(&self, account: &Account, err: &pm_sync::Error, retry_secs: Option<u64>);
     fn backfill_reloaded(&self);
     fn backfill_finished(&self, id: &AccountId, reason: state::SyncReason);
@@ -663,6 +825,7 @@ impl SyncUiSink for ProdUiSink {
         fresh_inbox: Vec<pm_core::MessageMeta>,
         ruled: usize,
     ) {
+        self.ctx.sync_ui_gate.record_full_success(&account.id, crate::compose::now());
         if changed || ruled > 0 || reason == state::SyncReason::Initial {
             self.ctx.notify_write();
         }
@@ -712,9 +875,31 @@ impl SyncUiSink for ProdUiSink {
         }
     }
 
+    fn record_quiet_success(&self, id: &AccountId, now_unix: i64) {
+        if !self.ctx.sync_ui_gate.take_quiet_update(id, now_unix, self.ctx.is_os_online()) {
+            return;
+        }
+        let done_id = id.clone();
+        let c_heal = self.ctx.clone();
+        self.ctx.handle.update(move |s, tx| {
+            tx.instant();
+            if s.record_sync_success(&done_id) {
+                c_heal.activity.set_os_online(true);
+                let c_spawn = c_heal.clone();
+                c_heal.rt.spawn(async move { flush_on_reconnect(&c_spawn).await });
+            }
+        });
+    }
+
     fn record_sync_error(&self, account: &Account, err: &pm_sync::Error, retry_secs: Option<u64>) {
         let acct = account.clone();
         let msg = err.classify();
+        self.ctx.sync_ui_gate.note_error(&account.id);
+        if matches!(msg, pm_sync::ErrorKind::Auth { .. })
+            && let Some(parent_id) = &account.parent
+        {
+            self.ctx.sync_ui_gate.note_error(parent_id);
+        }
         let err_for_ui = recreate_error_for_ui(err, msg);
         self.ctx.handle.update(move |s, _| s.record_sync_error_with_retry(&acct, &err_for_ui, retry_secs));
     }
@@ -906,6 +1091,8 @@ pub struct Ctx {
     shared_probe_seq: AtomicU64,
     /// Serializes background body prefetch across accounts so the 25 MiB total body cap cannot race.
     prefetch_sem: Arc<tokio::sync::Semaphore>,
+    /// Gates quiet background sync UI updates so unchanged passes emit no unnecessary frames.
+    sync_ui_gate: QuietSyncGate,
 }
 
 impl Ctx {
@@ -1138,6 +1325,7 @@ fn start_background(handle: AppHandle<AppState>) {
         allow_shared_oauth: OAuthSlot::default(),
         shared_probe_seq: AtomicU64::new(0),
         prefetch_sem: Arc::new(tokio::sync::Semaphore::new(1)),
+        sync_ui_gate: QuietSyncGate::default(),
     });
     if CTX.set(ctx.clone()).is_err() {
         return;
@@ -1485,6 +1673,7 @@ struct LaunchBoot {
     accounts: Vec<(Account, state::SyncReason)>,
     shared_parents: BTreeMap<AccountId, SharedParentMeta>,
     shared_collapsed: BTreeMap<AccountId, bool>,
+    last_sync: Option<i64>,
 }
 
 /// Classification of the background `/v1/me` check run after local-first launch.
@@ -1625,10 +1814,11 @@ fn spawn_crash_upload(ctx: &Arc<Ctx>, crash_opt_in: bool) {
 async fn launch(ctx: Arc<Ctx>) {
     if offline_dev() {
         let store_ctx = ctx.clone();
-        let (accounts, shared_parents, shared_collapsed) = tokio::task::spawn_blocking(move || {
-            let Some(s) = open_store(&store_ctx) else { return (Vec::new(), BTreeMap::new(), BTreeMap::new()) };
+        let (accounts, shared_parents, shared_collapsed, last_sync) = tokio::task::spawn_blocking(move || {
+            let Some(s) = open_store(&store_ctx) else { return (Vec::new(), BTreeMap::new(), BTreeMap::new(), None) };
             let raw_accounts = s.accounts().unwrap_or_default();
             let (parents, collapsed) = load_shared_meta(&s, &raw_accounts);
+            let last_sync = load_boot_last_sync(&s, !raw_accounts.is_empty());
             let accounts: Vec<(Account, state::SyncReason)> = raw_accounts
                 .into_iter()
                 .map(|a| {
@@ -1636,10 +1826,12 @@ async fn launch(ctx: Arc<Ctx>) {
                     (a, reason)
                 })
                 .collect();
-            (accounts, parents, collapsed)
+            (accounts, parents, collapsed, last_sync)
         })
         .await
         .unwrap_or_default();
+        ctx.activity.seed_last_sync_persisted(last_sync);
+        ctx.sync_ui_gate.seed_last_sync(last_sync);
         rune::marks::mark("penmail.launch.boot_read");
         let ui_accounts: Vec<Account> = accounts.iter().map(|(a, _)| a.clone()).collect();
         ctx.handle.update_urgent(move |s, _| {
@@ -1647,6 +1839,7 @@ async fn launch(ctx: Arc<Ctx>) {
             s.bump_list_version();
             s.shared.parents = shared_parents;
             s.shared.sidebar_collapsed = shared_collapsed;
+            apply_boot_last_sync(s, last_sync);
             s.phase = Phase::Inbox;
             s.request_snapshot(crate::store_service::Scope::ALL);
             rune::marks::mark("penmail.inbox.state");
@@ -1714,9 +1907,10 @@ async fn launch(ctx: Arc<Ctx>) {
         });
         let cached_me = s.kv_json::<crate::account::CachedMe>(crate::account::keys::ME).ok().flatten();
         let onboarding = Some(crate::onboarding::Saved::read(&s));
-        let (accounts, shared_parents, shared_collapsed) = if has_session {
+        let (accounts, shared_parents, shared_collapsed, last_sync) = if has_session {
             let raw_accounts = s.accounts().unwrap_or_default();
             let (parents, collapsed) = load_shared_meta(&s, &raw_accounts);
+            let last_sync = load_boot_last_sync(&s, !raw_accounts.is_empty());
             let accounts: Vec<(Account, state::SyncReason)> = raw_accounts
                 .into_iter()
                 .map(|a| {
@@ -1724,11 +1918,11 @@ async fn launch(ctx: Arc<Ctx>) {
                     (a, reason)
                 })
                 .collect();
-            (accounts, parents, collapsed)
+            (accounts, parents, collapsed, last_sync)
         } else {
-            (Vec::new(), BTreeMap::new(), BTreeMap::new())
+            (Vec::new(), BTreeMap::new(), BTreeMap::new(), None)
         };
-        LaunchBoot { has_session, prefs, cached_me, onboarding, accounts, shared_parents, shared_collapsed }
+        LaunchBoot { has_session, prefs, cached_me, onboarding, accounts, shared_parents, shared_collapsed, last_sync }
     })
     .await
     .unwrap_or_default();
@@ -1749,6 +1943,9 @@ async fn launch(ctx: Arc<Ctx>) {
         let ui_accounts: Vec<Account> = boot.accounts.iter().map(|(a, _)| a.clone()).collect();
         let shared_parents = boot.shared_parents;
         let shared_collapsed = boot.shared_collapsed;
+        let last_sync = boot.last_sync;
+        ctx.activity.seed_last_sync_persisted(last_sync);
+        ctx.sync_ui_gate.seed_last_sync(last_sync);
         ctx.handle.update_urgent(move |s, tx| {
             if let Some(p) = prefs {
                 apply_loaded_prefs(s, tx, p, saved_appearance);
@@ -1763,6 +1960,7 @@ async fn launch(ctx: Arc<Ctx>) {
             s.bump_list_version();
             s.shared.parents = shared_parents;
             s.shared.sidebar_collapsed = shared_collapsed;
+            apply_boot_last_sync(s, last_sync);
             s.phase = Phase::Inbox;
             if let Some(saved) = &onboarding {
                 crate::onboarding::apply(s, saved);
@@ -2459,8 +2657,10 @@ pub fn remove_account(id: AccountId, revoke_google: bool) {
         .await
         .unwrap_or((None, Vec::new(), None));
 
+        c.sync_ui_gate.clear_error(&id);
         for cid in &child_ids {
             c.activity.remove_loop(cid);
+            c.sync_ui_gate.clear_error(cid);
             pm_sync::invalidate_folder_cache(cid);
         }
 
@@ -2871,13 +3071,17 @@ pub fn sign_out() {
             open_store(&c2).map(|s| {
                 let _ = s.delete_kv(crate::account::keys::ME);
                 let _ = s.delete_kv(crate::account::keys::LAST_PING_DAY);
+                let _ = s.delete_kv(crate::account::keys::LAST_SYNC_AT);
                 let _ = s.delete_kv(crate::vault::keys::LOCAL);
             })
         })
         .await;
+        c.activity.clear_last_sync_persisted();
+        c.sync_ui_gate.clear();
         c.handle.update(|s, _| {
             s.me = None;
             s.offline = None;
+            s.last_sync = None;
             s.plan_refresh = Default::default();
             s.vault = crate::encryption::Vault::Unknown;
             s.approval = None;
@@ -3844,6 +4048,7 @@ fn run_browser_oauth(provider: OAuthProvider, seq: u64, slot: OAuthSlotKind, mod
                 c.notify_write();
                 let id = account.id.clone();
                 if is_reauth {
+                    c.sync_ui_gate.clear_error(&id);
                     c.handle.update(move |s, _| {
                         if let Some(meta) = shared_meta {
                             s.shared.parents.insert(id.clone(), meta);
@@ -5262,8 +5467,18 @@ async fn run_sync_pass_with_ring(
 
         let targets = select_targets(account, &loop_state.cached_mailboxes, &kind);
         if targets.is_empty() {
-            if reason != state::SyncReason::Background || loop_state.had_error || folders_changed {
+            drop(_graph_permit);
+            drop(_gate);
+            if listed {
                 loop_state.had_error = false;
+                let now_unix = (env.now_unix)();
+                persist_last_sync_if_due(env, now_unix).await;
+                if reason != state::SyncReason::Background || folders_changed {
+                    env.ui.finish_sync(account, reason, folders_changed, Vec::new(), 0);
+                } else {
+                    env.ui.record_quiet_success(&account.id, now_unix);
+                }
+            } else if reason != state::SyncReason::Background {
                 env.ui.finish_sync(account, reason, folders_changed, Vec::new(), 0);
             }
             return Ok(folders_changed);
@@ -5341,10 +5556,11 @@ async fn run_sync_pass_with_ring(
     }
 
     let any_changed = !writable.is_empty() || folders_changed;
+    let now_unix = (env.now_unix)();
     let (ruled, fresh_inbox) = if !writable.is_empty() || !lazy_tokens.is_empty() {
         let open = env.open_store.clone();
         let a2 = account.clone();
-        let now_unix = (env.now_unix)();
+        let hub_persist = env.hub.clone();
         tokio::task::spawn_blocking(move || -> pm_sync::Result<(usize, Vec<pm_core::MessageMeta>)> {
             let mut store = open().ok_or_else(|| pm_sync::Error::Other("couldn't open the local store".into()))?;
             for (mb_id, tok) in lazy_tokens {
@@ -5360,11 +5576,17 @@ async fn run_sync_pass_with_ring(
                     all_fresh.extend(fresh);
                 }
             }
+            if hub_persist.claim_last_sync_persist(now_unix)
+                && store.set_kv(crate::account::keys::LAST_SYNC_AT, &now_unix.to_string()).is_err()
+            {
+                hub_persist.clear_last_sync_persist_if(now_unix);
+            }
             Ok((ruled, all_fresh))
         })
         .await
         .map_err(|e| pm_sync::Error::Other(e.to_string()))??
     } else {
+        persist_last_sync_if_due(env, now_unix).await;
         (0, Vec::new())
     };
 
@@ -5378,9 +5600,11 @@ async fn run_sync_pass_with_ring(
         crate::latency::record_delta_returned(&account.id, &fresh_inbox, from_ring);
     }
 
-    if any_changed || reason != state::SyncReason::Background || loop_state.had_error {
-        loop_state.had_error = false;
+    loop_state.had_error = false;
+    if any_changed || reason != state::SyncReason::Background {
         env.ui.finish_sync(account, reason, any_changed, fresh_inbox, ruled);
+    } else {
+        env.ui.record_quiet_success(&account.id, now_unix);
     }
     // Release the shared first-sync slot before background body prefetch so other shared mailboxes
     // are not held up waiting for body caching.
@@ -5416,6 +5640,22 @@ async fn run_sync_pass_with_ring(
     }
 
     Ok(any_changed)
+}
+
+/// Persists `LAST_SYNC_AT` in `kv` at most once per minute across all accounts.
+async fn persist_last_sync_if_due(env: &AccountLoopEnv, now_unix: i64) {
+    if !env.hub.claim_last_sync_persist(now_unix) {
+        return;
+    }
+    let open = env.open_store.clone();
+    let hub = env.hub.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let ok = open().is_some_and(|store| store.set_kv(crate::account::keys::LAST_SYNC_AT, &now_unix.to_string()).is_ok());
+        if !ok {
+            hub.clear_last_sync_persist_if(now_unix);
+        }
+    })
+    .await;
 }
 
 /// Runs a one-shot sync pass outside an account loop (fallback when an account has no active loop).
@@ -6017,11 +6257,15 @@ async fn send_now(ctx: &Arc<Ctx>, d: pm_core::Draft) {
                 if let Some(mut s) = open_store(&c) {
                     let _ = s.record_contacts_sent(&acct, &recipients, now);
                     let _ = s.delete_draft(&id);
+                    if c.activity.claim_last_sync_persist(now) && s.set_kv(crate::account::keys::LAST_SYNC_AT, &now.to_string()).is_err() {
+                        c.activity.clear_last_sync_persist_if(now);
+                    }
                     c.notify_write();
                 }
             })
             .await;
             let acct_done = d.account.clone();
+            ctx.sync_ui_gate.record_full_success(&acct_done, now);
             let c_heal = ctx.clone();
             ctx.handle.update(move |s, _| {
                 s.sys.clear_send_retry(&d.id);
@@ -6103,6 +6347,9 @@ async fn send_now(ctx: &Arc<Ctx>, d: pm_core::Draft) {
                     let aid = d.account.clone();
                     let account =
                         tokio::task::spawn_blocking(move || open_store(&c2).and_then(|s| s.account(&aid).ok())).await.ok().flatten();
+                    if let Some(a) = account.as_ref() {
+                        ctx.sync_ui_gate.note_error(&a.id);
+                    }
                     ctx.handle.update(move |s, _| {
                         if let Some(a) = account.as_ref() {
                             s.record_sync_error(a, &e);
@@ -6157,6 +6404,9 @@ async fn send_now(ctx: &Arc<Ctx>, d: pm_core::Draft) {
                     let aid = d.account.clone();
                     let account =
                         tokio::task::spawn_blocking(move || open_store(&c2).and_then(|s| s.account(&aid).ok())).await.ok().flatten();
+                    if let Some(a) = account.as_ref() {
+                        ctx.sync_ui_gate.note_error(&a.id);
+                    }
                     let recipient = d.to.clone();
                     ctx.handle.update(move |s, _| {
                         s.sys.clear_send_retry(&d.id);
@@ -6234,6 +6484,7 @@ async fn reachability_monitor(ctx: Arc<Ctx>) {
         };
         let online = ev.is_online();
         ctx.activity.handle_path_event(ev);
+        ctx.sync_ui_gate.set_online(online);
         let c_flush = ctx.clone();
         ctx.handle.update(move |s, _| {
             if s.apply_reachability(online) {
@@ -6317,6 +6568,7 @@ pub fn reauth_imap(account: Account, password: String) {
         match res {
             Ok(()) => {
                 let id = account.id.clone();
+                c.sync_ui_gate.clear_error(&id);
                 c.handle.update(move |s, _| s.reauth_succeeded(&id));
                 c.outbox.notify_one();
                 spawn_account_after_auth(&c, account).await;
@@ -6353,6 +6605,7 @@ pub fn reauth_resend(account: Account, key: String) {
         match res {
             Ok(()) => {
                 let id = account.id.clone();
+                c.sync_ui_gate.clear_error(&id);
                 c.handle.update(move |s, _| s.reauth_succeeded(&id));
                 c.outbox.notify_one();
                 spawn_account_after_auth(&c, account).await;
