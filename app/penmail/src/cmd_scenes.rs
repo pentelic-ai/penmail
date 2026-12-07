@@ -47,6 +47,8 @@ fn eight_accounts() -> (Vec<Account>, Vec<(AccountId, u32)>) {
             color,
             imap: host.map(|h| imap_settings(h, email)),
             aliases: vec![],
+            parent: None,
+            send_mode: pm_core::SendMode::Unknown,
         });
         unread.push((aid, n_unread));
     }

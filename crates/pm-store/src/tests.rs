@@ -16,6 +16,8 @@ fn account(id: &str, email: &str) -> Account {
             username: email.into(),
         }),
         aliases: vec![],
+        parent: None,
+        send_mode: SendMode::Unknown,
     }
 }
 
@@ -715,6 +717,8 @@ fn attachments_are_encrypted_on_disk_and_cleaned_up() {
         color: 0,
         imap: None,
         aliases: vec![],
+        parent: None,
+        send_mode: SendMode::Unknown,
     };
     s.upsert_account(&a).unwrap();
     let mb = Mailbox {
@@ -1038,6 +1042,8 @@ fn outbox_defer_requeue_contacts_and_cache_trim() {
         color: 0,
         imap: None,
         aliases: vec![],
+        parent: None,
+        send_mode: SendMode::Unknown,
     };
     s.upsert_account(&acc).unwrap();
     let mb = Mailbox {
@@ -1669,4 +1675,265 @@ fn adaptive_fts_search_matches_high_and_low_cardinality_and_bodies() {
     let body_hits = s.search_query_at(&q_body, 1_700_100_000, 50).unwrap();
     assert_eq!(body_hits.len(), 1);
     assert_eq!(body_hits[0].meta.id, target_id);
+}
+
+#[test]
+fn migration_11_adds_parent_and_send_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = StoreKey::from_bytes([10; 32]);
+    // Build a v9 database by applying migrations 0..9 only.
+    {
+        let conn = rusqlite::Connection::open(dir.path().join("penmail.db")).unwrap();
+        let hex: String = key.0.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        conn.pragma_update(None, "key", format!("x'{hex}'")).unwrap();
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;").unwrap();
+        for (i, sql) in MIGRATIONS.iter().take(9).enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.execute_batch(&format!("PRAGMA user_version = {}", i + 1)).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO accounts (id, provider, email, display_name, color, settings, position, created_at)
+             VALUES ('p1', 'graph', 'alex@northwind.example', 'Alex', 0, NULL, 0, 100)",
+            [],
+        )
+        .unwrap();
+    }
+    // Reopening via Store::open runs migrations 10 and 11 without losing existing accounts.
+    let s = Store::open(dir.path(), key).unwrap();
+    assert_eq!(s.schema_version().unwrap(), MIGRATIONS.len());
+    let accts = s.accounts().unwrap();
+    assert_eq!(accts.len(), 1);
+    assert_eq!(accts[0].id, AccountId::new("p1"));
+    assert_eq!(accts[0].parent, None);
+    assert_eq!(accts[0].send_mode, SendMode::Unknown);
+}
+
+#[test]
+fn child_accounts_round_trip_and_order_after_parent() {
+    let s = Store::open_in_memory().unwrap();
+    let p1 = Account {
+        id: AccountId::new("p1"),
+        provider: ProviderKind::Graph,
+        email: "alex@northwind.example".into(),
+        display_name: Some("Alex".into()),
+        color: 0,
+        imap: None,
+        aliases: vec![],
+        parent: None,
+        send_mode: SendMode::Unknown,
+    };
+    let p2 = Account {
+        id: AccountId::new("p2"),
+        provider: ProviderKind::Imap,
+        email: "alex@northwind.example".into(),
+        display_name: Some("Northwind".into()),
+        color: 1,
+        imap: None,
+        aliases: vec![],
+        parent: None,
+        send_mode: SendMode::Unknown,
+    };
+    let c1 = Account {
+        id: AccountId::new("c1"),
+        provider: ProviderKind::Graph,
+        email: "support@northwind.example".into(),
+        display_name: Some("Support".into()),
+        color: 2,
+        imap: None,
+        aliases: vec![],
+        parent: Some(p1.id.clone()),
+        send_mode: SendMode::SendAs,
+    };
+    let c2 = Account {
+        id: AccountId::new("c2"),
+        provider: ProviderKind::Graph,
+        email: "billing@northwind.example".into(),
+        display_name: Some("Billing".into()),
+        color: 3,
+        imap: None,
+        aliases: vec![],
+        parent: Some(p1.id.clone()),
+        send_mode: SendMode::OnBehalf,
+    };
+    s.upsert_account(&p1).unwrap();
+    s.upsert_account(&p2).unwrap();
+    s.upsert_account(&c1).unwrap();
+    s.upsert_account(&c2).unwrap();
+
+    let got = s.accounts().unwrap();
+    let ids: Vec<&str> = got.iter().map(|a| a.id.as_str()).collect();
+    // Children of p1 come right after p1, ahead of p2.
+    assert_eq!(ids, vec!["p1", "c1", "c2", "p2"]);
+    assert_eq!(got[1].parent, Some(p1.id.clone()));
+    assert_eq!(got[1].send_mode, SendMode::SendAs);
+    assert_eq!(got[2].send_mode, SendMode::OnBehalf);
+    assert!(got[1].is_shared());
+    assert_eq!(got[1].auth_account(&got).map(|a| a.id.as_str()), Some("p1"));
+    assert_eq!(got[0].auth_account(&got).map(|a| a.id.as_str()), Some("p1"));
+}
+
+#[test]
+fn deleting_parent_cascades_children_and_their_body_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Store::open(dir.path(), StoreKey::from_bytes([11; 32])).unwrap();
+    let parent = Account {
+        id: AccountId::new("p1"),
+        provider: ProviderKind::Graph,
+        email: "alex@northwind.example".into(),
+        display_name: None,
+        color: 0,
+        imap: None,
+        aliases: vec![],
+        parent: None,
+        send_mode: SendMode::Unknown,
+    };
+    let child = Account {
+        id: AccountId::new("c1"),
+        provider: ProviderKind::Graph,
+        email: "support@northwind.example".into(),
+        display_name: None,
+        color: 1,
+        imap: None,
+        aliases: vec![],
+        parent: Some(parent.id.clone()),
+        send_mode: SendMode::SendAs,
+    };
+    s.upsert_account(&parent).unwrap();
+    s.upsert_account(&child).unwrap();
+    s.upsert_mailbox(&inbox("p1")).unwrap();
+    s.upsert_mailbox(&inbox("c1")).unwrap();
+    let mut pm = vec![msg("p1", 1, "Parent msg", "pm1@x", &[], 100)];
+    let mut cm = vec![msg("c1", 1, "Child msg", "cm1@x", &[], 200)];
+    s.upsert_messages(&mut pm).unwrap();
+    s.upsert_messages(&mut cm).unwrap();
+    s.put_body(&pm[0].id, b"Subject: Parent\r\n\r\nHello", "Hello").unwrap();
+    s.put_body(&cm[0].id, b"Subject: Child\r\n\r\nSupport body", "Support body").unwrap();
+    assert_eq!(walk(&dir.path().join("bodies")).len(), 2);
+
+    // Deleting the parent cascades to the child and removes both cached body files.
+    s.delete_account(&parent.id).unwrap();
+    assert!(s.accounts().unwrap().is_empty());
+    assert!(walk(&dir.path().join("bodies")).is_empty());
+}
+
+#[test]
+fn shared_candidates() {
+    let mut s = Store::open_in_memory().unwrap();
+    let parent = Account {
+        id: AccountId::new("p1"),
+        provider: ProviderKind::Graph,
+        email: "alex@northwind.example".into(),
+        display_name: None,
+        color: 0,
+        imap: None,
+        aliases: vec![],
+        parent: None,
+        send_mode: SendMode::Unknown,
+    };
+    let existing_child = Account {
+        id: AccountId::new("c-existing"),
+        provider: ProviderKind::Graph,
+        email: "existing@northwind.example".into(),
+        display_name: None,
+        color: 1,
+        imap: None,
+        aliases: vec![],
+        parent: Some(parent.id.clone()),
+        send_mode: SendMode::Unknown,
+    };
+    s.upsert_account(&parent).unwrap();
+    s.upsert_account(&existing_child).unwrap();
+    let inb = inbox("p1");
+    let sent = Mailbox {
+        id: MailboxId::for_remote(&parent.id, "Sent"),
+        remote_name: "Sent".into(),
+        name: "Sent".into(),
+        role: MailboxRole::Sent,
+        ..inbox("p1")
+    };
+    s.upsert_mailbox(&inb).unwrap();
+    s.upsert_mailbox(&sent).unwrap();
+
+    let mk_sent = |uid: u32, from_name: Option<&str>, from_email: &str, date: i64| MessageMeta {
+        id: MessageId::imap(&sent.id, 1, uid),
+        account: parent.id.clone(),
+        mailbox: sent.id.clone(),
+        uid,
+        remote_id: None,
+        message_id: Some(format!("s{uid}@northwind.example")),
+        in_reply_to: None,
+        references: vec![],
+        thread: ThreadId::new(format!("ts{uid}")),
+        from: Some(Address::new(from_name, from_email)),
+        to: vec![Address::new(None, "client@lakeside.example")],
+        cc: vec![],
+        subject: "Reply".into(),
+        snippet: String::new(),
+        date,
+        flags: Flags { seen: true, ..Flags::default() },
+        size: 100,
+        has_attachments: false,
+    };
+    let mk_inb = |uid: u32, from_email: &str, to_email: &str, cc: Vec<Address>, date: i64| MessageMeta {
+        id: MessageId::imap(&inb.id, 1, uid),
+        account: parent.id.clone(),
+        mailbox: inb.id.clone(),
+        uid,
+        remote_id: None,
+        message_id: Some(format!("i{uid}@lakeside.example")),
+        in_reply_to: None,
+        references: vec![],
+        thread: ThreadId::new(format!("ti{uid}")),
+        from: Some(Address::new(None, from_email)),
+        to: vec![Address::new(None, to_email)],
+        cc,
+        subject: "Inquiry".into(),
+        snippet: String::new(),
+        date,
+        flags: Flags::default(),
+        size: 100,
+        has_attachments: false,
+    };
+
+    let mut batch = vec![
+        // Sent as sales@northwind.example 3 times -> SentAs, count 3.
+        mk_sent(1, Some("Northwind Sales"), "sales@northwind.example", 1_700_000_100),
+        mk_sent(2, Some("Northwind Sales"), "sales@northwind.example", 1_700_000_200),
+        mk_sent(3, Some("Northwind Sales"), "sales@northwind.example", 1_700_000_300),
+        // Sent as own address -> excluded.
+        mk_sent(4, Some("Alex"), "alex@northwind.example", 1_700_000_400),
+        // Sent as already-added shared mailbox -> excluded.
+        mk_sent(5, Some("Existing"), "existing@northwind.example", 1_700_000_500),
+        // Role-like own-domain address support@ seen 5 times -> highest count.
+        mk_inb(10, "mira@lakeside.example", "support@northwind.example", vec![], 1_700_000_100),
+        mk_inb(11, "mira@lakeside.example", "support@northwind.example", vec![], 1_700_000_200),
+        mk_inb(12, "mira@lakeside.example", "support@northwind.example", vec![], 1_700_000_300),
+        mk_inb(13, "mira@lakeside.example", "support@northwind.example", vec![], 1_700_000_400),
+        mk_inb(14, "mira@lakeside.example", "support@northwind.example", vec![], 1_700_000_500),
+        // Role-like own-domain address billing@ seen 1 time in CC.
+        mk_inb(
+            15,
+            "mira@lakeside.example",
+            "alex@northwind.example",
+            vec![Address::new(Some("Billing"), "billing@northwind.example")],
+            1_700_000_500,
+        ),
+        // Excluded: external domain, noreply, non-role colleague in inbox.
+        mk_inb(16, "mira@lakeside.example", "support@external.example", vec![], 1_700_000_500),
+        mk_inb(17, "noreply@northwind.example", "alex@northwind.example", vec![], 1_700_000_500),
+        mk_inb(18, "jordan@northwind.example", "alex@northwind.example", vec![], 1_700_000_500),
+    ];
+    s.upsert_messages(&mut batch).unwrap();
+
+    let got = s.shared_candidates(&parent.id, &["alex@northwind.example".into()], &["northwind.example".into()]).unwrap();
+    let emails: Vec<&str> = got.iter().map(|c| c.email.as_str()).collect();
+    assert_eq!(emails, vec!["support@northwind.example", "sales@northwind.example", "billing@northwind.example"]);
+    assert_eq!(got[0].count, 5);
+    assert_eq!(got[0].reason, CandidateReason::RoleAddress);
+    assert_eq!(got[1].count, 3);
+    assert_eq!(got[1].sent_count, 3);
+    assert_eq!(got[1].reason, CandidateReason::SentAs);
+    assert_eq!(got[1].name.as_deref(), Some("Northwind Sales"));
+    assert_eq!(got[2].count, 1);
+    assert_eq!(got[2].reason, CandidateReason::RoleAddress);
 }

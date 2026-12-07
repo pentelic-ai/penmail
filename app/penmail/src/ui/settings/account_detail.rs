@@ -7,11 +7,15 @@ use rune::{Color, El, Key, KeyEvent, TextEdit, Tx, col, el, icon, row, text, tex
 
 use crate::icons;
 use crate::settings::{DetailMenu, HUE_NAMES, ReplyRule, SyncWindow, format_bytes, format_count, hue_name, setting_keys};
+use crate::shared::{SharedConsentState, SharedWarningKind};
 use crate::state::AppState;
 use crate::theme::{Ink, account_hue, mono, sans, size};
-use crate::ui::parts::{ProviderBadgeSize, Size, Tone, account_dot, button, chip, label, provider_badge, toggle};
+use crate::ui::parts::{
+    ProviderBadgeSize, Size, Spin, Tone, account_dot, button, chip, chip_warn, icon_button, icon_button_active, label, provider_badge,
+    spinner, toggle,
+};
 
-use super::{open, sec_head_sm, select_btn, set_row_compact, set_row_styled};
+use super::{open, open_account_detail, sec_head_sm, select_btn, set_row_compact, set_row_styled};
 
 fn save_display_name(s: &mut AppState, id: &pm_core::AccountId) {
     let name = s.settings.as_ref().map(|st| st.detail_name.text.trim().to_owned()).filter(|n| !n.is_empty());
@@ -197,6 +201,10 @@ pub(super) fn account_detail(s: &AppState, i: &Ink) -> El {
     let provider_choice = s.provider_choice(a);
     let provider_name = s.provider_name(a);
 
+    let is_shared = a.is_shared();
+    let parent_acct = if is_shared { a.auth_account(&s.accounts) } else { None };
+    let shared_warn = s.sys.shared_warnings.iter().find(|w| w.account == id && !w.dismissed);
+
     // Header
     let mut title_line = row()
         .w_full()
@@ -205,10 +213,18 @@ pub(super) fn account_detail(s: &AppState, i: &Ink) -> El {
         .center_y()
         .child(account_dot(a.color, 10.0))
         .child(text(a.email.clone()).font(mono(size::XXL).tracking(-0.48)).color(i.ink).truncate());
-    if ap.shared_mailbox {
+    if is_shared {
         title_line = title_line.child(chip(i, "Shared mailbox", None, false, false));
     }
-    let sync_status = if auth_issue.is_some() {
+    let sync_status = if let Some(w) = shared_warn {
+        let (c, msg) = match w.kind {
+            SharedWarningKind::NoAccess => (i.warning, "No access: ask admin for Full Access"),
+            SharedWarningKind::NotFound => (i.danger, "Mailbox not found"),
+            SharedWarningKind::Consent { admin: true } => (i.warning, "Needs admin approval"),
+            SharedWarningKind::Consent { admin: false } => (i.warning, "Shared access required"),
+        };
+        row().gap(6.0).center_y().child(el().size(6.0, 6.0).radius(3.0).fill(c)).child(text(msg).font(mono(size::XS)).color(c))
+    } else if auth_issue.is_some() {
         row()
             .gap(6.0)
             .center_y()
@@ -260,6 +276,34 @@ pub(super) fn account_detail(s: &AppState, i: &Ink) -> El {
 
     let reauth_id = id.clone();
     let sync_id = id.clone();
+    let mut header_actions = row().gap(8.0).shrink_by(0.0).center_y();
+    if !is_shared {
+        header_actions = header_actions.child(button(i, "detail-reauth", "Re-authorise", None, Tone::Ghost, Size::Sm).on_press(
+            move |s: &mut AppState| {
+                if s.sample {
+                    s.sync_errors.retain(|(e, _)| e != &reauth_id);
+                    s.notice = Some(("Re-authorised mailbox".into(), false));
+                    return;
+                }
+                if let Some(acct) = s.account(&reauth_id).cloned() {
+                    s.open_add_account();
+                    s.add.choice = s.provider_choice(&acct);
+                    s.add.form = true;
+                    s.add.email = TextEdit::new(acct.email);
+                    s.add.prefill_servers();
+                }
+            },
+        ));
+    }
+    header_actions =
+        header_actions.child(button(i, "detail-sync-now", "Sync now", None, Tone::Ghost, Size::Sm).on_press(move |s: &mut AppState| {
+            if s.sample {
+                s.notice = Some(("Synced mailbox just now".into(), false));
+            } else {
+                s.sync_account(&sync_id);
+            }
+        }));
+
     let header = row()
         .w_full()
         .pb(10.0)
@@ -288,33 +332,30 @@ pub(super) fn account_detail(s: &AppState, i: &Ink) -> El {
                 ),
             ),
         )
-        .child(
+        .child(header_actions);
+
+    let parent_bar =
+        if let Some(parent) = parent_acct {
+            let pid = parent.id.clone();
             row()
-                .gap(8.0)
-                .shrink_by(0.0)
+                .w_full()
+                .py(10.0)
+                .px(12.0)
+                .mt(10.0)
+                .gap(10.0)
                 .center_y()
-                .child(button(i, "detail-reauth", "Re-authorise", None, Tone::Ghost, Size::Sm).on_press(move |s: &mut AppState| {
-                    if s.sample {
-                        s.sync_errors.retain(|(e, _)| e != &reauth_id);
-                        s.notice = Some(("Re-authorised mailbox".into(), false));
-                        return;
-                    }
-                    if let Some(acct) = s.account(&reauth_id).cloned() {
-                        s.open_add_account();
-                        s.add.choice = s.provider_choice(&acct);
-                        s.add.form = true;
-                        s.add.email = TextEdit::new(acct.email);
-                        s.add.prefill_servers();
-                    }
+                .justify_between()
+                .fill(i.subtle)
+                .border(1.0, i.border)
+                .child(row().gap(8.0).center_y().min_w(0.0).child(account_dot(parent.color, 8.0)).child(
+                    text(format!("Opened with {}'s sign-in", parent.email)).font(sans(size::SM, 400.0)).color(i.emphasis).truncate(),
+                ))
+                .child(button(i, "detail-open-parent", "Open parent", None, Tone::Quiet, Size::Sm).on_press(move |s: &mut AppState| {
+                    open_account_detail(s, pid.clone());
                 }))
-                .child(button(i, "detail-sync-now", "Sync now", None, Tone::Ghost, Size::Sm).on_press(move |s: &mut AppState| {
-                    if s.sample {
-                        s.notice = Some(("Synced mailbox just now".into(), false));
-                    } else {
-                        s.sync_account(&sync_id);
-                    }
-                })),
-        );
+        } else {
+            el()
+        };
 
     // Build list of send-as identities (always includes primary)
     let mut alias_rows: Vec<(String, String, bool)> = Vec::new();
@@ -551,16 +592,26 @@ pub(super) fn account_detail(s: &AppState, i: &Ink) -> El {
         b
     };
 
-    let identity_sec = col()
+    let mut identity_sec = col()
         .w_full()
         .child(sec_head_sm(
             i,
-            "Identity & aliases",
-            &format!("{} verified send-as address{}", alias_rows.len(), if alias_rows.len() == 1 { "" } else { "es" }),
+            if is_shared { "Identity" } else { "Identity & aliases" },
+            if is_shared {
+                "Shared mailbox display & colour".to_owned()
+            } else {
+                format!("{} verified send-as address{}", alias_rows.len(), if alias_rows.len() == 1 { "" } else { "es" })
+            }
+            .as_str(),
         ))
         .child(set_row_compact(i, "Display name", &format!("Shown to recipients alongside {} in outgoing mail.", a.email), name_ctrl))
-        .child(set_row_compact(i, "Identity colour", "Used as an 8px dot and 2px left rule to identify this mailbox.", swatches))
-        .child(alias_block);
+        .child(set_row_compact(i, "Identity colour", "Used as an 8px dot and 2px left rule to identify this mailbox.", swatches));
+    if !is_shared {
+        identity_sec = identity_sec.child(alias_block);
+    }
+
+    // Shared mailboxes section for Microsoft 365 work or school parents (hidden for personal accounts)
+    let shared_parent_sec = if !is_shared && s.is_work_or_school_graph(a) { shared_mailboxes_section(s, i, a) } else { el() };
 
     // Composing & reply behaviour section
     let current_sig = ap
@@ -634,10 +685,8 @@ pub(super) fn account_detail(s: &AppState, i: &Ink) -> El {
         el()
     };
 
-    let compose_sec = col()
-        .w_full()
-        .child(sec_head_sm(i, "Composing & reply behaviour", "Per-account defaults"))
-        .child(set_row_compact(
+    let mut compose_sec =
+        col().w_full().child(sec_head_sm(i, "Composing & reply behaviour", "Per-account defaults")).child(set_row_compact(
             i,
             "Default signature",
             &format!("Inserted below replies sent from {}.", a.email),
@@ -649,8 +698,28 @@ pub(super) fn account_detail(s: &AppState, i: &Ink) -> El {
                     }
                 }))
                 .child(sig_menu),
-        ))
-        .child(set_row_compact(
+        ));
+    if is_shared {
+        let mode_btn = |key: &str, lbl: &str, mode: pm_core::SendMode| {
+            let active = a.send_mode == mode;
+            let mid = id.clone();
+            button(i, key, lbl, None, if active { Tone::Ink } else { Tone::Ghost }, Size::Sm)
+                .on_press(move |s: &mut AppState| s.set_shared_send_mode(&mid, mode))
+        };
+        let mode_ctrl = row()
+            .gap(6.0)
+            .center_y()
+            .child(mode_btn("detail-mode-sendas", "Send As", pm_core::SendMode::SendAs))
+            .child(mode_btn("detail-mode-behalf", "On behalf of you", pm_core::SendMode::OnBehalf))
+            .child(mode_btn("detail-mode-none", "Read only", pm_core::SendMode::None));
+        compose_sec = compose_sec.child(set_row_compact(
+            i,
+            "Send from this mailbox",
+            "Learned automatically from Sent Items, or set here if your admin changed permissions.",
+            mode_ctrl,
+        ));
+    } else {
+        compose_sec = compose_sec.child(set_row_compact(
             i,
             "Reply from rule",
             "Automatically match the receiving alias instead of falling back to primary.",
@@ -663,98 +732,145 @@ pub(super) fn account_detail(s: &AppState, i: &Ink) -> El {
                 }))
                 .child(reply_menu),
         ));
-
-    // Connection, sync & alerts section
-    let cells = connection_cells(a, provider_choice, has_error);
-    let mut conn_grid = row().w_full().border_sides([0.0, 0.0, 1.0, 0.0], i.border);
-    for (idx, (lbl, val, is_ok)) in cells.into_iter().enumerate() {
-        let mut cell = col()
-            .grow(1.0)
-            .min_w(0.0)
-            .py(8.0)
-            .pl(if idx == 0 { 0.0 } else { 12.0 })
-            .pr(if idx == 3 { 0.0 } else { 12.0 })
-            .gap(2.0)
-            .child(label(lbl, i.muted))
-            .child(text(val).font(mono(size::XS)).color(if is_ok { i.success } else { i.emphasis }).truncate());
-        if idx < 3 {
-            cell = cell.border_sides([0.0, 1.0, 0.0, 0.0], i.border);
-        }
-        conn_grid = conn_grid.child(cell);
     }
 
-    let sync_win_menu = if st.detail_menu == Some(DetailMenu::SyncWindow) {
-        let mut opts: Vec<DropdownItem> = Vec::new();
-        for (n, sw) in SyncWindow::ALL.into_iter().enumerate() {
-            let k = acct_key.clone();
-            opts.push((
-                format!("sw-opt-{n}"),
-                sw.label().into(),
-                ap.sync_window == sw,
-                Box::new(move |s: &mut AppState| {
-                    s.prefs.account_prefs_mut(&k).sync_window = sw;
-                    if let Some(st) = &mut s.settings {
-                        st.detail_menu = None;
-                    }
+    // Connection, sync & alerts section (shared children hide connection grid, sync window, and provider rules)
+    let notify_key = acct_key.clone();
+    let all_inboxes_id = id.clone();
+    let conn_sec = if is_shared {
+        col()
+            .w_full()
+            .child(sec_head_sm(i, "Sync & alerts", "Uses parent account sign-in"))
+            .child(set_row_compact(
+                i,
+                "Show in All Inboxes",
+                "Include this shared mailbox's inbox in the unified All Inboxes view.",
+                toggle(i, "detail-all-inboxes-toggle", "Show in All Inboxes", ap.in_all_inboxes).on_press(move |s: &mut AppState| {
+                    s.toggle_account_in_all_inboxes(&all_inboxes_id);
+                }),
+            ))
+            .child(set_row_compact(
+                i,
+                "Notifications for this account",
+                &format!("Off by default for shared mailboxes. Turn on for desktop banners on {}.", a.label()),
+                toggle(i, "detail-notify-toggle", "Notifications for this account", ap.notifications).on_press(move |s: &mut AppState| {
+                    let p = s.prefs.account_prefs_mut(&notify_key);
+                    p.notifications = !p.notifications;
                     if !s.sample {
                         crate::worker::save_setting(setting_keys::ACCOUNT_PREFS, s.prefs.account_prefs.clone());
                     }
                 }),
-            ));
-        }
-        dropdown_list(i, "detail-sw-menu", opts)
+            ))
+            .child(
+                row().w_full().py(10.0).border_sides([0.0, 0.0, 1.0, 0.0], i.border).child(
+                    text("Rules for shared mailboxes run on this Mac when Penmail is open.").font(mono(size::XS)).color(i.muted).wrap(),
+                ),
+            )
     } else {
-        el()
-    };
+        let cells = connection_cells(a, provider_choice, has_error);
+        let mut conn_grid = row().w_full().border_sides([0.0, 0.0, 1.0, 0.0], i.border);
+        for (idx, (lbl, val, is_ok)) in cells.into_iter().enumerate() {
+            let mut cell = col()
+                .grow(1.0)
+                .min_w(0.0)
+                .py(8.0)
+                .pl(if idx == 0 { 0.0 } else { 12.0 })
+                .pr(if idx == 3 { 0.0 } else { 12.0 })
+                .gap(2.0)
+                .child(label(lbl, i.muted))
+                .child(text(val).font(mono(size::XS)).color(if is_ok { i.success } else { i.emphasis }).truncate());
+            if idx < 3 {
+                cell = cell.border_sides([0.0, 1.0, 0.0, 0.0], i.border);
+            }
+            conn_grid = conn_grid.child(cell);
+        }
 
-    let notify_key = acct_key.clone();
-    let conn_meta = match a.provider {
-        pm_core::ProviderKind::Graph => "OAuth 2.0 · TLS 1.3",
-        pm_core::ProviderKind::Resend => "API · TLS 1.3",
-        _ => "IMAP / SMTP · TLS 1.3",
-    };
-    let conn_sec = col()
-        .w_full()
-        .child(sec_head_sm(i, "Connection, sync & alerts", conn_meta))
-        .child(conn_grid)
-        .child(set_row_compact(
-            i,
-            "Sync window",
-            "Messages older than this window remain searchable remotely via your provider.",
-            col()
-                .items_end()
-                .child(select_btn(i, "detail-sw-sel", ap.sync_window.label(), Some(240.0), false).on_press(|s: &mut AppState| {
-                    if let Some(st) = &mut s.settings {
-                        st.detail_menu = if st.detail_menu == Some(DetailMenu::SyncWindow) { None } else { Some(DetailMenu::SyncWindow) };
+        let sync_win_menu = if st.detail_menu == Some(DetailMenu::SyncWindow) {
+            let mut opts: Vec<DropdownItem> = Vec::new();
+            for (n, sw) in SyncWindow::ALL.into_iter().enumerate() {
+                let k = acct_key.clone();
+                opts.push((
+                    format!("sw-opt-{n}"),
+                    sw.label().into(),
+                    ap.sync_window == sw,
+                    Box::new(move |s: &mut AppState| {
+                        s.prefs.account_prefs_mut(&k).sync_window = sw;
+                        if let Some(st) = &mut s.settings {
+                            st.detail_menu = None;
+                        }
+                        if !s.sample {
+                            crate::worker::save_setting(setting_keys::ACCOUNT_PREFS, s.prefs.account_prefs.clone());
+                        }
+                    }),
+                ));
+            }
+            dropdown_list(i, "detail-sw-menu", opts)
+        } else {
+            el()
+        };
+
+        let conn_meta = match a.provider {
+            pm_core::ProviderKind::Graph => "OAuth 2.0 · TLS 1.3",
+            pm_core::ProviderKind::Resend => "API · TLS 1.3",
+            _ => "IMAP / SMTP · TLS 1.3",
+        };
+        col()
+            .w_full()
+            .child(sec_head_sm(i, "Connection, sync & alerts", conn_meta))
+            .child(conn_grid)
+            .child(set_row_compact(
+                i,
+                "Sync window",
+                "Messages older than this window remain searchable remotely via your provider.",
+                col()
+                    .items_end()
+                    .child(select_btn(i, "detail-sw-sel", ap.sync_window.label(), Some(240.0), false).on_press(|s: &mut AppState| {
+                        if let Some(st) = &mut s.settings {
+                            st.detail_menu =
+                                if st.detail_menu == Some(DetailMenu::SyncWindow) { None } else { Some(DetailMenu::SyncWindow) };
+                        }
+                    }))
+                    .child(sync_win_menu),
+            ))
+            .child(set_row_compact(
+                i,
+                "Notifications for this account",
+                &format!("Deliver desktop banners and dock badge counts for new {} mail.", a.label()),
+                toggle(i, "detail-notify-toggle", "Notifications for this account", ap.notifications).on_press(move |s: &mut AppState| {
+                    let p = s.prefs.account_prefs_mut(&notify_key);
+                    p.notifications = !p.notifications;
+                    if !s.sample {
+                        crate::worker::save_setting(setting_keys::ACCOUNT_PREFS, s.prefs.account_prefs.clone());
                     }
-                }))
-                .child(sync_win_menu),
-        ))
-        .child(set_row_compact(
-            i,
-            "Notifications for this account",
-            &format!("Deliver desktop banners and dock badge counts for new {} mail.", a.label()),
-            toggle(i, "detail-notify-toggle", "Notifications for this account", ap.notifications).on_press(move |s: &mut AppState| {
-                let p = s.prefs.account_prefs_mut(&notify_key);
-                p.notifications = !p.notifications;
-                if !s.sample {
-                    crate::worker::save_setting(setting_keys::ACCOUNT_PREFS, s.prefs.account_prefs.clone());
-                }
-            }),
-        ));
+                }),
+            ))
+    };
 
-    // Danger zone -> Remove account
+    // Danger zone -> Remove account / Remove shared mailbox
     let remove_id = id.clone();
+    let (danger_title, danger_desc, danger_btn) = if is_shared {
+        (
+            "Remove shared mailbox",
+            "Removes it from Penmail on this Mac and your other Macs. Nothing changes in Microsoft 365.".to_owned(),
+            "Remove shared mailbox",
+        )
+    } else {
+        (
+            "Remove account",
+            format!(
+                "Disconnect {} and clear its {} local cache. Messages stay on {}.",
+                a.email,
+                format_bytes(stats.local_bytes),
+                provider_name
+            ),
+            "Remove account",
+        )
+    };
     let danger_sec = col().w_full().child(sec_head_sm(i, "Danger zone", "Local data only")).child(set_row_styled(
         i,
-        "Remove account",
-        &format!(
-            "Disconnect {} and clear its {} local cache. Messages stay on {}.",
-            a.email,
-            format_bytes(stats.local_bytes),
-            provider_name
-        ),
-        button(i, "detail-remove-account", "Remove account", None, Tone::Danger, Size::Sm).on_press(move |s: &mut AppState| {
+        danger_title,
+        &danger_desc,
+        button(i, "detail-remove-account", danger_btn, None, Tone::Danger, Size::Sm).on_press(move |s: &mut AppState| {
             if let Some(st) = &mut s.settings {
                 st.confirm_remove_account = Some(remove_id.clone());
                 st.confirm_remove_revoke_google = false;
@@ -765,5 +881,441 @@ pub(super) fn account_detail(s: &AppState, i: &Ink) -> El {
         false,
     ));
 
-    col().w_full().child(header).child(identity_sec).child(compose_sec).child(conn_sec).child(danger_sec)
+    col()
+        .w_full()
+        .child(header)
+        .child(parent_bar)
+        .child(identity_sec)
+        .child(shared_parent_sec)
+        .child(compose_sec)
+        .child(conn_sec)
+        .child(danger_sec)
+}
+
+fn shared_mailboxes_section(s: &AppState, i: &Ink, parent: &pm_core::Account) -> El {
+    let pid = parent.id.clone();
+    let meta = s.shared.parent_meta(&pid);
+    let domain = parent.email.rsplit_once('@').map(|(_, d)| d).unwrap_or("your organization");
+
+    if !meta.has_shared_scopes {
+        let mut sec = col().w_full().child(sec_head_sm(i, "Shared mailboxes", "Microsoft 365"));
+        if !meta.banner_dismissed {
+            let dismiss_pid = pid.clone();
+            sec = sec.child(
+                row()
+                    .key("shared-new-banner")
+                    .w_full()
+                    .mt(10.0)
+                    .px(12.0)
+                    .py(8.0)
+                    .gap(10.0)
+                    .center_y()
+                    .justify_between()
+                    .fill(crate::theme::srgb_mix(i.surface, i.accent, 0.07))
+                    .border(1.0, i.border)
+                    .border_sides([1.0, 1.0, 1.0, 2.0], i.accent)
+                    .child(text("New: open your shared mailboxes in Penmail").font(sans(size::SM, 500.0)).color(i.ink))
+                    .child(icon_button(i, "shared-banner-dismiss", "Dismiss", &icons::CLOSE).on_press(move |s: &mut AppState| {
+                        s.shared.parents.entry(dismiss_pid.clone()).or_default().banner_dismissed = true;
+                        if !s.sample {
+                            crate::worker::dismiss_shared_banner(dismiss_pid.clone());
+                        }
+                    })),
+            );
+        }
+
+        let allow_pid = pid.clone();
+        let card_body = match &meta.consent {
+            SharedConsentState::Waiting { url, received, abandoned, .. } => {
+                let status_label =
+                    if *received { "Finishing sign-in with Microsoft..." } else { "Waiting for Microsoft sign-in in your browser..." };
+                let mut acts = row()
+                    .gap(8.0)
+                    .center_y()
+                    .mt(12.0)
+                    .child(spinner("shared-consent-spin", Spin::Sm, i.accent))
+                    .child(text(status_label).font(sans(size::SM, 400.0)).color(i.emphasis));
+                if !*received {
+                    let restart_pid = pid.clone();
+                    acts = acts.child(button(i, "shared-consent-open-again", "Open again", None, Tone::Quiet, Size::Sm).on_press_tx(
+                        move |s: &mut AppState, tx: &mut Tx| {
+                            s.restart_allow_shared(&restart_pid, tx);
+                        },
+                    ));
+                }
+                if let Some(u) = url.clone() {
+                    acts = acts.child(button(i, "shared-consent-copy", "Copy link", None, Tone::Quiet, Size::Sm).on_press_tx(
+                        move |s: &mut AppState, tx: &mut Tx| {
+                            tx.copy(u.clone());
+                            s.notice = Some(("Copied sign-in link".into(), false));
+                        },
+                    ));
+                }
+                let cancel_pid = pid.clone();
+                acts = acts.child(button(i, "shared-consent-cancel", "Cancel", None, Tone::Ghost, Size::Sm).on_press(
+                    move |s: &mut AppState| {
+                        s.cancel_allow_shared(&cancel_pid);
+                    },
+                ));
+                let mut out = col().w_full().child(acts);
+                if !*received && *abandoned {
+                    let cancel_pid2 = pid.clone();
+                    let restart_pid2 = pid.clone();
+                    out = out.child(
+                        row()
+                            .key("shared-consent-abandoned")
+                            .mt(10.0)
+                            .w_full()
+                            .py(10.0)
+                            .px(12.0)
+                            .gap(10.0)
+                            .fill(i.surface)
+                            .border(1.0, i.border)
+                            .border_sides([1.0, 1.0, 1.0, 2.0], i.accent)
+                            .child(
+                                col()
+                                    .grow(1.0)
+                                    .gap(8.0)
+                                    .child(
+                                        text("Still signing in? If you closed the browser, cancel or open Microsoft again.")
+                                            .font(sans(size::SM, 400.0).lh(18.0))
+                                            .color(i.text)
+                                            .wrap(),
+                                    )
+                                    .child(
+                                        row()
+                                            .gap(8.0)
+                                            .center_y()
+                                            .child(button(i, "shared-abandoned-cancel", "Cancel", None, Tone::Quiet, Size::Sm).on_press(
+                                                move |s: &mut AppState| {
+                                                    s.cancel_allow_shared(&cancel_pid2);
+                                                },
+                                            ))
+                                            .child(
+                                                button(i, "shared-abandoned-open-again", "Open again", None, Tone::Ghost, Size::Sm)
+                                                    .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                                                        s.restart_allow_shared(&restart_pid2, tx);
+                                                    }),
+                                            ),
+                                    ),
+                            ),
+                    );
+                }
+                out
+            }
+            SharedConsentState::NeedsAdmin { tenant } => {
+                let admin_url = pm_sync::graph::oauth::admin_consent_url(tenant.as_deref());
+                let retry_pid = pid.clone();
+                col()
+                    .w_full()
+                    .gap(10.0)
+                    .mt(10.0)
+                    .child(
+                        col()
+                            .w_full()
+                            .px(12.0)
+                            .py(10.0)
+                            .gap(4.0)
+                            .fill(crate::theme::srgb_mix(i.surface, i.warning, 0.06))
+                            .border(1.0, i.border)
+                            .border_sides([1.0, 1.0, 1.0, 2.0], i.warning)
+                            .child(
+                                text("Your organisation needs an admin to approve Penmail for shared mailboxes.")
+                                    .font(sans(size::SM, 500.0))
+                                    .color(i.ink)
+                                    .wrap(),
+                            )
+                            .child(text("Your own mail keeps working.").font(sans(size::XS, 400.0)).color(i.muted)),
+                    )
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .center_y()
+                            .child(button(i, "shared-copy-admin", "Copy admin link", None, Tone::Ink, Size::Sm).on_press_tx(
+                                move |s: &mut AppState, tx: &mut Tx| {
+                                    tx.copy(admin_url.clone());
+                                    s.notice = Some(("Copied admin approval link".into(), false));
+                                },
+                            ))
+                            .child(
+                                button(i, "shared-admin-retry", "Try again", None, Tone::Ghost, Size::Sm)
+                                    .on_press_tx(move |s: &mut AppState, tx: &mut Tx| s.start_allow_shared(&retry_pid, true, tx)),
+                            ),
+                    )
+            }
+            SharedConsentState::Failed(msg) => {
+                col().w_full().gap(10.0).mt(10.0).child(text(msg.clone()).font(sans(size::XS, 400.0)).color(i.danger).wrap()).child(
+                    row().child(
+                        button(i, "shared-allow-browser", "Allow in browser", None, Tone::Ink, Size::Sm)
+                            .on_press_tx(move |s: &mut AppState, tx: &mut Tx| s.start_allow_shared(&allow_pid, true, tx)),
+                    ),
+                )
+            }
+            SharedConsentState::NotConsented | SharedConsentState::Granted => col().w_full().mt(12.0).child(
+                row().child(
+                    button(i, "shared-allow-browser", "Allow in browser", None, Tone::Ink, Size::Sm)
+                        .on_press_tx(move |s: &mut AppState, tx: &mut Tx| s.start_allow_shared(&allow_pid, true, tx)),
+                ),
+            ),
+        };
+
+        let card = col()
+            .w_full()
+            .mt(10.0)
+            .padding(16.0)
+            .fill(i.subtle)
+            .border(1.0, i.border)
+            .child(text("Allow access to shared mailboxes").font(mono(size::MD)).color(i.ink))
+            .child(
+                text("Microsoft asks once. Penmail reads shared mailboxes with your own sign-in; nothing goes through Pentelic.")
+                    .font(sans(size::SM, 400.0).lh(20.0))
+                    .color(i.muted)
+                    .wrap()
+                    .mt(4.0),
+            )
+            .child(card_body);
+
+        return sec.child(card);
+    }
+
+    // Consented state: header + Add button + children + suggestions
+    let children = s.shared_children_of(&pid);
+    let open_pid = pid.clone();
+    let head = row()
+        .w_full()
+        .pt(12.0)
+        .pb(6.0)
+        .justify_between()
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(label("Shared mailboxes", i.muted))
+                .child(text(format!("{} connected", children.len())).font(mono(size::XS)).color(i.muted)),
+        )
+        .child(button(i, "detail-add-shared", "Add shared mailbox", None, Tone::Ghost, Size::Sm).on_press(move |s: &mut AppState| {
+            s.open_shared_sheet(&open_pid);
+        }));
+
+    let mut sec = col().w_full().child(head).child(
+        text(format!("Mailboxes you have Full Access to in {domain}. They sync with this account's sign-in."))
+            .font(sans(size::XS, 400.0))
+            .color(i.muted)
+            .wrap()
+            .mt(8.0)
+            .mb(6.0),
+    );
+
+    if children.is_empty() {
+        sec = sec.child(
+            row()
+                .w_full()
+                .py(12.0)
+                .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+                .child(text("No shared mailboxes added yet.").font(mono(size::XS)).color(i.muted)),
+        );
+    }
+
+    for ch in children {
+        let cid = ch.id.clone();
+        let ch_key = crate::rules::mailbox_key(ch);
+        let ch_prefs = s.prefs.account_prefs(&ch_key);
+        let menu_open = s.shared.row_menu.as_ref() == Some(&cid);
+        let ch_warn = s.sys.shared_warnings.iter().find(|w| w.account == cid && !w.dismissed);
+
+        let mode_chip = match ch.send_mode {
+            pm_core::SendMode::SendAs => chip(i, "Send As", None, false, false),
+            pm_core::SendMode::OnBehalf => chip(i, "On behalf of you", None, false, false),
+            pm_core::SendMode::None => chip_warn(i, "Read only", None, true, false),
+            pm_core::SendMode::Unknown => chip(i, "Not checked", None, false, false),
+        };
+
+        let open_cid = cid.clone();
+        let menu_cid = cid.clone();
+        let mut right_chips = row().gap(6.0).center_y().shrink_by(0.0);
+        if let Some(w) = ch_warn {
+            let wlbl = match w.kind {
+                SharedWarningKind::NoAccess => "No access",
+                SharedWarningKind::NotFound => "Not found",
+                SharedWarningKind::Consent { .. } => "Needs consent",
+            };
+            right_chips = right_chips.child(chip_warn(i, wlbl, None, true, false));
+        }
+        right_chips = right_chips.child(mode_chip).child(
+            icon_button_active(i, &format!("shared-row-menu-{}", ch.id), "More actions", &icons::ELLIPSIS, menu_open).on_press(
+                move |s: &mut AppState| {
+                    s.shared.row_menu = if s.shared.row_menu.as_ref() == Some(&menu_cid) { None } else { Some(menu_cid.clone()) };
+                },
+            ),
+        );
+
+        let row_el = row()
+            .key(format!("shared-child-row-{}", ch.id))
+            .w_full()
+            .py(10.0)
+            .gap(10.0)
+            .center_y()
+            .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+            .child(
+                row()
+                    .key(format!("shared-child-open-{}", ch.id))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(10.0)
+                    .center_y()
+                    .on_press(move |s: &mut AppState| open_account_detail(s, open_cid.clone()))
+                    .child(account_dot(ch.color, 8.0))
+                    .child(text(ch.email.clone()).font(mono(size::SM)).color(i.ink).truncate())
+                    .child(text(ch.label().to_owned()).font(sans(size::XS, 400.0)).color(i.muted).truncate()),
+            )
+            .child(right_chips);
+
+        sec = sec.child(row_el);
+
+        if menu_open {
+            let c_det = cid.clone();
+            let c_sa = cid.clone();
+            let c_ob = cid.clone();
+            let c_ro = cid.clone();
+            let c_all = cid.clone();
+            let c_not = ch_key.clone();
+            let c_rm = cid.clone();
+            let tray = row()
+                .key(format!("shared-child-tray-{}", ch.id))
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .gap(6.0)
+                .flex_wrap()
+                .center_y()
+                .fill(i.subtle)
+                .border_sides([0.0, 0.0, 1.0, 2.0], i.accent)
+                .child(button(i, "sh-act-detail", "Rename & colour", None, Tone::Ghost, Size::Sm).on_press(move |s: &mut AppState| {
+                    s.shared.row_menu = None;
+                    open_account_detail(s, c_det.clone());
+                }))
+                .child(
+                    button(
+                        i,
+                        "sh-act-sa",
+                        "Send As",
+                        None,
+                        if ch.send_mode == pm_core::SendMode::SendAs { Tone::Ink } else { Tone::Ghost },
+                        Size::Sm,
+                    )
+                    .on_press(move |s: &mut AppState| s.set_shared_send_mode(&c_sa, pm_core::SendMode::SendAs)),
+                )
+                .child(
+                    button(
+                        i,
+                        "sh-act-ob",
+                        "On behalf",
+                        None,
+                        if ch.send_mode == pm_core::SendMode::OnBehalf { Tone::Ink } else { Tone::Ghost },
+                        Size::Sm,
+                    )
+                    .on_press(move |s: &mut AppState| s.set_shared_send_mode(&c_ob, pm_core::SendMode::OnBehalf)),
+                )
+                .child(
+                    button(
+                        i,
+                        "sh-act-ro",
+                        "Read only",
+                        None,
+                        if ch.send_mode == pm_core::SendMode::None { Tone::Ink } else { Tone::Ghost },
+                        Size::Sm,
+                    )
+                    .on_press(move |s: &mut AppState| s.set_shared_send_mode(&c_ro, pm_core::SendMode::None)),
+                )
+                .child(
+                    button(
+                        i,
+                        "sh-act-all",
+                        if ch_prefs.in_all_inboxes { "All Inboxes: On" } else { "All Inboxes: Off" },
+                        None,
+                        Tone::Ghost,
+                        Size::Sm,
+                    )
+                    .on_press(move |s: &mut AppState| s.toggle_account_in_all_inboxes(&c_all)),
+                )
+                .child(
+                    button(
+                        i,
+                        "sh-act-notify",
+                        if ch_prefs.notifications { "Alerts: On" } else { "Alerts: Off" },
+                        None,
+                        Tone::Ghost,
+                        Size::Sm,
+                    )
+                    .on_press(move |s: &mut AppState| {
+                        let p = s.prefs.account_prefs_mut(&c_not);
+                        p.notifications = !p.notifications;
+                        if !s.sample {
+                            crate::worker::save_setting(setting_keys::ACCOUNT_PREFS, s.prefs.account_prefs.clone());
+                        }
+                    }),
+                )
+                .child(button(i, "sh-act-remove", "Remove", None, Tone::Danger, Size::Sm).on_press(move |s: &mut AppState| {
+                    s.shared.row_menu = None;
+                    if let Some(st) = &mut s.settings {
+                        st.confirm_remove_account = Some(c_rm.clone());
+                    }
+                }));
+            sec = sec.child(tray);
+        }
+    }
+
+    // Suggestions found in local mail headers
+    let sugs = s.shared.suggestions.get(&pid).cloned().unwrap_or_default();
+    let busy_sugs = s.shared.suggestions_busy.contains(&pid);
+    if !sugs.is_empty() || busy_sugs {
+        let mut sug_head = row().w_full().pt(14.0).pb(6.0).gap(8.0).center_y().child(label("Suggestions · found in your mail", i.muted));
+        if busy_sugs {
+            sug_head = sug_head.child(spinner("shared-sug-spin", Spin::Sm, i.muted));
+        }
+        sec = sec.child(sug_head);
+        for (idx, sug) in sugs.into_iter().enumerate() {
+            let add_pid = pid.clone();
+            let add_email = sug.email.clone();
+            let add_name = sug.name.clone();
+            let dis_pid = pid.clone();
+            let dis_email = sug.email.clone();
+            sec =
+                sec.child(
+                    row()
+                        .key(format!("shared-sug-{idx}"))
+                        .w_full()
+                        .py(8.0)
+                        .gap(10.0)
+                        .center_y()
+                        .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+                        .child(el().size(8.0, 8.0).radius(4.0).border(1.5, i.muted).shrink_by(0.0))
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(text(sug.email).font(mono(size::SM)).color(i.ink).truncate())
+                                .child(text(sug.reason).font(sans(size::XS, 400.0)).color(i.muted).truncate()),
+                        )
+                        .child(button(i, &format!("shared-sug-add-{idx}"), "Add", None, Tone::Ghost, Size::Sm).on_press(
+                            move |s: &mut AppState| s.add_shared_mailboxes(&add_pid, vec![(add_email.clone(), add_name.clone())]),
+                        ))
+                        .child(icon_button(i, &format!("shared-sug-dis-{idx}"), "Dismiss suggestion", &icons::CLOSE).on_press(
+                            move |s: &mut AppState| {
+                                if let Some(list) = s.shared.suggestions.get_mut(&dis_pid) {
+                                    list.retain(|x| !x.email.eq_ignore_ascii_case(&dis_email));
+                                }
+                                if !s.sample {
+                                    crate::worker::dismiss_shared_suggestion(dis_pid.clone(), dis_email.clone());
+                                }
+                            },
+                        )),
+                );
+        }
+    }
+
+    sec
 }

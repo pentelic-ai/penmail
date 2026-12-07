@@ -49,6 +49,7 @@ struct TestUiSink {
     notified: Mutex<Vec<MessageMeta>>,
     fresh_seen: Mutex<Vec<MessageMeta>>,
     errors: Mutex<Vec<String>>,
+    error_kinds: Mutex<Vec<(pm_sync::ErrorKind, Option<u64>)>>,
     backfill_reloads: AtomicUsize,
 }
 
@@ -93,9 +94,10 @@ impl SyncUiSink for TestUiSink {
         self.fresh_seen.lock().unwrap().extend(fresh_inbox);
     }
 
-    fn record_sync_error(&self, _account: &Account, err: &pm_sync::Error, _retry_secs: Option<u64>) {
+    fn record_sync_error(&self, _account: &Account, err: &pm_sync::Error, retry_secs: Option<u64>) {
         self.updates.fetch_add(1, Ordering::SeqCst);
         self.errors.lock().unwrap().push(err.to_string());
+        self.error_kinds.lock().unwrap().push((err.classify(), retry_secs));
     }
 
     fn backfill_reloaded(&self) {
@@ -148,6 +150,8 @@ fn graph_account() -> Account {
         color: 1,
         imap: None,
         aliases: vec![],
+        parent: None,
+        send_mode: pm_core::SendMode::Unknown,
     }
 }
 
@@ -160,6 +164,8 @@ fn resend_account() -> Account {
         color: 2,
         imap: None,
         aliases: vec![],
+        parent: None,
+        send_mode: pm_core::SendMode::Unknown,
     }
 }
 
@@ -176,6 +182,8 @@ fn imap_account() -> Account {
             username: "alex@northwind.example".into(),
         }),
         aliases: vec![],
+        parent: None,
+        send_mode: pm_core::SendMode::Unknown,
     }
 }
 
@@ -226,7 +234,14 @@ async fn mount_token_endpoint(server: &MockServer, hits: Arc<AtomicUsize>) {
 }
 
 fn build_graph_provider(account: &Account, base: &str, secrets: pm_crypto::keychain::Shared, http: reqwest::Client) -> GraphProvider {
-    let tokens = TokenSource::new(http.clone(), format!("{base}/token"), secrets, account.credential_service(), account.email.clone());
+    let tokens = Arc::new(TokenSource::new(
+        http.clone(),
+        format!("{base}/token"),
+        secrets,
+        account.credential_service(),
+        account.email.clone(),
+        pm_sync::graph::oauth::SCOPES.into(),
+    ));
     GraphProvider::new(account.id.clone(), tokens, http).with_base(base)
 }
 
@@ -384,6 +399,10 @@ async fn fresh_mail_graph() {
         run_initial_pass: false,
         spawn_backfill: false,
         now_unix: Arc::new(move || now_unix),
+        shared_graph_sem: None,
+        shared_first_sync_sem: None,
+        shared_backfill_sem: None,
+        initial_stagger: Duration::ZERO,
     };
     let gate = tokio::sync::Mutex::new(());
     let mut state = AccountLoopState { cached_mailboxes: open_store().unwrap().mailboxes(&account.id).unwrap(), ..Default::default() };
@@ -556,6 +575,10 @@ async fn fresh_mail_resend() {
         run_initial_pass: false,
         spawn_backfill: false,
         now_unix: Arc::new(move || now_unix),
+        shared_graph_sem: None,
+        shared_first_sync_sem: None,
+        shared_backfill_sem: None,
+        initial_stagger: Duration::ZERO,
     };
     let gate = tokio::sync::Mutex::new(());
     let mut state = AccountLoopState { cached_mailboxes: vec![inbox], ..Default::default() };
@@ -689,6 +712,10 @@ async fn key_cadence_graph() {
         run_initial_pass: false,
         spawn_backfill: false,
         now_unix: Arc::new(|| 1_796_500_000),
+        shared_graph_sem: None,
+        shared_first_sync_sem: None,
+        shared_backfill_sem: None,
+        initial_stagger: Duration::ZERO,
     };
 
     let task = tokio::spawn(run_account_loop(account, SyncReason::Background, env, ctrl.clone()));
@@ -772,6 +799,10 @@ async fn background_cadence_graph() {
         run_initial_pass: false,
         spawn_backfill: false,
         now_unix: Arc::new(|| 1_796_500_000),
+        shared_graph_sem: None,
+        shared_first_sync_sem: None,
+        shared_backfill_sem: None,
+        initial_stagger: Duration::ZERO,
     };
 
     let task = tokio::spawn(run_account_loop(account, SyncReason::Background, env, ctrl.clone()));
@@ -879,6 +910,10 @@ async fn focus_kick() {
         run_initial_pass: false,
         spawn_backfill: false,
         now_unix: Arc::new(|| 1_796_500_000),
+        shared_graph_sem: None,
+        shared_first_sync_sem: None,
+        shared_backfill_sem: None,
+        initial_stagger: Duration::ZERO,
     };
 
     let task = tokio::spawn(run_account_loop(account, SyncReason::Background, env, ctrl.clone()));
@@ -935,6 +970,10 @@ async fn wake_kick_imap() {
         run_initial_pass: true,
         spawn_backfill: false,
         now_unix: Arc::new(|| 1_796_500_000),
+        shared_graph_sem: None,
+        shared_first_sync_sem: None,
+        shared_backfill_sem: None,
+        initial_stagger: Duration::ZERO,
     };
 
     let task = tokio::spawn(run_account_loop(account, SyncReason::Initial, env, ctrl.clone()));
@@ -982,6 +1021,10 @@ async fn path_change_kick() {
         run_initial_pass: true,
         spawn_backfill: false,
         now_unix: Arc::new(|| 1_796_500_000),
+        shared_graph_sem: None,
+        shared_first_sync_sem: None,
+        shared_backfill_sem: None,
+        initial_stagger: Duration::ZERO,
     };
 
     let task = tokio::spawn(run_account_loop(account, SyncReason::Initial, env, ctrl.clone()));
@@ -1134,6 +1177,10 @@ async fn resend_peek() {
         run_initial_pass: true,
         spawn_backfill: false,
         now_unix: Arc::new(|| 1_796_500_000),
+        shared_graph_sem: None,
+        shared_first_sync_sem: None,
+        shared_backfill_sem: None,
+        initial_stagger: Duration::ZERO,
     };
 
     let task = tokio::spawn(run_account_loop(account, SyncReason::Background, env, ctrl.clone()));
@@ -1294,6 +1341,10 @@ async fn graph_concurrency() {
         run_initial_pass: true,
         spawn_backfill: true,
         now_unix: Arc::new(|| 1_796_500_000),
+        shared_graph_sem: None,
+        shared_first_sync_sem: None,
+        shared_backfill_sem: None,
+        initial_stagger: Duration::ZERO,
     };
 
     let task = tokio::spawn(run_account_loop(account, SyncReason::Background, env, ctrl.clone()));
@@ -1386,6 +1437,10 @@ async fn token_reuse() {
         run_initial_pass: false,
         spawn_backfill: false,
         now_unix: Arc::new(|| 1_796_500_000),
+        shared_graph_sem: None,
+        shared_first_sync_sem: None,
+        shared_backfill_sem: None,
+        initial_stagger: Duration::ZERO,
     };
 
     let task = tokio::spawn(run_account_loop(account, SyncReason::Background, env, ctrl.clone()));
@@ -1616,6 +1671,10 @@ async fn idle_hour_https_budget_graph() {
         run_initial_pass: false,
         spawn_backfill: false,
         now_unix: Arc::new(|| 1_796_500_000),
+        shared_graph_sem: None,
+        shared_first_sync_sem: None,
+        shared_backfill_sem: None,
+        initial_stagger: Duration::ZERO,
     };
 
     let task = tokio::spawn(run_account_loop(account, SyncReason::Background, env, ctrl.clone()));
@@ -1665,4 +1724,434 @@ async fn idle_hour_https_budget_graph() {
         "idle_hour_https_budget_graph: key={key_total} (inbox={key_inbox}, batch={key_batch}, folders={key_folders}), bg_ac={bg_ac_total}, bg_battery={bg_bat_total}"
     );
     task.abort();
+}
+
+#[tokio::test]
+async fn shared_mailbox_runs_in_i1_loop_with_users_path_shared_token_and_fresh_mail() {
+    use wiremock::matchers::path_regex;
+
+    tokio::time::pause();
+    let server = MockServer::start().await;
+    let base = server.uri();
+    let now_unix: i64 = 1_796_500_000;
+    let token_hits = Arc::new(AtomicUsize::new(0));
+    mount_token_endpoint(&server, token_hits.clone()).await;
+
+    // Shared mailbox must NEVER hit /me.
+    Mock::given(path_regex("^/me(/.*)?$"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("shared mailbox hit /me"))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let prefix = "/users/support%40northwind.example";
+    Mock::given(method("GET"))
+        .and(path(format!("{prefix}/mailFolders/AQMkAInbox/messages/delta")))
+        .and(query_param("$deltatoken", "dt-0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [{
+                "id": "SHm-fresh",
+                "conversationId": "conv-sh-1",
+                "internetMessageId": "<sh-fresh@lakeside.example>",
+                "subject": "Shared inbox ticket",
+                "bodyPreview": "Customer needs help with invoice.",
+                "from": {"emailAddress": {"name": "Mira Santos", "address": "mira@lakeside.example"}},
+                "toRecipients": [{"emailAddress": {"name": "Support", "address": "support@northwind.example"}}],
+                "ccRecipients": [],
+                "receivedDateTime": iso(now_unix - 15),
+                "isRead": false,
+                "flag": {"flagStatus": "notFlagged"},
+                "hasAttachments": false,
+                "isDraft": false
+            }],
+            "@odata.deltaLink": format!("{base}{prefix}/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-1")
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(format!("{prefix}/mailFolders/AQMkAInbox/messages/delta")))
+        .and(query_param("$deltatoken", "dt-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [],
+            "@odata.deltaLink": format!("{base}{prefix}/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-2")
+        })))
+        .mount(&server)
+        .await;
+
+    let (_dir, open_store) = temp_store_opener();
+    let parent = Account {
+        id: AccountId::new("sh-parent-i1"),
+        provider: ProviderKind::Graph,
+        email: "alex@northwind.example".into(),
+        display_name: Some("Alex".into()),
+        color: 0,
+        imap: None,
+        aliases: vec![],
+        parent: None,
+        send_mode: pm_core::SendMode::Unknown,
+    };
+    let child = Account {
+        id: AccountId::new("sh-child-i1"),
+        provider: ProviderKind::Graph,
+        email: "support@northwind.example".into(),
+        display_name: Some("Support".into()),
+        color: 2,
+        imap: None,
+        aliases: vec![],
+        parent: Some(parent.id.clone()),
+        send_mode: pm_core::SendMode::SendAs,
+    };
+    {
+        let store = open_store().unwrap();
+        store.upsert_account(&parent).unwrap();
+        store.upsert_account(&child).unwrap();
+        let inbox = Mailbox {
+            id: MailboxId::for_remote(&child.id, "AQMkAInbox"),
+            account: child.id.clone(),
+            remote_name: "AQMkAInbox".into(),
+            name: "Inbox".into(),
+            role: MailboxRole::Inbox,
+            uid_validity: None,
+            unread: 0,
+            total: 1,
+        };
+        store.upsert_mailbox(&inbox).unwrap();
+        let tok = format!("{base}{prefix}/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-0");
+        store.set_sync_token(&inbox.id, Some(&tok)).unwrap();
+        store.set_backfill_done(&inbox.id, true).unwrap();
+    }
+
+    // Only the parent has a Keychain item; the shared child has none.
+    let secrets: pm_crypto::keychain::Shared = Arc::new(Memory::new());
+    secrets.set(&parent.credential_service(), &parent.email, b"rt-parent", Scope::Device).unwrap();
+    assert!(secrets.get(&child.credential_service(), &child.email, Scope::Device).unwrap().is_none());
+
+    let shared_tokens =
+        pm_sync::token_source_with_url(&parent, &secrets, &format!("{base}/token"), &pm_sync::graph::oauth::scopes(true)).unwrap();
+    let factory_calls = Arc::new(AtomicUsize::new(0));
+    let ui = TestUiSink::new();
+    let hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), true);
+    let ctrl = AccountControl::new();
+    let child_fac = child.clone();
+    let base_fac = base.clone();
+    let factory_calls_c = factory_calls.clone();
+    let env = AccountLoopEnv {
+        open_store: open_store.clone(),
+        provider_factory: Arc::new(move || {
+            factory_calls_c.fetch_add(1, Ordering::SeqCst);
+            let p = GraphProvider::new(child_fac.id.clone(), shared_tokens.clone(), reqwest::Client::new())
+                .with_base(base_fac.clone())
+                .for_mailbox(&child_fac.email)?;
+            Ok(AccountProvider::Generic(Arc::new(p)))
+        }),
+        hub: hub.clone(),
+        ui: ui.clone(),
+        backfill_paused: Arc::new(AtomicBool::new(false)),
+        backfill_resume: Arc::new(tokio::sync::Notify::new()),
+        run_initial_pass: true,
+        spawn_backfill: false,
+        now_unix: Arc::new(move || now_unix),
+        shared_graph_sem: Some(Arc::new(tokio::sync::Semaphore::new(4))),
+        shared_first_sync_sem: Some(Arc::new(tokio::sync::Semaphore::new(2))),
+        shared_backfill_sem: Some(Arc::new(tokio::sync::Semaphore::new(1))),
+        initial_stagger: Duration::ZERO,
+    };
+
+    let task = tokio::spawn(run_account_loop(child, SyncReason::Background, env, ctrl.clone()));
+    settle_io_until(|| !ui.fresh_seen.lock().unwrap().is_empty()).await;
+    advance_and_settle(Duration::from_secs(12), Duration::from_millis(500), &ctrl.sync_gate).await;
+    settle_io_until(|| token_hits.load(Ordering::SeqCst) >= 1).await;
+
+    let reqs = server.received_requests().await.unwrap();
+    let req_summary: Vec<String> = reqs.iter().map(|r| format!("{} {}", r.method, r.url)).collect();
+    assert_eq!(factory_calls.load(Ordering::SeqCst), 1, "long-lived shared provider built once");
+    assert_eq!(token_hits.load(Ordering::SeqCst), 1, "parent token source fetched once; reqs={req_summary:?}");
+    let fresh = ui.fresh_seen.lock().unwrap().clone();
+    assert_eq!(fresh.len(), 1, "detect_fresh_inbox_messages must fire for shared mailboxes; reqs={req_summary:?}");
+    assert_eq!(fresh[0].subject, "Shared inbox ticket");
+    assert!(ui.errors.lock().unwrap().is_empty(), "unexpected errors: {:?}", ui.errors.lock().unwrap());
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn shared_mailbox_403_records_no_access_never_pauses_parent_and_ignores_passive_kicks() {
+    tokio::time::pause();
+    let server = MockServer::start().await;
+    let base = server.uri();
+    mount_token_endpoint(&server, Arc::new(AtomicUsize::new(0))).await;
+
+    let hits_403 = Arc::new(AtomicUsize::new(0));
+    struct DenyResponder(Arc<AtomicUsize>);
+    impl Respond for DenyResponder {
+        fn respond(&self, _: &Request) -> ResponseTemplate {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(403).set_body_json(json!({
+                "error": {"code": "ErrorAccessDenied", "message": "Access is denied."}
+            }))
+        }
+    }
+    let prefix = "/users/denied%40northwind.example";
+    Mock::given(method("GET"))
+        .and(path(format!("{prefix}/mailFolders/AQMkAInbox/messages/delta")))
+        .respond_with(DenyResponder(hits_403.clone()))
+        .mount(&server)
+        .await;
+
+    let (_dir, open_store) = temp_store_opener();
+    let parent = Account {
+        id: AccountId::new("sh-parent-403"),
+        provider: ProviderKind::Graph,
+        email: "alex@northwind.example".into(),
+        display_name: Some("Alex".into()),
+        color: 0,
+        imap: None,
+        aliases: vec![],
+        parent: None,
+        send_mode: pm_core::SendMode::Unknown,
+    };
+    let child = Account {
+        id: AccountId::new("sh-child-403"),
+        provider: ProviderKind::Graph,
+        email: "denied@northwind.example".into(),
+        display_name: Some("Denied".into()),
+        color: 4,
+        imap: None,
+        aliases: vec![],
+        parent: Some(parent.id.clone()),
+        send_mode: pm_core::SendMode::Unknown,
+    };
+    {
+        let store = open_store().unwrap();
+        store.upsert_account(&parent).unwrap();
+        store.upsert_account(&child).unwrap();
+        let inbox = Mailbox {
+            id: MailboxId::for_remote(&child.id, "AQMkAInbox"),
+            account: child.id.clone(),
+            remote_name: "AQMkAInbox".into(),
+            name: "Inbox".into(),
+            role: MailboxRole::Inbox,
+            uid_validity: None,
+            unread: 0,
+            total: 0,
+        };
+        store.upsert_mailbox(&inbox).unwrap();
+        let tok = format!("{base}{prefix}/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-0");
+        store.set_sync_token(&inbox.id, Some(&tok)).unwrap();
+    }
+
+    let secrets: pm_crypto::keychain::Shared = Arc::new(Memory::new());
+    secrets.set(&parent.credential_service(), &parent.email, b"rt-parent", Scope::Device).unwrap();
+    let shared_tokens =
+        pm_sync::token_source_with_url(&parent, &secrets, &format!("{base}/token"), &pm_sync::graph::oauth::scopes(true)).unwrap();
+
+    let ui = TestUiSink::new();
+    let hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), true);
+    // Register parent loop to prove a child 403 never removes or pauses the parent.
+    let parent_ctrl = AccountControl::new();
+    hub.register_loop(parent.id.clone(), parent_ctrl);
+
+    let child_ctrl = AccountControl::new();
+    hub.register_loop(child.id.clone(), child_ctrl.clone());
+    let child_fac = child.clone();
+    let base_fac = base.clone();
+    let env = AccountLoopEnv {
+        open_store: open_store.clone(),
+        provider_factory: Arc::new(move || {
+            let p = GraphProvider::new(child_fac.id.clone(), shared_tokens.clone(), reqwest::Client::new())
+                .with_base(base_fac.clone())
+                .for_mailbox(&child_fac.email)?;
+            Ok(AccountProvider::Generic(Arc::new(p)))
+        }),
+        hub: hub.clone(),
+        ui: ui.clone(),
+        backfill_paused: Arc::new(AtomicBool::new(false)),
+        backfill_resume: Arc::new(tokio::sync::Notify::new()),
+        run_initial_pass: true,
+        spawn_backfill: false,
+        now_unix: Arc::new(|| 1_796_500_000),
+        shared_graph_sem: Some(Arc::new(tokio::sync::Semaphore::new(4))),
+        shared_first_sync_sem: None,
+        shared_backfill_sem: None,
+        initial_stagger: Duration::ZERO,
+    };
+
+    let task = tokio::spawn(run_account_loop(child.clone(), SyncReason::Background, env, child_ctrl.clone()));
+    settle_io_until(|| hits_403.load(Ordering::SeqCst) >= 1 && !ui.error_kinds.lock().unwrap().is_empty()).await;
+
+    assert_eq!(hits_403.load(Ordering::SeqCst), 1);
+    assert!(hub.get_loop(&parent.id).is_some(), "shared 403 must never pause or remove the parent loop");
+    let kinds = ui.error_kinds.lock().unwrap().clone();
+    assert_eq!(kinds.len(), 1);
+    assert!(matches!(kinds[0].0, pm_sync::ErrorKind::NoAccess { .. }), "expected NoAccess, got {:?}", kinds[0]);
+    assert_eq!(kinds[0].1, Some(6 * 3600), "first NoAccess retry delay must be 6 h");
+
+    // Verify AppState keeps global online true and never sends parent to re-auth.
+    let mut app = crate::state::AppState::new();
+    app.accounts = vec![parent.clone(), child.clone()];
+    app.record_sync_error_with_retry(
+        &child,
+        &pm_sync::Error::NoAccess { mailbox: child.email.clone(), code: "ErrorAccessDenied".into() },
+        Some(6 * 3600),
+    );
+    assert!(app.sys.network_online, "shared 403 must never flip global offline");
+    assert!(app.sys.auth_expired.is_empty(), "shared 403 must never send parent to re-auth");
+    assert!(
+        app.sys.shared_warnings.iter().any(|w| w.account == child.id && w.kind == crate::shared::SharedWarningKind::NoAccess),
+        "expected NoAccess warning on shared child"
+    );
+
+    // Passive background focus kicks during 6 h backoff must NOT re-hit Graph.
+    hub.kick_all(PassKind::InboxOnly, SyncReason::Background, false);
+    advance_and_settle(Duration::from_secs(2), Duration::from_millis(250), &child_ctrl.sync_gate).await;
+    assert_eq!(hits_403.load(Ordering::SeqCst), 1, "passive focus kick must not hammer 403 shared mailbox");
+
+    // Explicit User retry wakes backoff immediately.
+    child_ctrl.request(PassKind::InboxOnly, SyncReason::User, false);
+    settle_io_until(|| hits_403.load(Ordering::SeqCst) >= 2).await;
+    assert_eq!(hits_403.load(Ordering::SeqCst), 2, "explicit user retry must wake NoAccess backoff");
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn shared_mailbox_loop_respects_four_concurrent_graph_cap() {
+    let server = MockServer::start().await;
+    let base = server.uri();
+    mount_token_endpoint(&server, Arc::new(AtomicUsize::new(0))).await;
+
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let completed = Arc::new(AtomicUsize::new(0));
+
+    struct SlowDelta {
+        base: String,
+        in_flight: Arc<AtomicUsize>,
+        max_in_flight: Arc<AtomicUsize>,
+        completed: Arc<AtomicUsize>,
+    }
+    impl Respond for SlowDelta {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(cur, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(60));
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            self.completed.fetch_add(1, Ordering::SeqCst);
+            let p = req.url.path();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "value": [],
+                "@odata.deltaLink": format!("{}{p}?$deltatoken=dt-1", self.base)
+            }))
+        }
+    }
+
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::path_regex("^/users/.*/mailFolders/AQMkAInbox/messages/delta$"))
+        .respond_with(SlowDelta {
+            base: base.clone(),
+            in_flight: in_flight.clone(),
+            max_in_flight: max_in_flight.clone(),
+            completed: completed.clone(),
+        })
+        .mount(&server)
+        .await;
+
+    let (_dir, open_store) = temp_store_opener();
+    let parent = Account {
+        id: AccountId::new("sh-parent-cap"),
+        provider: ProviderKind::Graph,
+        email: "alex@northwind.example".into(),
+        display_name: Some("Alex".into()),
+        color: 0,
+        imap: None,
+        aliases: vec![],
+        parent: None,
+        send_mode: pm_core::SendMode::Unknown,
+    };
+    let secrets: pm_crypto::keychain::Shared = Arc::new(Memory::new());
+    secrets.set(&parent.credential_service(), &parent.email, b"rt-parent", Scope::Device).unwrap();
+    let shared_tokens =
+        pm_sync::token_source_with_url(&parent, &secrets, &format!("{base}/token"), &pm_sync::graph::oauth::scopes(true)).unwrap();
+    let sem = Arc::new(tokio::sync::Semaphore::new(4));
+    let hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), true);
+    let ui = TestUiSink::new();
+
+    {
+        let store = open_store().unwrap();
+        store.upsert_account(&parent).unwrap();
+    }
+
+    let mut tasks = Vec::new();
+    for i in 0..6usize {
+        let email = format!("team{i}@northwind.example");
+        let encoded = format!("team{i}%40northwind.example");
+        let child = Account {
+            id: AccountId::new(format!("sh-cap-{i}")),
+            provider: ProviderKind::Graph,
+            email: email.clone(),
+            display_name: Some(format!("Team {i}")),
+            color: (i as u8) % 8,
+            imap: None,
+            aliases: vec![],
+            parent: Some(parent.id.clone()),
+            send_mode: pm_core::SendMode::SendAs,
+        };
+        {
+            let store = open_store().unwrap();
+            store.upsert_account(&child).unwrap();
+            let inbox = Mailbox {
+                id: MailboxId::for_remote(&child.id, "AQMkAInbox"),
+                account: child.id.clone(),
+                remote_name: "AQMkAInbox".into(),
+                name: "Inbox".into(),
+                role: MailboxRole::Inbox,
+                uid_validity: None,
+                unread: 0,
+                total: 0,
+            };
+            store.upsert_mailbox(&inbox).unwrap();
+            let tok = format!("{base}/users/{encoded}/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-0");
+            store.set_sync_token(&inbox.id, Some(&tok)).unwrap();
+        }
+        let tokens = shared_tokens.clone();
+        let child_fac = child.clone();
+        let base_fac = base.clone();
+        let env = AccountLoopEnv {
+            open_store: open_store.clone(),
+            provider_factory: Arc::new(move || {
+                let p = GraphProvider::new(child_fac.id.clone(), tokens.clone(), reqwest::Client::new())
+                    .with_base(base_fac.clone())
+                    .for_mailbox(&child_fac.email)?;
+                Ok(AccountProvider::Generic(Arc::new(p)))
+            }),
+            hub: hub.clone(),
+            ui: ui.clone(),
+            backfill_paused: Arc::new(AtomicBool::new(false)),
+            backfill_resume: Arc::new(tokio::sync::Notify::new()),
+            run_initial_pass: true,
+            spawn_backfill: false,
+            now_unix: Arc::new(|| 1_796_500_000),
+            shared_graph_sem: Some(sem.clone()),
+            shared_first_sync_sem: None,
+            shared_backfill_sem: None,
+            initial_stagger: Duration::ZERO,
+        };
+        let ctrl = AccountControl::new();
+        tasks.push(tokio::spawn(run_account_loop(child, SyncReason::Background, env, ctrl)));
+    }
+
+    let start = tokio::time::Instant::now();
+    while completed.load(Ordering::SeqCst) < 6 && start.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for t in tasks {
+        t.abort();
+    }
+    assert_eq!(completed.load(Ordering::SeqCst), 6, "all 6 shared mailboxes should complete");
+    assert!(
+        max_in_flight.load(Ordering::SeqCst) <= 4,
+        "concurrent Graph requests exceeded cap of 4: {}",
+        max_in_flight.load(Ordering::SeqCst)
+    );
 }

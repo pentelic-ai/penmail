@@ -18,11 +18,12 @@
 
 pub mod oauth;
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::Engine as _;
-use pm_core::{AccountId, Address, Attachment, Flags, Mailbox, MailboxId, MailboxRole, MessageId, MessageMeta, ThreadId};
+use pm_core::{AccountId, Address, Attachment, Flags, Mailbox, MailboxId, MailboxRole, MessageId, MessageMeta, SendMode, ThreadId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -31,24 +32,83 @@ use crate::{Applied, Delta, DeltaRequest, Error, ErrorKind, FetchBatch, Outgoing
 pub const GRAPH: &str = "https://graph.microsoft.com/v1.0";
 /// The first sync of a folder covers this many days; older mail comes by backfill.
 pub const WINDOW_DAYS: i64 = 30;
+/// Folder list cache lifetime.
+const FOLDER_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 const SELECT: &str = "id,conversationId,internetMessageId,subject,bodyPreview,from,toRecipients,ccRecipients,receivedDateTime,isRead,flag,hasAttachments,isDraft,internetMessageHeaders";
 // `internetMessageHeaders` isn't allowed in delta; In-Reply-To/References come with the MIME
 // source when the body is fetched.
 const SELECT_DELTA: &str = "id,conversationId,internetMessageId,subject,bodyPreview,from,toRecipients,ccRecipients,receivedDateTime,isRead,flag,hasAttachments,isDraft";
 
-/// A Graph account.
+/// Which mailbox a [`GraphProvider`] reads and writes: the signed-in user (`/me`) or a shared
+/// mailbox (`/users/{address}`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Owner {
+    Me,
+    User(String),
+}
+
+impl Owner {
+    /// Builds a validated shared-mailbox owner from an SMTP address. Rejects path/query
+    /// metacharacters (`/`, `\`, `?`, `#`, `%`) and malformed addresses up front with no request.
+    pub fn user(address: &str) -> Result<Self> {
+        let trimmed = address.trim().to_ascii_lowercase();
+        if trimmed.is_empty()
+            || !pm_core::compose::valid_email(&trimmed)
+            || trimmed.chars().any(|c| matches!(c, '/' | '\\' | '?' | '#' | '%') || c.is_control())
+        {
+            return Err(Error::Invalid(format!("invalid shared mailbox address: {address}")));
+        }
+        Ok(Self::User(trimmed))
+    }
+
+    /// Returns `"/me"` or `"/users/<percent-encoded-address>"`.
+    pub fn root(&self) -> String {
+        match self {
+            Self::Me => "/me".to_owned(),
+            Self::User(addr) => format!("/users/{}", encode_path_segment(addr)),
+        }
+    }
+}
+
+fn encode_path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Result of probing whether the signed-in user can open a shared mailbox.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Probe {
+    Opens { total: u32, unread: u32 },
+    NoAccess,
+    NotFound,
+    Failed(String),
+}
+
+/// Shared per-account folder list cache (with timestamp for 30-minute TTL).
+pub type FolderCache = Arc<Mutex<Option<(Instant, Vec<Mailbox>)>>>;
+
+/// A Graph account (either the signed-in user's mailbox or a shared mailbox opened via the parent's token).
 pub struct GraphProvider {
     account: AccountId,
+    owner: Owner,
     base: String,
     http: reqwest::Client,
-    tokens: oauth::TokenSource,
+    tokens: Arc<oauth::TokenSource>,
     /// Memoised well-known folder ids (Inbox, Sent, Drafts, Archive, Trash, Junk).
     well_known_cache: Mutex<Option<Vec<(String, MailboxRole)>>>,
+    folder_cache: FolderCache,
 }
 
 impl std::fmt::Debug for GraphProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GraphProvider").field("account", &self.account).finish_non_exhaustive()
+        f.debug_struct("GraphProvider").field("account", &self.account).field("owner", &self.owner).finish_non_exhaustive()
     }
 }
 
@@ -116,6 +176,23 @@ struct GAttachment {
     content_id: Option<String>,
     #[serde(default)]
     content_bytes: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProbeFolder {
+    #[serde(default)]
+    total_item_count: u32,
+    #[serde(default)]
+    unread_item_count: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct SentSample {
+    #[serde(default)]
+    from: Option<Recipient>,
+    #[serde(default)]
+    sender: Option<Recipient>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -223,8 +300,23 @@ struct BatchSubResponse {
 }
 
 impl GraphProvider {
-    pub fn new(account: AccountId, tokens: oauth::TokenSource, http: reqwest::Client) -> Self {
-        Self { account, base: GRAPH.into(), http, tokens, well_known_cache: Mutex::new(None) }
+    pub fn new(account: AccountId, tokens: Arc<oauth::TokenSource>, http: reqwest::Client) -> Self {
+        Self {
+            account,
+            owner: Owner::Me,
+            base: GRAPH.into(),
+            http,
+            tokens,
+            well_known_cache: Mutex::new(None),
+            folder_cache: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Targets a shared mailbox (`/users/{address}/...`) using this provider's token source.
+    pub fn for_mailbox(mut self, address: &str) -> Result<Self> {
+        self.owner = Owner::user(address)?;
+        self.well_known_cache = Mutex::new(None);
+        Ok(self)
     }
 
     /// Points at another Graph origin (tests: a mock server).
@@ -233,16 +325,43 @@ impl GraphProvider {
         self
     }
 
+    /// Shares a per-account folder cache across sync passes.
+    pub fn with_folder_cache(mut self, cache: FolderCache) -> Self {
+        self.folder_cache = cache;
+        self
+    }
+
+    /// Clears the cached folder list so the next `list_mailboxes` hits Graph.
+    pub fn invalidate_folder_cache(&self) {
+        if let Ok(mut guard) = self.folder_cache.lock() {
+            *guard = None;
+        }
+    }
+
+    pub fn owner(&self) -> &Owner {
+        &self.owner
+    }
+
+    pub fn tokens(&self) -> &Arc<oauth::TokenSource> {
+        &self.tokens
+    }
+
     fn url(&self, path: &str) -> String {
         if path.starts_with("http") { path.to_owned() } else { format!("{}{path}", self.base) }
     }
 
     /// One request with the account's token; refreshes once on a 401 and waits out a 429.
     async fn call(&self, method: reqwest::Method, path: &str, body: Option<&Value>) -> Result<reqwest::Response> {
+        if matches!(self.owner, Owner::User(_)) && self.tokens.shared_lost() {
+            return Err(Error::ConsentNeeded { admin: false });
+        }
         let mut forced = false;
         let mut throttled = 0;
         loop {
             let tok = self.tokens.access(forced).await?;
+            if matches!(self.owner, Owner::User(_)) && self.tokens.shared_lost() {
+                return Err(Error::ConsentNeeded { admin: false });
+            }
             let mut rb =
                 self.http.request(method.clone(), self.url(path)).bearer_auth(tok.as_str()).header("Prefer", "IdType=\"ImmutableId\"");
             if let Some(b) = body {
@@ -266,12 +385,59 @@ impl GraphProvider {
 
     async fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
         let res = self.call(reqwest::Method::GET, path, None).await?;
-        check(res).await?.json().await.map_err(|e| Error::Other(format!("Graph: {e}")))
+        check(res, &self.owner).await?.json().await.map_err(|e| Error::Other(format!("Graph: {e}")))
+    }
+
+    /// Checks whether the parent's sign-in can open `address`'s Inbox.
+    pub async fn probe(&self, address: &str) -> Probe {
+        let owner = match Owner::user(address) {
+            Ok(o) => o,
+            Err(e) => return Probe::Failed(e.to_string()),
+        };
+        let path = format!("{}/mailFolders/inbox?$select=id,totalItemCount,unreadItemCount", owner.root());
+        let res = match self.call(reqwest::Method::GET, &path, None).await {
+            Ok(r) => r,
+            Err(e) => return Probe::Failed(e.to_string()),
+        };
+        let status = res.status();
+        match status.as_u16() {
+            200..=299 => match res.json::<ProbeFolder>().await {
+                Ok(f) => Probe::Opens { total: f.total_item_count, unread: f.unread_item_count },
+                Err(e) => Probe::Failed(format!("Graph: {e}")),
+            },
+            403 => Probe::NoAccess,
+            404 => Probe::NotFound,
+            s => {
+                let body: Value = res.json().await.unwrap_or(Value::Null);
+                let code = body["error"]["code"].as_str().unwrap_or("");
+                Probe::Failed(if code.is_empty() { format!("HTTP {s}") } else { format!("HTTP {s} ({code})") })
+            }
+        }
+    }
+
+    /// Inspects the newest Sent Items message to learn whether Exchange sends as `SendAs`
+    /// (`sender == from`) or `OnBehalf` (`sender != from`). Returns `Unknown` if empty.
+    pub async fn learn_send_mode(&self) -> Result<SendMode> {
+        let path = format!("{}/mailFolders/sentitems/messages?$top=5&$orderby=sentDateTime+desc&$select=from,sender", self.owner.root());
+        let res = self.call(reqwest::Method::GET, &path, None).await?;
+        if res.status().as_u16() == 404 {
+            return Ok(SendMode::Unknown);
+        }
+        let page: Page<SentSample> = check(res, &self.owner).await?.json().await.map_err(|e| Error::Other(format!("Graph: {e}")))?;
+        for item in &page.value {
+            let from = item.from.as_ref().and_then(|r| r.email_address.address.as_deref()).map(str::trim).filter(|s| !s.is_empty());
+            let sender = item.sender.as_ref().and_then(|r| r.email_address.address.as_deref()).map(str::trim).filter(|s| !s.is_empty());
+            if let (Some(f), Some(s)) = (from, sender) {
+                return Ok(if f.eq_ignore_ascii_case(s) { SendMode::SendAs } else { SendMode::OnBehalf });
+            }
+        }
+        Ok(SendMode::Unknown)
     }
 
     async fn folders(&self) -> Result<Vec<Folder>> {
+        let root = self.owner.root();
         let mut out = Vec::new();
-        let mut next = Some("/me/mailFolders?$top=100&includeHiddenFolders=false".to_owned());
+        let mut next = Some(format!("{root}/mailFolders?$top=100&includeHiddenFolders=false"));
         while let Some(u) = next {
             let p: Page<Folder> = self.get_json(&u).await?;
             out.extend(p.value);
@@ -281,7 +447,7 @@ impl GraphProvider {
         let parents: Vec<(String, String)> =
             out.iter().filter(|f| f.child_folder_count > 0).map(|f| (f.id.clone(), f.display_name.clone())).collect();
         for (id, parent) in parents {
-            let p: Page<Folder> = self.get_json(&format!("/me/mailFolders/{id}/childFolders?$top=100")).await?;
+            let p: Page<Folder> = self.get_json(&format!("{root}/mailFolders/{id}/childFolders?$top=100")).await?;
             out.extend(p.value.into_iter().map(|f| Folder { display_name: format!("{parent}/{}", f.display_name), ..f }));
         }
         Ok(out)
@@ -294,9 +460,12 @@ impl GraphProvider {
         {
             return cached.clone();
         }
+        let root = self.owner.root();
         let mut out = Vec::new();
         for (name, role) in WELL_KNOWN {
-            if let Ok(v) = self.get_json::<Value>(&format!("/me/mailFolders/{name}?$select=id")).await
+            if let Ok(res) = self.call(reqwest::Method::GET, &format!("{root}/mailFolders/{name}?$select=id"), None).await
+                && res.status().is_success()
+                && let Ok(v) = res.json::<Value>().await
                 && let Some(id) = v["id"].as_str()
             {
                 out.push((id.to_owned(), role));
@@ -343,7 +512,7 @@ impl GraphProvider {
             if res.status().as_u16() == 410 {
                 return Err(Error::Other("Graph: sync token expired".into()));
             }
-            let p: Page<GMessage> = check(res).await?.json().await.map_err(|e| Error::Other(format!("Graph: {e}")))?;
+            let p: Page<GMessage> = check(res, &self.owner).await?.json().await.map_err(|e| Error::Other(format!("Graph: {e}")))?;
             self.apply_page(mailbox, &p, &mut d);
             delta_link = p.delta.or(delta_link);
             if max.is_some_and(|n| d.messages.len() >= n) {
@@ -361,7 +530,8 @@ impl GraphProvider {
             None => {
                 let since = iso(now() - WINDOW_DAYS * 86_400);
                 format!(
-                    "/me/mailFolders/{}/messages/delta?$select={SELECT_DELTA}&$filter=receivedDateTime+ge+{since}&$top=100",
+                    "{}/mailFolders/{}/messages/delta?$select={SELECT_DELTA}&$filter=receivedDateTime+ge+{since}&$top=100",
+                    self.owner.root(),
                     r.mailbox.remote_name
                 )
             }
@@ -439,11 +609,18 @@ impl GraphProvider {
         let body = json!({ "requests": requests });
         let res = match self.call(reqwest::Method::POST, "/$batch", Some(&body)).await {
             Ok(res) => res,
-            Err(e) if matches!(e.classify(), ErrorKind::Auth { .. } | ErrorKind::RateLimited { .. }) => return Err(e),
+            Err(e)
+                if matches!(
+                    e.classify(),
+                    ErrorKind::Auth { .. } | ErrorKind::Consent { .. } | ErrorKind::RateLimited { .. } | ErrorKind::NoAccess { .. }
+                ) =>
+            {
+                return Err(e);
+            }
             Err(_) => return self.delta_sequential(chunk).await,
         };
         if matches!(res.status().as_u16(), 401 | 403 | 429) {
-            return check(res).await.map(|_| Vec::new());
+            return check(res, &self.owner).await.map(|_| Vec::new());
         }
         if !res.status().is_success() {
             return self.delta_sequential(chunk).await;
@@ -492,27 +669,42 @@ impl GraphProvider {
     }
 }
 
-async fn check(res: reqwest::Response) -> Result<reqwest::Response> {
+fn check_parsed(status: reqwest::StatusCode, retry_after: u64, body: &Value, owner: &Owner) -> Error {
+    let code = body["error"]["code"].as_str().unwrap_or("").to_owned();
+    let msg = body["error"]["message"].as_str().unwrap_or("").to_owned();
+    match (status.as_u16(), owner) {
+        (401, _) => Error::Login(format!("Microsoft refused access ({code})")),
+        (403, Owner::User(mailbox)) => {
+            if code.eq_ignore_ascii_case("ErrorSendAsDenied") {
+                Error::SendDenied { mailbox: mailbox.clone() }
+            } else {
+                Error::NoAccess { mailbox: mailbox.clone(), code }
+            }
+        }
+        (403, Owner::Me) => Error::Login(format!("Microsoft refused access ({code})")),
+        (404, Owner::User(mailbox)) if matches!(code.as_str(), "ErrorInvalidUser" | "ResourceNotFound" | "MailboxNotEnabledForRESTAPI") => {
+            Error::NoMailbox { mailbox: mailbox.clone() }
+        }
+        (429, _) => Error::RateLimited {
+            provider: "Microsoft Graph".into(),
+            host: "graph.microsoft.com".into(),
+            retry_after_secs: retry_after,
+            detail: if msg.is_empty() { "Microsoft Graph rate limit reached".into() } else { msg },
+        },
+        (404, _) => Error::Other(format!("Graph: not found ({code})")),
+        (s, _) if s >= 500 => Error::Other(format!("Graph: HTTP {s} {code}")),
+        (s, _) => Error::Other(format!("Graph: HTTP {s} {code}: {msg}")),
+    }
+}
+
+async fn check(res: reqwest::Response, owner: &Owner) -> Result<reqwest::Response> {
     let status = res.status();
     if status.is_success() {
         return Ok(res);
     }
     let retry_after = crate::parse_retry_after(res.headers(), 30);
     let body: Value = res.json().await.unwrap_or(Value::Null);
-    let code = body["error"]["code"].as_str().unwrap_or("").to_owned();
-    let msg = body["error"]["message"].as_str().unwrap_or("").to_owned();
-    Err(match status.as_u16() {
-        401 | 403 => Error::Login(format!("Microsoft refused access ({code})")),
-        429 => Error::RateLimited {
-            provider: "Microsoft Graph".into(),
-            host: "graph.microsoft.com".into(),
-            retry_after_secs: retry_after,
-            detail: if msg.is_empty() { "Microsoft Graph rate limit reached".into() } else { msg },
-        },
-        404 => Error::Other(format!("Graph: not found ({code})")),
-        s if s >= 500 => Error::Other(format!("Graph: HTTP {s} {code}")),
-        s => Error::Other(format!("Graph: HTTP {s} {code}: {msg}")),
-    })
+    Err(check_parsed(status, retry_after, &body, owner))
 }
 
 fn now() -> i64 {
@@ -580,14 +772,24 @@ impl Provider for GraphProvider {
     }
 
     async fn verify(&self) -> Result<()> {
-        let _: Value = self.get_json("/me?$select=id,mail,userPrincipalName").await?;
+        let path = match &self.owner {
+            Owner::Me => "/me?$select=id,mail,userPrincipalName".to_owned(),
+            Owner::User(_) => format!("{}/mailFolders/inbox?$select=id", self.owner.root()),
+        };
+        let _: Value = self.get_json(&path).await?;
         Ok(())
     }
 
     async fn list_mailboxes(&self) -> Result<Vec<Mailbox>> {
+        if let Ok(guard) = self.folder_cache.lock()
+            && let Some((at, boxes)) = guard.as_ref()
+            && at.elapsed() < FOLDER_CACHE_TTL
+        {
+            return Ok(boxes.clone());
+        }
         let folders = self.folders().await?;
         let known = self.well_known().await;
-        Ok(folders
+        let boxes: Vec<Mailbox> = folders
             .into_iter()
             .map(|f| {
                 let role = known.iter().find(|(id, _)| *id == f.id).map(|(_, r)| *r).unwrap_or(MailboxRole::Other);
@@ -602,12 +804,17 @@ impl Provider for GraphProvider {
                     total: f.total_item_count,
                 }
             })
-            .collect())
+            .collect();
+        if let Ok(mut guard) = self.folder_cache.lock() {
+            *guard = Some((Instant::now(), boxes.clone()));
+        }
+        Ok(boxes)
     }
 
     async fn fetch_recent(&self, mailbox: &Mailbox, limit: u32) -> Result<FetchBatch> {
         let u = format!(
-            "/me/mailFolders/{}/messages?$select={SELECT}&$orderby=receivedDateTime+desc&$top={}",
+            "{}/mailFolders/{}/messages?$select={SELECT}&$orderby=receivedDateTime+desc&$top={}",
+            self.owner.root(),
             mailbox.remote_name,
             limit.min(100)
         );
@@ -634,7 +841,8 @@ impl Provider for GraphProvider {
         // Below the oldest stored message, newest first.
         let oldest = req.oldest_date.unwrap_or_else(now);
         let u = format!(
-            "/me/mailFolders/{}/messages?$select={SELECT}&$filter=receivedDateTime+lt+{}&$orderby=receivedDateTime+desc&$top={}",
+            "{}/mailFolders/{}/messages?$select={SELECT}&$filter=receivedDateTime+lt+{}&$orderby=receivedDateTime+desc&$top={}",
+            self.owner.root(),
             req.mailbox.remote_name,
             iso(oldest),
             batch.min(100)
@@ -647,13 +855,13 @@ impl Provider for GraphProvider {
 
     async fn fetch_raw(&self, msg: &MessageMeta) -> Result<Vec<u8>> {
         let id = msg.remote_id.as_deref().ok_or_else(|| Error::Other("Graph: message has no id".into()))?;
-        let res = self.call(reqwest::Method::GET, &format!("/me/messages/{id}/$value"), None).await?;
-        Ok(check(res).await?.bytes().await.map_err(|e| crate::reqwest_err("Graph body", e))?.to_vec())
+        let res = self.call(reqwest::Method::GET, &format!("{}/messages/{id}/$value", self.owner.root()), None).await?;
+        Ok(check(res, &self.owner).await?.bytes().await.map_err(|e| crate::reqwest_err("Graph body", e))?.to_vec())
     }
 
     async fn fetch_attachments(&self, msg: &MessageMeta) -> Result<Vec<Attachment>> {
         let id = msg.remote_id.as_deref().ok_or_else(|| Error::Other("Graph: message has no id".into()))?;
-        let path = format!("/me/messages/{id}/attachments?$select=id,name,contentType,size,isInline,contentId");
+        let path = format!("{}/messages/{id}/attachments?$select=id,name,contentType,size,isInline,contentId", self.owner.root());
         let page: Page<GAttachment> = self.get_json(&path).await?;
         Ok(page
             .value
@@ -674,21 +882,47 @@ impl Provider for GraphProvider {
     async fn fetch_attachment(&self, msg: &MessageMeta, att: &Attachment) -> Result<Vec<u8>> {
         let id = msg.remote_id.as_deref().ok_or_else(|| Error::Other("Graph: message has no id".into()))?;
         let att_id = att.part_id.as_deref().unwrap_or(&att.id);
-        let got: GAttachment = self.get_json(&format!("/me/messages/{id}/attachments/{att_id}")).await?;
+        let root = self.owner.root();
+        let got: GAttachment = self.get_json(&format!("{root}/messages/{id}/attachments/{att_id}")).await?;
         if let Some(b64) = got.content_bytes {
             return base64::engine::general_purpose::STANDARD
                 .decode(b64.trim())
                 .map_err(|e| Error::Other(format!("Graph attachment base64: {e}")));
         }
-        let res = self.call(reqwest::Method::GET, &format!("/me/messages/{id}/attachments/{att_id}/$value"), None).await?;
-        Ok(check(res).await?.bytes().await.map_err(|e| crate::reqwest_err("Graph attachment", e))?.to_vec())
+        let res = self.call(reqwest::Method::GET, &format!("{root}/messages/{id}/attachments/{att_id}/$value"), None).await?;
+        Ok(check(res, &self.owner).await?.bytes().await.map_err(|e| crate::reqwest_err("Graph attachment", e))?.to_vec())
     }
 
     async fn send(&self, msg: &Outgoing) -> Result<String> {
-        let res = self.call(reqwest::Method::POST, "/me/sendMail", Some(&send_body(msg))).await?;
-        check(res).await?;
-        // Graph assigns the Message-ID; the Sent Items copy arrives with the next delta.
-        Ok(String::new())
+        let body = send_body(msg);
+        let path = format!("{}/sendMail", self.owner.root());
+        let res = self.call(reqwest::Method::POST, &path, Some(&body)).await?;
+        if res.status().is_success() {
+            // Graph assigns the Message-ID; the Sent Items copy arrives with the next delta.
+            return Ok(String::new());
+        }
+        let status = res.status();
+        let retry_after = crate::parse_retry_after(res.headers(), 30);
+        let err_body: Value = res.json().await.unwrap_or(Value::Null);
+        let code = err_body["error"]["code"].as_str().unwrap_or("");
+        if status.as_u16() == 403 && code.eq_ignore_ascii_case("ErrorSendAsDenied") {
+            let mailbox = match &self.owner {
+                Owner::User(addr) => addr.clone(),
+                Owner::Me => msg.from.email.clone(),
+            };
+            return Err(Error::SendDenied { mailbox });
+        }
+        // Delegate-only folder access without Full Access can fail /users/{shared}/sendMail with
+        // ErrorAccessDenied; retry once via /me/sendMail with the same message.from.
+        if status.as_u16() == 403 && code.eq_ignore_ascii_case("ErrorAccessDenied") && matches!(self.owner, Owner::User(_)) {
+            let retry = self.call(reqwest::Method::POST, "/me/sendMail", Some(&body)).await?;
+            if retry.status().is_success() {
+                return Ok(String::new());
+            }
+            check(retry, &self.owner).await?;
+            return Ok(String::new());
+        }
+        Err(check_parsed(status, retry_after, &err_body, &self.owner))
     }
 
     async fn apply(&self, ops: &[pm_store::Op]) -> Vec<Result<Applied>> {
@@ -712,17 +946,20 @@ impl Provider for GraphProvider {
             "isRead": seen,
             "body": { "contentType": content_type, "content": content },
         });
-        let path = format!("/me/mailFolders/{mailbox}/messages");
+        let path = format!("{}/mailFolders/{mailbox}/messages", self.owner.root());
         let res = self.call(reqwest::Method::POST, &path, Some(&payload)).await?;
-        check(res).await?;
+        check(res, &self.owner).await?;
         Ok(())
     }
 }
 
 /// Inbox rules (`MailboxSettings.ReadWrite`): Penmail's rules as Outlook's own.
 impl GraphProvider {
-    /// Every inbox rule, Penmail's and the person's.
+    /// Every inbox rule, Penmail's and the person's. Refused without a request for shared mailboxes.
     pub async fn message_rules(&self) -> Result<Vec<Value>> {
+        if matches!(self.owner, Owner::User(_)) {
+            return Err(Error::Unsupported("Outlook rules on a shared mailbox"));
+        }
         let p: Page<Value> = self.get_json("/me/mailFolders/inbox/messageRules").await?;
         Ok(p.value)
     }
@@ -741,7 +978,11 @@ impl GraphProvider {
     /// Makes Penmail's rules at Outlook match `rules`: creates or replaces each tagged rule,
     /// removes tagged rules the vault no longer has, and leaves the person's own rules alone.
     /// Returns the ids of rules that couldn't be installed (a folder that doesn't exist).
+    /// Refused without a request for shared mailboxes.
     pub async fn install_rules(&self, rules: &[pm_rules::Rule]) -> Result<Vec<String>> {
+        if matches!(self.owner, Owner::User(_)) {
+            return Err(Error::Unsupported("Outlook rules on a shared mailbox"));
+        }
         let existing = pm_rules::graph::parse(&self.message_rules().await?);
         let folders = self.folder_ids().await?;
         let resolve = |p: &str| folders.iter().find(|(n, _)| n.eq_ignore_ascii_case(p)).map(|(_, id)| id.clone());
@@ -760,16 +1001,16 @@ impl GraphProvider {
                 }
                 let res =
                     self.call(reqwest::Method::PATCH, &format!("/me/mailFolders/inbox/messageRules/{}", e.graph_id), Some(&body)).await?;
-                check(res).await?;
+                check(res, &self.owner).await?;
             } else {
                 let res = self.call(reqwest::Method::POST, "/me/mailFolders/inbox/messageRules", Some(&body)).await?;
-                check(res).await?;
+                check(res, &self.owner).await?;
             }
         }
         for e in existing.iter().filter(|e| !rules.iter().any(|r| r.id == e.id)) {
             let res = self.call(reqwest::Method::DELETE, &format!("/me/mailFolders/inbox/messageRules/{}", e.graph_id), None).await?;
             if res.status().as_u16() != 404 {
-                check(res).await?;
+                check(res, &self.owner).await?;
             }
         }
         Ok(skipped)
@@ -778,7 +1019,7 @@ impl GraphProvider {
     async fn apply_one(&self, op: &pm_store::Op) -> Result<Applied> {
         use pm_core::MailAction as A;
         let Some(id) = op.remote_id.as_deref() else { return Ok(Applied::Gone) };
-        let path = format!("/me/messages/{id}");
+        let path = format!("{}/messages/{id}", self.owner.root());
         let (method, path, body) = match &op.action {
             A::Seen { on } => (reqwest::Method::PATCH, path, Some(json!({"isRead": on}))),
             A::Flagged { on } => {
@@ -798,9 +1039,12 @@ impl GraphProvider {
         };
         let res = self.call(method, &path, body.as_ref()).await?;
         if res.status().as_u16() == 404 {
+            if matches!(op.action, A::MoveTo { .. } | A::Restore { .. }) {
+                self.invalidate_folder_cache();
+            }
             return Ok(Applied::Gone);
         }
-        let res = check(res).await?;
+        let res = check(res, &self.owner).await?;
         if op.action.moves() && !matches!(op.action, A::Expunge) {
             // The moved copy has a new id; the next delta brings it in its new folder.
             let v: Value = res.json().await.unwrap_or(Value::Null);

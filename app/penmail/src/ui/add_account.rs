@@ -275,18 +275,19 @@ fn picker(s: &AppState, i: &Ink) -> El {
     };
     let p = ProviderChoice::ALL;
     let grid = col()
-        .mt(24.0)
+        .mt(18.0)
         .w_full()
-        .gap(12.0)
+        .gap(10.0)
         .child(row().w_full().gap(12.0).child(tile(s, i, 0, p[0])).child(tile(s, i, 1, p[1])).child(tile(s, i, 2, p[2])))
         .child(row().w_full().gap(12.0).child(tile(s, i, 3, p[3])).child(tile(s, i, 4, p[4])).child(tile(s, i, 5, p[5])))
         .child(row().w_full().gap(12.0).child(tile(s, i, 6, p[6])).child(tile(s, i, 7, p[7])).child(tile(s, i, 8, p[8])));
-    let note = gmail_note(i).mt(16.0);
+    let shared_entry = shared_mailbox_entry(s, i).mt(10.0);
+    let note = gmail_note(i).mt(10.0);
     let cont =
         button(i, "continue", &format!("Continue with {}", short_name(s.add.choice)), Some("↵"), Tone::Ink, Size::Md).on_press(proceed);
     let footer = row()
-        .mt(24.0)
-        .pt(20.0)
+        .mt(16.0)
+        .pt(14.0)
         .w_full()
         .justify_between()
         .center_y()
@@ -304,16 +305,67 @@ fn picker(s: &AppState, i: &Ink) -> El {
         .max_w(912.0)
         .on_key(picker_key)
         .child(label(eyebrow, i.muted))
-        .child(text("Add a mailbox").font(mono(size::XXXL).tracking(-0.64).lh(36.0)).color(i.ink).mt(10.0))
+        .child(text("Add a mailbox").font(mono(size::XXXL).tracking(-0.64).lh(36.0)).color(i.ink).mt(8.0))
         .child(
             text("Penmail connects from this Mac straight to your provider. Passwords and tokens stay in your Keychain.")
                 .font(sans(size::BASE, 400.0))
                 .color(i.muted)
-                .mt(10.0),
+                .mt(8.0),
         )
         .child(grid)
+        .child(shared_entry)
         .child(note)
         .child(footer)
+}
+
+/// Secondary entry under the provider grid for Microsoft 365 shared mailboxes.
+/// Active only when a work or school Microsoft 365 account is already connected.
+pub(crate) fn shared_mailbox_entry(s: &AppState, i: &Ink) -> El {
+    if let Some(parent) = s.first_work_graph_parent() {
+        let pid = parent.id.clone();
+        let has_scopes = s.shared.parent_meta(&pid).has_shared_scopes;
+        let sub = format!("via {}'s sign-in", parent.email);
+        row()
+            .key("provider-shared-mailbox")
+            .role("button")
+            .label("Shared mailbox (Microsoft 365)")
+            .focusable(true)
+            .w_full()
+            .h(38.0)
+            .px(14.0)
+            .gap(10.0)
+            .center_y()
+            .fill(i.surface)
+            .hover_fill(i.hover)
+            .border(1.0, i.border)
+            .on_press_tx(move |s: &mut AppState, tx: &mut rune::Tx| {
+                s.sheet = None;
+                if has_scopes {
+                    s.open_shared_sheet(&pid);
+                } else {
+                    s.start_allow_shared(&pid, true, tx);
+                }
+            })
+            .child(icon(&icons::USERS, 15.0).color(i.ink))
+            .child(text("Shared mailbox (Microsoft 365)").font(sans(size::SM, 500.0)).color(i.ink))
+            .child(text(sub).font(mono(size::XS)).color(i.muted).grow(1.0).truncate())
+            .child(text(if has_scopes { "Add by address" } else { "Allow & add" }).font(mono(size::XS)).color(i.accent))
+            .child(icon(&icons::CHEVRON_RIGHT, 14.0).color(i.muted))
+    } else {
+        row()
+            .key("provider-shared-mailbox-disabled")
+            .w_full()
+            .h(38.0)
+            .px(14.0)
+            .gap(10.0)
+            .center_y()
+            .fill(i.subtle)
+            .border(1.0, i.border)
+            .opacity(0.72)
+            .child(icon(&icons::USERS, 15.0).color(i.muted))
+            .child(text("Shared mailbox (Microsoft 365)").font(sans(size::SM, 500.0)).color(i.muted))
+            .child(text("Sign in to your Microsoft 365 account first").font(mono(size::XS)).color(i.muted).grow(1.0).truncate())
+    }
 }
 
 /// The Gmail "coming soon" note under the provider tiles (account-11, onboarding-02).
@@ -359,7 +411,9 @@ pub(crate) fn start_microsoft_attempt(s: &mut AppState, clock: Option<f64>) {
     let hint = (!hint.is_empty()).then_some(hint);
     if crate::worker::ctx().is_some() && !s.sample {
         crate::worker::add_microsoft_account(seq, hint);
-    } else if let Ok(attempt) = pm_sync::graph::oauth::Attempt::new("http://localhost:53682", hint.as_deref()) {
+    } else if let Ok(attempt) =
+        pm_sync::graph::oauth::Attempt::new("http://localhost:53682", hint.as_deref(), pm_sync::graph::oauth::SCOPES)
+    {
         s.add.apply_oauth_url(seq, attempt.url);
     }
 }
@@ -1679,7 +1733,7 @@ pub(crate) fn form(s: &AppState, i: &Ink) -> El {
 }
 
 pub fn sheet(s: &AppState, i: &Ink) -> El {
-    let body = if s.add.form { form(s, i) } else { picker(s, i) };
+    let body = if s.add.form { form(s, i).key("add-form") } else { picker(s, i).key("add-picker") };
     let tall = s.add.form && (s.add.advanced || s.add.resend.domains.len() > 2 || s.add.resend.domains.iter().any(|d| d.show_records));
     let mut main = col()
         .w_full()

@@ -102,7 +102,8 @@ fn picker(s: &AppState, i: &Ink) -> El {
                 .child(hint),
         )
         .child(grid)
-        .child(add_account::gmail_note(i).mt(16.0))
+        .child(add_account::shared_mailbox_entry(s, i).mt(10.0))
+        .child(add_account::gmail_note(i).mt(10.0))
         .child(footer(i, Some(back_button(i)), &format!("Selected · {}", s.add.choice.name()), cont))
 }
 

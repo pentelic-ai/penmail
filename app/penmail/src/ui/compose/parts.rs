@@ -806,8 +806,9 @@ pub(super) fn bottom_bar(s: &AppState, i: &Ink, c: &Compose, focus_mode: bool) -
         SendState::Idle => {
             let status_txt = c.saved_label(now);
             let status_col = if c.error.is_some() { i.danger } else { i.muted };
-            let can_send =
-                !c.to_addresses_string().is_empty() || !c.cc_addresses_string().is_empty() || !c.bcc_addresses_string().is_empty();
+            let read_only = c.choice().is_some_and(|ch| ch.is_shared && ch.send_mode == pm_core::SendMode::None);
+            let can_send = !read_only
+                && (!c.to_addresses_string().is_empty() || !c.cc_addresses_string().is_empty() || !c.bcc_addresses_string().is_empty());
             let send_btn = parts::button(i, "compose-send", "Send", Some("⌘ ↵"), Tone::Ink, Size::Sm).on_press(AppState::send_compose);
             let send_btn = if can_send {
                 tooltip::keys(send_btn, "Send message", ["⌘↵"])
@@ -850,7 +851,9 @@ pub(super) fn bottom_bar(s: &AppState, i: &Ink, c: &Compose, focus_mode: bool) -
                 ["⌘⇧↵"],
             );
             let mut split = row().center_y().child(send_btn).child(chev);
-            if !can_send && c.error.is_none() {
+            if read_only {
+                split = split.opacity(0.45);
+            } else if !can_send && c.error.is_none() {
                 split = split.opacity(0.65);
             }
             let status_el = status_chip(i, c, status_txt, status_col);
@@ -1061,4 +1064,79 @@ pub(super) fn signature_preview_lines(c: &Compose) -> Option<(String, String)> {
 /// Account hue lookup helper for forwarded excerpts.
 pub(super) fn acct_rule_color(hue: u8) -> Color {
     account_hue(hue)
+}
+
+/// Shared-mailbox From status strip rendered below the From row in both Compose Window and Inline Reply:
+/// - `SendMode::OnBehalf`: slim neutral note ("Alex Rivera on behalf of Support") with hover tooltip.
+/// - `SendMode::None`: pre-send warning banner asking whether to send from the parent address instead.
+pub(super) fn shared_from_strip(i: &Ink, c: &Compose, pad_x: f32) -> Option<El> {
+    let ch = c.choice()?;
+    if !ch.is_shared {
+        return None;
+    }
+    match ch.send_mode {
+        pm_core::SendMode::OnBehalf => {
+            let parent_name = ch.parent_name.as_deref().or(ch.parent_email.as_deref()).unwrap_or("Your account");
+            let shared_lbl = ch.address.display();
+            let tip = format!("Recipients see that you sent it for {shared_lbl}.");
+            Some(
+                row()
+                    .key("compose-shared-on-behalf")
+                    .w_full()
+                    .px(pad_x)
+                    .py(6.0)
+                    .gap(8.0)
+                    .center_y()
+                    .fill(i.subtle)
+                    .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+                    .help(tip)
+                    .child(icon(&INFO, 13.0).color(i.muted))
+                    .child(text(format!("{parent_name} on behalf of {shared_lbl}")).font(mono(size::XS)).color(i.muted).truncate()),
+            )
+        }
+        pm_core::SendMode::None => {
+            let parent_email = ch.parent_email.as_deref().unwrap_or("your own mailbox");
+            let msg = format!(
+                "You can't send as {}. Send from {parent_email} instead? Recipients will see your own address, and the copy goes to your Sent Items.",
+                ch.address.email
+            );
+            let btn_lbl = format!("Send from {parent_email}");
+            Some(
+                col()
+                    .key("compose-shared-readonly-warn")
+                    .w_full()
+                    .px(pad_x)
+                    .py(10.0)
+                    .gap(8.0)
+                    .fill(crate::theme::srgb_mix(i.surface, i.warning, 0.08))
+                    .border_sides([0.0, 0.0, 1.0, 2.0], i.warning)
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(8.0)
+                            .items_start()
+                            .child(icon(&icons::ALERT_TRIANGLE, 14.0).color(i.warning).mt(2.0))
+                            .child(text(msg).font(sans(size::XS, 400.0).lh(18.0)).color(i.emphasis).wrap().grow(1.0)),
+                    )
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .center_y()
+                            .child(
+                                parts::button(i, "compose-send-parent", &btn_lbl, None, Tone::Ink, Size::Sm)
+                                    .on_press(AppState::switch_compose_to_parent_and_send),
+                            )
+                            .child(parts::button(i, "compose-readonly-cancel", "Cancel", None, Tone::Quiet, Size::Sm).on_press(
+                                |s: &mut AppState| {
+                                    if let Some(c) = s.compose.as_mut() {
+                                        c.from_open = true;
+                                        c.error = None;
+                                    }
+                                },
+                            )),
+                    ),
+            )
+        }
+        _ => None,
+    }
 }

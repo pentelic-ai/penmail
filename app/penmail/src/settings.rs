@@ -279,6 +279,8 @@ pub struct AccountPrefs {
     pub notifications: bool,
     #[serde(default)]
     pub shared_mailbox: bool,
+    #[serde(default = "yes")]
+    pub in_all_inboxes: bool,
     #[serde(default)]
     pub provider_choice: Option<ProviderChoice>,
 }
@@ -291,7 +293,21 @@ impl Default for AccountPrefs {
             default_signature: None,
             notifications: true,
             shared_mailbox: false,
+            in_all_inboxes: true,
             provider_choice: None,
+        }
+    }
+}
+
+impl AccountPrefs {
+    /// Default preferences for a newly added mailbox (shared mailboxes default to
+    /// notifications off and a 6-month sync window).
+    pub fn for_account(is_shared: bool) -> Self {
+        Self {
+            sync_window: if is_shared { SyncWindow::Months6 } else { SyncWindow::Years2 },
+            notifications: !is_shared,
+            in_all_inboxes: true,
+            ..Self::default()
         }
     }
 }
@@ -1298,6 +1314,8 @@ mod tests {
                     username: "me@alexrivera.example".into(),
                 }),
                 aliases: vec![],
+                parent: None,
+                send_mode: pm_core::SendMode::Unknown,
             },
             Account {
                 id: AccountId::new("a2"),
@@ -1307,6 +1325,8 @@ mod tests {
                 color: 4,
                 imap: None,
                 aliases: vec!["alerts@harbor.example".into()],
+                parent: None,
+                send_mode: pm_core::SendMode::Unknown,
             },
         ];
         let with_mb = PortableConfig::from_prefs(&prefs, &km, core).with_accounts(&sample_accounts);

@@ -91,6 +91,16 @@ pub fn hud(s: &AppState, i: &Ink) -> El {
         if cur || active_folder {
             top = top.child(label("ACTIVE", i.accent).shrink_by(0.0));
         }
+        let subtitle = if a.is_shared() {
+            if let Some(p) = a.auth_account(&s.accounts) {
+                let local = p.email.split('@').next().unwrap_or(&p.email);
+                format!("{} · shared via {}@", a.email, local)
+            } else {
+                format!("{} · Shared mailbox", a.email)
+            }
+        } else {
+            format!("{} · {}", a.email, s.provider_name(a))
+        };
         let row_el = row()
             .key(format!("hud-slot-{slot}"))
             .role("option")
@@ -108,12 +118,12 @@ pub fn hud(s: &AppState, i: &Ink) -> El {
             .on_press(move |s: &mut AppState| s.jump_to_account_slot(slot))
             .child(row().w(16.0).center().child(account_dot(a.color, 8.0)))
             .child(
-                col().grow(1.0).min_w(0.0).gap(2.0).child(top).child(
-                    text(format!("{} · {}", a.email, s.provider_name(a)))
-                        .font(mono(size::XS))
-                        .color(if cur { i.text } else { i.muted })
-                        .truncate(),
-                ),
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(top)
+                    .child(text(subtitle).font(mono(size::XS)).color(if cur { i.text } else { i.muted }).truncate()),
             )
             .child(row().min_w(24.0).shrink_by(0.0).justify_end().child(if unread > 0 {
                 text(unread.to_string()).font(mono(size::XS)).color(if cur { i.ink } else { i.muted })

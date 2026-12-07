@@ -67,6 +67,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         color: 0,
         imap: None,
         aliases: Vec::new(),
+        parent: None,
+        send_mode: Default::default(),
     })?;
     let mb = Mailbox {
         id: MailboxId::for_remote(&acct, "INBOX"),

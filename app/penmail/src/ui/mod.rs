@@ -22,6 +22,7 @@ pub mod quick_look;
 pub mod reading_mode;
 pub mod search;
 pub mod settings;
+pub mod shared_sheet;
 pub mod shortcuts;
 pub mod skeleton;
 pub mod snooze_sheet;
@@ -45,6 +46,11 @@ fn on_window_focus(s: &mut AppState, focused: bool, tx: &mut Tx) {
             r.oauth_focus_returned_at = None;
         }
         s.sign_in_focus_returned_at = None;
+        for meta in s.shared.parents.values_mut() {
+            if let crate::shared::SharedConsentState::Waiting { focus_returned_at, .. } = &mut meta.consent {
+                *focus_returned_at = None;
+            }
+        }
         return;
     }
     let now = tx.clock();
@@ -78,6 +84,14 @@ fn on_window_focus(s: &mut AppState, focused: bool, tx: &mut Tx) {
     {
         s.sign_in_focus_returned_at = Some(now);
         tx.wake_after_key(rune::WakeKey::new(46), grace);
+    }
+    for meta in s.shared.parents.values_mut() {
+        if let crate::shared::SharedConsentState::Waiting { received: false, abandoned: false, focus_returned_at, .. } = &mut meta.consent
+            && focus_returned_at.is_none()
+        {
+            *focus_returned_at = Some(now);
+            tx.wake_after_key(rune::WakeKey::new(50), grace);
+        }
     }
     s.on_window_focus_plan_refresh(tx);
 }
@@ -209,6 +223,9 @@ fn view_body(s: &AppState, cx: &mut Cx<AppState>, i: &Ink) -> El {
     }
     if s.phase == Phase::Inbox && !s.vault.needs_screen() && s.approval.is_some() {
         root = root.children(encryption::approval_sheet(s, &i));
+    }
+    if s.phase == Phase::Inbox && !s.vault.needs_screen() && s.shared.sheet.is_some() {
+        root = root.children(shared_sheet::sheet(s, &i));
     }
     if s.limit.is_some() {
         root = root.children(limit_sheet::sheet(s, &i));

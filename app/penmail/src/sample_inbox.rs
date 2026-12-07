@@ -44,7 +44,17 @@ fn accounts_8() -> Vec<Account> {
                 smtp: Endpoint::new(h.replace("imap.", "smtp."), 465, Security::Tls),
                 username: email.into(),
             });
-            Account { id: AccountId::new(id), provider, email: email.into(), display_name: Some(name.into()), color, imap, aliases: vec![] }
+            Account {
+                id: AccountId::new(id),
+                provider,
+                email: email.into(),
+                display_name: Some(name.into()),
+                color,
+                imap,
+                aliases: vec![],
+                parent: None,
+                send_mode: pm_core::SendMode::Unknown,
+            }
         })
         .collect()
 }

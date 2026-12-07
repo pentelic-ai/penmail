@@ -46,12 +46,31 @@ pub(super) fn from_menu(i: &Ink, c: &Compose, anchor_up: bool) -> El {
     for (idx, ch) in c.choices.iter().enumerate() {
         let on = idx == c.from;
         let received_here = c.received_on.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(&ch.address.email));
+        let read_only = ch.is_shared && ch.send_mode == pm_core::SendMode::None;
+        let email_color = if read_only {
+            i.muted
+        } else if on {
+            i.ink
+        } else {
+            i.emphasis
+        };
         let mut info_top = row()
             .grow(1.0)
             .min_w(0.0)
             .gap(8.0)
             .center_y()
-            .child(text(ch.address.email.clone()).font(mono(size::XS)).color(if on { i.ink } else { i.emphasis }).truncate());
+            .child(text(ch.address.email.clone()).font(mono(size::XS)).color(email_color).truncate());
+        if ch.is_shared {
+            let suffix = match ch.send_mode {
+                pm_core::SendMode::SendAs => None,
+                pm_core::SendMode::OnBehalf => Some("· on behalf of you"),
+                pm_core::SendMode::Unknown => Some("(send rights not checked)"),
+                pm_core::SendMode::None => Some("(read only)"),
+            };
+            if let Some(suf) = suffix {
+                info_top = info_top.child(text(suf).font(sans(size::XS, 400.0)).color(i.muted).truncate());
+            }
+        }
         if received_here {
             info_top = info_top.child(
                 row()

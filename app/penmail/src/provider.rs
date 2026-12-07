@@ -143,6 +143,8 @@ mod tests {
                 username: email.into(),
             }),
             aliases: Vec::new(),
+            parent: None,
+            send_mode: pm_core::SendMode::Unknown,
         }
     }
 

@@ -48,18 +48,20 @@ pub fn snapshot(store: &Store) -> pm_store::Result<BTreeMap<&'static str, Snapsh
     let mut boxes = Snapshot::new();
     let mut ids = Snapshot::new();
     for (pos, a) in accounts.iter().enumerate() {
-        boxes.insert(
-            account_key(a),
-            obj(json!({
-                "provider": a.provider.as_str(),
-                "email": a.email,
-                "name": a.display_name,
-                "color": a.color,
-                "imap": a.imap,
-                "aliases": a.aliases,
-                "position": pos,
-            })),
-        );
+        let mut entry = obj(json!({
+            "provider": a.provider.as_str(),
+            "email": a.email,
+            "name": a.display_name,
+            "color": a.color,
+            "imap": a.imap,
+            "aliases": a.aliases,
+            "send_mode": a.send_mode.as_str(),
+            "position": pos,
+        }));
+        if let Some(parent_key) = a.parent.as_ref().and_then(|pid| key_of.get(pid)) {
+            entry.insert("parent".into(), json!(parent_key));
+        }
+        boxes.insert(account_key(a), entry);
         for i in store.identities(&a.id)? {
             ids.insert(
                 format!("{}/{}", account_key(a), i.email.to_lowercase()),
@@ -134,6 +136,9 @@ pub fn record_local(store: &Store, doc: &mut Doc, clock: &mut pm_vault::Clock, w
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Applied {
     pub mailboxes_added: Vec<String>,
+    /// Shared-mailbox children materialized from the vault under an already-present parent
+    /// (they use the parent's sign-in and need no credential prompt of their own).
+    pub shared_added: Vec<AccountId>,
     pub changes: usize,
 }
 
@@ -149,14 +154,34 @@ pub fn apply_remote(store: &Store, before: &Doc, after: &Doc, now: i64) -> pm_st
     let locals = store.accounts()?;
     let mut by_key: BTreeMap<String, Account> = locals.iter().map(|a| (account_key(a), a.clone())).collect();
 
-    // Mailboxes first: identities and snoozes hang off them.
-    let (changed, removed) = Doc::diff(&before.live(C::MAILBOXES), &after.live(C::MAILBOXES));
-    let mut ordered: Vec<(i64, String, &Map<String, Value>)> =
-        changed.iter().map(|(k, m)| (m.get("position").and_then(Value::as_i64).unwrap_or(i64::MAX), k.clone(), m)).collect();
-    ordered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    for (_, key, m) in ordered {
+    // Mailboxes first: identities and snoozes hang off them. Parents always run before children;
+    // any child whose parent is not on this Mac yet is held back and retried on a later apply.
+    let live_after_boxes = after.live(C::MAILBOXES);
+    let (changed, removed) = Doc::diff(&before.live(C::MAILBOXES), &live_after_boxes);
+    let mut to_apply: Vec<(bool, i64, String, &Map<String, Value>)> = changed
+        .iter()
+        .map(|(k, m)| (s(m, "parent").is_some(), m.get("position").and_then(Value::as_i64).unwrap_or(i64::MAX), k.clone(), m))
+        .collect();
+    // Retry any previously held-back children that are live in `after` but not yet in local `by_key`.
+    for (k, m) in &live_after_boxes {
+        if !changed.contains_key(k) && !by_key.contains_key(k) && s(m, "parent").is_some() {
+            to_apply.push((true, m.get("position").and_then(Value::as_i64).unwrap_or(i64::MAX), k.clone(), m));
+        }
+    }
+    to_apply.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    let mut newly_materialized_shared_keys: Vec<String> = Vec::new();
+    for (_, _, key, m) in to_apply {
         let provider = s(m, "provider").and_then(|p| ProviderKind::parse(&p)).unwrap_or(ProviderKind::Imap);
         let Some(email) = s(m, "email") else { continue };
+        let parent = if let Some(parent_key) = s(m, "parent") {
+            match by_key.get(&parent_key) {
+                Some(p) => Some(p.id.clone()),
+                // Parent hasn't arrived on this Mac yet: hold this child back; never create dangling.
+                None => continue,
+            }
+        } else {
+            None
+        };
         let existing = by_key.get(&key).cloned();
         let account = Account {
             id: existing
@@ -169,9 +194,16 @@ pub fn apply_remote(store: &Store, before: &Doc, after: &Doc, now: i64) -> pm_st
             color: m.get("color").and_then(Value::as_u64).unwrap_or(0) as u8,
             imap: m.get("imap").cloned().and_then(|v| serde_json::from_value::<ImapSettings>(v).ok()),
             aliases: m.get("aliases").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default(),
+            parent: parent.clone(),
+            send_mode: s(m, "send_mode").map(|v| pm_core::SendMode::parse(&v)).unwrap_or_default(),
         };
         if existing.is_none() {
-            applied.mailboxes_added.push(email);
+            if parent.is_some() {
+                applied.shared_added.push(account.id.clone());
+                newly_materialized_shared_keys.push(key.clone());
+            } else {
+                applied.mailboxes_added.push(email);
+            }
         }
         store.upsert_account(&account)?;
         by_key.insert(key.clone(), account);
@@ -184,7 +216,8 @@ pub fn apply_remote(store: &Store, before: &Doc, after: &Doc, now: i64) -> pm_st
         }
     }
 
-    let (changed, removed) = Doc::diff(&before.live(C::IDENTITIES), &after.live(C::IDENTITIES));
+    let live_after_ids = after.live(C::IDENTITIES);
+    let (changed, removed) = Doc::diff(&before.live(C::IDENTITIES), &live_after_ids);
     for m in changed.values() {
         let (Some(ak), Some(email)) = (s(m, "account"), s(m, "email")) else { continue };
         let Some(a) = by_key.get(&ak) else { continue };
@@ -197,6 +230,29 @@ pub fn apply_remote(store: &Store, before: &Doc, after: &Doc, now: i64) -> pm_st
             is_default: m.get("default").and_then(Value::as_bool).unwrap_or(false),
         })?;
         applied.changes += 1;
+    }
+    // Also restore identities for any held-back shared children that just materialized.
+    if !newly_materialized_shared_keys.is_empty() {
+        for (id_key, m) in &live_after_ids {
+            if changed.contains_key(id_key) {
+                continue;
+            }
+            let (Some(ak), Some(email)) = (s(m, "account"), s(m, "email")) else { continue };
+            if !newly_materialized_shared_keys.contains(&ak) {
+                continue;
+            }
+            if let Some(a) = by_key.get(&ak) {
+                store.upsert_identity(&Identity {
+                    id: 0,
+                    account: a.id.clone(),
+                    email,
+                    name: s(m, "name"),
+                    signature: s(m, "signature"),
+                    is_default: m.get("default").and_then(Value::as_bool).unwrap_or(false),
+                })?;
+                applied.changes += 1;
+            }
+        }
     }
     for id in &removed {
         let Some((ak, email)) = id.split_once('/') else { continue };
@@ -322,6 +378,8 @@ mod tests {
                 username: email.into(),
             }),
             aliases: vec![],
+            parent: None,
+            send_mode: pm_core::SendMode::Unknown,
         }
     }
 
@@ -467,6 +525,8 @@ mod tests {
             color: 0,
             imap: None,
             aliases: vec![],
+            parent: None,
+            send_mode: pm_core::SendMode::Unknown,
         };
         store.upsert_account(&acct).unwrap();
         store
@@ -498,5 +558,132 @@ mod tests {
         let id_rec = &snap[C::IDENTITIES]["gmail:alex@northwind.example/alex@northwind.example"];
         assert!(id_rec["name"].is_null(), "default Gmail identity name stays None until user types one");
         assert!(id_rec["signature"].is_null());
+    }
+
+    #[test]
+    fn child_mailbox_syncs_with_parent_link() {
+        let a = Store::open_in_memory().unwrap();
+        let parent_a = Account {
+            id: AccountId::new("pa-1"),
+            provider: ProviderKind::Graph,
+            email: "alex@northwind.example".into(),
+            display_name: Some("Alex".into()),
+            color: 0,
+            imap: None,
+            aliases: vec![],
+            parent: None,
+            send_mode: pm_core::SendMode::Unknown,
+        };
+        let child_a = Account {
+            id: AccountId::new("ca-1"),
+            provider: ProviderKind::Graph,
+            email: "support@northwind.example".into(),
+            display_name: Some("Northwind Support".into()),
+            color: 3,
+            imap: None,
+            aliases: vec![],
+            parent: Some(parent_a.id.clone()),
+            send_mode: pm_core::SendMode::OnBehalf,
+        };
+        a.upsert_account(&parent_a).unwrap();
+        a.upsert_account(&child_a).unwrap();
+        a.upsert_identity(&Identity {
+            id: 0,
+            account: child_a.id.clone(),
+            email: "support@northwind.example".into(),
+            name: Some("Northwind Support".into()),
+            signature: None,
+            is_default: true,
+        })
+        .unwrap();
+
+        let mut doc = Doc::new();
+        record_local(&a, &mut doc, &mut Clock::new("mac-a"), 1000).unwrap();
+
+        // Mac B already has the parent signed in under its own local account id.
+        let b = Store::open_in_memory().unwrap();
+        let parent_b = Account { id: AccountId::new("pb-local"), ..parent_a.clone() };
+        b.upsert_account(&parent_b).unwrap();
+        let mut doc_b = Doc::new();
+        record_local(&b, &mut doc_b, &mut Clock::new("mac-b"), 900).unwrap();
+        let before = doc_b.clone();
+        doc_b.merge(&doc);
+
+        let applied = apply_remote(&b, &before, &doc_b, 2).unwrap();
+        assert!(applied.mailboxes_added.is_empty(), "shared child must not prompt for its own credentials");
+        assert_eq!(applied.shared_added.len(), 1);
+        let accts_b = b.accounts().unwrap();
+        assert_eq!(accts_b.len(), 2);
+        assert_eq!(accts_b[0].id, parent_b.id);
+        assert_eq!(accts_b[1].email, "support@northwind.example");
+        assert_eq!(accts_b[1].parent, Some(parent_b.id.clone()));
+        assert_eq!(accts_b[1].send_mode, pm_core::SendMode::OnBehalf);
+        assert_eq!(b.identities(&accts_b[1].id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn child_before_parent_is_held_then_applied() {
+        // Construct a remote doc containing ONLY the child (parent hasn't arrived yet).
+        let mut doc1 = Doc::new();
+        let mut clock = Clock::new("mac-a");
+        let mut boxes1 = Snapshot::new();
+        boxes1.insert(
+            "graph:support@northwind.example".into(),
+            obj(json!({
+                "provider": "graph",
+                "email": "support@northwind.example",
+                "name": "Support",
+                "color": 2,
+                "parent": "graph:alex@northwind.example",
+                "send_mode": "send_as",
+                "position": 1,
+            })),
+        );
+        doc1.apply_snapshot(C::MAILBOXES, &boxes1, &mut clock, 1000);
+        let mut ids1 = Snapshot::new();
+        ids1.insert(
+            "graph:support@northwind.example/support@northwind.example".into(),
+            obj(json!({
+                "account": "graph:support@northwind.example",
+                "email": "support@northwind.example",
+                "name": "Support",
+                "default": true,
+            })),
+        );
+        doc1.apply_snapshot(C::IDENTITIES, &ids1, &mut clock, 1000);
+
+        let b = Store::open_in_memory().unwrap();
+        // First apply: parent is absent, so the child must be held back (never dangling).
+        let applied1 = apply_remote(&b, &Doc::new(), &doc1, 1).unwrap();
+        assert!(b.accounts().unwrap().is_empty(), "dangling child must not be inserted");
+        assert!(applied1.shared_added.is_empty());
+
+        // Second apply: parent arrives in doc2; child is already unchanged in doc1->doc2 diff,
+        // yet must now be released and linked to the newly created parent.
+        let mut doc2 = doc1.clone();
+        let mut boxes2 = boxes1;
+        boxes2.insert(
+            "graph:alex@northwind.example".into(),
+            obj(json!({
+                "provider": "graph",
+                "email": "alex@northwind.example",
+                "name": "Alex",
+                "color": 0,
+                "send_mode": "unknown",
+                "position": 0,
+            })),
+        );
+        doc2.apply_snapshot(C::MAILBOXES, &boxes2, &mut clock, 2000);
+
+        let applied2 = apply_remote(&b, &doc1, &doc2, 2).unwrap();
+        assert_eq!(applied2.mailboxes_added, vec!["alex@northwind.example"]);
+        assert_eq!(applied2.shared_added.len(), 1);
+        let accts = b.accounts().unwrap();
+        assert_eq!(accts.len(), 2);
+        assert_eq!(accts[0].email, "alex@northwind.example");
+        assert_eq!(accts[1].email, "support@northwind.example");
+        assert_eq!(accts[1].parent, Some(accts[0].id.clone()));
+        assert_eq!(accts[1].send_mode, pm_core::SendMode::SendAs);
+        assert_eq!(b.identities(&accts[1].id).unwrap().len(), 1);
     }
 }

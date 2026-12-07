@@ -744,6 +744,8 @@ pub struct AppState {
     list_version: u64,
     /// Cached `needs_reply_count` keyed by `(list_version, items.len(), accounts.len(), items_ptr, accounts_ptr)`.
     needs_reply_cache: Option<(u64, usize, usize, usize, usize, u32)>,
+    /// Microsoft 365 shared mailboxes UI state (consent, suggestions, add sheet, sidebar collapse).
+    pub shared: crate::shared::SharedUiState,
 }
 
 impl AppState {
@@ -832,6 +834,7 @@ impl AppState {
             window_active: rune::is_headless() || cfg!(test),
             list_version: 0,
             needs_reply_cache: None,
+            shared: crate::shared::SharedUiState::default(),
         }
     }
 
@@ -1161,36 +1164,49 @@ impl AppState {
     }
 
     /// Removes a connected mailbox: cancels sync, deletes Keychain credentials, clears local cache,
-    /// updates vault tombstones, and refreshes UI state.
+    /// updates vault tombstones, and refreshes UI state. Removing a parent also cascades over its
+    /// shared-mailbox children.
     pub fn remove_account(&mut self, id: &AccountId) {
         let email = self.account(id).map(|a| a.email.clone()).unwrap_or_default();
         let is_gmail = self.account(id).is_some_and(|a| a.provider == pm_core::ProviderKind::Gmail);
         let mut revoke_google = false;
-        self.accounts.retain(|a| &a.id != id);
+        let removed_ids: HashSet<AccountId> =
+            self.accounts.iter().filter(|a| &a.id == id || a.parent.as_ref() == Some(id)).map(|a| a.id.clone()).collect();
+        self.accounts.retain(|a| !removed_ids.contains(&a.id));
         self.bump_list_version();
-        self.clear_sync(id);
-        self.finish_check_all_account_outcome(id, false);
-        self.sync_errors.retain(|(a, _)| a != id);
-        if self.folder == Folder::Account(id.clone()) {
+        for rid in &removed_ids {
+            self.clear_sync(rid);
+            self.finish_check_all_account_outcome(rid, false);
+            self.sync_errors.retain(|(a, _)| a != rid);
+            self.sys.shared_warnings.retain(|w| &w.account != rid && &w.parent != rid);
+            self.sys.auth_expired.retain(|a| &a.account != rid);
+            self.sys.paused_accounts.remove(rid);
+        }
+        if matches!(&self.folder, Folder::Account(a) if removed_ids.contains(a)) {
             self.folder = Folder::AllInboxes;
         }
+        self.shared.confirm_remove_parent = None;
+        self.shared.confirm_remove_child = None;
+        self.shared.row_menu = None;
         if let Some(st) = &mut self.settings {
-            if st.confirm_remove_account.as_ref() == Some(id) {
+            if st.confirm_remove_account.as_ref().is_some_and(|a| removed_ids.contains(a)) {
                 revoke_google = is_gmail && st.confirm_remove_revoke_google;
                 st.confirm_remove_account = None;
                 st.confirm_remove_revoke_google = false;
             }
-            if st.detail_account.as_ref() == Some(id) {
+            if st.detail_account.as_ref().is_some_and(|a| removed_ids.contains(a)) {
                 st.detail_account = None;
                 st.section = crate::settings::Section::Accounts;
             }
-            st.loaded.account_stats.remove(id);
-            st.loaded.identities.remove(id);
-            st.loaded.gmail_rules_needs_scope.retain(|a| a != id);
+            for rid in &removed_ids {
+                st.loaded.account_stats.remove(rid);
+                st.loaded.identities.remove(rid);
+                st.loaded.gmail_rules_needs_scope.retain(|a| a != rid);
+            }
         }
         if self.sample {
-            self.items.retain(|it| &it.meta.account != id);
-            self.sample_items.retain(|it| &it.meta.account != id);
+            self.items.retain(|it| !removed_ids.contains(&it.meta.account));
+            self.sample_items.retain(|it| !removed_ids.contains(&it.meta.account));
             self.bump_list_version();
             self.unread = self.items.iter().filter(|it| it.meta.unread()).count() as u32;
             self.selected = if self.items.is_empty() { None } else { Some(0) };
@@ -1200,6 +1216,257 @@ impl AppState {
         }
         self.notice = Some((format!("Removing {email}…"), false));
         crate::worker::remove_account(id.clone(), revoke_google);
+    }
+
+    /// True when `id` is included in unified All Inboxes (`AccountPrefs.in_all_inboxes`, default true).
+    pub fn account_in_all_inboxes(&self, id: &AccountId) -> bool {
+        let Some(acct) = self.account(id) else { return true };
+        let key = crate::rules::mailbox_key(acct);
+        self.prefs.account_prefs(&key).in_all_inboxes
+    }
+
+    /// Direct shared-mailbox children of `parent_id`, in account order.
+    pub fn shared_children_of(&self, parent_id: &AccountId) -> Vec<&Account> {
+        self.accounts.iter().filter(|a| a.parent.as_ref() == Some(parent_id)).collect()
+    }
+
+    /// True when `a` is a Microsoft 365 work or school top-level account (never personal Outlook.com
+    /// and never itself a shared child).
+    pub fn is_work_or_school_graph(&self, a: &Account) -> bool {
+        if a.provider != pm_core::ProviderKind::Graph || a.is_shared() {
+            return false;
+        }
+        if let Some(meta) = self.shared.parents.get(&a.id) {
+            return meta.is_work_or_school;
+        }
+        // Fallback before tenant metadata is populated (e.g., sample scenes): personal consumer
+        // domains are never work/school.
+        crate::provider::product_name(a, self.account_provider_choice(a)) == "Microsoft 365"
+    }
+
+    /// First work or school Microsoft 365 parent account, if one is connected.
+    pub fn first_work_graph_parent(&self) -> Option<&Account> {
+        self.accounts.iter().find(|a| self.is_work_or_school_graph(a))
+    }
+
+    /// Toggles sidebar collapse for a parent's shared-mailbox group and persists the preference.
+    pub fn toggle_shared_group(&mut self, parent_id: &AccountId) {
+        let child_count = self.shared_children_of(parent_id).len();
+        let next = !self.shared.is_group_collapsed(parent_id, child_count);
+        self.shared.sidebar_collapsed.insert(parent_id.clone(), next);
+        if !self.sample {
+            crate::worker::save_shared_collapsed(self.shared.sidebar_collapsed.clone());
+        }
+    }
+
+    /// Opens the "Add shared mailbox" modal sheet for `parent_id`.
+    pub fn open_shared_sheet(&mut self, parent_id: &AccountId) {
+        let Some(parent) = self.account(parent_id).cloned() else { return };
+        self.sheet = None;
+        self.shared.sheet = Some(crate::shared::SharedSheetState::new(parent.id, parent.email));
+    }
+
+    /// Closes the "Add shared mailbox" modal sheet.
+    pub fn close_shared_sheet(&mut self) {
+        self.shared.sheet = None;
+    }
+
+    /// Triggers probing of every address currently typed or pasted into the Add Shared Mailbox sheet.
+    pub fn probe_shared_sheet_input(&mut self) {
+        let Some(sheet) = self.shared.sheet.as_mut() else { return };
+        let addrs = crate::shared::parse_address_list(&sheet.input.text);
+        if addrs.is_empty() {
+            sheet.rows.clear();
+            sheet.busy = false;
+            sheet.error = None;
+            return;
+        }
+        let parent_id = sheet.parent_id.clone();
+        let seq = next_oauth_seq();
+        sheet.probe_seq = seq;
+        sheet.error = None;
+        if self.sample {
+            let domain = sheet.parent_email.rsplit_once('@').map(|(_, d)| d.to_owned()).unwrap_or_else(|| "fernhill.example".into());
+            sheet.rows = addrs
+                .into_iter()
+                .map(|email| {
+                    let status = if !pm_core::compose::valid_email(&email) {
+                        crate::shared::ProbeStatus::Invalid
+                    } else if let Some(existing) = self.accounts.iter().find(|a| a.is_shared() && a.email.eq_ignore_ascii_case(&email)) {
+                        let via = existing.auth_account(&self.accounts).map(|p| p.email.clone()).unwrap_or_default();
+                        crate::shared::ProbeStatus::AlreadyAdded { via }
+                    } else if email.starts_with("denied@") || email.starts_with("private@") {
+                        crate::shared::ProbeStatus::NoAccess
+                    } else if email.starts_with("missing@") || email.starts_with("nope@") {
+                        crate::shared::ProbeStatus::NotFound { domain: domain.clone() }
+                    } else {
+                        crate::shared::ProbeStatus::Opens { total: 4210, unread: 12 }
+                    };
+                    crate::shared::ProbeRow { email, status }
+                })
+                .collect();
+            sheet.busy = false;
+            return;
+        }
+        sheet.rows = addrs
+            .iter()
+            .map(|email| crate::shared::ProbeRow {
+                email: email.clone(),
+                status: if pm_core::compose::valid_email(email) {
+                    crate::shared::ProbeStatus::Checking
+                } else {
+                    crate::shared::ProbeStatus::Invalid
+                },
+            })
+            .collect();
+        sheet.busy = true;
+        crate::worker::probe_shared_addresses(parent_id, seq, addrs);
+    }
+
+    /// Starts step-up browser consent ("Allow access to shared mailboxes") for `parent_id`.
+    pub fn start_allow_shared(&mut self, parent_id: &AccountId, open_sheet_on_grant: bool, tx: &mut rune::Tx) {
+        let Some(parent) = self.account(parent_id).cloned() else { return };
+        let seq = next_oauth_seq();
+        let meta = self.shared.parents.entry(parent.id.clone()).or_default();
+        meta.is_work_or_school = true;
+        meta.consent = crate::shared::SharedConsentState::Waiting {
+            seq,
+            url: None,
+            received: false,
+            started_at: Some(tx.clock()),
+            focus_returned_at: None,
+            abandoned: false,
+            open_sheet_on_grant,
+        };
+        if self.sample {
+            meta.has_shared_scopes = true;
+            meta.consent = crate::shared::SharedConsentState::Granted;
+            if open_sheet_on_grant {
+                self.open_shared_sheet(&parent.id);
+            }
+            return;
+        }
+        tx.wake_after_key(rune::WakeKey::new(50), std::time::Duration::from_secs_f64(OAUTH_ABANDON_FALLBACK_SECS));
+        crate::worker::allow_shared(seq, parent, open_sheet_on_grant);
+    }
+
+    /// Cancels an active step-up browser consent attempt for `parent_id`.
+    pub fn cancel_allow_shared(&mut self, parent_id: &AccountId) {
+        if let Some(m) = self.shared.parents.get_mut(parent_id) {
+            m.consent = crate::shared::SharedConsentState::NotConsented;
+        }
+        if !self.sample {
+            crate::worker::cancel_allow_shared();
+        }
+    }
+
+    /// Restarts an active or abandoned step-up browser consent attempt for `parent_id`.
+    pub fn restart_allow_shared(&mut self, parent_id: &AccountId, tx: &mut rune::Tx) {
+        let open_sheet = match self.shared.parents.get(parent_id).map(|m| &m.consent) {
+            Some(crate::shared::SharedConsentState::Waiting { open_sheet_on_grant, .. }) => *open_sheet_on_grant,
+            _ => true,
+        };
+        self.start_allow_shared(parent_id, open_sheet, tx);
+    }
+
+    /// User clicked "Send from <parent>" on a `SendDeniedPrompt` banner: switches the failed draft
+    /// to the parent's default identity and sends through `/me/sendMail`.
+    pub fn send_denied_use_parent(&mut self) {
+        let Some(prompt) = self.sys.send_denied.take() else { return };
+        if self.sample {
+            self.sys.outbox.retain(|d| d.id != prompt.draft_id);
+            self.notice = Some((format!("Sent from {}", prompt.parent_email), false));
+            return;
+        }
+        crate::worker::retry_send_from_parent(prompt.draft_id, prompt.parent_account);
+    }
+
+    /// Adds one or more verified shared mailboxes under `parent_id`, respecting plan limits
+    /// (1 : 1) in both live mode (via `worker::add_shared_mailboxes`) and sample mode.
+    pub fn add_shared_mailboxes(&mut self, parent_id: &AccountId, items: Vec<(String, Option<String>)>) {
+        if items.is_empty() {
+            return;
+        }
+        if !self.sample {
+            if let Some(sh) = self.shared.sheet.as_mut() {
+                sh.adding = true;
+            }
+            crate::worker::add_shared_mailboxes(parent_id.clone(), items);
+            return;
+        }
+        let fresh: Vec<(String, Option<String>)> = items
+            .into_iter()
+            .map(|(e, n)| (e.trim().to_ascii_lowercase(), n))
+            .filter(|(e, _)| !e.is_empty() && !self.accounts.iter().any(|a| a.is_shared() && a.email.eq_ignore_ascii_case(e)))
+            .collect();
+        let used = self.accounts.len() as u32;
+        let limit = self.me.as_ref().and_then(|m| m.plan_limits.mailboxes);
+        let batch = crate::shared::plan_batch(used, limit, fresh.len());
+        let to_add = &fresh[..batch.fits];
+        let overflow_first = fresh.get(batch.fits).map(|(e, _)| e.clone());
+
+        let insert_at = self
+            .accounts
+            .iter()
+            .rposition(|a| &a.id == parent_id || a.parent.as_ref() == Some(parent_id))
+            .map(|idx| idx + 1)
+            .unwrap_or(self.accounts.len());
+        for (cursor, (email, name)) in (insert_at..).zip(to_add.iter()) {
+            let color = (self.accounts.len() as u8) % 8;
+            let acct = pm_core::Account {
+                id: AccountId::new(format!("shared-{}", self.accounts.len() + 1)),
+                provider: pm_core::ProviderKind::Graph,
+                email: email.clone(),
+                display_name: Some(
+                    name.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| crate::shared::default_display_name(email)),
+                ),
+                color,
+                imap: None,
+                aliases: vec![],
+                parent: Some(parent_id.clone()),
+                send_mode: pm_core::SendMode::Unknown,
+            };
+            let key = crate::rules::mailbox_key(&acct);
+            let mut prefs = crate::settings::AccountPrefs::for_account(true);
+            prefs.provider_choice = Some(ProviderChoice::Microsoft);
+            self.prefs.account_prefs.insert(key, prefs);
+            self.accounts.insert(cursor, acct);
+            if let Some(list) = self.shared.suggestions.get_mut(parent_id) {
+                list.retain(|sug| !sug.email.eq_ignore_ascii_case(email));
+            }
+        }
+        self.shared.sheet = None;
+        if batch.overflow > 0
+            && let Some(lim) = limit
+        {
+            self.limit = Some(crate::account::Limit::Mailboxes { used: used + to_add.len() as u32, limit: lim, adding: overflow_first });
+        }
+        if !to_add.is_empty() {
+            self.notice = Some((format!("Added {} shared mailbox{}", to_add.len(), if to_add.len() == 1 { "" } else { "es" }), false));
+        }
+    }
+
+    /// Updates a shared mailbox's `send_mode` (user override or learned from Sent Items).
+    pub fn set_shared_send_mode(&mut self, id: &AccountId, mode: pm_core::SendMode) {
+        if let Some(a) = self.accounts.iter_mut().find(|a| &a.id == id) {
+            a.send_mode = mode;
+            let updated = a.clone();
+            if !self.sample {
+                crate::worker::update_account(updated);
+            }
+        }
+    }
+
+    /// Toggles whether `id` appears in unified All Inboxes (`AccountPrefs.in_all_inboxes`).
+    pub fn toggle_account_in_all_inboxes(&mut self, id: &AccountId) {
+        let Some(key) = self.account(id).map(crate::rules::mailbox_key) else { return };
+        let entry = self.prefs.account_prefs_mut(&key);
+        entry.in_all_inboxes = !entry.in_all_inboxes;
+        if !self.sample {
+            crate::worker::save_all_prefs(self.prefs.clone(), self.keymap.clone());
+        }
+        let f = self.folder.clone();
+        self.set_folder(f);
     }
 
     /// Reorders accounts in memory and persists the new order to SQLite and the vault.
@@ -1545,7 +1812,10 @@ impl AppState {
                 Folder::Outbox => {
                     self.sys.outbox_selected = (!self.sys.outbox.is_empty()).then_some(0);
                 }
-                Folder::AllInboxes | Folder::Role(_) => {
+                Folder::AllInboxes => {
+                    self.items = self.sample_items.iter().filter(|it| self.account_in_all_inboxes(&it.meta.account)).cloned().collect();
+                }
+                Folder::Role(_) => {
                     self.items = self.sample_items.clone();
                 }
             }
@@ -1650,12 +1920,26 @@ impl AppState {
             }
             f => store.list(&f.filter(), 500).unwrap_or_default(),
         };
+        if self.folder == Folder::AllInboxes {
+            let allowed: HashSet<AccountId> =
+                self.accounts.iter().filter(|a| self.account_in_all_inboxes(&a.id)).map(|a| a.id.clone()).collect();
+            self.items.retain(|it| allowed.contains(&it.meta.account));
+        }
         self.inbox.folder_total = match &self.folder {
             Folder::Search(q) => {
                 let parsed = pm_store::query::parse(q);
                 store.count_search_at(&parsed, now, &self.inbox.account_filter).ok()
             }
             Folder::SmartView(pm_store::SmartView::FollowUps) | Folder::Outbox => None,
+            Folder::AllInboxes if self.accounts.iter().any(|a| !self.account_in_all_inboxes(&a.id)) => {
+                let accounts: Vec<AccountId> =
+                    self.accounts.iter().filter(|a| self.account_in_all_inboxes(&a.id)).map(|a| a.id.clone()).collect();
+                if accounts.is_empty() {
+                    Some(0)
+                } else {
+                    store.count_list(&Folder::AllInboxes.filter(), &pm_store::ListSubfilter { accounts, ..Default::default() }).ok()
+                }
+            }
             f => store.count_list(&f.filter(), &pm_store::ListSubfilter::default()).ok(),
         };
         if self.folder == Folder::NeedsReply {
@@ -2933,6 +3217,14 @@ impl AppState {
             c.autocomplete = None;
             c.templates.open = false;
             c.sig_open = false;
+            if let Some(ch) = c.choice()
+                && ch.is_shared
+                && ch.send_mode == pm_core::SendMode::None
+            {
+                let via = ch.parent_email.as_deref().unwrap_or("your own mailbox");
+                c.error = Some(format!("You can't send as {}. Use Send from {via} or pick another address.", ch.address.email));
+                return;
+            }
             if let Err(e) = c.validate() {
                 c.error = Some(e);
                 return;
@@ -2977,6 +3269,24 @@ impl AppState {
         self.compose = None;
         if !self.sample {
             crate::worker::queue_send(d, send_at);
+        }
+    }
+
+    /// Switches an open composer from a read-only shared mailbox to its parent's default identity
+    /// and immediately triggers `send_compose()` (called only on explicit user confirmation).
+    pub fn switch_compose_to_parent_and_send(&mut self) {
+        let switched = if let Some(c) = self.compose.as_mut()
+            && let Some(parent_id) = c.choice().and_then(|ch| ch.parent_account.clone())
+            && let Some(parent_idx) = c.choices.iter().position(|ch| ch.account == parent_id)
+        {
+            c.set_from(parent_idx, true);
+            c.error = None;
+            true
+        } else {
+            false
+        };
+        if switched {
+            self.send_compose();
         }
     }
 

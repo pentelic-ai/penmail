@@ -1,0 +1,38 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#Collection(message)",
+  "@odata.nextLink": "{BASE}/users/support%40northwind.example/mailFolders/AQMkAInbox/messages/delta?$skiptoken=page2",
+  "value": [
+    {
+      "@odata.type": "#microsoft.graph.message",
+      "id": "AAMkAGm1",
+      "conversationId": "AAQkAGconv1",
+      "internetMessageId": "<q3-3@lakeside.example>",
+      "subject": "Can't export report to PDF",
+      "bodyPreview": "Hi Alex, Every time I click Export on the Q3 report it spins for about a minute and then nothing downloads.",
+      "from": {"emailAddress": {"name": "Mira Santos", "address": "mira@lakeside.example"}},
+      "toRecipients": [{"emailAddress": {"name": "Northwind Support", "address": "support@northwind.example"}}],
+      "ccRecipients": [],
+      "receivedDateTime": "2026-12-04T14:41:00Z",
+      "isRead": false,
+      "isDraft": false,
+      "hasAttachments": true,
+      "flag": {"flagStatus": "notFlagged"}
+    },
+    {
+      "@odata.type": "#microsoft.graph.message",
+      "id": "AAMkAGm2",
+      "conversationId": "AAQkAGconv2",
+      "internetMessageId": "<portal-1@brightwater.example>",
+      "subject": "Portal access for new team members",
+      "bodyPreview": "Thanks Alex, the two new hires start Monday.",
+      "from": {"emailAddress": {"name": "Jordan Lee", "address": "jordan@brightwater.example"}},
+      "toRecipients": [{"emailAddress": {"name": "Northwind Support", "address": "support@northwind.example"}}],
+      "ccRecipients": [{"emailAddress": {"name": "Casey Reyes", "address": "casey@brightwater.example"}}],
+      "receivedDateTime": "2026-12-04T13:47:00Z",
+      "isRead": true,
+      "isDraft": false,
+      "hasAttachments": false,
+      "flag": {"flagStatus": "flagged"}
+    }
+  ]
+}

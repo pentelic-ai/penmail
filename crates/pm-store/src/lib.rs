@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 
 use pm_core::{
     Account, AccountId, Address, Attachment, Contact, Draft, DraftAttachment, DraftKind, DraftState, Flags, Identity, ImapSettings,
-    MailAction, Mailbox, MailboxId, MailboxRole, MessageId, MessageMeta, ProviderKind, Template, ThreadId,
+    MailAction, Mailbox, MailboxId, MailboxRole, MessageId, MessageMeta, ProviderKind, SendMode, Template, ThreadId,
 };
 use pm_crypto::VaultKey;
 use pm_crypto::keychain::{Scope, SecretStore};
@@ -440,11 +440,14 @@ impl Store {
             (None, false) => Some(serde_json::to_string(&serde_json::json!({"aliases": a.aliases}))?),
             (None, true) => None,
         };
+        let parent_id = a.parent.as_ref().map(AccountId::as_str);
         self.conn.execute(
-            "INSERT INTO accounts (id, provider, email, display_name, color, settings, position, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, (SELECT COUNT(*) FROM accounts), strftime('%s','now'))
-             ON CONFLICT(id) DO UPDATE SET provider = ?2, email = ?3, display_name = ?4, color = ?5, settings = ?6",
-            params![a.id.as_str(), a.provider.as_str(), a.email, a.display_name, a.color, settings],
+            "INSERT INTO accounts (id, provider, email, display_name, color, settings, parent_id, send_mode, position, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, (SELECT COUNT(*) FROM accounts), strftime('%s','now'))
+             ON CONFLICT(id) DO UPDATE SET
+                provider = ?2, email = ?3, display_name = ?4, color = ?5, settings = ?6,
+                parent_id = ?7, send_mode = ?8",
+            params![a.id.as_str(), a.provider.as_str(), a.email, a.display_name, a.color, settings, parent_id, a.send_mode.as_str()],
         )?;
         if prev_email.as_deref().is_none_or(|e| !e.eq_ignore_ascii_case(&a.email)) {
             views::rebuild_views_for_identity_change(&self.conn)?;
@@ -453,8 +456,13 @@ impl Store {
     }
 
     pub fn accounts(&self) -> Result<Vec<Account>> {
-        let mut st =
-            self.conn.prepare("SELECT id, provider, email, display_name, color, settings FROM accounts ORDER BY position, created_at")?;
+        let mut st = self.conn.prepare(
+            "SELECT a.id, a.provider, a.email, a.display_name, a.color, a.settings, a.parent_id, a.send_mode
+             FROM accounts a
+             LEFT JOIN accounts p ON p.id = a.parent_id
+             ORDER BY COALESCE(p.position, a.position), COALESCE(p.created_at, a.created_at),
+                      COALESCE(p.id, a.id), a.parent_id IS NOT NULL, a.position, a.created_at, a.id",
+        )?;
         let rows = st.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -463,11 +471,13 @@ impl Store {
                 r.get::<_, Option<String>>(3)?,
                 r.get::<_, u8>(4)?,
                 r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, String>(7)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, provider, email, display_name, color, settings) = row?;
+            let (id, provider, email, display_name, color, settings, parent_id, send_mode) = row?;
             let value: Option<serde_json::Value> = settings.as_deref().map(serde_json::from_str).transpose()?;
             let aliases: Vec<String> =
                 value.as_ref().and_then(|v| v.get("aliases")).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
@@ -480,6 +490,8 @@ impl Store {
                 display_name,
                 color,
                 imap,
+                parent: parent_id.map(AccountId::new),
+                send_mode: SendMode::parse(&send_mode),
             });
         }
         Ok(out)
@@ -490,15 +502,21 @@ impl Store {
     }
 
     /// Removes an account with its mailboxes, messages, identities, cached bodies and attachments.
+    /// Deleting a parent account cascades over its shared children and cleans up their cached files.
     pub fn delete_account(&self, id: &AccountId) -> Result<()> {
         let mut paths: Vec<String> = {
-            let mut st = self.conn.prepare("SELECT body_path FROM messages WHERE account_id = ?1 AND body_path IS NOT NULL")?;
+            let mut st = self.conn.prepare(
+                "SELECT body_path FROM messages
+                 WHERE account_id IN (SELECT id FROM accounts WHERE id = ?1 OR parent_id = ?1)
+                   AND body_path IS NOT NULL",
+            )?;
             st.query_map([id.as_str()], |r| r.get(0))?.collect::<Result<_, _>>()?
         };
         {
             let mut st = self.conn.prepare(
                 "SELECT a.cache_path FROM attachments a JOIN messages m ON m.id = a.message_id
-                 WHERE m.account_id = ?1 AND a.cache_path IS NOT NULL",
+                 WHERE m.account_id IN (SELECT id FROM accounts WHERE id = ?1 OR parent_id = ?1)
+                   AND a.cache_path IS NOT NULL",
             )?;
             let att_paths: Vec<String> = st.query_map([id.as_str()], |r| r.get(0))?.collect::<Result<_, _>>()?;
             paths.extend(att_paths);
@@ -511,6 +529,105 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    /// Mines candidate shared-mailbox addresses from local headers of `parent`'s Sent and Inbox
+    /// folders. Excludes `own`, existing accounts/aliases, automated/noreply addresses, and domains
+    /// outside `domains` (when non-empty). Ranked by `count * recency`.
+    pub fn shared_candidates(&self, parent: &AccountId, own: &[String], domains: &[String]) -> Result<Vec<SharedCandidate>> {
+        use std::collections::HashSet;
+
+        let mut excluded: HashSet<String> = own.iter().map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty()).collect();
+        for a in self.accounts()? {
+            excluded.insert(a.email.trim().to_ascii_lowercase());
+            for alias in a.aliases {
+                excluded.insert(alias.trim().to_ascii_lowercase());
+            }
+        }
+        let domain_set: HashSet<String> =
+            domains.iter().map(|d| d.trim().trim_start_matches('@').to_ascii_lowercase()).filter(|d| !d.is_empty()).collect();
+
+        let mut st = self.conn.prepare(
+            "WITH raw_candidates(email, name, date, is_sent) AS (
+                SELECT lower(trim(m.from_email)), NULLIF(trim(COALESCE(m.from_name, '')), ''), m.date, 1
+                FROM messages m
+                JOIN mailboxes mb ON mb.id = m.mailbox_id
+                WHERE m.account_id = ?1 AND m.hidden_by IS NULL AND mb.role = 'sent'
+                  AND m.from_email IS NOT NULL AND trim(m.from_email) <> ''
+                UNION ALL
+                SELECT lower(trim(json_extract(j.value, '$.email'))),
+                       NULLIF(trim(COALESCE(json_extract(j.value, '$.name'), '')), ''),
+                       m.date, 0
+                FROM messages m
+                JOIN mailboxes mb ON mb.id = m.mailbox_id
+                JOIN json_each(m.to_json) j
+                WHERE m.account_id = ?1 AND m.hidden_by IS NULL AND mb.role IN ('inbox', 'sent')
+                  AND json_extract(j.value, '$.email') IS NOT NULL
+                UNION ALL
+                SELECT lower(trim(json_extract(j.value, '$.email'))),
+                       NULLIF(trim(COALESCE(json_extract(j.value, '$.name'), '')), ''),
+                       m.date, 0
+                FROM messages m
+                JOIN mailboxes mb ON mb.id = m.mailbox_id
+                JOIN json_each(m.cc_json) j
+                WHERE m.account_id = ?1 AND m.hidden_by IS NULL AND mb.role IN ('inbox', 'sent')
+                  AND json_extract(j.value, '$.email') IS NOT NULL
+                UNION ALL
+                SELECT lower(trim(m.from_email)), NULLIF(trim(COALESCE(m.from_name, '')), ''), m.date, 0
+                FROM messages m
+                JOIN mailboxes mb ON mb.id = m.mailbox_id
+                WHERE m.account_id = ?1 AND m.hidden_by IS NULL AND mb.role = 'inbox'
+                  AND m.from_email IS NOT NULL AND trim(m.from_email) <> ''
+            )
+            SELECT email, MAX(name), COUNT(*), MAX(date), SUM(is_sent)
+            FROM raw_candidates
+            WHERE email <> '' AND instr(email, '@') > 1
+            GROUP BY email",
+        )?;
+
+        let mut out = Vec::new();
+        let rows = st.query_map([parent.as_str()], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?))
+        })?;
+
+        for row in rows {
+            let (email, name, count, last_seen, sent_count) = row?;
+            if excluded.contains(&email) {
+                continue;
+            }
+            let Some((local, domain)) = email.split_once('@') else { continue };
+            if local.is_empty() || domain.is_empty() || domain.contains('@') {
+                continue;
+            }
+            if !domain_set.is_empty() && !domain_set.contains(domain) {
+                continue;
+            }
+            if is_excluded_candidate_local(local) {
+                continue;
+            }
+            let sent_count = sent_count.max(0) as u32;
+            let count = count.max(0) as u32;
+            if sent_count == 0 && !is_role_local(local) {
+                continue;
+            }
+            let reason = if sent_count > 0 { CandidateReason::SentAs } else { CandidateReason::RoleAddress };
+            out.push(SharedCandidate { email, name, count, sent_count, last_seen, reason });
+        }
+
+        let max_seen = out.iter().map(|c| c.last_seen).max().unwrap_or(0);
+        let score = |c: &SharedCandidate| -> f64 {
+            let age_days = ((max_seen - c.last_seen).max(0) as f64) / 86_400.0;
+            let recency = 1.0 / (1.0 + age_days / 90.0);
+            (c.count as f64) * recency
+        };
+        out.sort_by(|a, b| {
+            score(b)
+                .total_cmp(&score(a))
+                .then_with(|| (b.reason == CandidateReason::SentAs).cmp(&(a.reason == CandidateReason::SentAs)))
+                .then_with(|| b.last_seen.cmp(&a.last_seen))
+                .then_with(|| a.email.cmp(&b.email))
+        });
+        Ok(out)
     }
 
     /// Persists the account display order (Settings -> Accounts drag-to-reorder).
@@ -3134,6 +3251,71 @@ fn build_query_where(q: &query::Query, now: i64, has_bodies: bool, prefer_date_o
         }
     }
     if conds.is_empty() { "0 = 1".into() } else { conds.join(" AND ") }
+}
+
+/// Why a local address was mined as a potential shared mailbox candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CandidateReason {
+    /// Appeared as `From` on messages in the parent's Sent folder.
+    SentAs,
+    /// Role-like address on one of the parent's own domains seen in headers.
+    RoleAddress,
+}
+
+/// One candidate shared mailbox mined from local mail headers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedCandidate {
+    pub email: String,
+    pub name: Option<String>,
+    pub count: u32,
+    pub sent_count: u32,
+    pub last_seen: i64,
+    pub reason: CandidateReason,
+}
+
+fn is_excluded_candidate_local(local: &str) -> bool {
+    const EXCLUDED: &[&str] =
+        &["noreply", "no-reply", "no_reply", "donotreply", "do-not-reply", "mailer-daemon", "postmaster", "bounce", "bounces", "daemon"];
+    EXCLUDED.iter().any(|p| local == *p || local.starts_with(&format!("{p}+")) || local.starts_with(&format!("{p}-")))
+        || local.contains("noreply")
+        || local.contains("no-reply")
+}
+
+fn is_role_local(local: &str) -> bool {
+    const ROLES: &[&str] = &[
+        "support",
+        "info",
+        "billing",
+        "sales",
+        "admin",
+        "office",
+        "accounts",
+        "hello",
+        "team",
+        "help",
+        "legal",
+        "finance",
+        "hr",
+        "ops",
+        "it",
+        "security",
+        "contact",
+        "orders",
+        "intake",
+        "service",
+        "desk",
+        "helpdesk",
+        "invoices",
+        "payroll",
+        "compliance",
+        "privacy",
+        "reception",
+        "general",
+        "dispatch",
+        "clients",
+        "customers",
+    ];
+    ROLES.iter().any(|r| local == *r || local.starts_with(&format!("{r}-")) || local.starts_with(&format!("{r}.")))
 }
 
 fn body_rel_path(id: &MessageId) -> String {

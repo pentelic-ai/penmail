@@ -1,0 +1,8 @@
+{
+  "value": [
+    {
+      "from": {"emailAddress": {"name": "Northwind Billing", "address": "billing@northwind.example"}},
+      "sender": {"emailAddress": {"name": "Alex Rivera", "address": "alex@northwind.example"}}
+    }
+  ]
+}
