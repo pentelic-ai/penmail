@@ -1,7 +1,7 @@
 #!/bin/zsh
 # Releases Penmail from this Mac. No hosted CI: everything runs here (docs/RELEASING.md).
 #
-#   scripts/release.sh <version> [--channel beta|stable] [--draft] [--dry-run]
+#   scripts/release.sh <version> [--channel beta|stable] [--draft] [--dry-run] [--dist]
 #
 #   1. Checks for a clean tree on main, in sync with origin.
 #   2. Runs scripts/check.sh (fmt, clippy, tests).
@@ -22,24 +22,27 @@
 # Environment: SITE_REPO (default /Users/dylan/DEV/pentelic.ai/site), SPARKLE_KEY_FILE (the
 # EdDSA private key; default: the login Keychain), DOWNLOAD_URL_BASE, plus scripts/bundle.sh's.
 set -euo pipefail
+zmodload zsh/datetime
 cd "${0:A:h}/.."
 
 VERSION=""
 CHANNEL=stable
 DRAFT=0
 DRY=0
+DIST=0
 while (( $# )); do
   case "$1" in
     --channel) CHANNEL="${2:-}"; shift ;;
     --channel=*) CHANNEL="${1#--channel=}" ;;
     --draft) DRAFT=1 ;;
     --dry-run) DRY=1 ;;
+    --dist) DIST=1 ;;
     -*) echo "unknown option $1" >&2; exit 2 ;;
     *) [[ -z "$VERSION" ]] || { echo "one version only" >&2; exit 2; }; VERSION="$1" ;;
   esac
   shift
 done
-[[ -n "$VERSION" ]] || { echo "usage: scripts/release.sh <version> [--channel beta|stable] [--draft] [--dry-run]" >&2; exit 2; }
+[[ -n "$VERSION" ]] || { echo "usage: scripts/release.sh <version> [--channel beta|stable] [--draft] [--dry-run] [--dist]" >&2; exit 2; }
 [[ "$VERSION" =~ '^[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?$' ]] \
   || { echo "error: version must look like 1.2.3 or 1.2.3-beta.4" >&2; exit 2; }
 [[ "$CHANNEL" == stable || "$CHANNEL" == beta ]] || { echo "error: --channel is beta or stable" >&2; exit 2; }
@@ -57,6 +60,32 @@ OUT="build/release/$VERSION"
 DMG="$OUT/Penmail-$VERSION.dmg"
 NOTES="$OUT/notes.md"
 step() { print -P "\n%B== $*%b"; }
+fmt_min_sec() {
+  local whole=$(printf '%.0f' "$1")
+  printf '%dm %ds' $(( whole / 60 )) $(( whole % 60 ))
+}
+step_time() {
+  local label=$1 t0=$2
+  local -F dt=$(( EPOCHREALTIME - t0 ))
+  echo "-- $label: $(fmt_min_sec "$dt")"
+}
+timing_sum() {
+  local -F sum=0.0
+  local key val want
+  while IFS=$'\t' read -r key val; do
+    for want in "$@"; do
+      if [[ "$key" == "$want" ]]; then
+        sum=$(( sum + val ))
+      fi
+    done
+  done < "$TIMING_FILE"
+  printf '%.1f' "$sum"
+}
+
+START_ALL=$EPOCHREALTIME
+TIMING_FILE=$(mktemp)
+trap 'rm -f "$TIMING_FILE"' EXIT
+export PENMAIL_TIMING_FILE="$TIMING_FILE"
 
 # 1. A clean main that matches origin.
 if [[ $DRY == 0 ]]; then
@@ -92,26 +121,38 @@ PY
 # 2. The gate. 3+4a. Version, bundle, sign, notarize, staple.
 BUILD=$(git rev-list --count HEAD)
 export PENMAIL_VERSION="$VERSION" BUILD_NUMBER="$BUILD" UPDATE_CHANNEL="$CHANNEL"
-step "2/7 scripts/check.sh --release --notarize ($VERSION, build $BUILD, $CHANNEL)"
-scripts/check.sh --release --notarize
+CHECK_ARGS=(--release --notarize)
+[[ $DIST == 1 ]] && CHECK_ARGS+=(--dist)
+T_STEP=$EPOCHREALTIME
+step "2/7 scripts/check.sh ${CHECK_ARGS[*]} ($VERSION, build $BUILD, $CHANNEL)"
+scripts/check.sh "${CHECK_ARGS[@]}"
 SUMMARY=$(ls -td .local-ci/*/ | head -1)summary.json
+BUNDLE_BUILD_S=$(timing_sum bundle-build)
+BUNDLE_SIGN_S=$(timing_sum bundle-sign)
+BUNDLE_NOTARY_S=$(timing_sum bundle-notarize)
+echo "-- 2/7 check + bundle: $(fmt_min_sec $(( EPOCHREALTIME - T_STEP ))) (compile $(fmt_min_sec "$BUNDLE_BUILD_S"), sign $(fmt_min_sec "$BUNDLE_SIGN_S"), notarize $(fmt_min_sec "$BUNDLE_NOTARY_S"))"
 
 APP=build/Penmail.app
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")" == "$VERSION" ]]
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Contents/Info.plist")" == "$BUILD" ]]
 
 # 4b. The DMG.
+T_STEP=$EPOCHREALTIME
 step "4/7 DMG: build, sign, notarize, staple"
 scripts/make-dmg.sh "$APP" "$DMG" --notarize
+step_time "4/7 DMG" "$T_STEP"
 
+T_STEP=$EPOCHREALTIME
 step "verify"
 codesign --verify --deep --strict --verbose=2 "$APP"
 spctl -a -vv -t exec "$APP"
 spctl -a -vv -t open --context context:primary-signature "$DMG"
 xcrun stapler validate "$APP"
 xcrun stapler validate "$DMG"
+step_time "verify" "$T_STEP"
 
 # 5. Sparkle: the update's EdDSA signature, the appcast item, the feed signature.
+T_STEP=$EPOCHREALTIME
 step "5/7 appcast"
 SPARKLE_DIR=$(scripts/fetch-sparkle.sh)
 KEY_ARGS=()
@@ -137,6 +178,15 @@ python3 scripts/appcast.py --appcast "$APPCAST" --version "$VERSION" --build "$B
 "$SPARKLE_DIR/bin/sign_update" "${KEY_ARGS[@]}" --verify "$APPCAST"
 "$SPARKLE_DIR/bin/sign_update" "${KEY_ARGS[@]}" --verify "$DMG" "$ED_SIG"
 shasum -a 256 "$DMG" > "$DMG.sha256"
+step_time "5/7 appcast" "$T_STEP"
+
+typeset -F PRE_PUBLISH_SECS=$(( EPOCHREALTIME - START_ALL ))
+typeset -F NOTARIZE_TOTAL=$(timing_sum bundle-notarize dmg-notarize)
+typeset -F BUILD_TOTAL=$(( PRE_PUBLISH_SECS - NOTARIZE_TOTAL ))
+if (( BUILD_TOTAL < 0 )); then
+  BUILD_TOTAL=0.0
+fi
+TIMING_SUMMARY="build $(fmt_min_sec "$BUILD_TOTAL"), notarize $(fmt_min_sec "$NOTARIZE_TOTAL")"
 
 if [[ $DRY == 1 ]]; then
   step "dry run done"
@@ -144,21 +194,26 @@ if [[ $DRY == 1 ]]; then
   echo "appcast: $APPCAST"
   echo "notes:   $NOTES"
   echo "check:   $SUMMARY"
+  echo "$TIMING_SUMMARY"
   exit 0
 fi
 
 # 6. GitHub release.
+T_STEP=$EPOCHREALTIME
 step "6/7 GitHub release $TAG"
 GH_ARGS=(--title "Penmail $VERSION" --notes-file "$NOTES" --target "$(git rev-parse HEAD)")
 [[ "$CHANNEL" == beta ]] && GH_ARGS+=(--prerelease)
 [[ $DRAFT == 1 ]] && GH_ARGS+=(--draft)
 gh release create "$TAG" "$DMG" "$DMG.sha256" -R "$REPO" "${GH_ARGS[@]}"
+step_time "6/7 GitHub release" "$T_STEP"
 
 # 7. The appcast, on a branch in the site repo.
+T_STEP=$EPOCHREALTIME
 step "7/7 appcast → $SITE_REPO ($SITE_BRANCH)"
 git -C "$SITE_REPO" add "public/penmail/$APPCAST_NAME"
 git -C "$SITE_REPO" commit -q -m "Penmail $VERSION appcast ($CHANNEL, build $BUILD)"
 git -C "$SITE_REPO" push -q -u origin "$SITE_BRANCH"
+step_time "7/7 site appcast" "$T_STEP"
 cat <<EOF
 
 Released Penmail $VERSION (build $BUILD, $CHANNEL)$([[ $DRAFT == 1 ]] && echo ", as a DRAFT").
@@ -167,4 +222,5 @@ Released Penmail $VERSION (build $BUILD, $CHANNEL)$([[ $DRAFT == 1 ]] && echo ",
 
 Updates go live when that branch is merged and the site is released (site/scripts/release.sh).
 $([[ $DRAFT == 1 ]] && echo "Publish the draft release FIRST: the appcast points at its download URL.")
+$TIMING_SUMMARY
 EOF

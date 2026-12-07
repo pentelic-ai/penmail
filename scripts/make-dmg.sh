@@ -7,6 +7,7 @@
 # dmgbuild (pinned) runs from a venv in ~/Library/Caches/penmail/venv, made on first use.
 # Environment: IDENTITY, NOTARY_PROFILE (as scripts/bundle.sh).
 set -euo pipefail
+zmodload zsh/datetime
 cd "${0:A:h}/.."
 
 DMGBUILD_VERSION=2.0.0
@@ -26,6 +27,7 @@ if ! "$VENV/bin/python" -c "import dmgbuild, sys; sys.exit(dmgbuild.__version__ 
   "$VENV/bin/pip" install -q "dmgbuild==$DMGBUILD_VERSION"
 fi
 
+T_DMG_0=$EPOCHREALTIME
 VOLNAME=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleName' "$APP/Contents/Info.plist")
 rm -f "$DMG"
 "$VENV/bin/dmgbuild" -s scripts/dmg-settings.py -D app="${APP:A}" -D root="$PWD" "$VOLNAME" "$DMG"
@@ -38,12 +40,21 @@ hdiutil detach -quiet "$MNT"; rmdir "$MNT"
 [[ $STRICT == 1 ]] || { echo "error: ${APP:t} inside the DMG fails codesign --verify --deep --strict" >&2; exit 1; }
 codesign --force --timestamp --sign "$IDENTITY" "$DMG"
 codesign --verify --strict --verbose=2 "$DMG"
+DMG_BUILD_SECS=$(printf '%.1f' $(( EPOCHREALTIME - T_DMG_0 )))
+DMG_NOTARY_SECS=0.0
 
 if [[ $NOTARIZE == 1 ]]; then
+  T_NOTARY_0=$EPOCHREALTIME
   xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait
   xcrun stapler staple "$DMG"
   xcrun stapler validate "$DMG"
   echo "== spctl (dmg)"
   spctl -a -vv -t open --context context:primary-signature "$DMG"
+  DMG_NOTARY_SECS=$(printf '%.1f' $(( EPOCHREALTIME - T_NOTARY_0 )))
+fi
+echo "== dmg timing: build ${DMG_BUILD_SECS}s, notarize ${DMG_NOTARY_SECS}s"
+if [[ -n "${PENMAIL_TIMING_FILE:-}" ]]; then
+  printf 'dmg-build\t%s\n' "$DMG_BUILD_SECS" >> "$PENMAIL_TIMING_FILE"
+  printf 'dmg-notarize\t%s\n' "$DMG_NOTARY_SECS" >> "$PENMAIL_TIMING_FILE"
 fi
 echo "$DMG"

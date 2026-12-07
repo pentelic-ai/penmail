@@ -6,12 +6,13 @@ Every release is built, signed, notarized and published from Dylan's Mac. There 
 scripts/release.sh 0.1.0-beta.1 --channel beta            # a public beta
 scripts/release.sh 0.1.0                                  # a stable release
 scripts/release.sh 0.1.0 --draft                          # GitHub release stays a draft
+scripts/release.sh 0.1.0 --dist                           # fat-LTO build (smaller binary, slower link)
 scripts/release.sh 0.1.0-beta.1 --channel beta --dry-run  # everything local: no tag, release or site branch
 ```
 
 ## What a release does
 
-`scripts/release.sh <version> [--channel beta|stable] [--draft] [--dry-run]` runs these steps in order:
+`scripts/release.sh <version> [--channel beta|stable] [--draft] [--dry-run] [--dist]` runs these steps in order, printing each step's wall time and a final `build Xm Ys, notarize Xm Ys` summary:
 
 1. **Checks the tree:** clean, on `main`, equal to `origin/main`, and the tag `v<version>` is unused.
 2. **Reads the release notes** from the `## <version>` section of `CHANGELOG.md`, and stops if that section is missing.
@@ -44,6 +45,36 @@ Updates reach people when the site branch is merged and the site is released wit
 An appcast that names a DMG that isn't downloadable yet produces a failed update for everyone who checks in between.
 
 The site's download page switches on by itself once a GitHub release with a `.dmg` exists. It prefers the newest non-prerelease.
+
+## Build profiles and expected times
+
+`scripts/bundle.sh` builds `aarch64-apple-darwin` and `x86_64-apple-darwin` in parallel using separate target directories (`target/rel-aarch64` and `target/rel-x86_64`, or `$CARGO_TARGET_DIR/rel-*`) so Cargo's build-directory lock does not serialise them. Incremental artefacts are preserved across runs (no `cargo clean`, stable `MACOSX_DEPLOYMENT_TARGET=15.0` and feature set, and `scripts/check.sh` unsets `PENMAIL_VERSION` during debug `clippy` and `test` so version bumps do not invalidate the debug cache).
+
+By default, releases use `[profile.release]` (`lto = "thin"`, `codegen-units = 16`, `strip = true`, `panic = "abort"`). Pass `--dist` to `scripts/release.sh` or `scripts/bundle.sh` to build with `[profile.dist]` (`lto = "fat"`, `codegen-units = 1`) when maximum binary-size reduction is wanted.
+
+### Expected wall times (local Mac)
+
+| Scenario | Total | Breakdown (`release.sh` summary) | Notes |
+|---|---|---|---|
+| Cold universal compile (`scripts/bundle.sh`, empty release targets) | ~2m 22s (compile) | arm64 ~2m 21s, x86_64 ~2m 20s in parallel | Previously ~9-12m+ sequentially with fat LTO |
+| Code-change release (one `.rs` file edited, warm deps, `--dry-run`) | ~3m | `build 1m 33s, notarize 1m 19s` (measured: 2m 52s) | Parallel `penmail` compile/link ~75s (arm64 75.5s, x86_64 72.8s) |
+| Repeat release (no Rust changes, cached artefacts, `--dry-run`) | ~1.5m | `build 0m 13s, notarize 1m 14s` (measured: 1m 27s) | Cargo build 0.3s; dominated by Apple notarization |
+| `--dist` release (`[profile.dist]`, fat LTO) | ~6-8m+ | Parallel fat-LTO link ~4-5m incremental per arch | Use for major public releases if smaller download size matters |
+
+Apple's notarization queue usually takes 1-2 minutes combined for the `.app` and `.dmg`, though it can occasionally take longer when Apple's servers are busy.
+
+### Thin LTO vs fat LTO measurements
+
+Measured on `ca44a5f` (macOS arm64 host; runtime numbers are medians of 7 paired alternating runs built with `--features tooling`):
+
+| Metric | Fat LTO (`[profile.dist]`, `codegen-units = 1`) | Thin LTO (`[profile.release]`, `codegen-units = 16`) | Delta |
+|---|---|---|---|
+| Universal binary (`lipo`, unsigned) | 81,378,432 B (77.61 MiB, signed baseline) | 95,653,008 B (91.22 MiB; signed: 95,831,056 B / 91.39 MiB) | +17.5% (+17.8% signed) |
+| Notarized DMG | 38,865,646 B (37.07 MiB) | 42,961,645 B (40.97 MiB) | +10.5% |
+| Cold-start proxy (`--scene inbox --snap`) | 76.4 ms wall / 9.08 ms first frame | 73.7 ms wall / 8.53 ms first frame | -3.5% wall / -6.1% first frame |
+| 10k-message scroll @ 120 fps (8.33 ms budget) | 1.175 ms p50 / 1.788 ms p95 / 2.171 ms p99 (0/1,673 over budget) | 1.133 ms p50 / 1.833 ms p95 / 2.152 ms p99 (0/1,673 over budget) | 0 frame-budget misses |
+
+Because the universal binary grew by more than 15%, `[profile.dist]` (`--dist`) retains the fat-LTO option while default releases use the fast thin-LTO profile.
 
 ## Version numbers
 
