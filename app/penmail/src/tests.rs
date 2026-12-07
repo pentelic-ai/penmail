@@ -7606,3 +7606,228 @@ fn synclabel_persisted_last_sync_shows_on_next_launch_and_stays_device_only() {
     assert!(!step_idle_animation_active(&mut rt, 1.0 / 60.0));
     assert!(all_texts(&rt).iter().any(|t| t.contains("synced just now")));
 }
+
+#[test]
+fn gmail_send_as_merges_into_from_menu_counts_snapshot_and_refuses_unaccepted_sender() {
+    use pm_core::{AccountId, MailboxId, MessageId};
+
+    let store = pm_store::Store::open_in_memory().unwrap();
+    let acct = pm_core::Account {
+        id: AccountId::new("g-acct"),
+        provider: pm_core::ProviderKind::Gmail,
+        email: "alex@northwind.example".into(),
+        display_name: None,
+        color: 1,
+        imap: None,
+        aliases: vec![],
+        parent: None,
+        send_mode: pm_core::SendMode::Unknown,
+    };
+    store.upsert_account(&acct).unwrap();
+    store
+        .upsert_identity(&pm_core::Identity {
+            id: 0,
+            account: acct.id.clone(),
+            email: acct.email.clone(),
+            name: None,
+            signature: Some("Local Sig".into()),
+            is_default: true,
+        })
+        .unwrap();
+    let aliases = vec![
+        pm_sync::gmail::SendAsAlias {
+            send_as_email: "alex@northwind.example".into(),
+            display_name: Some("Alex From Google".into()),
+            is_primary: true,
+            is_default: false,
+            verification_status: Some("accepted".into()),
+        },
+        pm_sync::gmail::SendAsAlias {
+            send_as_email: "billing@northwind.example".into(),
+            display_name: Some("Northwind Billing".into()),
+            is_primary: false,
+            is_default: true,
+            verification_status: Some("accepted".into()),
+        },
+        pm_sync::gmail::SendAsAlias {
+            send_as_email: "pending@northwind.example".into(),
+            display_name: Some("Pending Alias".into()),
+            is_primary: false,
+            is_default: false,
+            verification_status: Some("pending".into()),
+        },
+    ];
+    store.set_kv(&pm_sync::gmail::sendas_kv_key(&acct.id), &serde_json::to_string(&aliases).unwrap()).unwrap();
+
+    // CountsSnapshot loads device-only send-as without touching SQLite identities.
+    let counts = crate::store_service::CountsSnapshot::load(&store);
+    assert_eq!(counts.identities[&acct.id].len(), 1);
+    assert!(counts.identities[&acct.id][0].name.is_none());
+    assert_eq!(counts.gmail_send_as[&acct.id].len(), 3);
+
+    let mut s = AppState::new();
+    s.sample = false;
+    s.accounts = counts.accounts;
+    s.account_identities = counts.identities;
+    s.gmail_send_as = counts.gmail_send_as;
+
+    // Runtime From menu merges accepted send-as (promoting isDefault first), excludes pending,
+    // and preserves local signatures.
+    let choices = s.sender_choices();
+    let emails: Vec<&str> = choices.iter().map(|c| c.address.email.as_str()).collect();
+    assert_eq!(emails, vec!["billing@northwind.example", "alex@northwind.example"]);
+    assert_eq!(choices[0].address.name.as_deref(), Some("Northwind Billing"));
+    assert_eq!(choices[1].address.name.as_deref(), Some("Alex From Google"));
+    assert_eq!(choices[1].signature.as_deref(), Some("Local Sig"));
+
+    // Replying to a message addressed to billing@ picks the accepted send-as alias automatically.
+    let incoming = pm_core::MessageMeta {
+        id: MessageId::new("g-acct/gmail/INBOX/m1"),
+        account: acct.id.clone(),
+        mailbox: MailboxId::for_remote(&acct.id, "INBOX"),
+        uid: 0,
+        remote_id: Some("m1".into()),
+        message_id: Some("m1@lakeside.example".into()),
+        in_reply_to: None,
+        references: vec![],
+        thread: pm_core::ThreadId::new("gthr:t1"),
+        from: Some(pm_core::Address::new(Some("Mira Santos"), "mira@lakeside.example")),
+        to: vec![pm_core::Address::new(None, "billing@northwind.example")],
+        cc: vec![],
+        subject: "Invoice".into(),
+        snippet: "Attached.".into(),
+        date: 1_796_395_000,
+        flags: pm_core::Flags::default(),
+        size: 128,
+        has_attachments: false,
+    };
+    s.items = vec![pm_store::ListItem { meta: incoming, account_color: 1, account_email: acct.email.clone(), thread_count: 1 }];
+    s.selected = Some(0);
+    s.open_answer(pm_core::DraftKind::Reply);
+    assert_eq!(s.compose.as_ref().unwrap().sender_email(), "billing@northwind.example");
+
+    // Attempting to send from an unaccepted / non-send-as Gmail address is refused in Compose.
+    let mut bad_choice = choices[0].clone();
+    bad_choice.address = pm_core::Address::new(None, "spoof@other.example");
+    let c = s.compose.as_mut().unwrap();
+    c.choices.push(bad_choice);
+    c.from = c.choices.len() - 1;
+    s.send_compose();
+    assert_eq!(
+        s.compose.as_ref().and_then(|c| c.error.as_deref()),
+        Some("Gmail only sends from addresses added in Gmail → Settings → Accounts")
+    );
+}
+
+#[test]
+fn gmail_trash_hides_delete_forever_in_toolbar_and_palette_and_blocks_expunge() {
+    use pm_core::{AccountId, MailboxId, MessageId};
+
+    let gmail_acct = pm_core::Account {
+        id: AccountId::new("g-1"),
+        provider: pm_core::ProviderKind::Gmail,
+        email: "alex@northwind.example".into(),
+        display_name: None,
+        color: 0,
+        imap: None,
+        aliases: vec![],
+        parent: None,
+        send_mode: pm_core::SendMode::Unknown,
+    };
+    let imap_acct = pm_core::Account {
+        id: AccountId::new("i-1"),
+        provider: pm_core::ProviderKind::Imap,
+        email: "support@fernhill.example".into(),
+        display_name: None,
+        color: 1,
+        imap: None,
+        aliases: vec![],
+        parent: None,
+        send_mode: pm_core::SendMode::Unknown,
+    };
+    let mk_item = |acct: &pm_core::Account, remote_box: &str, id: &str| pm_store::ListItem {
+        meta: pm_core::MessageMeta {
+            id: MessageId::new(id),
+            account: acct.id.clone(),
+            mailbox: MailboxId::for_remote(&acct.id, remote_box),
+            uid: 0,
+            remote_id: Some(id.into()),
+            message_id: None,
+            in_reply_to: None,
+            references: vec![],
+            thread: pm_core::ThreadId::new(id),
+            from: Some(pm_core::Address::new(Some("Sam Okafor"), "sam@oakline.example")),
+            to: vec![pm_core::Address::new(None, acct.email.clone())],
+            cc: vec![],
+            subject: "Trashed message".into(),
+            snippet: "Old".into(),
+            date: 1_796_395_000,
+            flags: pm_core::Flags::default(),
+            size: 64,
+            has_attachments: false,
+        },
+        account_color: acct.color,
+        account_email: acct.email.clone(),
+        thread_count: 1,
+    };
+    let help_of = |r: &Runtime<AppState>, key: &str| -> String {
+        r.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .and_then(|e| e.help)
+            .unwrap_or_else(|| panic!("missing help on {key:?}"))
+    };
+
+    // 1. Gmail message in Trash: toolbar hides "trash", palette hides Cmd::Delete, delete() shows calm toast.
+    let mut s = AppState::new();
+    s.phase = Phase::Inbox;
+    s.sample = false;
+    s.accounts = vec![gmail_acct.clone(), imap_acct.clone()];
+    s.inbox.mailboxes = vec![
+        pm_core::Mailbox {
+            id: MailboxId::for_remote(&gmail_acct.id, "TRASH"),
+            account: gmail_acct.id.clone(),
+            remote_name: "TRASH".into(),
+            name: "Trash".into(),
+            role: pm_core::MailboxRole::Trash,
+            uid_validity: None,
+            unread: 0,
+            total: 1,
+        },
+        pm_core::Mailbox {
+            id: MailboxId::for_remote(&imap_acct.id, "Trash"),
+            account: imap_acct.id.clone(),
+            remote_name: "Trash".into(),
+            name: "Trash".into(),
+            role: pm_core::MailboxRole::Trash,
+            uid_validity: None,
+            unread: 0,
+            total: 1,
+        },
+    ];
+    s.folder = crate::state::Folder::Role(pm_core::MailboxRole::Trash);
+    s.items = vec![mk_item(&gmail_acct, "TRASH", "g-trash-1"), mk_item(&imap_acct, "Trash", "i-trash-1")];
+    s.selected = Some(0);
+
+    let mut rt_gmail = new_runtime(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
+    rt_gmail.on_key = Some(crate::on_key);
+    rt_gmail.poll = Some(crate::poll);
+    rt_gmail.frame(0.0);
+
+    assert!(rt_gmail.state.selected_is_gmail_trash());
+    assert!(rt_gmail.find("trash").is_none(), "Gmail Trash must hide Delete forever button");
+    let cmds_gmail = crate::palette::commands(&rt_gmail.state);
+    assert!(!cmds_gmail.iter().any(|c| c.cmd == crate::palette::Cmd::Delete), "Palette must hide Delete forever for Gmail Trash");
+    rt_gmail.state.delete();
+    assert_eq!(rt_gmail.state.items.len(), 2, "delete() in Gmail Trash must not remove/expunge the Gmail message");
+    assert_eq!(rt_gmail.state.fx.toast.as_ref().map(|t| t.text.as_str()), Some("Gmail empties Trash after 30 days"));
+
+    // 2. Selecting the IMAP message in Trash restores Delete forever in both toolbar and palette.
+    rt_gmail.update(|s, _| s.selected = Some(1));
+    rt_gmail.frame(1.0 / 60.0);
+    assert!(!rt_gmail.state.selected_is_gmail_trash());
+    assert!(rt_gmail.find("trash").is_some(), "IMAP Trash keeps Delete forever button");
+    assert!(help_of(&rt_gmail, "trash").contains("Delete forever"));
+    let cmds_imap = crate::palette::commands(&rt_gmail.state);
+    assert!(cmds_imap.iter().any(|c| c.cmd == crate::palette::Cmd::Delete && c.title == "Delete forever"));
+}

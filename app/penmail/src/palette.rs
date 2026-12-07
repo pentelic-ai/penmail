@@ -366,16 +366,19 @@ pub fn commands(s: &AppState) -> Vec<Item> {
             true,
             Cmd::OpenSubmenu(SubmenuKind::Move),
         );
-        add(
-            "Commands",
-            Command::Delete.label(),
-            "Move thread to Trash".into(),
-            String::new(),
-            key_for(Command::Delete),
-            RowIcon::Trash,
-            false,
-            Cmd::Delete,
-        );
+        if !s.selected_is_gmail_trash() {
+            let in_trash = s.selected_mailbox_role() == Some(pm_core::MailboxRole::Trash);
+            add(
+                "Commands",
+                if in_trash { "Delete forever" } else { Command::Delete.label() },
+                if in_trash { "Permanently delete from Trash".into() } else { "Move thread to Trash".into() },
+                String::new(),
+                key_for(Command::Delete),
+                RowIcon::Trash,
+                false,
+                Cmd::Delete,
+            );
+        }
         add(
             "Commands",
             Command::ToggleStar.label(),

@@ -4276,3 +4276,126 @@ async fn synclabel_targets_empty_only_records_success_after_network_call() {
     assert_eq!(ui.quiet_update_count(), 1);
     assert_eq!(crate::worker::read_persisted_last_sync(&open_store().unwrap()), Some(now_unix));
 }
+
+#[tokio::test]
+async fn gmail_send_as_refreshes_on_connect_at_most_hourly_and_stays_out_of_vault() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = StoreKey::generate().unwrap();
+    let db_dir = dir.path().to_path_buf();
+    let acct = Account {
+        id: AccountId::new("g-sendas"),
+        provider: ProviderKind::Gmail,
+        email: "alex@northwind.example".into(),
+        display_name: None,
+        color: 0,
+        imap: None,
+        aliases: vec![],
+        parent: None,
+        send_mode: pm_core::SendMode::Unknown,
+    };
+    {
+        let store = Store::open(&db_dir, key.clone()).unwrap();
+        store.upsert_account(&acct).unwrap();
+    }
+
+    let server = MockServer::start().await;
+    let base = server.uri();
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "ya29.fixture",
+            "expires_in": 3600,
+            "scope": pm_sync::gmail::oauth::SCOPES
+        })))
+        .mount(&server)
+        .await;
+    let hits = Arc::new(AtomicUsize::new(0));
+    struct SendAsCounter(Arc<AtomicUsize>);
+    impl Respond for SendAsCounter {
+        fn respond(&self, _req: &Request) -> ResponseTemplate {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(json!({
+                "sendAs": [
+                    {
+                        "sendAsEmail": "alex@northwind.example",
+                        "displayName": "Alex From Google",
+                        "isPrimary": true,
+                        "isDefault": true,
+                        "verificationStatus": "accepted"
+                    },
+                    {
+                        "sendAsEmail": "press@northwind.example",
+                        "displayName": "Northwind Press",
+                        "isPrimary": false,
+                        "isDefault": false,
+                        "verificationStatus": "accepted",
+                        "signature": "Ignored signature"
+                    }
+                ]
+            }))
+        }
+    }
+    Mock::given(method("GET")).and(path("/settings/sendAs")).respond_with(SendAsCounter(hits.clone())).mount(&server).await;
+
+    let secrets: pm_crypto::keychain::Shared = Arc::new(Memory::new());
+    secrets.set(&acct.credential_service(), &acct.email, b"1//refresh", Scope::Device).unwrap();
+    let http = test_http_client();
+    let tokens = pm_sync::gmail::oauth::TokenSource::google(
+        http.clone(),
+        format!("{base}/token"),
+        pm_sync::gmail::oauth::GoogleClient::new("cid", "csec"),
+        secrets,
+        acct.credential_service(),
+        acct.email.clone(),
+    );
+    let gmail = pm_sync::gmail::GmailProvider::new(acct.id.clone(), tokens, http).with_primary_email(&acct.email).with_base(base);
+
+    let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_796_700_000));
+    let clock_fn = clock.clone();
+    let db_open = db_dir.clone();
+    let key_open = key.clone();
+    let env = AccountLoopEnv {
+        open_store: Arc::new(move || Store::open(&db_open, key_open.clone()).ok()),
+        provider_factory: Arc::new(|| Err(pm_sync::Error::Unsupported("unused"))),
+        doorbell_factory: None,
+        hub: ActivityHub::new(
+            FixedPowerProbe::new(PowerSnapshot { on_battery: false, low_power: false, thermal_serious: false }),
+            Arc::new(AtomicBool::new(true)),
+            true,
+        ),
+        ui: Arc::new(TestUiSink::default()),
+        backfill_paused: Arc::new(AtomicBool::new(false)),
+        backfill_resume: Arc::new(tokio::sync::Notify::new()),
+        run_initial_pass: false,
+        spawn_backfill: false,
+        now_unix: Arc::new(move || clock_fn.load(Ordering::SeqCst)),
+        shared_graph_sem: None,
+        shared_first_sync_sem: None,
+        shared_backfill_sem: None,
+        initial_stagger: Duration::ZERO,
+        prefetch_sem: None,
+    };
+
+    // 1. First call (on connect): fetches sendAs.list once and persists to device-only kv.
+    crate::worker::maybe_refresh_gmail_send_as(&gmail, &acct, &env).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    let store = Store::open(&db_dir, key.clone()).unwrap();
+    let raw = store.kv(&pm_sync::gmail::sendas_kv_key(&acct.id)).unwrap().expect("sendas stored in kv");
+    assert!(raw.contains("press@northwind.example"));
+    assert!(!raw.contains("Ignored signature"));
+    let snap = crate::vault::snapshot(&store).unwrap();
+    let snap_json = serde_json::to_string(&snap).unwrap();
+    assert!(!snap_json.contains("press@northwind.example"), "send-as must never enter vault");
+    assert!(!snap_json.contains("Alex From Google"), "Google displayName must never enter vault");
+
+    // 2. 30 minutes later: skips refresh (at most once an hour).
+    clock.store(1_796_700_000 + 1800, Ordering::SeqCst);
+    crate::worker::maybe_refresh_gmail_send_as(&gmail, &acct, &env).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // 3. 61 minutes later: refreshes again.
+    clock.store(1_796_700_000 + 3660, Ordering::SeqCst);
+    crate::worker::maybe_refresh_gmail_send_as(&gmail, &acct, &env).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+}

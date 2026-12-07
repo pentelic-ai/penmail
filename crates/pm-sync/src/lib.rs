@@ -23,6 +23,7 @@ pub mod gmail;
 pub mod graph;
 pub use graph::doorbell;
 pub mod imap;
+pub mod mime;
 pub mod oauth_loopback;
 pub mod parse;
 pub mod resend;
@@ -128,6 +129,12 @@ pub struct Outgoing {
     /// Send later: hand the message to the provider now with this delivery time (unix seconds),
     /// where the provider can hold it (`Provider::schedules`). `None` sends at once.
     pub send_at: Option<i64>,
+    /// Optional provider conversation id (for Gmail, `gthr:<threadId>` or raw `<threadId>`),
+    /// avoiding an extra `messages.list` lookup on replies when already known locally.
+    pub provider_thread: Option<String>,
+    /// Optional pre-generated RFC 5322 Message-ID (without angle brackets) so retried sends can
+    /// deduplicate against `Sent` before uploading again.
+    pub message_id: Option<String>,
 }
 
 impl Outgoing {
@@ -173,11 +180,65 @@ impl Outgoing {
             in_reply_to: d.in_reply_to.clone(),
             references: d.references.clone(),
             send_at: None,
+            provider_thread: None,
+            message_id: None,
         };
         if out.to.is_empty() && out.cc.is_empty() && out.bcc.is_empty() {
             return Err(Error::Invalid("add at least one recipient".into()));
         }
         Ok(out)
+    }
+
+    /// Builds an [`Outgoing`] payload for mirroring a work-in-progress draft to a provider (such
+    /// as Gmail `drafts.create` / `drafts.update`). Unlike [`Self::from_draft`], recipients may
+    /// still be empty or partially typed (valid addresses are kept, incomplete tokens are
+    /// skipped) and unreadable attachment paths are omitted instead of failing the mirror.
+    pub fn from_draft_for_mirror(d: &pm_core::Draft) -> Result<Self> {
+        use pm_core::compose::{markdown_to_html, parse_addresses};
+        let lenient_parse = |s: &str| -> Vec<pm_core::Address> {
+            if let Ok(all) = parse_addresses(s) {
+                return all;
+            }
+            s.split([',', ';']).filter_map(|part| parse_addresses(part).ok()).flatten().collect()
+        };
+        let mut total_att: u64 = 0;
+        let mut attachments = Vec::with_capacity(d.attachments.len());
+        for att in &d.attachments {
+            if att.path.is_empty() {
+                continue;
+            }
+            let next_total = total_att.saturating_add(att.size);
+            if next_total > MAX_ATTACHMENT_BYTES {
+                break;
+            }
+            if let Ok(data) = std::fs::read(&att.path)
+                && (data.len() as u64) <= MAX_ATTACHMENT_BYTES
+                && total_att.saturating_add(data.len() as u64) <= MAX_ATTACHMENT_BYTES
+            {
+                total_att = total_att.saturating_add(data.len() as u64);
+                attachments.push(pm_core::OutgoingAttachment {
+                    filename: att.filename.clone(),
+                    content_type: att.content_type.clone(),
+                    data,
+                });
+            }
+        }
+        let html = d.markdown.then(|| markdown_to_html(&d.body));
+        Ok(Self {
+            from: d.from.clone(),
+            to: lenient_parse(&d.to),
+            cc: lenient_parse(&d.cc),
+            bcc: lenient_parse(&d.bcc),
+            subject: d.subject.trim().to_owned(),
+            text: d.body.clone(),
+            html,
+            attachments,
+            in_reply_to: d.in_reply_to.clone(),
+            references: d.references.clone(),
+            send_at: None,
+            provider_thread: None,
+            message_id: None,
+        })
     }
 }
 
@@ -555,6 +616,11 @@ pub trait Provider: Send + Sync {
     async fn append_raw(&self, _mailbox: &str, _raw: &[u8], _seen: bool) -> Result<()> {
         Err(Error::Unsupported("Copying messages into this account"))
     }
+
+    /// Creates a new folder or label on the provider (Gmail `labels.create`).
+    async fn create_mailbox(&self, _name: &str) -> Result<Mailbox> {
+        Err(Error::Unsupported("Creating folders in this account"))
+    }
 }
 
 /// What applying one op did.
@@ -801,12 +867,24 @@ fn token_cache() -> &'static Mutex<HashMap<TokenCacheKey, Arc<graph::oauth::Toke
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// The Gmail client for a Google account (sync, actions, send, and filters beyond `Provider`).
+/// The Gmail client for a Google account (sync, actions, send, drafts, and filters beyond `Provider`).
 pub fn gmail_for(account: &Account, secrets: &pm_crypto::keychain::Shared) -> Result<gmail::GmailProvider> {
+    gmail_for_with_client(account, secrets, None)
+}
+
+/// Like [`gmail_for`], optionally reusing a shared `reqwest::Client` for warm HTTP/2 pooling.
+pub fn gmail_for_with_client(
+    account: &Account,
+    secrets: &pm_crypto::keychain::Shared,
+    http: Option<reqwest::Client>,
+) -> Result<gmail::GmailProvider> {
     let Some(google) = gmail::oauth::GoogleClient::built_in() else {
         return Err(Error::Unsupported("Gmail"));
     };
-    let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).build().map_err(|e| Error::Other(e.to_string()))?;
+    let http = match http {
+        Some(c) => c,
+        None => reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).build().map_err(|e| Error::Other(e.to_string()))?,
+    };
     let tokens = gmail::oauth::TokenSource::google(
         http.clone(),
         gmail::oauth::token_url(),
@@ -815,7 +893,7 @@ pub fn gmail_for(account: &Account, secrets: &pm_crypto::keychain::Shared) -> Re
         account.credential_service(),
         account.email.clone(),
     );
-    Ok(gmail::GmailProvider::new(account.id.clone(), tokens, http))
+    Ok(gmail::GmailProvider::new(account.id.clone(), tokens, http).with_primary_email(account.email.clone()))
 }
 
 fn folder_cache_map() -> &'static Mutex<HashMap<(AccountId, String), FolderCacheEntry>> {
@@ -992,21 +1070,7 @@ pub fn provider_for_with_client(
             addresses.extend(account.aliases.iter().cloned());
             Ok(Box::new(resend::ResendProvider::new(account.id.clone(), key, addresses, http)))
         }
-        K::Gmail => {
-            let Some(google) = gmail::oauth::GoogleClient::built_in() else {
-                return Err(Error::Unsupported("Gmail"));
-            };
-            let http = client(http)?;
-            let tokens = gmail::oauth::TokenSource::google(
-                http.clone(),
-                gmail::oauth::token_url(),
-                google,
-                shared_secrets(secrets),
-                account.credential_service(),
-                account.email.clone(),
-            );
-            Ok(Box::new(gmail::GmailProvider::new(account.id.clone(), tokens, http)))
-        }
+        K::Gmail => Ok(Box::new(gmail_for_with_client(account, secrets, http)?)),
     }
 }
 
@@ -1071,6 +1135,16 @@ mod tests {
         let o = Outgoing::from_draft(&md).unwrap();
         assert_eq!(o.attachments.len(), 1);
         assert_eq!(o.attachments[0].data, b"hello attachment");
+
+        // Lenient draft mirror allows empty or mid-typing recipients without failing.
+        let mut wip = draft("mira@lakeside.example, half-typed-addr");
+        wip.bcc.clear();
+        let mirrored = Outgoing::from_draft_for_mirror(&wip).unwrap();
+        assert_eq!(mirrored.to.len(), 1);
+        assert_eq!(mirrored.to[0].email, "mira@lakeside.example");
+        let mut empty_recips = draft("");
+        empty_recips.bcc.clear();
+        assert!(Outgoing::from_draft_for_mirror(&empty_recips).unwrap().to.is_empty());
     }
 }
 
