@@ -3054,8 +3054,8 @@ fn mailbox_row(r: &Row<'_>) -> rusqlite::Result<Mailbox> {
 /// Message-ID is in its References/In-Reply-To, or of a stored reply that references it, else
 /// a new thread named after its own (or root) Message-ID.
 fn resolve_thread(conn: &Connection, m: &MessageMeta) -> rusqlite::Result<ThreadId> {
-    // A provider's own conversation id (Graph `conversationId`) is the thread.
-    if m.thread.as_str().starts_with("conv:") {
+    // A provider's own conversation id (Graph `conversationId`, Gmail `threadId`) is the thread.
+    if m.thread.as_str().starts_with("conv:") || m.thread.as_str().starts_with("gthr:") {
         return Ok(m.thread.clone());
     }
     let mut refs: Vec<&str> = m.references.iter().map(String::as_str).collect();

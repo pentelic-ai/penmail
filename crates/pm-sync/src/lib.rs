@@ -701,6 +701,23 @@ fn token_cache() -> &'static Mutex<HashMap<TokenCacheKey, Arc<graph::oauth::Toke
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// The Gmail client for a Google account (sync, actions, send, and filters beyond `Provider`).
+pub fn gmail_for(account: &Account, secrets: &pm_crypto::keychain::Shared) -> Result<gmail::GmailProvider> {
+    let Some(google) = gmail::oauth::GoogleClient::built_in() else {
+        return Err(Error::Unsupported("Gmail"));
+    };
+    let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).build().map_err(|e| Error::Other(e.to_string()))?;
+    let tokens = gmail::oauth::TokenSource::google(
+        http.clone(),
+        gmail::oauth::token_url(),
+        google,
+        shared_secrets(secrets),
+        account.credential_service(),
+        account.email.clone(),
+    );
+    Ok(gmail::GmailProvider::new(account.id.clone(), tokens, http))
+}
+
 fn folder_cache_map() -> &'static Mutex<HashMap<(AccountId, String), FolderCacheEntry>> {
     static CACHE: OnceLock<Mutex<HashMap<(AccountId, String), FolderCacheEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -863,7 +880,21 @@ pub fn provider_for_with_client(
             addresses.extend(account.aliases.iter().cloned());
             Ok(Box::new(resend::ResendProvider::new(account.id.clone(), key, addresses, http)))
         }
-        K::Gmail => Err(Error::Unsupported("Gmail")),
+        K::Gmail => {
+            let Some(google) = gmail::oauth::GoogleClient::built_in() else {
+                return Err(Error::Unsupported("Gmail"));
+            };
+            let http = client(http)?;
+            let tokens = gmail::oauth::TokenSource::google(
+                http.clone(),
+                gmail::oauth::token_url(),
+                google,
+                shared_secrets(secrets),
+                account.credential_service(),
+                account.email.clone(),
+            );
+            Ok(Box::new(gmail::GmailProvider::new(account.id.clone(), tokens, http)))
+        }
     }
 }
 
