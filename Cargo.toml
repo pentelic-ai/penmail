@@ -98,7 +98,14 @@ opt-level = 2
 # Shipping build. Rune's agent tooling (`--snap`, `--tree`, `--script`) is always present in
 # debug builds and is deliberately not enabled here (no `tooling` feature).
 [profile.release]
-lto = "fat"
-codegen-units = 1
+lto = "thin"
+codegen-units = 16
 strip = true
 panic = "abort"
+
+# Size-optimised distribution build (`--dist` in scripts/bundle.sh and scripts/release.sh):
+# fat LTO shrinks the universal binary by ~15% at the cost of a slower link.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1

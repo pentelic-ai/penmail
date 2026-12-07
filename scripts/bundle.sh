@@ -3,9 +3,10 @@
 # scheme, the Penmail icon, hardened runtime and a Developer ID signature; with --notarize, also
 # notarization and stapling.
 #
-#   scripts/bundle.sh                    # production flavour: ai.pentelic.penmail, penmail://
-#   scripts/bundle.sh --dev              # staging flavour:    ai.pentelic.penmail.dev, penmail-dev://
-#   scripts/bundle.sh [--dev] --notarize # … then notarize (keychain profile `pentelic-notary`) and staple
+#   scripts/bundle.sh                           # production flavour: ai.pentelic.penmail, penmail://
+#   scripts/bundle.sh --dev                     # staging flavour:    ai.pentelic.penmail.dev, penmail-dev://
+#   scripts/bundle.sh [--dev] [--dist] --notarize # ... then notarize (keychain profile `pentelic-notary`) and staple
+#   --dist uses Cargo's [profile.dist] (fat LTO, smaller binary, slower link).
 #
 # Keychain access group: the vault key is an iCloud Keychain item in the team access group
 # P3299KUW6U.ai.pentelic.penmail, which needs the `keychain-access-groups` entitlement. macOS only
@@ -32,14 +33,21 @@
 #   UPDATE_CHANNEL    stable (default) or beta: a beta build also takes beta items from the appcast
 #   FEED_URL          SUFeedURL (default https://pentelic.ai/penmail/appcast.xml; dev appcast-dev.xml)
 set -euo pipefail
+zmodload zsh/datetime
+ORIG_CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-}"
+if [[ -n "$ORIG_CARGO_TARGET_DIR" ]]; then
+  ORIG_CARGO_TARGET_DIR="${ORIG_CARGO_TARGET_DIR:A}"
+fi
 cd "${0:A:h}/.."
 
 DEV=0
 NOTARIZE=0
+DIST=0
 for arg in "$@"; do
   case "$arg" in
     --dev) DEV=1 ;;
     --notarize) NOTARIZE=1 ;;
+    --dist) DIST=1 ;;
     *) echo "unknown option $arg" >&2; exit 2 ;;
   esac
 done
@@ -67,17 +75,67 @@ fi
 APP="build/$NAME.app"
 ZIP="build/$NAME.zip"
 
+if [[ $DIST == 1 ]]; then
+  PROFILE_NAME=dist
+  PROFILE_DIR=dist
+  PROFILE_ARGS=(--profile dist)
+else
+  PROFILE_NAME=release
+  PROFILE_DIR=release
+  PROFILE_ARGS=(--release)
+fi
+
+TARGET_ROOT="${ORIG_CARGO_TARGET_DIR:-$PWD/target}"
+ARM_TARGET_DIR="$TARGET_ROOT/rel-aarch64"
+X86_TARGET_DIR="$TARGET_ROOT/rel-x86_64"
+
 SPARKLE_DIR=$(scripts/fetch-sparkle.sh)
 export PENMAIL_SPARKLE_FRAMEWORKS="$SPARKLE_DIR"
 export PENMAIL_VERSION="$VERSION"
 export MACOSX_DEPLOYMENT_TARGET=15.0
-for target in aarch64-apple-darwin x86_64-apple-darwin; do
-  cargo build -p penmail --release --target "$target" "${FEATURES[@]}"
-done
 
+# Build both architectures in parallel in separate Cargo target directories so Cargo's
+# build-directory lock does not serialise them, while reusing incremental artefacts across runs.
+BUILD_TMP=$(mktemp -d)
+trap 'rm -rf "$BUILD_TMP"' EXIT
+
+build_arch() {
+  local target=$1 target_dir=$2 log=$3 secs_file=$4
+  local t0=$EPOCHREALTIME
+  local rc=0
+  CARGO_TARGET_DIR="$target_dir" cargo build -p penmail "${PROFILE_ARGS[@]}" --locked --target "$target" "${FEATURES[@]}" >"$log" 2>&1 || rc=$?
+  printf '%.1f\n' $(( EPOCHREALTIME - t0 )) > "$secs_file"
+  return $rc
+}
+
+T_BUILD_0=$EPOCHREALTIME
+build_arch aarch64-apple-darwin "$ARM_TARGET_DIR" "$BUILD_TMP/aarch64.log" "$BUILD_TMP/aarch64.secs" &
+PID_ARM=$!
+build_arch x86_64-apple-darwin "$X86_TARGET_DIR" "$BUILD_TMP/x86_64.log" "$BUILD_TMP/x86_64.secs" &
+PID_X86=$!
+
+RC_ARM=0; wait "$PID_ARM" || RC_ARM=$?
+RC_X86=0; wait "$PID_X86" || RC_X86=$?
+BUILD_SECS=$(printf '%.1f' $(( EPOCHREALTIME - T_BUILD_0 )))
+ARM_SECS=$(cat "$BUILD_TMP/aarch64.secs" 2>/dev/null || echo 0.0)
+X86_SECS=$(cat "$BUILD_TMP/x86_64.secs" 2>/dev/null || echo 0.0)
+
+echo "== build aarch64-apple-darwin ($PROFILE_NAME, ${ARM_SECS}s)"
+cat "$BUILD_TMP/aarch64.log"
+echo "== build x86_64-apple-darwin ($PROFILE_NAME, ${X86_SECS}s)"
+cat "$BUILD_TMP/x86_64.log"
+echo "== build universal ($PROFILE_NAME) done in ${BUILD_SECS}s"
+
+if (( RC_ARM != 0 || RC_X86 != 0 )); then
+  echo "error: build failed (aarch64=$RC_ARM, x86_64=$RC_X86)" >&2
+  exit 1
+fi
+
+T_SIGN_0=$EPOCHREALTIME
 rm -rf "$APP" "$ZIP" && mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
 lipo -create -output "$APP/Contents/MacOS/penmail" \
-  target/aarch64-apple-darwin/release/penmail target/x86_64-apple-darwin/release/penmail
+  "$ARM_TARGET_DIR/aarch64-apple-darwin/$PROFILE_DIR/penmail" \
+  "$X86_TARGET_DIR/x86_64-apple-darwin/$PROFILE_DIR/penmail"
 otool -L "$APP/Contents/MacOS/penmail" | grep -q '@rpath/Sparkle.framework' \
   || { echo "error: penmail is not linked against Sparkle.framework" >&2; exit 1; }
 # ditto keeps the framework's symlinks, which its signature covers.
@@ -148,14 +206,24 @@ codesign -dvv "$APP" 2>&1 | grep -E "Identifier|Format|Authority|TeamIdentifier|
 echo "== entitlements"
 codesign -d --entitlements - --xml "$APP" 2>/dev/null | plutil -p - || true
 
+SIGN_SECS=$(printf '%.1f' $(( EPOCHREALTIME - T_SIGN_0 )))
+NOTARY_SECS=0.0
 if [[ $NOTARIZE == 1 ]]; then
+  T_NOTARY_0=$EPOCHREALTIME
   ditto -c -k --keepParent "$APP" "$ZIP"
   xcrun notarytool submit "$ZIP" --keychain-profile "$NOTARY_PROFILE" --wait
   xcrun stapler staple "$APP"
   xcrun stapler validate "$APP"
   rm -f "$ZIP" && ditto -c -k --keepParent "$APP" "$ZIP"
+  NOTARY_SECS=$(printf '%.1f' $(( EPOCHREALTIME - T_NOTARY_0 )))
 fi
 
 echo "== spctl"
 spctl -a -vv -t exec "$APP" || true
+echo "== bundle timing: build ${BUILD_SECS}s (arm64 ${ARM_SECS}s, x86_64 ${X86_SECS}s), sign ${SIGN_SECS}s, notarize ${NOTARY_SECS}s"
+if [[ -n "${PENMAIL_TIMING_FILE:-}" ]]; then
+  printf 'bundle-build\t%s\n' "$BUILD_SECS" >> "$PENMAIL_TIMING_FILE"
+  printf 'bundle-sign\t%s\n' "$SIGN_SECS" >> "$PENMAIL_TIMING_FILE"
+  printf 'bundle-notarize\t%s\n' "$NOTARY_SECS" >> "$PENMAIL_TIMING_FILE"
+fi
 echo "$APP"

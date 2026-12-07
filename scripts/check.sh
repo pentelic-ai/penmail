@@ -2,8 +2,8 @@
 # Penmail's CI gate. It runs on this Mac only: Penmail uses no hosted CI.
 #
 #   scripts/check.sh             # Rune pins, fmt, clippy -D warnings, tests
-#   scripts/check.sh --release   # … then scripts/bundle.sh (pass more bundle flags after it,
-#                                #     e.g. --release --dev --notarize)
+#   scripts/check.sh --release   # ... then scripts/bundle.sh (pass more bundle flags after it,
+#                                #     e.g. --release --dev --notarize --dist)
 #
 # Writes .local-ci/<UTC timestamp>-<short sha>/summary.json (sha, branch, dirty flag, each
 # command with pass/fail and seconds) plus a log per step, and prints the summary path.
@@ -39,6 +39,16 @@ STEPS_TSV="$OUT/steps.tsv"
 FAILED=0
 START_ALL=$EPOCHSECONDS
 
+fmt_dur() {
+  local -F secs=$1
+  if (( secs >= 60.0 )); then
+    local whole=$(printf '%.0f' "$secs")
+    printf '%dm %ds' $(( whole / 60 )) $(( whole % 60 ))
+  else
+    printf '%.1fs' "$secs"
+  fi
+}
+
 run_step() {
   local name=$1; shift
   local cmd="$*"
@@ -46,19 +56,21 @@ run_step() {
   local t0=$EPOCHREALTIME
   printf '%-10s %s ... ' "$name" "$cmd"
   if eval "$cmd" >"$log" 2>&1; then
-    local ok=true; echo "ok"
+    local secs=$(printf '%.1f' $(( EPOCHREALTIME - t0 )))
+    local ok=true; echo "ok ($(fmt_dur "$secs"))"
   else
-    local ok=false; FAILED=1; echo "FAILED (see $log)"
+    local secs=$(printf '%.1f' $(( EPOCHREALTIME - t0 )))
+    local ok=false; FAILED=1; echo "FAILED ($(fmt_dur "$secs"), see $log)"
   fi
-  local secs=$(printf '%.1f' $(( EPOCHREALTIME - t0 )))
   # Tab-separated; commands contain no tabs.
   printf '%s\t%s\t%s\t%s\t%s\n' "$name" "$cmd" "$ok" "$secs" "$log" >> "$STEPS_TSV"
 }
 
 run_step rune-pins 'git show HEAD:Cargo.toml >/dev/null && rev=$(grep -m1 -o "rev = \"[0-9a-f]*\"" Cargo.toml | cut -d\" -f2) && curl -fsSL "https://raw.githubusercontent.com/anomalyco/rune/$rev/Cargo.toml" -o "$OUT/rune-Cargo.toml" && python3 scripts/check_rune_pins.py --rune-manifest "$OUT/rune-Cargo.toml"'
 run_step fmt 'cargo fmt --all --check'
-run_step clippy 'cargo clippy --workspace --all-targets --locked -- -D warnings'
-run_step test 'cargo test --workspace --locked'
+# Unset PENMAIL_VERSION for debug clippy/test so release version bumps do not invalidate the debug cache.
+run_step clippy 'env -u PENMAIL_VERSION cargo clippy --workspace --all-targets --locked -- -D warnings'
+run_step test 'env -u PENMAIL_VERSION cargo test --workspace --locked'
 if [[ $RELEASE == 1 ]]; then
   run_step bundle "scripts/bundle.sh ${BUNDLE_ARGS[*]}"
 fi
