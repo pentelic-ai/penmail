@@ -242,7 +242,7 @@ fn reader_overflow_menu(s: &AppState, i: &crate::theme::Ink) -> El {
         s.toggle_reading_mode();
     }));
     if !s.body.earlier.is_empty() || s.reader.collapse_gap.is_some() {
-        menu = menu.child(item("ov-expand-thread", "Expand / collapse thread", &crate::icons::CHEVRON_DOWN, "O").on_press(
+        menu = menu.child(item("ov-expand-thread", "Expand / collapse thread", &crate::icons::CHEVRON_DOWN, ";").on_press(
             |s: &mut AppState| {
                 s.reader.overflow_open = false;
                 s.toggle_expand_thread();

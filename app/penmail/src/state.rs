@@ -1268,6 +1268,7 @@ impl AppState {
         if self.sample {
             self.body = crate::sample::body(&self.items[idx]);
             crate::sample::apply_reader(self, idx);
+            self.schedule_land_on_open();
             return;
         }
         let Some(ctx) = crate::worker::ctx() else { return };
@@ -1761,6 +1762,9 @@ impl AppState {
             Some(n) if self.sample => crate::sample::body(&self.items[n]),
             _ => Body::default(),
         };
+        if self.sample && self.selected.is_some() {
+            self.schedule_land_on_open();
+        }
     }
 
     pub fn archive(&mut self) {

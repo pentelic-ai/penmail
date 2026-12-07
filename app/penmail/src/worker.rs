@@ -446,7 +446,7 @@ async fn launch(ctx: Arc<Ctx>) {
             crate::search::load_saved(&s),
             s.indexed_message_count().unwrap_or(0),
             crate::compose::parse_undo_secs(s.kv(crate::account::keys::UNDO_SEND_SECS).ok().flatten().as_deref()),
-            (load_prefs(&s), notify, muted, blocked),
+            (load_prefs(&s), notify, muted, blocked, crate::ai::load_summary_prefs(&s)),
         ))
     })
     .await
@@ -468,7 +468,7 @@ async fn launch(ctx: Arc<Ctx>) {
         saved,
         indexed,
         undo_secs,
-        ((app_prefs, keymap), notify_prefs, muted, blocked),
+        ((app_prefs, keymap), notify_prefs, muted, blocked, ai_summary_prefs),
     )) = prefs
     {
         let saved_appearance = if crate::theme::cli_appearance().is_none() { appearance } else { None };
@@ -497,6 +497,7 @@ async fn launch(ctx: Arc<Ctx>) {
             }
             s.macos.muted_threads = muted.into_iter().collect();
             s.macos.blocked_senders = blocked.into_iter().collect();
+            s.ai.summary_prefs = ai_summary_prefs;
             let ai_on = s.prefs.privacy.ai_summaries;
             s.set_ai_status(ai_avail, ai_on);
         });
@@ -1285,6 +1286,17 @@ pub fn set_pref_owned(key: &'static str, value: String) {
     ctx.rt.spawn_blocking(move || {
         if let Some(s) = open_store(&c) {
             let _ = s.set_kv(key, &value);
+        }
+    });
+}
+
+/// Saves device-only per-thread AI summary collapse/read choices (`pref.ai_summary_prefs`, never synced).
+pub fn save_ai_summary_prefs(prefs: std::collections::HashMap<String, crate::ai::SummaryThreadPref>) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn_blocking(move || {
+        if let Some(s) = open_store(&c) {
+            let _ = s.set_kv_json(crate::account::keys::AI_SUMMARY_PREFS, &prefs);
         }
     });
 }

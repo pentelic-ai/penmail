@@ -111,11 +111,15 @@ pub enum Command {
     Unsubscribe,
     SaveSearch,
     ToggleSummary,
+    // Package R additions (appended, never reordered):
+    NextThreadMessage,
+    PrevThreadMessage,
+    ToggleThreadMessage,
 }
 
 impl Command {
     /// Every command, for Settings > Keyboard and saved overrides (keyed by [`Command::id`]).
-    pub const ALL: [Command; 54] = [
+    pub const ALL: [Command; 57] = [
         Command::Archive,
         Command::Reply,
         Command::ReplyAll,
@@ -170,6 +174,9 @@ impl Command {
         Command::ToggleSummary,
         Command::GoOutbox,
         Command::SyncAll,
+        Command::NextThreadMessage,
+        Command::PrevThreadMessage,
+        Command::ToggleThreadMessage,
     ];
 
     pub fn from_id(id: &str) -> Option<Self> {
@@ -232,6 +239,9 @@ impl Command {
             Command::Unsubscribe => "unsubscribe",
             Command::SaveSearch => "save-search",
             Command::ToggleSummary => "toggle-summary",
+            Command::NextThreadMessage => "next-thread-message",
+            Command::PrevThreadMessage => "prev-thread-message",
+            Command::ToggleThreadMessage => "toggle-thread-message",
         }
     }
 
@@ -284,6 +294,9 @@ impl Command {
             Command::Unsubscribe => "Unsubscribe sender",
             Command::SaveSearch => "Save search",
             Command::ToggleSummary => "Toggle on-device summary",
+            Command::NextThreadMessage => "Next message in thread",
+            Command::PrevThreadMessage => "Previous message in thread",
+            Command::ToggleThreadMessage => "Expand or collapse message",
         }
     }
 
@@ -336,6 +349,9 @@ impl Command {
             Command::Unsubscribe => "One-click List-Unsubscribe from the sender",
             Command::SaveSearch => "Save the active search query (Plus)",
             Command::ToggleSummary => "Show or hide the on-device thread summary card",
+            Command::NextThreadMessage => "Jump to the next message within the open thread",
+            Command::PrevThreadMessage => "Jump to the previous message within the open thread",
+            Command::ToggleThreadMessage => "Expand or collapse the focused message in the thread",
         }
     }
 
@@ -353,6 +369,9 @@ impl Command {
             | Command::GoArchive
             | Command::ToggleReadingMode
             | Command::ToggleExpandThread
+            | Command::NextThreadMessage
+            | Command::PrevThreadMessage
+            | Command::ToggleThreadMessage
             | Command::QuickLook
             | Command::ToggleSidebar
             | Command::ToggleDensity
@@ -544,7 +563,11 @@ pub const DEFAULT_BINDINGS: &[Entry] = &[
     Entry::new(Command::SyncAll, Binding::cmd('r')),
     Entry::new(Command::ToggleTheme, Binding::cmd_shift('l')),
     Entry::new(Command::ToggleReadingMode, Binding::cmd_shift('r')),
-    Entry::new(Command::ToggleExpandThread, Binding::plain('o')),
+    Entry::new(Command::ToggleExpandThread, Binding::plain(';')),
+    Entry::new(Command::ToggleExpandThread, Binding::plain('O')),
+    Entry::new(Command::NextThreadMessage, Binding::plain('n')),
+    Entry::new(Command::PrevThreadMessage, Binding::plain('p')),
+    Entry::new(Command::ToggleThreadMessage, Binding::plain('o')),
     Entry::new(Command::LoadRemoteImages, Binding::plain('l')),
     Entry::new(Command::QuickLook, Binding::plain(' ')),
     Entry::new(Command::ToggleSidebar, Binding::cmd('\\')),
@@ -605,7 +628,11 @@ pub const SUPERHUMAN_BINDINGS: &[Entry] = &[
     Entry::new(Command::SyncAll, Binding::cmd('r')),
     Entry::new(Command::ToggleTheme, Binding::cmd_shift('l')),
     Entry::new(Command::ToggleReadingMode, Binding::cmd_shift('r')),
-    Entry::new(Command::ToggleExpandThread, Binding::plain('o')),
+    Entry::new(Command::ToggleExpandThread, Binding::plain(';')),
+    Entry::new(Command::ToggleExpandThread, Binding::plain('O')),
+    Entry::new(Command::NextThreadMessage, Binding::plain('n')),
+    Entry::new(Command::PrevThreadMessage, Binding::plain('p')),
+    Entry::new(Command::ToggleThreadMessage, Binding::plain('o')),
     Entry::new(Command::LoadRemoteImages, Binding::plain('l')),
     Entry::new(Command::QuickLook, Binding::plain(' ')),
     Entry::new(Command::ToggleSidebar, Binding::cmd('\\')),
@@ -666,7 +693,11 @@ pub const GMAIL_BINDINGS: &[Entry] = &[
     Entry::new(Command::SyncAll, Binding::cmd('r')),
     Entry::new(Command::ToggleTheme, Binding::cmd_shift('l')),
     Entry::new(Command::ToggleReadingMode, Binding::cmd_shift('r')),
-    Entry::new(Command::ToggleExpandThread, Binding::plain('o')),
+    Entry::new(Command::ToggleExpandThread, Binding::plain(';')),
+    Entry::new(Command::ToggleExpandThread, Binding::plain('O')),
+    Entry::new(Command::NextThreadMessage, Binding::plain('n')),
+    Entry::new(Command::PrevThreadMessage, Binding::plain('p')),
+    Entry::new(Command::ToggleThreadMessage, Binding::plain('o')),
     Entry::new(Command::LoadRemoteImages, Binding::plain('l')),
     Entry::new(Command::QuickLook, Binding::plain(' ')),
     Entry::new(Command::ToggleSidebar, Binding::cmd('\\')),
@@ -935,6 +966,9 @@ pub fn execute(cmd: Command, s: &mut AppState, tx: &mut Tx) -> bool {
         Command::ToggleTheme => s.toggle_theme(tx),
         Command::ToggleReadingMode => s.toggle_reading_mode(),
         Command::ToggleExpandThread => s.toggle_expand_thread(),
+        Command::NextThreadMessage => return s.step_thread_message(1, tx),
+        Command::PrevThreadMessage => return s.step_thread_message(-1, tx),
+        Command::ToggleThreadMessage => return s.toggle_focused_thread_item(tx),
         Command::LoadRemoteImages => {
             if s.body.blocked_images > 0 && !s.remote_images_allowed() {
                 s.load_remote_images_once();
@@ -1205,6 +1239,9 @@ pub fn handle_with(keymap: &Keymap, s: &mut AppState, ev: &KeyEvent, tx: &mut Tx
         if let Some(cmd) = keymap.lookup_chord('g', ev, Scope::Inbox) {
             return execute(cmd, s, tx);
         }
+    }
+    if ev.key == Key::Enter && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && s.toggle_focused_thread_item(tx) {
+        return true;
     }
     if let Some(cmd) = keymap.lookup(ev, Scope::Inbox) {
         return execute(cmd, s, tx);

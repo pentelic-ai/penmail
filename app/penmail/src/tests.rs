@@ -445,10 +445,10 @@ fn every_triage_key_on_the_shortcuts_sheet_works() {
     key(&mut rt, "g");
     key(&mut rt, "i");
     assert_eq!(rt.state.folder, crate::state::Folder::AllInboxes);
-    // The sheet lists every key it promises (the canvas's 37 plus Starred, Follow-ups and merged threads, across 5 groups).
-    assert_eq!(crate::ui::shortcuts::count(), 40);
+    // The sheet lists every key it promises (the canvas's 37 plus Starred, Follow-ups, merged threads and thread navigation, across 5 groups).
+    assert_eq!(crate::ui::shortcuts::count(), 43);
     let all: Vec<&str> = crate::ui::shortcuts::SECTIONS.iter().flat_map(|(_, r)| r.iter().map(|(_, k)| *k)).collect();
-    for k in ["J", "K", "E", "#", "R", "A", "F", "S", "U", "Z", "H", "⌘K", "/", "⇧T", "⌘0"] {
+    for k in ["J", "K", "N", "P", "O", ";", "E", "#", "R", "A", "F", "S", "U", "Z", "H", "⌘K", "/", "⇧T", "⌘0"] {
         assert!(all.contains(&k), "{k} missing from the shortcuts sheet");
     }
 }
@@ -902,16 +902,16 @@ fn reading_01_thread_expand_quote_fold_and_rsvp_work() {
 
     // Click an earlier message to expand and collapse it.
     let first_id = rt.state.body.earlier[0].id.clone();
-    let key_id = format!("earlier-{first_id}");
+    let key_id = crate::reader_state::earlier_row_key(&first_id);
     click(&mut rt, &key_id);
     assert!(rt.state.reader.expanded_earlier.contains(&first_id));
     click(&mut rt, &key_id);
     assert!(!rt.state.reader.expanded_earlier.contains(&first_id));
 
-    // `o` expands every earlier message in the thread, then collapses all on a second press.
-    key(&mut rt, "o");
+    // `;` expands every earlier message in the thread, then collapses all on a second press.
+    key(&mut rt, ";");
     assert!(rt.state.body.earlier.iter().all(|m| rt.state.reader.expanded_earlier.contains(&m.id)));
-    key(&mut rt, "o");
+    key(&mut rt, ";");
     assert!(rt.state.reader.expanded_earlier.is_empty());
     assert!(!rt.state.reader.collapse_gap_expanded);
 
@@ -3937,6 +3937,10 @@ fn long_strings_no_text_or_badge_overlap_1100x700_and_1440x900() {
             crate::sample::reading_06(s);
             apply_long_strings(s);
         }),
+        ("reading-long-thread-real", |s| {
+            crate::sample::reading_long_thread_real(s);
+            apply_long_strings(s);
+        }),
         ("compose-focus", |s| {
             crate::sample::inbox(s);
             apply_long_strings(s);
@@ -3969,4 +3973,363 @@ fn long_strings_no_text_or_badge_overlap_1100x700_and_1440x900() {
         }
     }
     assert!(all_msgs.is_empty(), "\n{}", all_msgs.join("\n\n"));
+}
+
+#[test]
+fn r_real_ten_message_thread_lands_open_header_within_top_140pt_at_1440x900_and_1100x700() {
+    for (w, h) in [(1440.0_f32, 900.0_f32), (1100.0_f32, 700.0_f32)] {
+        let (store, bodies) = crate::sample::build_real_thread_store(&[], false);
+        let mut s = AppState::new();
+        crate::sample::open_real_thread_from_store(&mut s, &store, &bodies, 0);
+        let mut rt = Runtime::new(s, crate::ui::view, (w, h), Env { system_dark: true, scale: 2.0 });
+        rt.on_key = Some(crate::on_key);
+        rt.poll = Some(crate::poll);
+        // Frame 0 must land instantaneously with zero scroll animation from the top.
+        rt.frame(0.0);
+
+        let (scroll, _) = rt.presented("reader-scroll").expect("reader-scroll on frame 0");
+        let (head, _) = rt.presented("reader-open-head").expect("reader-open-head on frame 0");
+        let offset_from_top_f0 = head[1] - scroll[1];
+        assert!(
+            (0.0..=140.0).contains(&offset_from_top_f0),
+            "@{w}x{h} frame 0: expected open message header within top 140 pt of reader-scroll (scroll_top={}, head_top={}, delta={offset_from_top_f0})",
+            scroll[1],
+            head[1]
+        );
+
+        // After settling, header stays landed within top 140 pt.
+        settle(&mut rt);
+        let (scroll_s, _) = rt.presented("reader-scroll").expect("reader-scroll settled");
+        let (head_s, _) = rt.presented("reader-open-head").expect("reader-open-head settled");
+        let offset_settled = head_s[1] - scroll_s[1];
+        assert!(
+            (0.0..=140.0).contains(&offset_settled),
+            "@{w}x{h} settled: expected open message header within top 140 pt, got {offset_settled}"
+        );
+
+        // History above remains reachable by scrolling up.
+        let cx = scroll_s[0] + scroll_s[2] * 0.5;
+        let cy = scroll_s[1] + scroll_s[3] * 0.5;
+        for _ in 0..12 {
+            rt.wheel(cx, cy, 80.0);
+            rt.frame(1.0 / 60.0);
+        }
+        settle(&mut rt);
+        let (subj, _) = rt.presented("reader-subject").expect("reader-subject after scrolling up");
+        assert!(
+            subj[1] >= scroll_s[1] - 1.0 && subj[1] < scroll_s[1] + 100.0,
+            "@{w}x{h}: scrolling up should reveal subject near top of reader (scroll_top={}, subj_top={})",
+            scroll_s[1],
+            subj[1]
+        );
+    }
+}
+
+#[test]
+fn r_real_thread_computes_collapse_gap_count_names_and_dates() {
+    let (store, bodies) = crate::sample::build_real_thread_store(&[], false);
+    let mut s = AppState::new();
+    crate::sample::open_real_thread_from_store(&mut s, &store, &bodies, 0);
+
+    // 9 earlier messages -> 1st earlier + collapse gap of 7 + single most recent earlier message.
+    assert_eq!(s.body.earlier.len(), 2, "expected first + last earlier rows visible");
+    let gap = s.reader.collapse_gap.as_ref().expect("real 10-message thread must compute collapse gap");
+    assert_eq!(gap.count, 7);
+    assert_eq!(gap.unread_count, 0);
+    assert_eq!(gap.insert_at, 1);
+    assert_eq!(gap.messages.len(), 7);
+    assert_eq!(gap.names, "You, Mira +4", "unexpected gap names: {:?}", gap.names);
+    assert_eq!(gap.dates, "Nov 16 - Wed", "unexpected gap dates: {:?}", gap.dates);
+
+    // 3 or fewer earlier messages produce no collapse gap.
+    let short_only = gap.messages[..3].to_vec();
+    let part = crate::reader_state::partition_earlier_messages(short_only, &[], crate::sample::now(), time::UtcOffset::UTC);
+    assert_eq!(part.visible.len(), 3);
+    assert!(part.gap.is_none());
+}
+
+#[test]
+fn r_unread_earlier_messages_stay_outside_gap_up_to_three() {
+    // 2 unread earlier messages (indices 6, 7): both stay visible outside the gap.
+    let (store2, bodies2) = crate::sample::build_real_thread_store(&[6, 7], false);
+    let mut s2 = AppState::new();
+    crate::sample::open_real_thread_from_store(&mut s2, &store2, &bodies2, 0);
+    let gap2 = s2.reader.collapse_gap.as_ref().expect("gap with 2 unread");
+    assert_eq!(s2.body.earlier.len(), 4, "first + 2 unread + last should stay outside gap");
+    assert_eq!(s2.body.earlier.iter().filter(|m| m.unread()).count(), 2);
+    assert_eq!(gap2.count, 5);
+    assert_eq!(gap2.unread_count, 0);
+
+    // 3 unread earlier messages (indices 6, 7, 8): all 3 stay visible outside the gap.
+    let (store3, bodies3) = crate::sample::build_real_thread_store(&[6, 7, 8], false);
+    let mut s3 = AppState::new();
+    crate::sample::open_real_thread_from_store(&mut s3, &store3, &bodies3, 0);
+    let gap3 = s3.reader.collapse_gap.as_ref().expect("gap with 3 unread");
+    assert_eq!(s3.body.earlier.len(), 4, "first + 3 unread (including last) stay outside gap");
+    assert_eq!(s3.body.earlier.iter().filter(|m| m.unread()).count(), 3);
+    assert_eq!(gap3.count, 5);
+    assert_eq!(gap3.unread_count, 0);
+
+    // 6 unread earlier messages (indices 3..=8): 3 most recent stay outside, 3 summarized in gap.
+    let (store6, bodies6) = crate::sample::build_real_thread_store(&[3, 4, 5, 6, 7, 8], false);
+    let mut s6 = AppState::new();
+    crate::sample::open_real_thread_from_store(&mut s6, &store6, &bodies6, 0);
+    let gap6 = s6.reader.collapse_gap.as_ref().expect("gap with 6 unread");
+    assert_eq!(s6.body.earlier.iter().filter(|m| m.unread()).count(), 3, "cap visible unread outside gap at 3");
+    assert_eq!(gap6.count, 5);
+    assert_eq!(gap6.unread_count, 3, "excess unread messages summarized in gap");
+
+    let mut rt6 = Runtime::new(s6, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
+    rt6.on_key = Some(crate::on_key);
+    rt6.poll = Some(crate::poll);
+    settle(&mut rt6);
+    assert!(rt6.find("collapse-gap-unread").is_some(), "gap row should display unread count badge");
+
+    // All 9 earlier messages unread: first + 2 most recent = 3 unread outside, 6 unread inside gap.
+    let (store9, bodies9) = crate::sample::build_real_thread_store(&[0, 1, 2, 3, 4, 5, 6, 7, 8], false);
+    let mut s9 = AppState::new();
+    crate::sample::open_real_thread_from_store(&mut s9, &store9, &bodies9, 0);
+    let gap9 = s9.reader.collapse_gap.as_ref().expect("gap with 9 unread");
+    assert_eq!(s9.body.earlier.iter().filter(|m| m.unread()).count(), 3);
+    assert_eq!(gap9.count, 6);
+    assert_eq!(gap9.unread_count, 6);
+}
+
+#[test]
+fn r_np_navigation_o_enter_expand_and_semicolon_toggle_all() {
+    let mut rt = rt(crate::sample::reading_long_thread_real);
+    settle(&mut rt);
+
+    let (scroll, _) = rt.presented("reader-scroll").expect("reader-scroll");
+    let last_earlier_id = rt.state.body.earlier[1].id.clone();
+    let last_earlier_key = crate::reader_state::earlier_row_key(&last_earlier_id);
+
+    // `p` jumps from open message to the most recent earlier row and scrolls it near the top.
+    key(&mut rt, "p");
+    settle(&mut rt);
+    assert_eq!(rt.state.reader.focused_thread_item, Some(crate::reader_state::ThreadNavTarget::Earlier(last_earlier_id.clone())));
+    let (row_rect, _) = rt.presented(&last_earlier_key).expect("last earlier row");
+    assert!(
+        row_rect[1] >= scroll[1] - 1.0 && row_rect[1] <= scroll[1] + 40.0,
+        "p should scroll previous message header to top of viewport (scroll_top={}, row_top={})",
+        scroll[1],
+        row_rect[1]
+    );
+
+    // `o` expands the focused collapsed earlier row.
+    key(&mut rt, "o");
+    settle(&mut rt);
+    assert!(rt.state.reader.expanded_earlier.contains(&last_earlier_id));
+
+    // `p` again jumps to the collapse gap row.
+    key(&mut rt, "p");
+    settle(&mut rt);
+    assert_eq!(rt.state.reader.focused_thread_item, Some(crate::reader_state::ThreadNavTarget::CollapseGap));
+
+    // `Enter` on the collapse gap expands it and focuses the first revealed message.
+    press(&mut rt, Key::Enter);
+    settle(&mut rt);
+    assert!(rt.state.reader.collapse_gap_expanded);
+    let first_gap_id = rt.state.reader.collapse_gap.as_ref().unwrap().messages[0].id.clone();
+    assert_eq!(rt.state.reader.focused_thread_item, Some(crate::reader_state::ThreadNavTarget::Earlier(first_gap_id.clone())));
+
+    // `Enter` on that focused collapsed message expands it too.
+    press(&mut rt, Key::Enter);
+    settle(&mut rt);
+    assert!(rt.state.reader.expanded_earlier.contains(&first_gap_id));
+
+    // `n` moves forward to the next message in the thread and scrolls its header to the top.
+    let second_gap_id = rt.state.reader.collapse_gap.as_ref().unwrap().messages[1].id.clone();
+    let second_gap_key = crate::reader_state::earlier_row_key(&second_gap_id);
+    key(&mut rt, "n");
+    settle(&mut rt);
+    assert_eq!(rt.state.reader.focused_thread_item, Some(crate::reader_state::ThreadNavTarget::Earlier(second_gap_id.clone())));
+    let (second_rect, _) = rt.presented(&second_gap_key).expect("second gap row");
+    assert!(
+        second_rect[1] >= scroll[1] - 1.0 && second_rect[1] <= scroll[1] + 40.0,
+        "n should scroll next message header to top of viewport (scroll_top={}, row_top={})",
+        scroll[1],
+        second_rect[1]
+    );
+
+    // `;` expands all remaining messages, and pressing `;` again collapses all.
+    key(&mut rt, ";");
+    settle(&mut rt);
+    assert_eq!(rt.state.reader.expanded_earlier.len(), 9);
+    key(&mut rt, ";");
+    settle(&mut rt);
+    assert!(rt.state.reader.expanded_earlier.is_empty());
+    assert!(!rt.state.reader.collapse_gap_expanded);
+
+    // All 3 keymap presets have zero conflicts and expose palette entries for thread navigation.
+    for preset in crate::keys::Preset::ALL {
+        let km = crate::keys::Keymap::for_preset(preset);
+        assert!(km.conflicts().is_empty(), "{preset:?} preset has key conflicts: {:?}", km.conflicts());
+    }
+    let cmds = crate::palette::commands(&rt.state);
+    assert!(cmds.iter().any(|c| c.cmd == crate::palette::Cmd::NextThreadMessage));
+    assert!(cmds.iter().any(|c| c.cmd == crate::palette::Cmd::PrevThreadMessage));
+    assert!(cmds.iter().any(|c| c.cmd == crate::palette::Cmd::ToggleThreadMessage));
+    assert!(cmds.iter().any(|c| c.cmd == crate::palette::Cmd::ToggleExpandThread));
+}
+
+#[test]
+fn r_short_thread_does_not_scroll() {
+    let (store, bodies) = crate::sample::build_real_thread_store(&[], false);
+    let mut s = AppState::new();
+    // Item 1 is the short 2-message invoice thread that fits completely in the viewport.
+    crate::sample::open_real_thread_from_store(&mut s, &store, &bodies, 1);
+    assert_eq!(s.body.earlier.len(), 1);
+    assert!(s.reader.collapse_gap.is_none());
+
+    let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
+    rt.on_key = Some(crate::on_key);
+    rt.poll = Some(crate::poll);
+    settle(&mut rt);
+
+    let (scroll, _) = rt.presented("reader-scroll").expect("reader-scroll");
+    let (subj, _) = rt.presented("reader-subject").expect("reader-subject");
+    let (head, _) = rt.presented("reader-open-head").expect("reader-open-head");
+    // Subject stays at the natural top padding (18 pt): the viewport did not scroll down.
+    assert!(
+        subj[1] >= scroll[1] + 14.0 && subj[1] <= scroll[1] + 24.0,
+        "short thread must not scroll past subject (scroll_top={}, subj_top={})",
+        scroll[1],
+        subj[1]
+    );
+    assert!(head[1] > subj[1] && head[1] < scroll[1] + scroll[3]);
+}
+
+#[test]
+fn r_real_html_long_thread_lands_visible_with_slim_privacy_bar_and_clipped_webview() {
+    let (store, bodies) = crate::sample::build_real_thread_store(&[], true);
+    let mut s = AppState::new();
+    crate::sample::open_real_thread_from_store(&mut s, &store, &bodies, 0);
+    assert!(s.body.html.is_some());
+    assert!(s.body.blocked_images > 0);
+    assert!(s.reader.reanchor_on_html_height);
+
+    let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
+    rt.on_key = Some(crate::on_key);
+    rt.poll = Some(crate::poll);
+    settle(&mut rt);
+
+    // Simulate WebKit measuring a tall 1100 pt HTML body and triggering the re-anchor.
+    rt.update(|s, _| {
+        s.reader.html_content_height = Some(1100.0);
+        if s.reader.reanchor_on_html_height && !s.reader.user_scrolled.load(std::sync::atomic::Ordering::Relaxed) {
+            s.reader.reanchor_on_html_height = false;
+            if let Some(id) = s.body.id.clone() {
+                s.reader.pending_scroll = Some(crate::reader_state::ReaderScrollTarget::LandOnOpen { msg_id: id });
+            }
+        }
+    });
+    settle(&mut rt);
+
+    let (scroll, _) = rt.presented("reader-scroll").expect("reader-scroll");
+    let (head, _) = rt.presented("reader-open-head").expect("reader-open-head");
+    let (privacy, _) = rt.presented("privacy-bar").expect("privacy-bar");
+    let (slot, _) = rt.presented("reader-slot").expect("reader-slot");
+
+    // Header landed within top 140 pt of the viewport.
+    assert!(head[1] - scroll[1] <= 140.0, "HTML thread open head delta {}", head[1] - scroll[1]);
+    // Privacy bar is slim (<= 32 pt) and sits directly above the HTML body (below head, not above earlier list).
+    assert!(privacy[3] <= 32.0, "privacy bar height {} exceeds 32 pt", privacy[3]);
+    assert!(privacy[1] >= head[1] + head[3] - 1.0, "privacy bar must sit below open message header");
+    assert!(privacy[1] + privacy[3] <= slot[1] + 8.0, "privacy bar must sit directly above HTML body");
+
+    // Package O's clipped container keeps the top of the HTML body visible and clipped inside `clip`.
+    let clip = crate::reader_state::compute_reader_clip(|k| rt.presented(k));
+    assert!(slot[1] >= clip[1] && slot[1] < clip[1] + clip[3], "top of HTML body must be visible on open");
+    #[cfg(target_os = "macos")]
+    {
+        let frames = pm_render::reader::compute_view_frames(slot, clip).expect("HTML webview visible on open");
+        assert!(frames.container[1] >= clip[1] - 0.5);
+        assert!(frames.container[1] + frames.container[3] <= clip[1] + clip[3] + 0.5);
+        assert!(frames.container[3] > 200.0, "top of HTML body should have substantial visible height: {}", frames.container[3]);
+    }
+}
+
+#[test]
+fn r_ai_summary_defaults_and_persists_per_thread_on_device() {
+    let (store, bodies) = crate::sample::build_real_thread_store(&[], false);
+    let mut s = AppState::new();
+    s.ai.availability = pm_ai::Availability::Available;
+    s.ai.enabled = true;
+    s.ai.summary_open = true;
+
+    // 1. Short thread / short open message collapses summary to one line by default.
+    crate::sample::open_real_thread_from_store(&mut s, &store, &bodies, 1);
+    assert!(s.ai.summary_collapsed, "short thread/message must collapse AI summary by default");
+
+    // 2. First open of a long thread with substantive body expands summary by default,
+    //    and records Read so a subsequent visit collapses it.
+    crate::sample::open_real_thread_from_store(&mut s, &store, &bodies, 0);
+    let long_thread = s.items[0].meta.thread.clone();
+    assert!(!s.ai.summary_collapsed, "first open of long thread should expand AI summary");
+    assert_eq!(s.ai.summary_prefs.get(&long_thread), Some(&crate::ai::SummaryThreadPref::Read));
+
+    // 3. Reopening the same long thread collapses the already-read summary by default.
+    crate::sample::open_real_thread_from_store(&mut s, &store, &bodies, 1);
+    crate::sample::open_real_thread_from_store(&mut s, &store, &bodies, 0);
+    assert!(s.ai.summary_collapsed, "already-read summary should collapse to one line on revisit");
+
+    // 4. Explicit click persists the user's choice per thread on this device (`kv`), surviving reload.
+    s.toggle_ai_summary_collapsed();
+    assert!(!s.ai.summary_collapsed);
+    assert_eq!(s.ai.summary_prefs.get(&long_thread), Some(&crate::ai::SummaryThreadPref::Expanded));
+
+    let encoded = crate::ai::encode_summary_prefs(&s.ai.summary_prefs);
+    store.set_kv_json(crate::account::keys::AI_SUMMARY_PREFS, &encoded).unwrap();
+    let reloaded_prefs = crate::ai::load_summary_prefs(&store);
+
+    let mut s2 = AppState::new();
+    s2.ai.availability = pm_ai::Availability::Available;
+    s2.ai.enabled = true;
+    s2.ai.summary_open = true;
+    s2.ai.summary_prefs = reloaded_prefs;
+    crate::sample::open_real_thread_from_store(&mut s2, &store, &bodies, 0);
+    assert!(!s2.ai.summary_collapsed, "persisted Expanded choice should survive device reload");
+}
+
+#[test]
+fn r_switching_threads_and_reduce_motion_land_instantly_and_shortcuts_fit() {
+    // Switching from short thread to long thread (and under Reduce Motion) lands instantaneously.
+    let (store, bodies) = crate::sample::build_real_thread_store(&[], false);
+    let mut s = AppState::new();
+    crate::sample::open_real_thread_from_store(&mut s, &store, &bodies, 1);
+    let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
+    rt.on_key = Some(crate::on_key);
+    rt.poll = Some(crate::poll);
+    rt.set_system_reduced_motion(true);
+    settle(&mut rt);
+
+    // Open the 10-message thread in place (simulating selection change / notification open).
+    rt.update(|s, _| {
+        crate::sample::open_real_thread_from_store(s, &store, &bodies, 0);
+    });
+    // First frame after switch lands instantaneously within top 140 pt with zero animation.
+    rt.frame(0.0);
+    let (scroll, _) = rt.presented("reader-scroll").expect("reader-scroll");
+    let (head, _) = rt.presented("reader-open-head").expect("reader-open-head");
+    let delta = head[1] - scroll[1];
+    assert!((0.0..=140.0).contains(&delta), "instant switch under Reduce Motion: delta={delta}");
+
+    // Shortcuts sheet fits cleanly inside 1440x900 with the added N/P/O/; entries.
+    let mut srt = Runtime::new(
+        {
+            let mut st = AppState::new();
+            crate::sample::inbox(&mut st);
+            st.shortcuts = true;
+            st
+        },
+        crate::ui::view,
+        (1440.0, 900.0),
+        Env { system_dark: true, scale: 2.0 },
+    );
+    srt.on_key = Some(crate::on_key);
+    srt.poll = Some(crate::poll);
+    settle(&mut srt);
+    let (sheet, _) = srt.presented("shortcuts").expect("shortcuts");
+    assert!(sheet[1] >= 38.0 && sheet[1] + sheet[3] <= 876.0, "shortcuts sheet clipped: {sheet:?}");
 }

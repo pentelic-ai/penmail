@@ -7,9 +7,21 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use pm_core::{Attachment, AuthResults, CalendarInvite, MessageId, RsvpStatus};
+use pm_core::{Attachment, AuthResults, CalendarInvite, MessageId, MessageMeta, RsvpStatus};
 use pm_render::BlockedImage;
+
+/// When landing on the open message of a multi-message thread, place its header this many points
+/// below the top of `reader-scroll` so the single most recent earlier row (36 pt) peeks above it
+/// as context while keeping the header well within the top 140 pt of the viewport.
+pub const LAND_TOP_OFFSET: f32 = 44.0;
+/// When jumping between messages with `n` / `p`, place the focused message's header this many
+/// points below the top of `reader-scroll`.
+pub const NAV_TOP_OFFSET: f32 = 12.0;
+/// Maximum unread earlier messages kept visible outside the middle collapse gap.
+pub const MAX_VISIBLE_UNREAD_EARLIER: usize = 3;
 
 /// A tag pill shown above the thread subject (`Customer`, `Urgent`, `Receipts`, ...).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,13 +62,164 @@ pub struct Participant {
     pub name: String,
 }
 
-/// A collapsed middle gap in a long thread (e.g. `"2 earlier messages collapsed · You, Casey Morales"`).
+/// A collapsed middle gap in a long thread (e.g. `"7 earlier messages collapsed · Alex, Sam +2"`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CollapseGap {
     pub count: usize,
+    pub unread_count: usize,
     pub names: String,
     pub dates: String,
+    /// Index into `body.earlier` right before which this gap row renders (default 1).
+    pub insert_at: usize,
     pub messages: Vec<pm_core::MessageMeta>,
+}
+
+/// Partitioned earlier messages for a thread: visible rows plus an optional middle collapse gap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartitionedEarlier {
+    pub visible: Vec<MessageMeta>,
+    pub gap: Option<CollapseGap>,
+}
+
+/// Which row inside the open thread currently holds keyboard focus (`n` / `p` navigation).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ThreadNavTarget {
+    Earlier(MessageId),
+    CollapseGap,
+    OpenMessage,
+}
+
+/// Deferred reader-scroll instruction drained in `poll` so the very first frame of a newly opened
+/// thread lands at the target position instantaneously (with zero scroll animation from the top).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ReaderScrollTarget {
+    /// Land on the open message's header (`LAND_TOP_OFFSET` below viewport top).
+    LandOnOpen { msg_id: MessageId },
+    /// Scroll a specific keyed row inside the thread to `at` pt below viewport top.
+    AnchorKey { key: String, at: f32 },
+    /// Reset `reader-scroll` to `y = 0.0` (single-message email).
+    Top,
+}
+
+/// Formats a compact sender summary for collapsed messages (`"You, Casey Morales"` or `"Alex, Sam +2"`).
+pub fn format_gap_names(messages: &[MessageMeta], own_emails: &[String]) -> String {
+    let own: HashSet<String> = own_emails.iter().map(|e| e.trim().to_ascii_lowercase()).collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut senders: Vec<(String, String)> = Vec::new();
+    for m in messages {
+        let Some(from) = &m.from else { continue };
+        let email_lc = from.email.trim().to_ascii_lowercase();
+        let (key, full, short) = if !email_lc.is_empty() && own.contains(&email_lc) {
+            ("you".to_owned(), "You".to_owned(), "You".to_owned())
+        } else {
+            let disp = from.display().trim().to_owned();
+            if disp.is_empty() {
+                continue;
+            }
+            let short = from
+                .name
+                .as_deref()
+                .and_then(|n| n.split_whitespace().next())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| disp.split('@').next().unwrap_or(&disp).to_owned());
+            let key = if email_lc.is_empty() { disp.to_ascii_lowercase() } else { email_lc };
+            (key, disp, short)
+        };
+        if seen.insert(key) {
+            senders.push((full, short));
+        }
+    }
+    match senders.len() {
+        0 => String::new(),
+        1 => senders[0].0.clone(),
+        2 => format!("{}, {}", senders[0].0, senders[1].0),
+        n => format!("{}, {} +{}", senders[0].1, senders[1].1, n - 2),
+    }
+}
+
+/// Formats a short date label matching the inbox list (`"9:41"`, `"Thu"`, `"Apr 10"`, `"2025-11-28"`).
+pub fn short_date_label(ts: i64, now: i64, offset: time::UtcOffset) -> String {
+    let (Ok(t), Ok(n)) = (time::OffsetDateTime::from_unix_timestamp(ts), time::OffsetDateTime::from_unix_timestamp(now)) else {
+        return String::new();
+    };
+    let (t, n) = (t.to_offset(offset), n.to_offset(offset));
+    if t.date() == n.date() {
+        format!("{}:{:02}", t.hour(), t.minute())
+    } else if (n.date() - t.date()).whole_days() < 7 && t <= n {
+        t.weekday().to_string()[..3].to_owned()
+    } else if t.year() == n.year() {
+        format!("{} {}", &t.month().to_string()[..3], t.day())
+    } else {
+        format!("{}-{:02}-{:02}", t.year(), t.month() as u8, t.day())
+    }
+}
+
+/// Formats the date range spanned by collapsed messages (e.g. `"Apr 10 - Thu"`, or `"Thu"` when same day).
+pub fn format_gap_dates(messages: &[MessageMeta], now: i64, offset: time::UtcOffset) -> String {
+    let (Some(first), Some(last)) = (messages.first(), messages.last()) else {
+        return String::new();
+    };
+    let a = short_date_label(first.date, now, offset);
+    let b = short_date_label(last.date, now, offset);
+    if a.is_empty() {
+        b
+    } else if b.is_empty() || a == b {
+        a
+    } else {
+        format!("{a} - {b}")
+    }
+}
+
+/// Partitions a thread's earlier messages (oldest first) into visible collapsed rows and an
+/// optional middle [`CollapseGap`]:
+/// - With 3 or fewer earlier messages, every row stays visible (no gap).
+/// - With more than 3 earlier messages, keeps the first earlier message and the single most recent
+///   earlier message visible, plus up to 3 unread earlier messages in total outside the gap
+///   (preferring the most recent unread ones). All remaining middle messages collapse into a single
+///   gap row carrying count, unread count, deduplicated names, and date range.
+pub fn partition_earlier_messages(
+    all_earlier: Vec<MessageMeta>,
+    own_emails: &[String],
+    now: i64,
+    offset: time::UtcOffset,
+) -> PartitionedEarlier {
+    let n = all_earlier.len();
+    if n <= 3 {
+        return PartitionedEarlier { visible: all_earlier, gap: None };
+    }
+    let mut kept = vec![false; n];
+    kept[0] = true;
+    kept[n - 1] = true;
+    let mut unread_kept = usize::from(all_earlier[0].unread()) + usize::from(all_earlier[n - 1].unread());
+    for idx in (1..n - 1).rev() {
+        if unread_kept >= MAX_VISIBLE_UNREAD_EARLIER {
+            break;
+        }
+        if all_earlier[idx].unread() {
+            kept[idx] = true;
+            unread_kept += 1;
+        }
+    }
+    let Some(first_collapsed) = kept.iter().position(|&k| !k) else {
+        return PartitionedEarlier { visible: all_earlier, gap: None };
+    };
+    let mut visible = Vec::with_capacity(n);
+    let mut collapsed = Vec::with_capacity(n);
+    for (idx, msg) in all_earlier.into_iter().enumerate() {
+        if kept[idx] {
+            visible.push(msg);
+        } else {
+            collapsed.push(msg);
+        }
+    }
+    let unread_count = collapsed.iter().filter(|m| m.unread()).count();
+    let names = format_gap_names(&collapsed, own_emails);
+    let dates = format_gap_dates(&collapsed, now, offset);
+    PartitionedEarlier {
+        visible,
+        gap: Some(CollapseGap { count: collapsed.len(), unread_count, names, dates, insert_at: first_collapsed, messages: collapsed }),
+    }
 }
 
 /// One inline image preview tile with optional schematic preview in sample/headless mode (`reading-01`).
@@ -291,6 +454,14 @@ pub struct ReaderState {
 
     /// Hook for Package I (`reading-07` on-device summary card).
     pub summary_slot: Option<SummarySlot>,
+
+    // Package R: thread keyboard navigation and instant scroll landing on open.
+    pub focused_thread_item: Option<ThreadNavTarget>,
+    pub pending_scroll: Option<ReaderScrollTarget>,
+    /// Re-anchor to the open message when WebKit reports the real HTML body height (unless user scrolled).
+    pub reanchor_on_html_height: bool,
+    /// Marked true by `reader-scroll`'s `on_scroll_offset` on direct/momentum user scroll since open.
+    pub user_scrolled: Arc<AtomicBool>,
 }
 
 impl ReaderState {
@@ -326,6 +497,10 @@ impl ReaderState {
         self.shown_allow_remote = false;
         self.html_content_height = None;
         self.summary_slot = None;
+        self.focused_thread_item = None;
+        self.pending_scroll = None;
+        self.reanchor_on_html_height = false;
+        self.user_scrolled = Arc::new(AtomicBool::new(false));
     }
 
     pub fn remote_images_allowed_for(&self, msg_id: &MessageId, from_email: &str) -> bool {
@@ -508,6 +683,36 @@ pub fn reader_webview_should_show(s: &crate::state::AppState) -> bool {
         && s.body.html.is_some()
 }
 
+/// Slash-free Rune element key for an earlier message row (IMAP `MessageId`s contain `/`,
+/// which Rune's key-path selectors treat as a hierarchy separator).
+pub fn earlier_row_key(id: &MessageId) -> String {
+    format!("earlier-{}", id.as_str().replace('/', "-"))
+}
+
+/// Slash-free Rune element key for the open message's article container.
+pub fn article_key(id: &MessageId) -> String {
+    format!("reader-article-{}", id.as_str().replace('/', "-"))
+}
+
+/// Drains any pending reader scroll landing/anchor request into `tx` on the same commit.
+pub fn poll_reader_scroll(s: &mut crate::state::AppState, tx: &mut rune::Tx) -> bool {
+    let Some(req) = s.reader.pending_scroll.take() else {
+        return false;
+    };
+    match req {
+        ReaderScrollTarget::LandOnOpen { .. } => {
+            tx.scroll_key_to("reader-open-head", LAND_TOP_OFFSET);
+        }
+        ReaderScrollTarget::AnchorKey { key, at } => {
+            tx.scroll_key_to(key, at);
+        }
+        ReaderScrollTarget::Top => {
+            tx.scroll_to_y("reader-scroll", 0.0);
+        }
+    }
+    false
+}
+
 /// Extracts the sender's domain (e.g. `"stripe.com"` from `"notifications@stripe.com"`).
 pub fn sender_domain(email: &str) -> Option<String> {
     let (_, domain) = email.trim().rsplit_once('@')?;
@@ -544,12 +749,23 @@ impl crate::state::AppState {
         self.reader.reset_for_message();
         self.reader.remote_image_allowlist = store.remote_image_allowlist().unwrap_or_default().into_iter().collect();
 
-        let earlier: Vec<_> = store
+        let raw_earlier: Vec<_> = store
             .thread(&item.meta.thread)
             .unwrap_or_default()
             .into_iter()
             .filter(|m| m.id != item.meta.id && m.date <= item.meta.date)
             .collect();
+        let own_emails: Vec<String> = self
+            .accounts
+            .iter()
+            .flat_map(|a| std::iter::once(a.email.clone()).chain(a.aliases.iter().cloned()))
+            .chain(std::iter::once(item.account_email.clone()))
+            .collect();
+        let now_ts = self.now_secs();
+        let offset = if self.clock_now.is_some() || self.sample { time::UtcOffset::UTC } else { crate::snooze::local_offset() };
+        let partitioned = partition_earlier_messages(raw_earlier, &own_emails, now_ts, offset);
+        let earlier = partitioned.visible;
+        self.reader.collapse_gap = partitioned.gap;
 
         let mut attachments = store.attachments(&item.meta.id).unwrap_or_default();
         let mut auth = store.auth_results(&item.meta.id).ok().flatten();
@@ -597,6 +813,137 @@ impl crate::state::AppState {
                 }
             }
         }
+        self.apply_ai_summary_collapse_default(item);
+        self.schedule_land_on_open();
+    }
+
+    /// Returns every earlier message in the open thread in chronological order (merging visible
+    /// rows and any messages folded into `reader.collapse_gap`).
+    pub fn ordered_earlier_messages(&self) -> Vec<MessageMeta> {
+        let Some(gap) = &self.reader.collapse_gap else {
+            return self.body.earlier.clone();
+        };
+        let insert_at = gap.insert_at.min(self.body.earlier.len());
+        let after_min = self.body.earlier[insert_at..].iter().map(|m| m.date).min();
+        let gap_max = gap.messages.iter().map(|m| m.date).max();
+        let mut out = Vec::with_capacity(self.body.earlier.len() + gap.messages.len());
+        out.extend_from_slice(&self.body.earlier[..insert_at]);
+        out.extend_from_slice(&gap.messages);
+        out.extend_from_slice(&self.body.earlier[insert_at..]);
+        if let (Some(g_max), Some(a_min)) = (gap_max, after_min)
+            && g_max > a_min
+        {
+            out.sort_by_key(|m| m.date);
+        }
+        out
+    }
+
+    /// Schedules an instant scroll landing on the open message's header when a thread with earlier
+    /// messages opens, or resets to `y = 0` for single-message emails. If the thread already fits
+    /// in the viewport, Rune clamps the offset to `0` so nothing scrolls.
+    pub fn schedule_land_on_open(&mut self) {
+        let Some(msg_id) = self.body.id.clone().or_else(|| self.selected_item().map(|it| it.meta.id.clone())) else {
+            return;
+        };
+        let has_earlier = !self.body.earlier.is_empty() || self.reader.collapse_gap.is_some();
+        self.reader.focused_thread_item = None;
+        self.reader.user_scrolled = Arc::new(AtomicBool::new(false));
+        if has_earlier {
+            self.reader.pending_scroll = Some(ReaderScrollTarget::LandOnOpen { msg_id });
+            self.reader.reanchor_on_html_height = self.body.html.is_some();
+        } else {
+            self.reader.pending_scroll = Some(ReaderScrollTarget::Top);
+            self.reader.reanchor_on_html_height = false;
+        }
+    }
+
+    /// Ordered navigable rows inside the open thread from top to bottom.
+    pub fn thread_nav_items(&self) -> Vec<ThreadNavTarget> {
+        let mut out = Vec::new();
+        if let Some(gap) = &self.reader.collapse_gap {
+            if self.reader.collapse_gap_expanded {
+                for m in self.ordered_earlier_messages() {
+                    out.push(ThreadNavTarget::Earlier(m.id));
+                }
+            } else {
+                let insert_at = gap.insert_at.min(self.body.earlier.len());
+                for m in &self.body.earlier[..insert_at] {
+                    out.push(ThreadNavTarget::Earlier(m.id.clone()));
+                }
+                out.push(ThreadNavTarget::CollapseGap);
+                for m in &self.body.earlier[insert_at..] {
+                    out.push(ThreadNavTarget::Earlier(m.id.clone()));
+                }
+            }
+        } else {
+            for m in &self.body.earlier {
+                out.push(ThreadNavTarget::Earlier(m.id.clone()));
+            }
+        }
+        if self.selected_item().is_some() {
+            out.push(ThreadNavTarget::OpenMessage);
+        }
+        out
+    }
+
+    fn scroll_key_for_target(&self, target: &ThreadNavTarget) -> Option<String> {
+        let _ = self.selected_item()?;
+        match target {
+            ThreadNavTarget::Earlier(id) => Some(earlier_row_key(id)),
+            ThreadNavTarget::CollapseGap => Some("collapse-gap".into()),
+            ThreadNavTarget::OpenMessage => Some("reader-open-head".into()),
+        }
+    }
+
+    /// `n` / `p`: moves focus by `delta` (`+1` next, `-1` previous) within the open thread and
+    /// scrolls the target message's header to the top of the reader viewport.
+    pub fn step_thread_message(&mut self, delta: isize, tx: &mut rune::Tx) -> bool {
+        let items = self.thread_nav_items();
+        if items.is_empty() {
+            return false;
+        }
+        let cur = self.reader.focused_thread_item.as_ref().and_then(|t| items.iter().position(|x| x == t)).unwrap_or(items.len() - 1);
+        let next = if delta < 0 { cur.saturating_sub((-delta) as usize) } else { (cur + delta as usize).min(items.len() - 1) };
+        let target = items[next].clone();
+        self.reader.focused_thread_item = Some(target.clone());
+        self.reader.reanchor_on_html_height = false;
+        if let Some(key) = self.scroll_key_for_target(&target) {
+            tx.scroll_key_to(key, NAV_TOP_OFFSET);
+        }
+        true
+    }
+
+    /// `o` / `Enter` on a focused collapsed earlier row or collapse gap: expands (or toggles) it.
+    pub fn toggle_focused_thread_item(&mut self, tx: &mut rune::Tx) -> bool {
+        match self.reader.focused_thread_item.clone() {
+            Some(ThreadNavTarget::Earlier(id)) => {
+                self.toggle_earlier_message(&id);
+                if let Some(key) = self.scroll_key_for_target(&ThreadNavTarget::Earlier(id)) {
+                    tx.scroll_key_to(key, NAV_TOP_OFFSET);
+                }
+                true
+            }
+            Some(ThreadNavTarget::CollapseGap) => {
+                let first_revealed = self.reader.collapse_gap.as_ref().and_then(|g| g.messages.first().map(|m| m.id.clone()));
+                self.toggle_collapse_gap();
+                if self.reader.collapse_gap_expanded
+                    && let Some(id) = first_revealed
+                {
+                    let target = ThreadNavTarget::Earlier(id);
+                    self.reader.focused_thread_item = Some(target.clone());
+                    if let Some(key) = self.scroll_key_for_target(&target) {
+                        tx.scroll_key_to(key, NAV_TOP_OFFSET);
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Marks user-driven scrolling on `reader-scroll` so late HTML height probes never hijack scroll.
+    pub fn note_reader_user_scroll(&self) {
+        self.reader.user_scrolled.store(true, Ordering::Relaxed);
     }
 
     fn cache_attachment_bytes(&mut self, msg_id: &MessageId, att: &Attachment, bytes: Vec<u8>) {
@@ -1390,5 +1737,59 @@ mod tests {
             rm.decrease_font();
         }
         assert_eq!(rm.font_size, ReadingMode::MIN_FONT);
+    }
+
+    #[test]
+    fn partition_earlier_handles_leading_and_middle_unread_and_formats_names_and_dates() {
+        use pm_core::{AccountId, Address, Flags, MailboxId, ThreadId};
+        let now = 1_796_395_260_i64; // Fri 4 Dec 2026
+        let mk = |idx: u32, name: &str, email: &str, days_ago: i64, unread: bool| MessageMeta {
+            id: MessageId::new(format!("m-{idx}")),
+            account: AccountId::new("a1"),
+            mailbox: MailboxId::new("a1/INBOX"),
+            uid: idx,
+            remote_id: None,
+            thread: ThreadId::new("t1"),
+            message_id: None,
+            in_reply_to: None,
+            references: Vec::new(),
+            from: Some(Address::new(Some(name), email)),
+            to: Vec::new(),
+            cc: Vec::new(),
+            subject: "Sub".into(),
+            snippet: format!("snippet {idx}"),
+            date: now - days_ago * 86_400,
+            flags: Flags { seen: !unread, ..Flags::default() },
+            size: 100,
+            has_attachments: false,
+        };
+
+        // Same-day collapsed messages collapse date range to a single label; 1 & 2 senders format cleanly.
+        let same_day = vec![
+            mk(0, "Jordan Lee", "jordan@brightwater.example", 3, false),
+            mk(1, "Alex Rivera", "alex@northwind.example", 2, false),
+            mk(2, "Mira Santos", "mira@lakeside.example", 2, false),
+            mk(3, "Nina Okoro", "nina@harbor.example", 1, false),
+        ];
+        let p_same = partition_earlier_messages(same_day, &["alex@northwind.example".into()], now, time::UtcOffset::UTC);
+        let g_same = p_same.gap.expect("gap");
+        assert_eq!(g_same.count, 2);
+        assert_eq!(g_same.names, "You, Mira Santos");
+        assert_eq!(g_same.dates, "Wed");
+
+        // Leading unread stays before gap (`insert_at = 2`).
+        let leading = vec![
+            mk(0, "Jordan Lee", "jordan@brightwater.example", 10, false),
+            mk(1, "Mira Santos", "mira@lakeside.example", 9, true),
+            mk(2, "Sam Okafor", "sam@harbor.example", 8, false),
+            mk(3, "Theo Marsh", "theo@cedar.example", 7, false),
+            mk(4, "Nina Okoro", "nina@harbor.example", 1, false),
+        ];
+        let p_lead = partition_earlier_messages(leading, &[], now, time::UtcOffset::UTC);
+        let g_lead = p_lead.gap.expect("leading gap");
+        assert_eq!(g_lead.insert_at, 2);
+        assert_eq!(p_lead.visible.len(), 3);
+        assert_eq!(g_lead.count, 2);
+        assert_eq!(g_lead.unread_count, 0);
     }
 }

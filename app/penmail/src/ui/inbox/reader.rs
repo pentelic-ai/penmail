@@ -5,13 +5,13 @@
 //! ICS calendar invite card, link card, and Package C docked-reply slot.
 
 use pm_core::{Attachment, AuthTone, CalendarInvite, MessageId, MessageMeta, RsvpStatus};
-use rune::{El, ScrollSpec, Tx, col, el, icon, row, text};
+use rune::{El, ScrollPos, ScrollSource, ScrollSpec, Tx, col, el, icon, row, text};
 
 use crate::icons;
 use crate::motion::{self, Enter};
 use crate::reader_state::{
     CodeLine, ForwardedExcerpt, HtmlCanvasPreview, InlineImagePreview, InlineSchematic, InlineSpan, LinkCard, PlainBlock, SummarySlot,
-    parse_plain_blocks, sender_domain, split_quoted_text,
+    ThreadNavTarget, article_key, earlier_row_key, parse_plain_blocks, sender_domain, split_quoted_text,
 };
 use crate::state::AppState;
 use crate::theme::{Ink, account_hue, mono, paper_ink, sans, size};
@@ -26,11 +26,14 @@ fn earlier_row(s: &AppState, i: &Ink, m: &MessageMeta, now: i64) -> El {
     let email = m.from.as_ref().map(|f| f.email.clone()).unwrap_or_default();
     let initials = m.from.as_ref().map(|f| f.initials()).unwrap_or_default();
     let expanded = s.reader.expanded_earlier.contains(&m.id);
+    let focused = s.reader.focused_thread_item.as_ref() == Some(&ThreadNavTarget::Earlier(m.id.clone()));
+    let unread = m.unread();
     let id = m.id.clone();
 
+    let row_key = earlier_row_key(&m.id);
     if !expanded {
-        return row()
-            .key(format!("earlier-{}", m.id))
+        let mut r = row()
+            .key(row_key)
             .role("button")
             .label(format!("Expand message from {from}"))
             .focusable(true)
@@ -38,35 +41,61 @@ fn earlier_row(s: &AppState, i: &Ink, m: &MessageMeta, now: i64) -> El {
             .h(36.0)
             .gap(12.0)
             .center_y()
+            .fill(if focused { i.hover } else { rune::Color::TRANSPARENT })
             .hover_fill(i.hover)
             .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
-            .on_press(move |s: &mut AppState| s.toggle_earlier_message(&id))
+            .on_press(move |s: &mut AppState| {
+                s.reader.focused_thread_item = Some(ThreadNavTarget::Earlier(id.clone()));
+                s.toggle_earlier_message(&id);
+            });
+        if focused {
+            r = r.child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(2.0).fill(i.accent));
+        }
+        let sender_el = if unread {
+            row()
+                .w(104.0)
+                .gap(6.0)
+                .center_y()
+                .child(el().size(6.0, 6.0).radius(3.0).fill(i.accent))
+                .child(text(from).font(sans(size::SM, 600.0)).color(i.ink).grow(1.0).min_w(0.0).truncate())
+        } else {
+            text(from).font(sans(size::SM, 400.0)).color(i.emphasis).w(104.0).truncate()
+        };
+        return r
             .child(avatar(i, &initials, 24.0))
-            .child(text(from).font(sans(size::SM, 400.0)).color(i.emphasis).w(104.0).truncate())
-            .child(text(m.snippet.clone()).font(sans(size::SM, 400.0)).color(i.muted).grow(1.0).truncate())
+            .child(sender_el)
+            .child(text(m.snippet.clone()).font(sans(size::SM, 400.0)).color(if unread { i.text } else { i.muted }).grow(1.0).truncate())
             .child(text(short_time(m.date, now)).font(mono(size::XS)).color(i.muted));
     }
 
     let body_text = s.reader.expanded_bodies.get(&m.id).cloned().unwrap_or_else(|| m.snippet.clone());
     let to = m.to.first().map(|a| a.email.clone()).unwrap_or_default();
+    let mut header = row()
+        .key(row_key)
+        .role("button")
+        .label(format!("Collapse message from {from}"))
+        .focusable(true)
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .fill(if focused { i.hover } else { rune::Color::TRANSPARENT })
+        .hover_fill(i.hover)
+        .on_press(move |s: &mut AppState| {
+            s.reader.focused_thread_item = Some(ThreadNavTarget::Earlier(id.clone()));
+            s.toggle_earlier_message(&id);
+        });
+    if focused {
+        header = header.child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(2.0).fill(i.accent));
+    }
     col()
-        .key(format!("earlier-open-{}", m.id))
+        .key(format!("earlier-open-{}", m.id.as_str().replace('/', "-")))
         .w_full()
         .py(12.0)
         .gap(10.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
         .enter(motion::rise(4.0), motion::ROW)
         .child(
-            row()
-                .key(format!("earlier-{}", m.id))
-                .role("button")
-                .label(format!("Collapse message from {from}"))
-                .focusable(true)
-                .w_full()
-                .gap(12.0)
-                .center_y()
-                .hover_fill(i.hover)
-                .on_press(move |s: &mut AppState| s.toggle_earlier_message(&id))
+            header
                 .child(avatar(i, &initials, 32.0))
                 .child(
                     col()
@@ -251,31 +280,32 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
     // fixture slot otherwise (sample scenes). Absent when neither has one.
     let summary_slot = crate::ui::ai::summary_card(s, i).or_else(|| summary_card_slot(s.reader.summary_slot.as_ref(), i));
 
-    // Privacy bar (`reading-06`): shown whenever content remote images are blocked.
+    // Privacy bar (`reading-06`): single slim row (<= 32 pt) placed directly above the HTML body
+    // it applies to, not above the earlier-messages list.
     let privacy_bar = (s.body.blocked_images > 0 && !s.remote_images_allowed()).then(|| {
         let domain = sender_domain(&from.email);
         let mut bar = row()
             .key("privacy-bar")
             .w_full()
-            .mt(8.0)
-            .py(8.0)
-            .pl(12.0)
-            .pr(10.0)
-            .gap(10.0)
+            .h(30.0)
+            .mb(4.0)
+            .pl(10.0)
+            .pr(8.0)
+            .gap(8.0)
             .center_y()
             .fill(i.subtle)
             .border(1.0, i.border)
             .child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(2.0).fill(i.warning))
             .child(icon(&icons::IMAGE_OFF, 14.0).color(i.warning))
-            .child(text("Remote images blocked").font(sans(size::SM, 400.0)).color(i.emphasis).grow(1.0).min_w(0.0).truncate())
+            .child(text("Remote images blocked").font(sans(size::XS, 400.0)).color(i.emphasis).grow(1.0).min_w(0.0).truncate())
             .child(
                 row()
                     .key("load-images")
                     .role("button")
                     .label("Load images")
                     .focusable(true)
-                    .h(24.0)
-                    .px(9.0)
+                    .h(22.0)
+                    .px(8.0)
                     .shrink_by(0.0)
                     .center()
                     .fill(i.hover)
@@ -285,13 +315,13 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
                     .child(text("Load images").font(sans(size::XS, 500.0)).color(i.ink)),
             );
         if let Some(dom) = domain {
-            bar = bar.child(
+            bar = bar.child(text("·").font(mono(size::XS)).color(i.icon)).child(
                 row()
                     .key("always-load-images")
                     .role("button")
                     .label(format!("Always load remote images for {dom}"))
                     .focusable(true)
-                    .h(24.0)
+                    .h(22.0)
                     .px(6.0)
                     .shrink()
                     .min_w(0.0)
@@ -306,53 +336,78 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
 
     // Earlier collapsed messages + optional middle collapse gap (`reading-01`).
     let has_earlier = !s.body.earlier.is_empty() || s.reader.collapse_gap.is_some();
-    let has_privacy = privacy_bar.is_some();
     let earlier_block = has_earlier.then(|| {
-        let mut earlier = col().w_full().mt(10.0);
-        for (idx, e) in s.body.earlier.iter().enumerate() {
-            if idx == 1
-                && let Some(gap) = &s.reader.collapse_gap
-            {
-                if s.reader.collapse_gap_expanded {
-                    for gm in &gap.messages {
-                        earlier = earlier.child(earlier_row(s, i, gm, now));
-                    }
-                } else {
-                    earlier = earlier.child(
-                        row()
-                            .key("collapse-gap")
-                            .role("button")
-                            .label(format!("Expand {} collapsed messages", gap.count))
-                            .focusable(true)
-                            .w_full()
-                            .h(28.0)
-                            .gap(12.0)
-                            .center_y()
-                            .hover_fill(i.hover)
-                            .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
-                            .on_press(AppState::toggle_collapse_gap)
-                            .child(
-                                row().w(24.0).center().child(
-                                    row()
-                                        .size(20.0, 20.0)
-                                        .center()
-                                        .fill(i.subtle)
-                                        .border(1.0, i.border)
-                                        .child(text(gap.count.to_string()).font(mono(size::XS)).color(i.emphasis)),
-                                ),
-                            )
-                            .child(
-                                text(format!("{} earlier messages collapsed · {}", gap.count, gap.names))
-                                    .font(mono(size::XS))
-                                    .color(i.muted)
-                                    .truncate(),
-                            )
-                            .child(el().grow(1.0).h(1.0).fill(i.border))
-                            .child(text(gap.dates.clone()).font(mono(size::XS)).color(i.muted)),
-                    );
-                }
+        let mut earlier = col().w_full().mt(10.0).border_sides([1.0, 0.0, 0.0, 0.0], i.border);
+        if s.reader.collapse_gap.is_some() && s.reader.collapse_gap_expanded {
+            for em in s.ordered_earlier_messages() {
+                earlier = earlier.child(earlier_row(s, i, &em, now));
             }
-            earlier = earlier.child(earlier_row(s, i, e, now));
+        } else {
+            let insert_at = s.reader.collapse_gap.as_ref().map(|g| g.insert_at.min(s.body.earlier.len()));
+            for (idx, e) in s.body.earlier.iter().enumerate() {
+                if insert_at == Some(idx)
+                    && let Some(gap) = &s.reader.collapse_gap
+                {
+                    let gap_focused = s.reader.focused_thread_item == Some(ThreadNavTarget::CollapseGap);
+                    let noun = if gap.count == 1 { "message" } else { "messages" };
+                    let summary_text = if gap.names.is_empty() {
+                        format!("{} earlier {noun} collapsed", gap.count)
+                    } else {
+                        format!("{} earlier {noun} collapsed · {}", gap.count, gap.names)
+                    };
+                    let mut gap_row = row()
+                        .key("collapse-gap")
+                        .role("button")
+                        .label(format!("Expand {} collapsed {noun}", gap.count))
+                        .focusable(true)
+                        .w_full()
+                        .h(28.0)
+                        .gap(12.0)
+                        .center_y()
+                        .fill(if gap_focused { i.hover } else { rune::Color::TRANSPARENT })
+                        .hover_fill(i.hover)
+                        .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
+                        .on_press(|s: &mut AppState| {
+                            s.reader.focused_thread_item = Some(ThreadNavTarget::CollapseGap);
+                            s.toggle_collapse_gap();
+                        });
+                    if gap_focused {
+                        gap_row = gap_row.child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(2.0).fill(i.accent));
+                    }
+                    gap_row = gap_row
+                        .child(
+                            row().w(24.0).center().child(
+                                row()
+                                    .size(20.0, 20.0)
+                                    .center()
+                                    .fill(i.subtle)
+                                    .border(1.0, if gap.unread_count > 0 { i.accent } else { i.border })
+                                    .child(text(gap.count.to_string()).font(mono(size::XS)).color(if gap.unread_count > 0 {
+                                        i.accent
+                                    } else {
+                                        i.emphasis
+                                    })),
+                            ),
+                        )
+                        .child(text(summary_text).font(mono(size::XS)).color(i.text).truncate());
+                    if gap.unread_count > 0 {
+                        gap_row = gap_row.child(
+                            row()
+                                .key("collapse-gap-unread")
+                                .gap(5.0)
+                                .shrink_by(0.0)
+                                .center_y()
+                                .child(el().size(5.0, 5.0).radius(2.5).fill(i.accent))
+                                .child(text(format!("{} unread", gap.unread_count)).font(mono(size::XS)).color(i.accent)),
+                        );
+                    }
+                    gap_row = gap_row
+                        .child(el().grow(1.0).h(1.0).fill(i.border))
+                        .child(text(gap.dates.clone()).font(mono(size::XS)).color(i.muted));
+                    earlier = earlier.child(gap_row);
+                }
+                earlier = earlier.child(earlier_row(s, i, e, now));
+            }
         }
         earlier
     });
@@ -370,31 +425,28 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
         avatar(i, &from.initials(), 34.0)
     };
 
-    let head = row()
-        .w_full()
-        .mt(if has_earlier || has_privacy { 0.0 } else { 8.0 })
-        .pt(12.0)
-        .pb(10.0)
-        .gap(12.0)
-        .items_start()
-        .child(sender_avatar)
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .gap(8.0)
-                        .center_y()
-                        .child(text(from.display().to_owned()).font(sans(size::MD, 600.0)).color(i.ink).truncate())
-                        .child(text(from.email.clone()).font(sans(size::SM, 400.0)).color(i.muted).grow(1.0).truncate())
-                        .child(text(full_time(m.date, now)).font(mono(size::XS)).color(i.muted)),
-                )
-                .child(text(to_line).font(sans(size::SM, 400.0)).color(i.muted).truncate()),
-        );
+    let open_focused = s.reader.focused_thread_item == Some(ThreadNavTarget::OpenMessage);
+    let mut head = row().key("reader-open-head").w_full().mt(if has_earlier { 0.0 } else { 8.0 }).pt(12.0).pb(10.0).gap(12.0).items_start();
+    if open_focused {
+        head = head.child(el().pin(Some(10.0), Some(10.0), None, Some(-8.0)).w(2.0).fill(i.accent));
+    }
+    let head = head.child(sender_avatar).child(
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(2.0)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(text(from.display().to_owned()).font(sans(size::MD, 600.0)).color(i.ink).truncate())
+                    .child(text(from.email.clone()).font(sans(size::SM, 400.0)).color(i.muted).grow(1.0).truncate())
+                    .child(text(full_time(m.date, now)).font(mono(size::XS)).color(i.muted)),
+            )
+            .child(text(to_line).font(sans(size::SM, 400.0)).color(i.muted).truncate()),
+    );
 
     // Message body: live WKWebView HTML slot, headless HTML email canvas preview, or native plain body.
     // F: a bounce (DSN) reads as a recovery card (`states-05`); a reply queued offline sits under
@@ -498,7 +550,7 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
     // Package A: cross-mailbox merged conversations (`inbox-06`) and the snoozed banner (`inbox-05`).
     let merged = s.inbox.merged_mode.then(|| s.inbox.merged_info.get(&m.id)).flatten().filter(|c| c.is_cross_account());
     let snooze_until = (s.folder == crate::state::Folder::Snoozed).then(|| s.inbox.snoozed_until.get(&m.id).copied()).flatten();
-    let mut article = col().key(format!("reader-article-{}", m.id.as_str())).w_full().max_w(736.0).min_h(0.0);
+    let mut article = col().key(article_key(&m.id)).w_full().max_w(736.0).min_h(0.0);
     if let Some(mr) = meta_row {
         article = article.child(mr);
     } else if let Some(tags) = super::panels::header_tags(s, i, it, merged) {
@@ -518,11 +570,12 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
         if let Some(until) = snooze_until {
             article = article.child(super::panels::snooze_banner(s, i, it, until));
         }
-        article = article.children(summary_slot).children(privacy_bar).children(earlier_block).child(
+        article = article.children(summary_slot).children(earlier_block).child(
             col()
                 .key("reader-open-msg")
                 .w_full()
                 .child(head)
+                .children(privacy_bar)
                 .child(content)
                 .children(deploy_footer)
                 .children(inline_grid)
@@ -534,6 +587,7 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
     }
 
     let dense = !s.reader.inline_previews.is_empty() || s.reader.invite.is_some();
+    let user_scrolled = s.reader.user_scrolled.clone();
     let scroll_pane = col()
         .key("reader-scroll")
         .w_full()
@@ -542,8 +596,13 @@ pub(super) fn reader(s: &AppState, i: &Ink) -> El {
         .items_center()
         .pt(if dense { 14.0 } else { 18.0 })
         .px(32.0)
-        .pb(12.0)
+        .pb(28.0)
         .scroll(ScrollSpec { stick_bottom: false })
+        .on_scroll_offset(move |pos: ScrollPos| {
+            if matches!(pos.source, ScrollSource::Direct | ScrollSource::Momentum) {
+                user_scrolled.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        })
         .child_exit(rune::Transition::opacity())
         .child_exit_motion(motion::out(motion::FAST))
         .child(article.transition(motion::rise(6.0)).transition_motion(motion::out(motion::PANE), motion::out(motion::FAST)));
@@ -992,8 +1051,15 @@ fn render_code_block(i: &Ink, header: Option<&str>, status: Option<&str>, lines:
             h = h.child(text(hdr.to_owned()).font(mono(size::XS)).color(i.muted).truncate());
         }
         if let Some(st) = status {
-            let st_color =
-                if st.to_ascii_lowercase().contains("exit code") || st.to_ascii_lowercase().contains("fail") { i.danger } else { i.muted };
+            let lower = st.to_ascii_lowercase();
+            let zero_fail = lower.contains("0 fail") || lower.contains("0 error");
+            let st_color = if !zero_fail && (lower.contains("exit code") || lower.contains("fail")) {
+                i.danger
+            } else if zero_fail || lower.contains("pass") {
+                i.success
+            } else {
+                i.muted
+            };
             h = h.child(text(st.to_owned()).font(mono(size::XS)).color(st_color).shrink_by(0.0));
         }
         box_el = box_el.child(h);
