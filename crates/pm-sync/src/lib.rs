@@ -308,9 +308,8 @@ pub fn store_delta(store: &mut pm_store::Store, mailbox: &Mailbox, mut d: Delta)
     store.upsert_messages(&mut d.messages)?;
     for (id, raw, text) in &d.bodies {
         store.put_body(id, raw, text)?;
-        let parts = parse::attachments(id, raw);
-        if !parts.is_empty() {
-            let metas: Vec<pm_core::Attachment> = parts.iter().map(|(a, _)| a.clone()).collect();
+        let metas = parse::attachment_metas(id, raw);
+        if !metas.is_empty() {
             let _ = store.put_attachments(id, &metas);
         }
     }
@@ -380,6 +379,44 @@ pub enum Change {
     Stopped,
 }
 
+/// Outcome of a size-capped raw body fetch used by background prefetch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CappedBody {
+    /// Body fit within the per-message limit.
+    Fits(Vec<u8>),
+    /// Body exceeded the per-message limit; carries the observed size (in bytes).
+    TooLarge(u64),
+}
+
+/// Result of prefetching a batch of raw bodies under per-message and total byte caps.
+#[derive(Debug, Clone, Default)]
+pub struct PrefetchBatch {
+    pub fetched: Vec<(pm_core::MessageId, Vec<u8>)>,
+    /// Messages whose raw size exceeded the per-message cap, with observed size in bytes.
+    pub oversized: Vec<(pm_core::MessageId, u32)>,
+    /// True when the batch stopped early due to auth, consent, access, rate-limit, or network error.
+    pub stopped_early: bool,
+}
+
+/// Streams an HTTP response body up to `max_bytes`, stopping early if `Content-Length` or
+/// received chunks exceed `max_bytes`.
+pub(crate) async fn read_response_capped(context: &str, mut res: reqwest::Response, max_bytes: usize) -> Result<CappedBody> {
+    if let Some(len) = res.content_length()
+        && len > max_bytes as u64
+    {
+        return Ok(CappedBody::TooLarge(len));
+    }
+    let mut buf = Vec::with_capacity(res.content_length().map(|n| (n as usize).min(max_bytes)).unwrap_or(0));
+    while let Some(chunk) = res.chunk().await.map_err(|e| reqwest_err(context, e))? {
+        let next_len = buf.len().saturating_add(chunk.len());
+        if next_len > max_bytes {
+            return Ok(CappedBody::TooLarge(next_len as u64));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(CappedBody::Fits(buf))
+}
+
 /// One mail service. A provider is bound to one account and its secret.
 #[async_trait]
 pub trait Provider: Send + Sync {
@@ -394,6 +431,65 @@ pub trait Provider: Send + Sync {
 
     /// The raw RFC 5322 source of one message.
     async fn fetch_raw(&self, msg: &MessageMeta) -> Result<Vec<u8>>;
+
+    /// Fetches one message's raw RFC 5322 source only when it fits within `max_bytes`.
+    async fn fetch_raw_capped(&self, msg: &MessageMeta, max_bytes: usize) -> Result<CappedBody> {
+        if msg.size > 0 && msg.size as usize > max_bytes {
+            return Ok(CappedBody::TooLarge(u64::from(msg.size)));
+        }
+        let raw = self.fetch_raw(msg).await?;
+        if raw.len() > max_bytes {
+            return Ok(CappedBody::TooLarge(raw.len() as u64));
+        }
+        Ok(CappedBody::Fits(raw))
+    }
+
+    /// Prefetches raw RFC 5322 bodies for `msgs` within `max_bytes` per message and
+    /// `max_total_bytes` across the batch. Stops early on rate-limit, auth, or network errors.
+    async fn fetch_raw_batch(&self, msgs: &[MessageMeta], max_bytes: usize, max_total_bytes: u64) -> PrefetchBatch {
+        let mut batch = PrefetchBatch::default();
+        let mut total = 0u64;
+        for msg in msgs {
+            if total >= max_total_bytes {
+                break;
+            }
+            if msg.size > 0 && msg.size as usize > max_bytes {
+                batch.oversized.push((msg.id.clone(), msg.size));
+                continue;
+            }
+            if msg.size > 0 && total.saturating_add(u64::from(msg.size)) > max_total_bytes {
+                continue;
+            }
+            match self.fetch_raw_capped(msg, max_bytes).await {
+                Ok(CappedBody::Fits(raw)) => {
+                    let len = raw.len() as u64;
+                    if total.saturating_add(len) <= max_total_bytes {
+                        total = total.saturating_add(len);
+                        batch.fetched.push((msg.id.clone(), raw));
+                    }
+                }
+                Ok(CappedBody::TooLarge(len)) => {
+                    let recorded = len.min(u64::from(u32::MAX)) as u32;
+                    batch.oversized.push((msg.id.clone(), recorded.max(max_bytes.saturating_add(1) as u32)));
+                }
+                Err(e) => {
+                    if matches!(
+                        e.classify(),
+                        ErrorKind::Auth { .. }
+                            | ErrorKind::Consent { .. }
+                            | ErrorKind::NoAccess { .. }
+                            | ErrorKind::RateLimited { .. }
+                            | ErrorKind::Network
+                            | ErrorKind::TlsCertChanged { .. }
+                    ) {
+                        batch.stopped_early = true;
+                        break;
+                    }
+                }
+            }
+        }
+        batch
+    }
 
     /// Lists attachment metadata for `msg` from the provider when not already parsed from headers
     /// or `BODYSTRUCTURE` (e.g. Microsoft Graph `/attachments`).

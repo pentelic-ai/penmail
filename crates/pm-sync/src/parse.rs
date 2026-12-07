@@ -35,12 +35,20 @@ pub struct Parsed {
     pub auth_results: Option<String>,
 }
 
-/// Parses a header block, or a whole message.
-pub fn parse(raw: &[u8]) -> Parsed {
-    let Some(msg) = MessageParser::new().parse(raw) else {
-        return Parsed::default();
-    };
-    let m = msg.root();
+/// Complete single-pass parse of an RFC 5322 message for the reader: headers, readable body,
+/// attachment metadata (measured without base64-decoding file attachments), only the inline
+/// `cid:` images referenced by the HTML body, any calendar invite, and a DSN bounce flag.
+#[derive(Debug, Clone, Default)]
+pub struct FullMessage {
+    pub headers: Parsed,
+    pub body: Body,
+    pub attachments: Vec<Attachment>,
+    pub inline_images: Vec<(Attachment, Vec<u8>)>,
+    pub invite: Option<CalendarInvite>,
+    pub has_dsn_part: bool,
+}
+
+fn parse_headers_from(m: mail_parser::MessageRef<'_>) -> Parsed {
     let h = m.headers();
     let snippet = m.body_preview(SNIPPET * 2).map(|t| snippet_of(&t, SNIPPET)).unwrap_or_default();
     let auth_results = extract_auth_header(h);
@@ -57,6 +65,14 @@ pub fn parse(raw: &[u8]) -> Parsed {
         has_attachments: m.has_attachments(),
         auth_results,
     }
+}
+
+/// Parses a header block, or a whole message.
+pub fn parse(raw: &[u8]) -> Parsed {
+    let Some(msg) = MessageParser::new().parse(raw) else {
+        return Parsed::default();
+    };
+    parse_headers_from(msg.root())
 }
 
 fn extract_auth_header(h: mail_parser::Headers<'_>) -> Option<String> {
@@ -141,73 +157,67 @@ pub struct Body {
     pub html: Option<String>,
 }
 
-pub fn body(raw: &[u8]) -> Body {
-    let Some(msg) = MessageParser::new().parse(raw) else {
-        return Body::default();
-    };
-    let m = msg.root();
+fn parse_body_from(m: mail_parser::MessageRef<'_>) -> Body {
     // Only a real text/html part counts as HTML (mail-parser converts plain text to HTML too).
     let html = m.html_body().find(|p| matches!(p.kind(), mail_parser::PartKind::Html)).and_then(|p| p.text()).map(|s| s.into_owned());
     let text = m.body_text(0).map(|s| s.into_owned()).or_else(|| html.as_deref().map(mail_parser::html_to_text)).unwrap_or_default();
     Body { text, html }
 }
 
-/// Extracts every attachment and inline media part (metadata + decoded bytes) from a raw RFC 5322 message.
-pub fn attachments(message_id: &MessageId, raw: &[u8]) -> Vec<(Attachment, Vec<u8>)> {
+pub fn body(raw: &[u8]) -> Body {
     let Some(msg) = MessageParser::new().parse(raw) else {
-        return Vec::new();
+        return Body::default();
     };
-    let m = msg.root();
-    let mut out = Vec::new();
-    let mut idx = 0usize;
-    for part in m.parts() {
-        if part.is_multipart() {
-            continue;
-        }
-        let is_cal = part.is_content_type("text", "calendar") || part.is_content_type("application", "ics");
-        let is_media = matches!(part.kind(), mail_parser::PartKind::Binary | mail_parser::PartKind::InlineBinary);
-        if !part.is_attachment() && !is_media && !is_cal {
-            continue;
-        }
-        let ct = part
-            .content_type()
-            .map(|c| match c.subtype() {
-                Some(sub) => format!("{}/{sub}", c.ctype()).to_ascii_lowercase(),
-                None => c.ctype().to_ascii_lowercase(),
-            })
-            .unwrap_or_else(|| "application/octet-stream".into());
-        let bytes = part.decoded().into_owned();
-        let filename = part.attachment_name().map(str::to_owned).unwrap_or_else(|| {
-            if ct == "text/calendar" {
-                "invite.ics".into()
-            } else {
-                let ext = ct.split_once('/').map(|(_, s)| s).unwrap_or("bin");
-                format!("attachment-{}.{ext}", idx + 1)
-            }
-        });
-        let content_id = part.content_id().map(bare_id).filter(|s| !s.is_empty());
-        let explicit_att = part.content_disposition().is_some_and(|d| d.ctype().eq_ignore_ascii_case("attachment"));
-        let inline = !explicit_att && (part.is_inline() || content_id.is_some());
-        let att = Attachment {
-            id: format!("mime-{idx}"),
-            message: message_id.clone(),
-            filename,
-            content_type: ct,
-            size: bytes.len() as u64,
-            content_id,
-            inline,
-            part_id: Some(format!("mime-{idx}")),
-        };
-        idx += 1;
-        out.push((att, bytes));
-    }
-    out
+    parse_body_from(msg.root())
 }
 
-/// Finds and parses the first `text/calendar` part or `.ics` attachment in a raw RFC 5322 message.
-pub fn calendar_invite(raw: &[u8]) -> Option<CalendarInvite> {
-    let msg = MessageParser::new().parse(raw)?;
-    let root = msg.root();
+fn build_attachment_meta(message_id: &MessageId, part: &mail_parser::MessagePart<'_>, idx: usize, size: u64) -> Attachment {
+    let ct = part
+        .content_type()
+        .map(|c| match c.subtype() {
+            Some(sub) => format!("{}/{sub}", c.ctype()).to_ascii_lowercase(),
+            None => c.ctype().to_ascii_lowercase(),
+        })
+        .unwrap_or_else(|| "application/octet-stream".into());
+    let filename = part.attachment_name().map(str::to_owned).unwrap_or_else(|| {
+        if ct == "text/calendar" {
+            "invite.ics".into()
+        } else {
+            let ext = ct.split_once('/').map(|(_, s)| s).unwrap_or("bin");
+            format!("attachment-{}.{ext}", idx + 1)
+        }
+    });
+    let content_id = part.content_id().map(bare_id).filter(|s| !s.is_empty());
+    let explicit_att = part.content_disposition().is_some_and(|d| d.ctype().eq_ignore_ascii_case("attachment"));
+    let inline = !explicit_att && (part.is_inline() || content_id.is_some());
+    Attachment {
+        id: format!("mime-{idx}"),
+        message: message_id.clone(),
+        filename,
+        content_type: ct,
+        size,
+        content_id,
+        inline,
+        part_id: Some(format!("mime-{idx}")),
+    }
+}
+
+fn is_attachment_like(part: &mail_parser::MessagePart<'_>) -> bool {
+    if part.is_multipart() {
+        return false;
+    }
+    let is_cal = part.is_content_type("text", "calendar") || part.is_content_type("application", "ics");
+    let is_media = matches!(part.kind(), mail_parser::PartKind::Binary | mail_parser::PartKind::InlineBinary);
+    part.is_attachment() || is_media || is_cal
+}
+
+fn attachment_matches(candidate: &Attachment, target: &Attachment) -> bool {
+    candidate.id == target.id
+        || (target.content_id.is_some() && candidate.content_id == target.content_id)
+        || (!target.filename.is_empty() && candidate.filename == target.filename)
+}
+
+fn parse_calendar_invite_from(root: mail_parser::MessageRef<'_>) -> Option<CalendarInvite> {
     // Check attachments first, then any text/calendar MIME part in the tree.
     for part in root.attachments() {
         let is_cal = part.is_content_type("text", "calendar")
@@ -235,6 +245,114 @@ pub fn calendar_invite(raw: &[u8]) -> Option<CalendarInvite> {
     None
 }
 
+fn has_dsn_part_from(root: mail_parser::MessageRef<'_>) -> bool {
+    let check_part = |part: &mail_parser::MessagePart<'_>| {
+        part.is_content_type("message", "delivery-status")
+            || (part.is_content_type("multipart", "report")
+                && part.content_type().and_then(|c| c.attribute("report-type")).is_some_and(|v| v.eq_ignore_ascii_case("delivery-status")))
+    };
+    root.parts().any(|p| check_part(&p))
+}
+
+/// Parses an RFC 5322 message in a single pass for the reader.
+///
+/// File attachments are measured with `decoded_len()` without allocating or base64-decoding their
+/// payload; only inline `cid:` images referenced by the HTML body and small calendar invites are
+/// decoded.
+pub fn parse_for_reader(message_id: &MessageId, raw: &[u8]) -> FullMessage {
+    let Some(msg) = MessageParser::new().parse(raw) else {
+        return FullMessage::default();
+    };
+    let root = msg.root();
+    let headers = parse_headers_from(root);
+    let body = parse_body_from(root);
+    let invite = parse_calendar_invite_from(root);
+    let has_dsn_part = has_dsn_part_from(root);
+
+    let mut attachments = Vec::new();
+    let mut inline_images = Vec::new();
+    let mut idx = 0usize;
+    for part in root.parts() {
+        if !is_attachment_like(&part) {
+            continue;
+        }
+        let att = build_attachment_meta(message_id, &part, idx, part.decoded_len() as u64);
+        idx += 1;
+        let need_cid = body.html.as_deref().is_some_and(|html| {
+            att.content_type.starts_with("image/") && att.content_id.as_deref().is_some_and(|cid| html.contains(&format!("cid:{cid}")))
+        });
+        if need_cid {
+            let bytes = part.decoded().into_owned();
+            let mut inline_att = att.clone();
+            inline_att.size = bytes.len() as u64;
+            inline_images.push((inline_att, bytes));
+        }
+        attachments.push(att);
+    }
+
+    FullMessage { headers, body, attachments, inline_images, invite, has_dsn_part }
+}
+
+/// Extracts attachment metadata from a raw RFC 5322 message without decoding file payloads.
+pub fn attachment_metas(message_id: &MessageId, raw: &[u8]) -> Vec<Attachment> {
+    let Some(msg) = MessageParser::new().parse(raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    for part in msg.root().parts() {
+        if !is_attachment_like(&part) {
+            continue;
+        }
+        out.push(build_attachment_meta(message_id, &part, idx, part.decoded_len() as u64));
+        idx += 1;
+    }
+    out
+}
+
+/// Decodes the raw bytes of a single requested attachment from an RFC 5322 message without
+/// decoding unrelated attachments.
+pub fn attachment_bytes(message_id: &MessageId, raw: &[u8], target: &Attachment) -> Option<Vec<u8>> {
+    let msg = MessageParser::new().parse(raw)?;
+    let mut idx = 0usize;
+    for part in msg.root().parts() {
+        if !is_attachment_like(&part) {
+            continue;
+        }
+        let meta = build_attachment_meta(message_id, &part, idx, 0);
+        idx += 1;
+        if attachment_matches(&meta, target) {
+            return Some(part.decoded().into_owned());
+        }
+    }
+    None
+}
+
+/// Extracts every attachment and inline media part (metadata + decoded bytes) from a raw RFC 5322 message.
+pub fn attachments(message_id: &MessageId, raw: &[u8]) -> Vec<(Attachment, Vec<u8>)> {
+    let Some(msg) = MessageParser::new().parse(raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    for part in msg.root().parts() {
+        if !is_attachment_like(&part) {
+            continue;
+        }
+        let bytes = part.decoded().into_owned();
+        let att = build_attachment_meta(message_id, &part, idx, bytes.len() as u64);
+        idx += 1;
+        out.push((att, bytes));
+    }
+    out
+}
+
+/// Finds and parses the first `text/calendar` part or `.ics` attachment in a raw RFC 5322 message.
+pub fn calendar_invite(raw: &[u8]) -> Option<CalendarInvite> {
+    let msg = MessageParser::new().parse(raw)?;
+    parse_calendar_invite_from(msg.root())
+}
+
 /// Rewrites `cid:<id>` image references in HTML to `data:<mime>;base64,...` URIs so inline
 /// attachments render inside WKWebView with `baseURL: nil` without any network loads.
 pub fn resolve_cid_images(html: &str, parts: &[(Attachment, Vec<u8>)]) -> String {
@@ -244,10 +362,10 @@ pub fn resolve_cid_images(html: &str, parts: &[(Attachment, Vec<u8>)]) -> String
         if !att.content_type.starts_with("image/") || bytes.is_empty() {
             continue;
         }
-        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-        let data_uri = format!("data:{};base64,{b64}", att.content_type);
         let needle = format!("cid:{cid}");
         if out.contains(&needle) {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+            let data_uri = format!("data:{};base64,{b64}", att.content_type);
             out = out.replace(&needle, &data_uri);
         }
     }
@@ -362,5 +480,57 @@ BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:k1@bw\r\
         assert!(resolved.contains("data:image/png;base64,iVBORw0KGgo="));
         let inv = calendar_invite(raw).expect("invite");
         assert_eq!(inv.summary, "Kickoff");
+
+        // Single-pass parse_for_reader matches every separate extractor and decodes only CID images.
+        let full = parse_for_reader(&id, raw);
+        assert_eq!(full.headers.auth_results.as_deref(), parse(raw).auth_results.as_deref());
+        assert_eq!(full.body, b);
+        assert_eq!(full.attachments.len(), 3);
+        let msa = full.attachments.iter().find(|a| a.filename == "msa.pdf").expect("msa");
+        assert_eq!(msa.size, b"%PDF-1.7".len() as u64);
+        assert_eq!(full.inline_images.len(), 1);
+        assert_eq!(full.inline_images[0].0.filename, "logo.png");
+        assert_eq!(full.invite.as_ref().map(|v| v.summary.as_str()), Some("Kickoff"));
+        assert!(!full.has_dsn_part);
+
+        // On-demand single-attachment decode extracts just the requested attachment.
+        let pdf_bytes = attachment_bytes(&id, raw, msa).expect("msa bytes");
+        assert_eq!(pdf_bytes, b"%PDF-1.7");
+    }
+
+    #[test]
+    fn parse_for_reader_measures_5mb_attachment_without_decoding_and_decodes_on_demand() {
+        let payload = vec![b'P'; 5 * 1024 * 1024];
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&payload);
+        let raw = format!(
+            "From: Jordan Lee <jordan@brightwater.example>\r\n\
+To: Alex Rivera <alex@northwind.example>\r\n\
+Subject: Q4 report\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=\"b5m\"\r\n\
+\r\n\
+--b5m\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+\r\n\
+Attached is the 5 MB report.\r\n\
+--b5m\r\n\
+Content-Type: application/pdf; name=\"q4-report.pdf\"\r\n\
+Content-Disposition: attachment; filename=\"q4-report.pdf\"\r\n\
+Content-Transfer-Encoding: base64\r\n\
+\r\n\
+{b64}\r\n\
+--b5m--\r\n"
+        );
+        let id = MessageId::new("m-5mb");
+        let full = parse_for_reader(&id, raw.as_bytes());
+        assert_eq!(full.attachments.len(), 1);
+        assert_eq!(full.attachments[0].filename, "q4-report.pdf");
+        assert_eq!(full.attachments[0].size, payload.len() as u64);
+        assert!(full.inline_images.is_empty());
+        assert!(full.body.text.contains("5 MB report"));
+        assert!(!full.has_dsn_part);
+
+        let decoded = attachment_bytes(&id, raw.as_bytes(), &full.attachments[0]).expect("decoded");
+        assert_eq!(decoded.len(), payload.len());
     }
 }

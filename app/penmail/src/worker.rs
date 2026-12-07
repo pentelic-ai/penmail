@@ -23,6 +23,14 @@ use crate::state::{self, AppState, Phase};
 
 /// How many of the newest messages per mailbox a sync fetches.
 pub const SYNC_LIMIT: u32 = 200;
+/// Maximum newest unread inbox messages prefetched per account at the end of a sync pass.
+pub const PREFETCH_PER_ACCOUNT: usize = 50;
+/// Maximum raw RFC 5322 size (256 KiB) prefetched in the background per message.
+pub const PREFETCH_MAX_MESSAGE_BYTES: usize = 256 * 1024;
+/// Maximum total disk bytes (25 MiB) across cached raw bodies before background prefetch stops.
+pub const PREFETCH_MAX_TOTAL_BYTES: u64 = 25 * 1024 * 1024;
+const PREFETCH_CHUNK: usize = 10;
+const SEALED_BODY_OVERHEAD: u64 = 64;
 /// Debounce window for main-window focus kicks.
 const FOCUS_KICK_DEBOUNCE: Duration = Duration::from_secs(5);
 /// Maximum time between persisting rotating Graph deltaLinks on empty deltas.
@@ -632,6 +640,7 @@ pub(crate) trait SyncUiSink: Send + Sync {
     fn backfill_reloaded(&self);
     fn backfill_finished(&self, id: &AccountId, reason: state::SyncReason);
     fn set_push_state(&self, _id: &AccountId, _state: Option<pm_core::PushState>) {}
+    fn prefetch_saved(&self, _saved_ids: Vec<pm_core::MessageId>) {}
 }
 
 struct ProdUiSink {
@@ -725,6 +734,20 @@ impl SyncUiSink for ProdUiSink {
         let id = id.clone();
         self.ctx.handle.update(move |s, _| s.set_push_state(&id, state));
     }
+
+    fn prefetch_saved(&self, saved_ids: Vec<pm_core::MessageId>) {
+        if saved_ids.is_empty() {
+            return;
+        }
+        self.ctx.handle.update(move |s, _| {
+            if let Some(sel) = s.selected_item().map(|i| i.meta.id.clone())
+                && s.body.text.is_none()
+                && saved_ids.contains(&sel)
+            {
+                s.body_loaded(&sel);
+            }
+        });
+    }
 }
 
 fn recreate_error_for_ui(orig: &pm_sync::Error, kind: pm_sync::ErrorKind) -> pm_sync::Error {
@@ -774,6 +797,8 @@ pub(crate) struct AccountLoopEnv {
     /// Deterministic startup stagger offset for shared mailboxes so many team mailboxes do not
     /// poll in the same second.
     pub initial_stagger: Duration,
+    /// Serializes background body prefetch across accounts so the 25 MiB total body cap cannot race.
+    pub prefetch_sem: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 /// Cancellation handle for one active browser sign-in task (loopback wait or token exchange).
@@ -879,6 +904,8 @@ pub struct Ctx {
     allow_shared_oauth: OAuthSlot,
     /// Sequence counter for Add Shared Mailbox live address probing.
     shared_probe_seq: AtomicU64,
+    /// Serializes background body prefetch across accounts so the 25 MiB total body cap cannot race.
+    prefetch_sem: Arc<tokio::sync::Semaphore>,
 }
 
 impl Ctx {
@@ -1110,6 +1137,7 @@ fn start_background(handle: AppHandle<AppState>) {
         shared_backfill_sem: Arc::new(tokio::sync::Semaphore::new(1)),
         allow_shared_oauth: OAuthSlot::default(),
         shared_probe_seq: AtomicU64::new(0),
+        prefetch_sem: Arc::new(tokio::sync::Semaphore::new(1)),
     });
     if CTX.set(ctx.clone()).is_err() {
         return;
@@ -4115,6 +4143,8 @@ pub(crate) struct AccountLoopState {
     pub backpressure_mult: u32,
     pub push_state: Option<pm_core::PushState>,
     pub push_checked_at: Option<i64>,
+    /// True once background body prefetch has caught up since the last inbox change or wakeup.
+    pub prefetch_up_to_date: bool,
 }
 
 impl AccountLoopState {
@@ -4413,6 +4443,7 @@ fn prod_loop_env(c: &Arc<Ctx>, account: &Account) -> AccountLoopEnv {
         shared_first_sync_sem: is_shared.then(|| c.shared_first_sync_sem.clone()),
         shared_backfill_sem: is_shared.then(|| c.shared_backfill_sem.clone()),
         initial_stagger: if is_shared { crate::shared::stagger_offset(&account.id, Duration::from_secs(60)) } else { Duration::ZERO },
+        prefetch_sem: Some(c.prefetch_sem.clone()),
     }
 }
 
@@ -5351,6 +5382,39 @@ async fn run_sync_pass_with_ring(
         loop_state.had_error = false;
         env.ui.finish_sync(account, reason, any_changed, fresh_inbox, ruled);
     }
+    // Release the shared first-sync slot before background body prefetch so other shared mailboxes
+    // are not held up waiting for body caching.
+    drop(_first_permit);
+
+    if any_changed || reason == state::SyncReason::User || kind == PassKind::WithFolderList {
+        loop_state.prefetch_up_to_date = false;
+    }
+    let prefetch_eligible = match &kind {
+        PassKind::InboxOnly | PassKind::AllSynced | PassKind::WithFolderList => true,
+        PassKind::SlowTier => matches!(account.provider, ProviderKind::Imap | ProviderKind::Gmail),
+        PassKind::Folder(id) => loop_state.cached_mailboxes.iter().any(|m| &m.id == id && m.role == MailboxRole::Inbox),
+    };
+    if prefetch_eligible && !loop_state.prefetch_up_to_date && crate::activity::prefetch_allowed(env.hub.is_os_online(), env.hub.current())
+    {
+        let _gate = sync_gate.lock().await;
+        let open_store = env.open_store.clone();
+        let hub_check = env.hub.clone();
+        let ui_notify = env.ui.clone();
+        let stats = prefetch_account_with_provider_gated(
+            move || open_store(),
+            provider,
+            &account.id,
+            env.prefetch_sem.as_ref(),
+            env.shared_graph_sem.as_ref(),
+            move || crate::activity::prefetch_allowed(hub_check.is_os_online(), hub_check.current()),
+            move |saved_ids| ui_notify.prefetch_saved(saved_ids),
+        )
+        .await;
+        if stats.completed {
+            loop_state.prefetch_up_to_date = true;
+        }
+    }
+
     Ok(any_changed)
 }
 
@@ -5399,6 +5463,201 @@ fn schedule_sent_sync(c: &Arc<Ctx>, account: Account) {
         };
         kick_or_sync_once(&c2, account, kind, state::SyncReason::Background, false);
     });
+}
+
+/// Summary counters returned by [`prefetch_account_with_provider`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrefetchStats {
+    pub fetched: usize,
+    pub skipped_oversized: usize,
+    pub bytes_added: u64,
+    /// True when the pass ran to completion without being paused by activity/power/offline policy
+    /// or stopped early by an auth, rate-limit, or network error.
+    pub completed: bool,
+}
+
+/// Core background body prefetch driver (injectable store opener, provider, and policy predicate
+/// for unit and local test-mailbox verification).
+#[allow(dead_code)]
+pub async fn prefetch_account_with_provider<FStore, FAllow, FNotify>(
+    open: FStore,
+    provider: &dyn pm_sync::Provider,
+    account_id: &AccountId,
+    can_continue: FAllow,
+    on_chunk_saved: FNotify,
+) -> PrefetchStats
+where
+    FStore: Fn() -> Option<Store> + Send + Sync + Clone + 'static,
+    FAllow: Fn() -> bool + Send + Sync,
+    FNotify: Fn(Vec<pm_core::MessageId>) + Send + Sync,
+{
+    prefetch_account_with_provider_gated(open, provider, account_id, None, None, can_continue, on_chunk_saved).await
+}
+
+async fn prefetch_account_with_provider_gated<FStore, FAllow, FNotify>(
+    open: FStore,
+    provider: &dyn pm_sync::Provider,
+    account_id: &AccountId,
+    prefetch_sem: Option<&Arc<tokio::sync::Semaphore>>,
+    shared_graph_sem: Option<&Arc<tokio::sync::Semaphore>>,
+    can_continue: FAllow,
+    on_chunk_saved: FNotify,
+) -> PrefetchStats
+where
+    FStore: Fn() -> Option<Store> + Send + Sync + Clone + 'static,
+    FAllow: Fn() -> bool + Send + Sync,
+    FNotify: Fn(Vec<pm_core::MessageId>) + Send + Sync,
+{
+    prefetch_account_with_fetcher(
+        open,
+        |chunk, max_msg, max_total| async move { provider.fetch_raw_batch(&chunk, max_msg, max_total).await },
+        account_id,
+        prefetch_sem,
+        shared_graph_sem,
+        can_continue,
+        on_chunk_saved,
+    )
+    .await
+}
+
+async fn prefetch_account_with_fetcher<FStore, FFetch, Fut, FAllow, FNotify>(
+    open: FStore,
+    fetch_batch: FFetch,
+    account_id: &AccountId,
+    prefetch_sem: Option<&Arc<tokio::sync::Semaphore>>,
+    shared_graph_sem: Option<&Arc<tokio::sync::Semaphore>>,
+    can_continue: FAllow,
+    on_chunk_saved: FNotify,
+) -> PrefetchStats
+where
+    FStore: Fn() -> Option<Store> + Send + Sync + Clone + 'static,
+    FFetch: Fn(Vec<pm_core::MessageMeta>, usize, u64) -> Fut,
+    Fut: std::future::Future<Output = pm_sync::PrefetchBatch>,
+    FAllow: Fn() -> bool + Send + Sync,
+    FNotify: Fn(Vec<pm_core::MessageId>) + Send + Sync,
+{
+    let mut stats = PrefetchStats::default();
+    if !can_continue() {
+        return stats;
+    }
+    let open_init = open.clone();
+    let aid_init = account_id.clone();
+    let (candidates, initial_cached) = tokio::task::spawn_blocking(move || {
+        let Some(store) = open_init() else {
+            return (Vec::new(), 0u64);
+        };
+        let cached = store.cached_bodies_bytes().unwrap_or(0);
+        if cached >= PREFETCH_MAX_TOTAL_BYTES {
+            return (Vec::new(), cached);
+        }
+        let cands = store.prefetch_candidates(&aid_init, PREFETCH_PER_ACCOUNT, PREFETCH_MAX_MESSAGE_BYTES as u32).unwrap_or_default();
+        (cands, cached)
+    })
+    .await
+    .unwrap_or_else(|_| (Vec::new(), 0));
+
+    if candidates.is_empty() || initial_cached >= PREFETCH_MAX_TOTAL_BYTES {
+        stats.completed = true;
+        return stats;
+    }
+
+    // Acquire global 25 MiB prefetch serializer and shared-mailbox Graph cap only when there is
+    // real network prefetch work to perform (strict lock order: sync_gate -> prefetch_sem -> shared_graph_sem).
+    let _prefetch_permit = match prefetch_sem {
+        Some(sem) => sem.acquire().await.ok(),
+        None => None,
+    };
+    let _graph_permit = match shared_graph_sem {
+        Some(sem) => sem.acquire().await.ok(),
+        None => None,
+    };
+
+    let mut interrupted = false;
+    for chunk in candidates.chunks(PREFETCH_CHUNK) {
+        if !can_continue() {
+            interrupted = true;
+            break;
+        }
+        let open_budget = open.clone();
+        let current_cached =
+            tokio::task::spawn_blocking(move || open_budget().and_then(|s| s.cached_bodies_bytes().ok()).unwrap_or(0)).await.unwrap_or(0);
+        let remaining = PREFETCH_MAX_TOTAL_BYTES.saturating_sub(current_cached);
+        if remaining == 0 {
+            break;
+        }
+
+        let batch = fetch_batch(chunk.to_vec(), PREFETCH_MAX_MESSAGE_BYTES, remaining).await;
+        let stopped_early = batch.stopped_early;
+        if batch.fetched.is_empty() && batch.oversized.is_empty() {
+            if stopped_early {
+                interrupted = true;
+                break;
+            }
+            continue;
+        }
+        let chunk_dates: HashMap<pm_core::MessageId, i64> = chunk.iter().map(|m| (m.id.clone(), m.date)).collect();
+        let open_write = open.clone();
+        let (saved_ids, chunk_oversized, chunk_bytes) = tokio::task::spawn_blocking(move || {
+            let Some(store) = open_write() else {
+                return (Vec::new(), 0usize, 0u64);
+            };
+            let trim_cutoff = store.body_trim_cutoff().ok().flatten();
+            let mut cur_bytes = store.cached_bodies_bytes().unwrap_or(0);
+            let mut oversized = 0usize;
+            for (id, sz) in batch.oversized {
+                let _ = store.set_message_size_if_unknown(&id, sz);
+                oversized += 1;
+            }
+            let mut saved = Vec::new();
+            let mut added = 0u64;
+            for (id, raw) in batch.fetched {
+                if raw.len() > PREFETCH_MAX_MESSAGE_BYTES {
+                    let recorded = (raw.len() as u64).min(u64::from(u32::MAX)) as u32;
+                    let _ = store.set_message_size_if_unknown(&id, recorded);
+                    oversized += 1;
+                    continue;
+                }
+                if let Some(cut) = trim_cutoff
+                    && chunk_dates.get(&id).is_some_and(|&d| d < cut)
+                {
+                    continue;
+                }
+                let est = (raw.len() as u64).saturating_add(SEALED_BODY_OVERHEAD);
+                if cur_bytes.saturating_add(est) > PREFETCH_MAX_TOTAL_BYTES {
+                    continue;
+                }
+                let full = pm_sync::parse::parse_for_reader(&id, &raw);
+                if store.put_body(&id, &raw, &full.body.text).is_ok() {
+                    if let Some(ar) = &full.headers.auth_results {
+                        let _ = store.set_auth_results(&id, Some(ar));
+                    }
+                    if !full.attachments.is_empty() {
+                        let _ = store.put_attachments(&id, &full.attachments);
+                    }
+                    cur_bytes = cur_bytes.saturating_add(est);
+                    added = added.saturating_add(raw.len() as u64);
+                    saved.push(id);
+                }
+            }
+            (saved, oversized, added)
+        })
+        .await
+        .unwrap_or_else(|_| (Vec::new(), 0, 0));
+
+        stats.fetched += saved_ids.len();
+        stats.skipped_oversized += chunk_oversized;
+        stats.bytes_added = stats.bytes_added.saturating_add(chunk_bytes);
+        if !saved_ids.is_empty() {
+            on_chunk_saved(saved_ids);
+        }
+        if stopped_early {
+            interrupted = true;
+            break;
+        }
+    }
+
+    stats.completed = !interrupted;
+    stats
 }
 
 /// Messages fetched per backfill step.
@@ -5486,7 +5745,8 @@ pub(crate) async fn run_backfill(
     }
 }
 
-/// Fetches and caches one message's source when it isn't cached yet, then shows it.
+/// Fetches and caches one message's source when it isn't cached yet (single MIME parse), then
+/// notifies the UI to show it.
 pub fn load_body(account: Account, msg: pm_core::MessageMeta) {
     let Some(ctx) = ctx() else { return };
     let c = ctx.clone();
@@ -5496,20 +5756,14 @@ pub fn load_body(account: Account, msg: pm_core::MessageMeta) {
         let c2 = c.clone();
         let id = msg.id.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            let body = pm_sync::parse::body(&raw);
-            let parsed = pm_sync::parse::parse(&raw);
-            let mime_atts = pm_sync::parse::attachments(&id, &raw);
+            let full = pm_sync::parse::parse_for_reader(&id, &raw);
             if let Some(store) = open_store(&c2) {
-                let _ = store.put_body(&id, &raw, &body.text);
-                if let Some(ar) = parsed.auth_results {
-                    let _ = store.set_auth_results(&id, Some(&ar));
+                let _ = store.put_body(&id, &raw, &full.body.text);
+                if let Some(ar) = &full.headers.auth_results {
+                    let _ = store.set_auth_results(&id, Some(ar));
                 }
-                if !mime_atts.is_empty() {
-                    let metas: Vec<_> = mime_atts.iter().map(|(a, _)| a.clone()).collect();
-                    let _ = store.put_attachments(&id, &metas);
-                    for (att, bytes) in &mime_atts {
-                        let _ = store.put_attachment_bytes(&id, &att.id, bytes);
-                    }
+                if !full.attachments.is_empty() {
+                    let _ = store.put_attachments(&id, &full.attachments);
                 }
             }
         })
@@ -6180,6 +6434,7 @@ pub fn trim_cache(days: u64) {
                 s.sys.disk = Some(d);
             }
             s.sys.disk_dismissed = true;
+            s.reader.body_cache.clear();
             s.notice = Some((format!("Trimmed {evicted} cached messages ({} freed)", pm_sync::disk::format_bytes(freed)), false));
         });
     });
@@ -6191,12 +6446,21 @@ pub fn fetch_attachment(account: Account, msg: pm_core::MessageMeta, att: pm_cor
     let Some(ctx) = ctx() else { return };
     let c = ctx.clone();
     ctx.rt.spawn(async move {
-        let Ok(provider) = provider(&c, &account) else { return };
-        let Ok(bytes) = provider.fetch_attachment(&msg, &att).await else { return };
+        let Ok(provider) = provider(&c, &account) else {
+            let att_id = att.id.clone();
+            c.handle.update(move |s, _| s.attachment_load_failed(&att_id));
+            return;
+        };
+        let Ok(bytes) = provider.fetch_attachment(&msg, &att).await else {
+            let att_id = att.id.clone();
+            c.handle.update(move |s, _| s.attachment_load_failed(&att_id));
+            return;
+        };
+        let bytes: Arc<[u8]> = Arc::from(bytes);
         let c2 = c.clone();
         let msg_id = msg.id.clone();
         let att_id = att.id.clone();
-        let bytes_for_store = bytes.clone();
+        let bytes_for_store = Arc::clone(&bytes);
         let _ = tokio::task::spawn_blocking(move || {
             if let Some(store) = open_store(&c2) {
                 let _ = store.put_attachment_bytes(&msg_id, &att_id, &bytes_for_store);
@@ -6205,7 +6469,10 @@ pub fn fetch_attachment(account: Account, msg: pm_core::MessageMeta, att: pm_cor
         .await;
         let msg_id = msg.id.clone();
         let att_id = att.id.clone();
-        c.handle.update(move |s, _| s.attachment_loaded(&msg_id, &att_id, bytes));
+        c.handle.update(move |s, tx| {
+            s.attachment_loaded(&msg_id, &att_id, bytes);
+            s.complete_pending_attachment_action(&msg_id, &att_id, tx);
+        });
     });
 }
 
@@ -6974,4 +7241,671 @@ pub fn retry_send_from_parent(draft_id: String, parent_id: AccountId) {
             c.handle.update(|s, _| s.request_snapshot(crate::store_service::Scope::LIST_AND_COUNTS));
         }
     });
+}
+
+#[cfg(test)]
+mod prefetch_tests {
+    use super::*;
+    use pm_core::{Address, Flags, Mailbox, MailboxId, MessageId, MessageMeta, ThreadId};
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let uniq = pm_crypto::random_token(6).expect("token");
+            let path = std::env::temp_dir().join(format!("penmail-w5-{tag}-{uniq}"));
+            std::fs::create_dir_all(&path).expect("mkdir");
+            Self(path)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn seed_account(store: &mut Store, id: &str, email: &str) -> (AccountId, MailboxId) {
+        let aid = AccountId::new(id);
+        let acct = Account {
+            id: aid.clone(),
+            provider: ProviderKind::Imap,
+            email: email.into(),
+            display_name: None,
+            color: 0,
+            imap: None,
+            aliases: Vec::new(),
+            parent: None,
+            send_mode: SendMode::Unknown,
+        };
+        store.upsert_account(&acct).expect("acct");
+        let mb = Mailbox {
+            id: MailboxId::for_remote(&aid, "INBOX"),
+            account: aid.clone(),
+            remote_name: "INBOX".into(),
+            name: "Inbox".into(),
+            role: MailboxRole::Inbox,
+            uid_validity: Some(1),
+            unread: 0,
+            total: 0,
+        };
+        store.upsert_mailbox(&mb).expect("mb");
+        (aid, mb.id)
+    }
+
+    fn mk_meta(aid: &AccountId, mb: &MailboxId, uid: u32, date: i64, size: u32, seen: bool) -> MessageMeta {
+        let id = MessageId::imap(mb, 1, uid);
+        MessageMeta {
+            thread: ThreadId::new(id.as_str()),
+            id,
+            account: aid.clone(),
+            mailbox: mb.clone(),
+            uid,
+            remote_id: None,
+            message_id: Some(format!("<m-{aid}-{uid}@lakeside.example>")),
+            in_reply_to: None,
+            references: Vec::new(),
+            from: Some(Address::new(Some("Mira Santos"), "mira@lakeside.example")),
+            to: vec![Address::new(Some("Alex Rivera"), "alex@northwind.example")],
+            cc: Vec::new(),
+            subject: format!("Update #{uid}"),
+            snippet: String::new(),
+            date,
+            flags: Flags { seen, ..Flags::default() },
+            size,
+            has_attachments: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn prefetch_fetches_50_unread_respects_low_power_size_trim_and_25mb_cap() {
+        let dir = TempDir::new("prefetch");
+        let key = StoreKey::generate().expect("key");
+        let open = {
+            let p = dir.0.clone();
+            let k = key.clone();
+            move || Store::open(&p, k.clone()).ok()
+        };
+
+        let (a1, mb1) = {
+            let mut s = open().expect("store");
+            let (a1, mb1) = seed_account(&mut s, "a1", "alex@northwind.example");
+            let mut msgs = Vec::new();
+            // 55 unread messages (#1..=55), plus #56 seen, plus #57 unknown-size oversized (300 KB).
+            for uid in 1..=55_u32 {
+                msgs.push(mk_meta(&a1, &mb1, uid, 10_000 + i64::from(uid) * 10, 2_048, false));
+            }
+            msgs.push(mk_meta(&a1, &mb1, 56, 20_000, 2_048, true));
+            msgs.push(mk_meta(&a1, &mb1, 57, 20_100, 0, false)); // unknown size -> 300 KB on wire
+            s.upsert_messages(&mut msgs).expect("upsert");
+            (a1, mb1)
+        };
+
+        // Low Power Mode or offline blocks prefetch completely.
+        let calls = Arc::new(AtomicU64::new(0));
+        let stats_lpm = prefetch_account_with_fetcher(
+            open.clone(),
+            {
+                let calls = calls.clone();
+                move |_chunk, _max_msg, _max_tot| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    async { pm_sync::PrefetchBatch::default() }
+                }
+            },
+            &a1,
+            None,
+            None,
+            || false,
+            |_| {},
+        )
+        .await;
+        assert_eq!(stats_lpm.fetched, 0);
+        assert!(!stats_lpm.completed);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        // Online + not Low Power Mode: newest 50 unread are #57 (oversized) and #55..=#7 (49 normal).
+        let oversize_id = MessageId::imap(&mb1, 1, 57);
+        let stats = prefetch_account_with_fetcher(
+            open.clone(),
+            {
+                let oversize_id = oversize_id.clone();
+                let calls = calls.clone();
+                move |chunk: Vec<pm_core::MessageMeta>, max_msg, _max_tot| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    let mut out = pm_sync::PrefetchBatch::default();
+                    for m in &chunk {
+                        if m.id == oversize_id {
+                            out.oversized.push((m.id.clone(), (max_msg + 10_000) as u32));
+                        } else {
+                            let body = format!(
+                                "From: Mira Santos <mira@lakeside.example>\r\nSubject: {}\r\n\r\nOffline body token-{}.\r\n",
+                                m.subject, m.uid
+                            );
+                            out.fetched.push((m.id.clone(), body.into_bytes()));
+                        }
+                    }
+                    async move { out }
+                }
+            },
+            &a1,
+            None,
+            None,
+            || true,
+            |_| {},
+        )
+        .await;
+        assert_eq!(stats.fetched, 49);
+        assert_eq!(stats.skipped_oversized, 1);
+        assert!(stats.completed);
+
+        // Verify offline availability & full-text body search on prefetched bodies.
+        {
+            let s = open().expect("store");
+            for uid in 7..=55_u32 {
+                let id = MessageId::imap(&mb1, 1, uid);
+                let raw = s.body(&id).expect("body").expect("prefetched body must exist offline");
+                assert!(String::from_utf8_lossy(&raw).contains(&format!("Offline body token-{uid}")));
+            }
+            // Older than the newest 50 unread (#1..=6), seen (#56), and oversized (#57) were not cached.
+            assert!(s.body(&MessageId::imap(&mb1, 1, 6)).expect("body").is_none());
+            assert!(s.body(&MessageId::imap(&mb1, 1, 56)).expect("body").is_none());
+            assert!(s.body(&oversize_id).expect("body").is_none());
+            assert_eq!(s.search("token-55", 5).expect("fts").len(), 1);
+        }
+
+        // Second pass makes ZERO fetches (already cached + oversized size recorded).
+        calls.store(0, Ordering::Relaxed);
+        let stats2 = prefetch_account_with_fetcher(
+            open.clone(),
+            {
+                let calls = calls.clone();
+                move |_chunk, _max_msg, _max_tot| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    async { pm_sync::PrefetchBatch::default() }
+                }
+            },
+            &a1,
+            None,
+            None,
+            || true,
+            |_| {},
+        )
+        .await;
+        assert_eq!(stats2.fetched, 0);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        // trim_cached_bodies evicts older bodies and prefetch must NOT re-download them.
+        {
+            let s = open().expect("store");
+            let (evicted, _) = s.trim_cached_bodies(10_300).expect("trim");
+            assert!(evicted > 0);
+        }
+        let stats3 = prefetch_account_with_fetcher(
+            open.clone(),
+            {
+                let calls = calls.clone();
+                move |_chunk, _max_msg, _max_tot| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    async { pm_sync::PrefetchBatch::default() }
+                }
+            },
+            &a1,
+            None,
+            None,
+            || true,
+            |_| {},
+        )
+        .await;
+        assert_eq!(stats3.fetched, 0);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        // 25 MiB total cap across multiple accounts (each message 240 KiB, 3 accounts * 50 = ~36 MiB).
+        let dir2 = TempDir::new("prefetch-25mb");
+        let open2 = {
+            let p = dir2.0.clone();
+            let k = key.clone();
+            move || Store::open(&p, k.clone()).ok()
+        };
+        let mut account_ids = Vec::new();
+        {
+            let mut s = open2().expect("store2");
+            for acct_idx in 1..=3 {
+                let (aid, mb) = seed_account(&mut s, &format!("cap-{acct_idx}"), &format!("u{acct_idx}@northwind.example"));
+                let mut msgs = Vec::new();
+                for uid in 1..=50_u32 {
+                    msgs.push(mk_meta(&aid, &mb, uid, 50_000 + i64::from(uid), 240 * 1024, false));
+                }
+                s.upsert_messages(&mut msgs).expect("upsert cap");
+                account_ids.push(aid);
+            }
+        }
+        let big_payload = format!("From: a@b.example\r\nSubject: Big\r\n\r\n{}", "X".repeat(240 * 1024 - 40)).into_bytes();
+        let mut total_fetched = 0usize;
+        for aid in &account_ids {
+            let payload = big_payload.clone();
+            let st = prefetch_account_with_fetcher(
+                open2.clone(),
+                move |chunk: Vec<pm_core::MessageMeta>, _max_msg, max_tot| {
+                    let mut batch = pm_sync::PrefetchBatch::default();
+                    let mut used = 0u64;
+                    for m in &chunk {
+                        let len = payload.len() as u64;
+                        if used + len <= max_tot {
+                            used += len;
+                            batch.fetched.push((m.id.clone(), payload.clone()));
+                        }
+                    }
+                    async move { batch }
+                },
+                aid,
+                None,
+                None,
+                || true,
+                |_| {},
+            )
+            .await;
+            total_fetched += st.fetched;
+        }
+        let cached_bytes = open2().expect("store2").cached_bodies_bytes().expect("bytes");
+        assert!(cached_bytes <= PREFETCH_MAX_TOTAL_BYTES, "cached_bytes {cached_bytes} exceeded 25 MiB cap");
+        assert!((100..=110).contains(&total_fetched), "expected ~106 bodies of 240 KiB within 25 MiB, got {total_fetched}");
+    }
+
+    #[cfg(target_os = "macos")]
+    fn current_phys_footprint_bytes() -> u64 {
+        let pid = std::process::id().to_string();
+        let out = std::process::Command::new("/usr/bin/footprint").args(["-f", "bytes", "--noCategories", "-p", &pid]).output();
+        if let Ok(o) = out
+            && o.status.success()
+        {
+            let text = String::from_utf8_lossy(&o.stdout);
+            for line in text.lines() {
+                if let Some(rest) = line.split("phys_footprint:").nth(1)
+                    && let Some(tok) = rest.split_whitespace().next()
+                    && let Ok(n) = tok.replace(',', "").parse::<u64>()
+                {
+                    return n;
+                }
+            }
+        }
+        panic!("could not measure macOS phys_footprint");
+    }
+
+    /// End-to-end WP-5 acceptance verification against local GreenMail (`scripts/test-mail-server.sh start`):
+    /// 1. Prefetches 50 newest unread (> 64 KB each so header-sync does not pre-cache them), verifies
+    ///    all 50 open offline with full bodies.
+    /// 2. Measures j/k through 20 messages (before vs after): verifies < 50 ms for >= 95% (no skeleton).
+    /// 3. Measures selecting a 5 MB attachment message (< 2 ms main-thread time) and footprint delta
+    ///    after viewing 50 attachment-bearing messages (<= +64 MB).
+    #[tokio::test]
+    #[ignore = "needs a local GreenMail (scripts/test-mail-server.sh start)"]
+    async fn wp5_acceptance_greenmail_and_5mb_attachments() {
+        use base64::Engine as _;
+        use pm_core::{Endpoint, Security};
+        use pm_sync::Provider as _;
+        use pm_sync::imap::ImapProvider;
+
+        // 1) Create an isolated GreenMail test account with 55 unread 80 KB HTML emails.
+        let user =
+            format!("wp5{}@fernhill.example", pm_crypto::random_token(6).expect("tok").to_ascii_lowercase().replace(['-', '_'], "x"));
+        let pass = "app-password-1";
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let body = format!(r#"{{"email":"{user}","login":"{user}","password":"{pass}"}}"#);
+            let req = format!(
+                "POST /api/user HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", 8080)).await.expect("greenmail api");
+            s.write_all(req.as_bytes()).await.expect("write");
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).await.expect("read");
+            assert!(resp.starts_with("HTTP/1.1 200"), "GreenMail create user failed: {resp}");
+        }
+        let imap_settings = ImapSettings {
+            imap: Endpoint::new("127.0.0.1", 3143, Security::Plain),
+            smtp: Endpoint::new("127.0.0.1", 3025, Security::Plain),
+            username: user.clone(),
+        };
+        let aid = AccountId::new("wp5-acc");
+        let provider = ImapProvider::new(aid.clone(), imap_settings.clone(), pass.into());
+        let html_pad = "<p>Quarterly operational metrics and engineering milestones for Northwind.</p>".repeat(1100);
+        for i in 1..=55_u32 {
+            let raw = format!(
+                "From: Mira Santos <mira@lakeside.example>\r\nTo: {user}\r\nSubject: Sprint digest #{i}\r\n\
+                 Date: Fri, 04 Dec 2026 09:{:02}:{:02} -0500\r\nMessage-ID: <wp5-{i}@lakeside.example>\r\n\
+                 Authentication-Results: mx.northwind.example; spf=pass; dkim=pass; dmarc=pass\r\n\
+                 Content-Type: text/html; charset=utf-8\r\n\r\n\
+                 <html><body><h1>Digest #{i}</h1><p>Full body marker WP5-BODY-{i}.</p>{html_pad}</body></html>\r\n",
+                i / 60,
+                i % 60
+            );
+            provider.append("INBOX", raw.as_bytes(), false).await.expect("append");
+        }
+
+        let dir = TempDir::new("wp5-accept");
+        let key = StoreKey::generate().expect("key");
+        let open = {
+            let p = dir.0.clone();
+            let k = key.clone();
+            move || Store::open(&p, k.clone()).ok()
+        };
+        let account = Account {
+            id: aid.clone(),
+            provider: ProviderKind::Imap,
+            email: user.clone(),
+            display_name: Some("Alex Rivera".into()),
+            color: 0,
+            imap: Some(imap_settings),
+            aliases: Vec::new(),
+            parent: None,
+            send_mode: SendMode::Unknown,
+        };
+        {
+            let mut store = open().expect("store");
+            store.upsert_account(&account).expect("upsert acct");
+            let report = pm_sync::sync_account(&provider, &account, &mut store, 100).await.expect("sync");
+            assert_eq!(report.new_messages, 55);
+        }
+
+        // Baseline "before": uncached message requires network fetch + legacy 4x parse + bounce scan.
+        let list = open().expect("store").list(&pm_store::ListFilter::AllInboxes, 60).expect("list");
+        assert_eq!(list.len(), 55);
+        let mut before_jk_ms = Vec::new();
+        for item in &list[..20] {
+            let t0 = std::time::Instant::now();
+            let raw = provider.fetch_raw(&item.meta).await.expect("fetch_raw");
+            let mime_parts = pm_sync::parse::attachments(&item.meta.id, &raw);
+            let _auth = pm_sync::parse::parse(&raw).auth_results;
+            let _inv = pm_sync::parse::calendar_invite(&raw);
+            let _rendered = crate::reader_state::render_body_for_reader(&item.meta.id, &raw, false, &mime_parts);
+            let _bounce = pm_sync::dsn::parse_bounce(&raw);
+            before_jk_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        // Run WP-5 background prefetch (newest 50 unread).
+        let t_pf = std::time::Instant::now();
+        let pf_stats = prefetch_account_with_provider(open.clone(), &provider, &aid, || true, |_| {}).await;
+        let pf_elapsed = t_pf.elapsed();
+        assert_eq!(pf_stats.fetched, 50, "must prefetch all 50 newest unread");
+
+        // Acceptance 3 (offline): drop provider completely and open all 50 newest unread from local store.
+        drop(provider);
+        let mut offline_ok = 0usize;
+        for (i, item) in list[..50].iter().enumerate() {
+            let store = open().expect("store");
+            let raw = store.body(&item.meta.id).expect("body").expect("must be cached offline");
+            let prep = crate::reader_state::prepare_parsed_body(
+                item,
+                &raw,
+                false,
+                false,
+                Vec::new(),
+                None,
+                Vec::new(),
+                Vec::new(),
+                std::slice::from_ref(&user),
+                1_796_395_260,
+                time::UtcOffset::UTC,
+                Vec::new,
+            );
+            let expected_num = 55 - i;
+            assert!(
+                prep.body.text.as_deref().unwrap_or("").contains(&format!("WP5-BODY-{expected_num}")),
+                "offline body missing marker for #{expected_num}"
+            );
+            offline_ok += 1;
+        }
+        assert_eq!(offline_ok, 50);
+
+        // Acceptance 1 (j/k through 20 messages): cold-LRU (prefetched on disk -> worker -> apply)
+        // AND warm-LRU (second pass back with k).
+        let mut app = AppState::new();
+        app.accounts = vec![account.clone()];
+        app.items = list.clone();
+        let mut after_jk_cold_lru_ms = Vec::new();
+        let mut after_jk_main_thread_ms = Vec::new();
+        for idx in 0..20 {
+            let item = app.items[idx].clone();
+            let t_total = std::time::Instant::now();
+            let open_bg = open.clone();
+            let item_bg = item.clone();
+            let user_bg = user.clone();
+            let prepared = tokio::task::spawn_blocking(move || {
+                let store = open_bg().expect("store");
+                let raw = store.body(&item_bg.meta.id).expect("body").expect("prefetched");
+                crate::reader_state::prepare_parsed_body(
+                    &item_bg,
+                    &raw,
+                    false,
+                    false,
+                    store.attachments(&item_bg.meta.id).unwrap_or_default(),
+                    store.auth_results(&item_bg.meta.id).ok().flatten(),
+                    Vec::new(),
+                    Vec::new(),
+                    &[user_bg],
+                    1_796_395_260,
+                    time::UtcOffset::UTC,
+                    Vec::new,
+                )
+            })
+            .await
+            .expect("join");
+            let t_main = std::time::Instant::now();
+            app.selected = Some(idx);
+            app.reader.load_seq = (idx + 1) as u64;
+            app.apply_prepared_body((idx + 1) as u64, prepared, None);
+            after_jk_main_thread_ms.push(t_main.elapsed().as_secs_f64() * 1000.0);
+            after_jk_cold_lru_ms.push(t_total.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(app.body.id.as_ref(), Some(&item.meta.id));
+            assert!(app.body.text.as_deref().unwrap_or("").contains(&format!("WP5-BODY-{}", 55 - idx)));
+            assert!(app.body.html.is_some());
+            assert!(!app.sys.reader_skeleton_visible);
+        }
+
+        // Second pass (k back through the 20 cached messages -> 20-body LRU hits).
+        let mut after_jk_warm_lru_ms = Vec::new();
+        for idx in (0..20).rev() {
+            let t0 = std::time::Instant::now();
+            app.select(idx);
+            after_jk_warm_lru_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(app.body.id.as_ref(), Some(&app.items[idx].meta.id));
+        }
+
+        let under_50_cold = after_jk_cold_lru_ms.iter().filter(|&&ms| ms < 50.0).count();
+        let under_50_warm = after_jk_warm_lru_ms.iter().filter(|&&ms| ms < 50.0).count();
+        assert!(under_50_cold >= 19, "expected >= 19/20 cold-LRU j/k under 50 ms, got {under_50_cold}/20: {after_jk_cold_lru_ms:?}");
+        assert_eq!(under_50_warm, 20, "expected 20/20 warm-LRU j/k under 50 ms");
+
+        // Acceptance 2: 5 MB attachment main-thread time (< 2 ms) + footprint across 50 messages (<= +64 MB).
+        let dir_att = TempDir::new("wp5-5mb");
+        let open_att = {
+            let p = dir_att.0.clone();
+            let k = key.clone();
+            move || Store::open(&p, k.clone()).ok()
+        };
+        let payload_5mb = vec![b'P'; 5 * 1024 * 1024];
+        let b64_5mb = base64::engine::general_purpose::STANDARD.encode(&payload_5mb);
+        let raw_template = format!(
+            "From: Jordan Lee <jordan@brightwater.example>\r\nTo: {user}\r\nSubject: Attachment Pack\r\n\
+             MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"wp5att\"\r\n\r\n\
+             --wp5att\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nSee attached 5 MB PDF.\r\n\
+             --wp5att\r\nContent-Type: application/pdf; name=\"pack.pdf\"\r\n\
+             Content-Disposition: attachment; filename=\"pack.pdf\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{b64_5mb}\r\n--wp5att--\r\n"
+        );
+        let (att_aid, att_mb) = {
+            let mut s = open_att().expect("att store");
+            let (a, m) = seed_account(&mut s, "att-acc", &user);
+            let mut metas = Vec::new();
+            for uid in 1..=50_u32 {
+                let mut meta = mk_meta(&a, &m, uid, 1_796_395_260 + i64::from(uid), raw_template.len() as u32, false);
+                meta.has_attachments = true;
+                metas.push(meta);
+            }
+            s.upsert_messages(&mut metas).expect("upsert 50");
+            for meta in &metas {
+                s.put_body(&meta.id, raw_template.as_bytes(), "See attached 5 MB PDF.").expect("put 5mb");
+            }
+            (a, m)
+        };
+        let _ = (att_aid, att_mb);
+        drop(payload_5mb);
+        drop(b64_5mb);
+
+        let att_list = open_att().expect("att store").list(&pm_store::ListFilter::AllInboxes, 60).expect("att list");
+        assert_eq!(att_list.len(), 50);
+
+        // Baseline "before" on 1 message with 5 MB attachment (legacy main-thread work).
+        let legacy_5mb_ms = {
+            let store = open_att().expect("att store");
+            let item = &att_list[0];
+            let t0 = std::time::Instant::now();
+            let raw = store.body(&item.meta.id).expect("b").expect("raw");
+            let parts = pm_sync::parse::attachments(&item.meta.id, &raw);
+            let _auth = pm_sync::parse::parse(&raw).auth_results;
+            let _inv = pm_sync::parse::calendar_invite(&raw);
+            let _rend = crate::reader_state::render_body_for_reader(&item.meta.id, &raw, false, &parts);
+            let _bounce = pm_sync::dsn::parse_bounce(&raw);
+            #[cfg(target_os = "macos")]
+            for (att, bytes) in &parts {
+                if let Ok(p) = crate::macos::quicklook::materialize_temp(item.meta.id.as_str(), &att.id, &att.safe_filename(), bytes) {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+            t0.elapsed().as_secs_f64() * 1000.0
+        };
+        drop(raw_template);
+
+        #[cfg(target_os = "macos")]
+        let fp_baseline = current_phys_footprint_bytes();
+
+        let mut app_att = AppState::new();
+        app_att.items = att_list.clone();
+        let mut after_5mb_main_ms = Vec::new();
+        for idx in 0..50 {
+            let item = app_att.items[idx].clone();
+            let open_bg = open_att.clone();
+            let item_bg = item.clone();
+            let user_bg = user.clone();
+            let prepared = tokio::task::spawn_blocking(move || {
+                let store = open_bg().expect("att store");
+                let raw = store.body(&item_bg.meta.id).expect("b").expect("raw");
+                crate::reader_state::prepare_parsed_body(
+                    &item_bg,
+                    &raw,
+                    false,
+                    false,
+                    Vec::new(),
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    &[user_bg],
+                    1_796_395_260,
+                    time::UtcOffset::UTC,
+                    Vec::new,
+                )
+            })
+            .await
+            .expect("join");
+            let t_main = std::time::Instant::now();
+            app_att.selected = Some(idx);
+            app_att.reader.load_seq = (idx + 1) as u64;
+            app_att.apply_prepared_body((idx + 1) as u64, prepared, None);
+            after_5mb_main_ms.push(t_main.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(app_att.body.id.as_ref(), Some(&item.meta.id));
+            assert_eq!(app_att.reader.attachments.len(), 1);
+        }
+        assert!(app_att.reader.cached_att_paths.is_empty(), "no temp files materialized during 50 selections");
+        assert!(app_att.reader.cached_att_bytes.is_empty(), "no attachment bytes preloaded during 50 selections");
+
+        #[cfg(target_os = "macos")]
+        let fp_after_view_50 = current_phys_footprint_bytes();
+
+        // Also stress-test the 64 MiB AttachmentByteCache LRU by loading all 50 x 5 MB attachments.
+        for idx in 0..50 {
+            let item = &app_att.items[idx];
+            let store = open_att().expect("att store");
+            let att = pm_core::Attachment {
+                id: "mime-0".into(),
+                message: item.meta.id.clone(),
+                filename: "pack.pdf".into(),
+                content_type: "application/pdf".into(),
+                size: 5 * 1024 * 1024,
+                content_id: None,
+                inline: false,
+                part_id: Some("mime-0".into()),
+            };
+            let bytes = crate::reader_state::load_attachment_bytes_from_store(&store, &item.meta.id, &att).expect("att bytes");
+            app_att.reader.cached_att_bytes.insert((item.meta.id.clone(), att.id), Arc::from(bytes));
+            assert!(app_att.reader.cached_att_bytes.total_bytes() <= crate::reader_state::ATTACHMENT_CACHE_MAX_BYTES);
+        }
+
+        #[cfg(target_os = "macos")]
+        let fp_after_load_50_atts = current_phys_footprint_bytes();
+
+        let pct = |v: &mut Vec<f64>, p: f64| -> f64 {
+            v.sort_by(|a, b| a.total_cmp(b));
+            let i = (((v.len() as f64) * p).ceil() as usize).saturating_sub(1).min(v.len() - 1);
+            v[i]
+        };
+        let mut b = before_jk_ms;
+        let mut c = after_jk_cold_lru_ms;
+        let mut w = after_jk_warm_lru_ms;
+        let mut m5 = after_5mb_main_ms;
+        eprintln!("=== WP-5 ACCEPTANCE REPORT (GreenMail + encrypted SQLCipher) ===");
+        eprintln!(
+            "Prefetch 50 x 80 KB unread: {} fetched in {:.1} ms ({} bytes)",
+            pf_stats.fetched,
+            pf_elapsed.as_secs_f64() * 1000.0,
+            pf_stats.bytes_added
+        );
+        eprintln!("Offline 50 newest unread opened: {offline_ok}/50");
+        eprintln!(
+            "j/k 20 msgs BEFORE (network+4x parse+DSN): p50={:.2} ms, p95={:.2} ms, max={:.2} ms",
+            pct(&mut b, 0.50),
+            pct(&mut b, 0.95),
+            pct(&mut b, 1.0)
+        );
+        eprintln!(
+            "j/k 20 msgs AFTER cold-LRU (worker):       p50={:.2} ms, p95={:.2} ms, max={:.2} ms ({under_50_cold}/20 < 50 ms)",
+            pct(&mut c, 0.50),
+            pct(&mut c, 0.95),
+            pct(&mut c, 1.0)
+        );
+        eprintln!(
+            "j/k 20 msgs AFTER warm-LRU (20-body LRU):  p50={:.3} ms, p95={:.3} ms, max={:.3} ms ({under_50_warm}/20 < 50 ms)",
+            pct(&mut w, 0.50),
+            pct(&mut w, 0.95),
+            pct(&mut w, 1.0)
+        );
+        eprintln!("5 MB att select main-thread BEFORE:        {legacy_5mb_ms:.2} ms");
+        eprintln!(
+            "5 MB att select main-thread AFTER (50x):   p50={:.3} ms, p95={:.3} ms, max={:.3} ms",
+            pct(&mut m5, 0.50),
+            pct(&mut m5, 0.95),
+            pct(&mut m5, 1.0)
+        );
+        eprintln!(
+            "Attachment LRU after 50 x 5 MiB loads:     {} entries, {:.1} MiB",
+            app_att.reader.cached_att_bytes.len(),
+            app_att.reader.cached_att_bytes.total_bytes() as f64 / (1024.0 * 1024.0)
+        );
+        #[cfg(target_os = "macos")]
+        {
+            let delta_view_mb = (fp_after_view_50 as f64 - fp_baseline as f64) / (1024.0 * 1024.0);
+            let delta_load_mb = (fp_after_load_50_atts as f64 - fp_baseline as f64) / (1024.0 * 1024.0);
+            eprintln!(
+                "Footprint baseline={:.1} MiB, after viewing 50x5MB={:.1} MiB (delta {:+.1} MiB), after loading all 50x5MB into LRU={:.1} MiB (delta {:+.1} MiB)",
+                fp_baseline as f64 / (1024.0 * 1024.0),
+                fp_after_view_50 as f64 / (1024.0 * 1024.0),
+                delta_view_mb,
+                fp_after_load_50_atts as f64 / (1024.0 * 1024.0),
+                delta_load_mb,
+            );
+            assert!(delta_view_mb <= 64.0, "viewing 50x5MB exceeded +64 MiB: {delta_view_mb:.1} MiB");
+            // Even after explicitly loading all 50x5 MiB attachments (250 MiB total), resident
+            // footprint stays bounded by the 64 MiB LRU plus ~16 MiB macOS allocator headroom.
+            assert!(delta_load_mb <= 80.0, "loading 50x5MB attachments into 64 MiB LRU leaked memory: {delta_load_mb:.1} MiB");
+        }
+        assert!(pct(&mut m5, 0.95) < 2.0, "5 MB attachment main-thread time exceeded 2 ms");
+    }
 }

@@ -470,3 +470,67 @@ async fn condstore_delta_on_dovecot_without_qresync() {
         .without(pm_sync::imap::Caps { qresync: true, ..Default::default() });
     delta_scenario(p, dovecot(&user), pm_sync::SyncMode::Condstore).await;
 }
+
+#[tokio::test]
+#[ignore = "needs a local GreenMail (scripts/test-mail-server.sh start)"]
+async fn imap_prefetch_batch_caches_50_newest_unread_over_64kb_without_marking_seen() {
+    let user = unique_user("app-password-1").await;
+    let p = ImapProvider::new(AccountId::new("acc"), settings(&user), "app-password-1".into());
+    p.verify().await.unwrap();
+
+    // 55 unread HTML messages of ~80 KB each (> 64 KB IMAP header-sync threshold, <= 256 KB prefetch cap)
+    // plus 1 oversized ~300 KB message.
+    let pad_80k = "x".repeat(80 * 1024);
+    for i in 1..=55_u32 {
+        let raw = format!(
+            "From: Mira Santos <mira@lakeside.example>\r\nTo: {user}\r\nSubject: Prefetch #{i}\r\n\
+             Date: Fri, 04 Dec 2026 09:{:02}:{:02} -0500\r\nMessage-ID: <pf-{i}@lakeside.example>\r\n\
+             Content-Type: text/html; charset=utf-8\r\n\r\n<p>Offline body #{i}</p><!-- {pad_80k} -->\r\n",
+            i / 60,
+            i % 60
+        );
+        p.append("INBOX", raw.as_bytes(), false).await.unwrap();
+    }
+    let pad_300k = "z".repeat(300 * 1024);
+    let big_raw = format!(
+        "From: Jordan Lee <jordan@brightwater.example>\r\nTo: {user}\r\nSubject: Huge 300KB\r\n\
+         Date: Fri, 04 Dec 2026 10:00:00 -0500\r\nMessage-ID: <pf-big@brightwater.example>\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\r\n{pad_300k}\r\n"
+    );
+    p.append("INBOX", big_raw.as_bytes(), false).await.unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path(), pm_store::StoreKey::generate().unwrap()).unwrap();
+    let account = Account {
+        id: AccountId::new("acc"),
+        provider: ProviderKind::Imap,
+        email: user.clone(),
+        display_name: None,
+        color: 0,
+        imap: Some(settings(&user)),
+        aliases: vec![],
+        parent: None,
+        send_mode: pm_core::SendMode::Unknown,
+    };
+    store.upsert_account(&account).unwrap();
+
+    let report = pm_sync::sync_account(&p, &account, &mut store, 100).await.unwrap();
+    assert_eq!(report.new_messages, 56);
+
+    // None of the 80 KB or 300 KB messages were cached by header sync (> 64 KB).
+    let cands = store.prefetch_candidates(&account.id, 50, 256 * 1024).unwrap();
+    // Top 50 newest unread include Huge 300KB (#56, filtered out by size) + #55..=#7 (49 candidates).
+    assert_eq!(cands.len(), 49);
+
+    let batch = p.fetch_raw_batch(&cands, 256 * 1024, 25 * 1024 * 1024).await;
+    assert_eq!(batch.fetched.len(), 49);
+    for (id, raw) in &batch.fetched {
+        let full = pm_sync::parse::parse_for_reader(id, raw);
+        store.put_body(id, raw, &full.body.text).unwrap();
+    }
+    // Verify BODY.PEEK[] did not mark messages as \Seen on the server.
+    let inbox = store.mailbox_by_role(&account.id, MailboxRole::Inbox).unwrap().unwrap();
+    let again = pm_sync::sync_mailbox(&p, &mut store, &inbox, 100).await.unwrap();
+    assert_eq!(again.0, 0);
+    assert_eq!(store.unread_inbox_count().unwrap(), 56);
+}

@@ -28,12 +28,18 @@ pub struct BounceReport {
 
 /// Parses an RFC 5322 message as a delivery bounce / DSN. Returns `None` for normal mail.
 pub fn parse_bounce(raw: &[u8]) -> Option<BounceReport> {
-    let parsed = parse::parse(raw);
-    let body = parse::body(raw);
-    let raw_str = String::from_utf8_lossy(raw);
-    let raw_lc = raw_str.to_ascii_lowercase();
+    let full = parse::parse_for_reader(&pm_core::MessageId::new("dsn"), raw);
+    parse_bounce_from_full(raw, &full)
+}
 
-    let has_dsn_part = raw_lc.contains("message/delivery-status") || raw_lc.contains("report-type=delivery-status");
+/// Parses a delivery bounce / DSN using an already-parsed [`parse::FullMessage`].
+///
+/// Normal mail returns `None` without re-parsing MIME or scanning/lowercasing the raw payload.
+pub fn parse_bounce_from_full(raw: &[u8], full: &parse::FullMessage) -> Option<BounceReport> {
+    let parsed = &full.headers;
+    let body = &full.body;
+
+    let has_dsn_part = full.has_dsn_part;
     let from_daemon = parsed.from.as_ref().is_some_and(|f| {
         let e = f.email.to_ascii_lowercase();
         let n = f.name.as_deref().unwrap_or("").to_ascii_lowercase();
@@ -55,6 +61,8 @@ pub fn parse_bounce(raw: &[u8]) -> Option<BounceReport> {
     if !has_dsn_part && !(from_daemon && (bounce_subject || body_looks_like_bounce(&body.text))) {
         return None;
     }
+
+    let raw_str = String::from_utf8_lossy(raw);
 
     let mut action = String::from("failed");
     let mut enhanced_status: Option<String> = None;

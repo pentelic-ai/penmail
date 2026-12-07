@@ -5,13 +5,18 @@
 //! so merges across parallel packages stay minimal and clean.
 #![allow(dead_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use pm_core::{Attachment, AuthResults, CalendarInvite, MessageId, MessageMeta, RsvpStatus};
 use pm_render::BlockedImage;
+
+/// Maximum number of parsed and sanitized message bodies kept hot in the reader LRU.
+pub const PARSED_BODY_CACHE_CAP: usize = 20;
+/// Maximum total attachment payload bytes kept in memory in the reader LRU (64 MiB).
+pub const ATTACHMENT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 /// When landing on the open message of a multi-message thread, place its header this many points
 /// below the top of `reader-scroll` so the single most recent earlier row (36 pt) peeks above it
@@ -408,6 +413,207 @@ pub struct SummarySlot {
     pub collapsed: bool,
 }
 
+/// One parsed, sanitized reader body and its derived metadata cached in [`ParsedBodyCache`].
+///
+/// Stores attachment metadata only (never file payload bytes; those live in [`AttachmentByteCache`]).
+#[derive(Clone, Debug)]
+pub struct CachedParsedBody {
+    pub id: MessageId,
+    pub allow_remote: bool,
+    pub thread_count: u32,
+    pub merged_cross_account: bool,
+    pub body: crate::state::Body,
+    pub collapse_gap: Option<CollapseGap>,
+    pub merged_timeline: Vec<pm_store::ThreadMessage>,
+    pub attachments: Vec<Attachment>,
+    pub auth: Option<AuthResults>,
+    pub invite: Option<CalendarInvite>,
+    pub blocked_trackers: usize,
+    pub blocked_image_info: Vec<BlockedImage>,
+    pub bounce: Option<crate::system::BounceCard>,
+    pub unsubscribe: Option<crate::unsubscribe::UnsubscribeInfo>,
+}
+
+/// Bounded LRU cache of the last [`PARSED_BODY_CACHE_CAP`] (20) parsed and sanitized bodies.
+#[derive(Clone, Debug)]
+pub struct ParsedBodyCache {
+    entries: VecDeque<CachedParsedBody>,
+    capacity: usize,
+}
+
+impl Default for ParsedBodyCache {
+    fn default() -> Self {
+        Self::with_capacity(PARSED_BODY_CACHE_CAP)
+    }
+}
+
+impl ParsedBodyCache {
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self { entries: VecDeque::with_capacity(capacity), capacity }
+    }
+
+    /// Returns a matching cached body (promoting it to most-recently-used) when remote-image
+    /// policy, thread size, and merged-timeline mode all match.
+    pub fn get(&mut self, id: &MessageId, allow_remote: bool, thread_count: u32, merged_cross_account: bool) -> Option<CachedParsedBody> {
+        let pos = self.entries.iter().position(|e| {
+            &e.id == id
+                && e.allow_remote == allow_remote
+                && e.thread_count == thread_count
+                && e.merged_cross_account == merged_cross_account
+        })?;
+        let entry = self.entries.remove(pos)?;
+        let out = entry.clone();
+        self.entries.push_front(entry);
+        Some(out)
+    }
+
+    /// Returns cached plain text for `id` without changing recency (used when expanding earlier rows).
+    pub fn peek_text(&self, id: &MessageId) -> Option<&str> {
+        self.entries.iter().find(|e| &e.id == id).and_then(|e| e.body.text.as_deref())
+    }
+
+    /// Inserts or replaces `entry` as most-recently-used, evicting the oldest entry past `capacity`.
+    pub fn insert(&mut self, entry: CachedParsedBody) {
+        if self.capacity == 0 {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|e| e.id == entry.id) {
+            self.entries.remove(pos);
+        }
+        self.entries.push_front(entry);
+        while self.entries.len() > self.capacity {
+            self.entries.pop_back();
+        }
+    }
+
+    pub fn remove(&mut self, id: &MessageId) {
+        if let Some(pos) = self.entries.iter().position(|e| &e.id == id) {
+            self.entries.remove(pos);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn contains(&self, id: &MessageId) -> bool {
+        self.entries.iter().any(|e| &e.id == id)
+    }
+}
+
+type AttachmentKey = (MessageId, String);
+type AttachmentEntry = (Arc<[u8]>, u64);
+
+/// Byte-bounded LRU cache for decrypted attachment payloads (`Arc<[u8]>` so reads never copy
+/// multi-megabyte buffers). Capped at [`ATTACHMENT_CACHE_MAX_BYTES`] (64 MiB).
+#[derive(Clone, Debug)]
+pub struct AttachmentByteCache {
+    map: HashMap<AttachmentKey, AttachmentEntry>,
+    order: BTreeMap<u64, AttachmentKey>,
+    total_bytes: usize,
+    max_bytes: usize,
+    tick: u64,
+}
+
+impl Default for AttachmentByteCache {
+    fn default() -> Self {
+        Self::with_max_bytes(ATTACHMENT_CACHE_MAX_BYTES)
+    }
+}
+
+impl AttachmentByteCache {
+    pub fn with_max_bytes(max_bytes: usize) -> Self {
+        Self { map: HashMap::new(), order: BTreeMap::new(), total_bytes: 0, max_bytes, tick: 0 }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.saturating_add(1);
+        self.tick
+    }
+
+    /// Looks up `key`, promoting it to most-recently-used on hit.
+    pub fn get(&mut self, key: &(MessageId, String)) -> Option<Arc<[u8]>> {
+        let old_seq = self.map.get(key)?.1;
+        self.order.remove(&old_seq);
+        let seq = self.next_tick();
+        let entry = self.map.get_mut(key)?;
+        entry.1 = seq;
+        self.order.insert(seq, key.clone());
+        Some(Arc::clone(&entry.0))
+    }
+
+    /// Read-only lookup without mutating recency (used by `&self` drag-out callbacks).
+    pub fn peek(&self, key: &(MessageId, String)) -> Option<Arc<[u8]>> {
+        self.map.get(key).map(|(b, _)| Arc::clone(b))
+    }
+
+    pub fn contains_key(&self, key: &(MessageId, String)) -> bool {
+        self.map.contains_key(key)
+    }
+
+    /// Promotes `key` to most-recently-used if present.
+    pub fn touch(&mut self, key: &(MessageId, String)) -> bool {
+        self.get(key).is_some()
+    }
+
+    /// Inserts `bytes` under `key`, evicting least-recently-used entries until total bytes stay
+    /// within `max_bytes`. Returns `false` if `bytes` alone exceeds `max_bytes` (leaving existing
+    /// entries intact).
+    pub fn insert(&mut self, key: (MessageId, String), bytes: Arc<[u8]>) -> bool {
+        let len = bytes.len();
+        if let Some((prev, old_seq)) = self.map.remove(&key) {
+            self.order.remove(&old_seq);
+            self.total_bytes = self.total_bytes.saturating_sub(prev.len());
+        }
+        if len > self.max_bytes {
+            return false;
+        }
+        while self.total_bytes.saturating_add(len) > self.max_bytes {
+            let Some((_, oldest_key)) = self.order.pop_first() else {
+                break;
+            };
+            if let Some((evicted, _)) = self.map.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+            }
+        }
+        let seq = self.next_tick();
+        self.total_bytes = self.total_bytes.saturating_add(len);
+        self.order.insert(seq, key.clone());
+        self.map.insert(key, (bytes, seq));
+        true
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+        self.total_bytes = 0;
+    }
+}
+
+/// Signature `(id, allow_remote, thread_count, merged_cross_account)` for an active or in-flight
+/// reader body load.
+pub type BodyLoadSig = (MessageId, bool, u32, bool);
+
 /// All Package B reading-pane state for the selected message and active reader overlays.
 #[derive(Clone, Debug, Default)]
 pub struct ReaderState {
@@ -444,8 +650,18 @@ pub struct ReaderState {
     pub remote_image_allowlist: HashSet<String>,
     pub rsvp_overrides: HashMap<String, RsvpStatus>,
     pub overflow_open: bool,
+    /// Temp files materialized lazily on Quick Look, Preview, Share, or Finder drag-out only.
     pub cached_att_paths: HashMap<(MessageId, String), PathBuf>,
-    pub cached_att_bytes: HashMap<(MessageId, String), Vec<u8>>,
+    /// Attachment payload bytes bounded by an LRU capped at 64 MiB.
+    pub cached_att_bytes: AttachmentByteCache,
+    /// Last 20 parsed and sanitized bodies (LRU).
+    pub body_cache: ParsedBodyCache,
+    /// Monotonic selection counter for off-thread reader body loads.
+    pub load_seq: u64,
+    /// Signature of the message currently being loaded/parsed off-thread, if any.
+    pub loading_sig: Option<BodyLoadSig>,
+    /// Signature `(id, allow_remote, thread_count, merged_cross_account)` of the currently displayed body.
+    pub loaded_sig: Option<BodyLoadSig>,
     pub loading_attachments: HashSet<String>,
     /// Tracks whether the currently loaded WKWebView document had remote images allowed.
     pub shown_allow_remote: bool,
@@ -464,6 +680,17 @@ pub struct ReaderState {
     pub user_scrolled: Arc<AtomicBool>,
     /// Cached List-Unsubscribe header info parsed off-thread for the currently loaded message.
     pub cached_unsubscribe: Option<(MessageId, crate::unsubscribe::UnsubscribeInfo)>,
+    /// Attachment action waiting on an off-thread local decode or network fetch to complete.
+    pub pending_att_action: Option<PendingAttachmentAction>,
+}
+
+/// Action to resume automatically once an attachment finishes loading off-thread into the 64 MiB LRU.
+#[derive(Clone, Debug)]
+pub enum PendingAttachmentAction {
+    Preview { msg_id: MessageId, att_id: String, idx: usize },
+    QuickLook { msg_id: MessageId, att_id: String, idx: usize },
+    Save { msg_id: MessageId, att_id: String, idx: usize },
+    Share { msg_id: MessageId, att_id: String, idx: usize, anchor: String },
 }
 
 impl ReaderState {
@@ -495,6 +722,7 @@ impl ReaderState {
         self.forwarded_expanded = false;
         self.quick_look = None;
         self.overflow_open = false;
+        self.loaded_sig = None;
         self.loading_attachments.clear();
         self.shown_allow_remote = false;
         self.html_content_height = None;
@@ -504,6 +732,7 @@ impl ReaderState {
         self.reanchor_on_html_height = false;
         self.user_scrolled = Arc::new(AtomicBool::new(false));
         self.cached_unsubscribe = None;
+        self.pending_att_action = None;
     }
 
     pub fn remote_images_allowed_for(&self, msg_id: &MessageId, from_email: &str) -> bool {
@@ -726,17 +955,17 @@ pub fn sender_domain(email: &str) -> Option<String> {
     (!domain.is_empty()).then_some(domain)
 }
 
-/// Renders a raw message source into [`crate::state::Body`] plus tracker/blocked-image telemetry.
-pub fn render_body_for_reader(
+/// Sanitizes an already-parsed [`pm_sync::parse::Body`] + inline CID images into
+/// [`crate::state::Body`] plus tracker/blocked-image telemetry.
+pub fn render_parsed_body_for_reader(
     id: &MessageId,
-    raw: &[u8],
+    parsed: &pm_sync::parse::Body,
     allow_remote: bool,
-    mime_parts: &[(Attachment, Vec<u8>)],
+    inline_images: &[(Attachment, Vec<u8>)],
 ) -> (crate::state::Body, usize, Vec<BlockedImage>) {
-    let parsed = pm_sync::parse::body(raw);
     let (html, blocked_images, blocked_trackers, blocked_info) = match &parsed.html {
         Some(h) => {
-            let resolved = pm_sync::parse::resolve_cid_images(h, mime_parts);
+            let resolved = pm_sync::parse::resolve_cid_images(h, inline_images);
             let opts = if allow_remote { pm_render::Options::allow_remote() } else { pm_render::Options::default() };
             let s = pm_render::sanitize(&resolved, opts);
             // The fragment: the reader wraps it per theme (and remote-image policy) when it loads.
@@ -745,65 +974,343 @@ pub fn render_body_for_reader(
         }
         None => (None, 0, 0, Vec::new()),
     };
-    let body = crate::state::Body { id: Some(id.clone()), html, text: Some(parsed.text), blocked_images, earlier: Vec::new() };
+    let body = crate::state::Body { id: Some(id.clone()), html, text: Some(parsed.text.clone()), blocked_images, earlier: Vec::new() };
     (body, blocked_trackers, blocked_info)
 }
 
+/// Renders a raw message source into [`crate::state::Body`] plus tracker/blocked-image telemetry.
+pub fn render_body_for_reader(
+    id: &MessageId,
+    raw: &[u8],
+    allow_remote: bool,
+    mime_parts: &[(Attachment, Vec<u8>)],
+) -> (crate::state::Body, usize, Vec<BlockedImage>) {
+    let parsed = pm_sync::parse::body(raw);
+    render_parsed_body_for_reader(id, &parsed, allow_remote, mime_parts)
+}
+
+/// Builds a [`CachedParsedBody`] from a single already-parsed [`pm_sync::parse::FullMessage`].
+///
+/// Runs HTML sanitization, inline CID resolution, earlier-message partitioning, and bounce
+/// detection without touching file attachment payloads or writing any temp files.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_parsed_body_from_full(
+    item: &pm_store::ListItem,
+    raw: &[u8],
+    full: pm_sync::parse::FullMessage,
+    allow_remote: bool,
+    merged_cross_account: bool,
+    mut store_attachments: Vec<Attachment>,
+    mut store_auth: Option<String>,
+    raw_earlier: Vec<MessageMeta>,
+    merged_timeline: Vec<pm_store::ThreadMessage>,
+    own_emails: &[String],
+    now_ts: i64,
+    offset: time::UtcOffset,
+    known_contacts: impl FnOnce() -> Vec<String>,
+) -> CachedParsedBody {
+    let partitioned = partition_earlier_messages(raw_earlier, own_emails, now_ts, offset);
+    if store_attachments.is_empty() && !full.attachments.is_empty() {
+        store_attachments = full.attachments.clone();
+    }
+    if store_auth.is_none() {
+        store_auth = full.headers.auth_results.clone();
+    }
+    let auth = store_auth.as_deref().map(AuthResults::parse).filter(|a| !a.is_empty());
+    let (mut body, blocked_trackers, blocked_image_info) =
+        render_parsed_body_for_reader(&item.meta.id, &full.body, allow_remote, &full.inline_images);
+    body.earlier = partitioned.visible;
+
+    let bounce = pm_sync::dsn::parse_bounce_from_full(raw, &full).map(|report| {
+        let known = known_contacts();
+        let suggested = pm_sync::dsn::suggest_contact(&report.recipient, &known);
+        let subj = report.original_subject.as_deref().unwrap_or("Original message");
+        let via = report.original_from.as_deref().unwrap_or("");
+        let thread_meta = if via.is_empty() { subj.to_owned() } else { format!("{subj} · via {via}") };
+        crate::system::BounceCard { message_id: item.meta.id.clone(), report, suggested, thread_meta, show_raw: false }
+    });
+
+    let unsubscribe = Some(crate::unsubscribe::parse_headers(raw));
+
+    CachedParsedBody {
+        id: item.meta.id.clone(),
+        allow_remote,
+        thread_count: item.thread_count,
+        merged_cross_account,
+        body,
+        collapse_gap: partitioned.gap,
+        merged_timeline,
+        attachments: store_attachments,
+        auth,
+        invite: full.invite,
+        blocked_trackers,
+        blocked_image_info,
+        bounce,
+        unsubscribe,
+    }
+}
+
+/// Parses `raw` once with [`pm_sync::parse::parse_for_reader`] and builds a [`CachedParsedBody`].
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_parsed_body(
+    item: &pm_store::ListItem,
+    raw: &[u8],
+    allow_remote: bool,
+    merged_cross_account: bool,
+    store_attachments: Vec<Attachment>,
+    store_auth: Option<String>,
+    raw_earlier: Vec<MessageMeta>,
+    merged_timeline: Vec<pm_store::ThreadMessage>,
+    own_emails: &[String],
+    now_ts: i64,
+    offset: time::UtcOffset,
+    known_contacts: impl FnOnce() -> Vec<String>,
+) -> CachedParsedBody {
+    let full = pm_sync::parse::parse_for_reader(&item.meta.id, raw);
+    prepare_parsed_body_from_full(
+        item,
+        raw,
+        full,
+        allow_remote,
+        merged_cross_account,
+        store_attachments,
+        store_auth,
+        raw_earlier,
+        merged_timeline,
+        own_emails,
+        now_ts,
+        offset,
+        known_contacts,
+    )
+}
+
+/// Checks whether `from_email` (exact address or its domain) matches `allowlist`.
+pub fn allowlist_allows(allowlist: &HashSet<String>, from_email: &str) -> bool {
+    let addr = from_email.trim().to_ascii_lowercase();
+    let domain = addr.rsplit_once('@').map(|(_, d)| d).unwrap_or("");
+    allowlist.contains(&addr) || (!domain.is_empty() && allowlist.contains(domain))
+}
+
+/// Loads one attachment's raw decoded bytes from the local store: checks `attachments.cache_path`
+/// first, then falls back to decoding just that part from the cached raw `.eml.pmv` body.
+pub fn load_attachment_bytes_from_store(store: &pm_store::Store, msg_id: &MessageId, att: &Attachment) -> Option<Vec<u8>> {
+    if let Ok(Some(bytes)) = store.attachment_bytes(msg_id, &att.id) {
+        return Some(bytes);
+    }
+    let raw = store.body(msg_id).ok().flatten()?;
+    pm_sync::parse::attachment_bytes(msg_id, &raw, att)
+}
+
 impl crate::state::AppState {
-    /// Populates `self.body` and `self.reader` for `item` from `store` and optional raw RFC 5322 bytes.
-    /// Used by synchronous unit tests and sample fixtures; live UI reads run via [`PreparedReaderBody`].
-    pub fn sync_reader_for_store(&mut self, store: &pm_store::Store, item: &pm_store::ListItem, raw: Option<&[u8]>) {
-        let own_emails: Vec<String> =
-            self.accounts.iter().flat_map(|a| std::iter::once(a.email.clone()).chain(a.aliases.iter().cloned())).collect();
-        let now_ts = self.now_secs();
-        let offset = if self.clock_now.is_some() || self.sample { time::UtcOffset::UTC } else { crate::snooze::local_offset() };
-        let prepared = crate::store_service::PreparedReaderBody::load(
-            store,
-            item,
-            Some(raw.map(|b| b.to_vec())),
-            &own_emails,
-            now_ts,
-            offset,
-            &self.reader.remote_images_loaded,
-            false,
-        );
-        self.apply_prepared_reader_body(prepared, false);
+    fn own_emails_for_reader(&self, item: &pm_store::ListItem) -> Vec<String> {
+        self.accounts
+            .iter()
+            .flat_map(|a| std::iter::once(a.email.clone()).chain(a.aliases.iter().cloned()))
+            .chain(std::iter::once(item.account_email.clone()))
+            .collect()
     }
 
-    /// Applies an off-thread [`PreparedReaderBody`] onto `AppState` with zero SQL on the UI thread.
-    pub fn apply_prepared_reader_body(&mut self, prepared: crate::store_service::PreparedReaderBody, update_system_state: bool) {
+    fn reader_offset(&self) -> time::UtcOffset {
+        if self.clock_now.is_some() || self.sample { time::UtcOffset::UTC } else { crate::snooze::local_offset() }
+    }
+
+    /// Applies an already-parsed [`CachedParsedBody`] onto the active reading pane on the main
+    /// thread without touching SQLite, disk I/O, MIME parsing, or attachment temp files.
+    pub(crate) fn apply_cached_parsed_body(&mut self, item: &pm_store::ListItem, prepared: CachedParsedBody) {
+        self.apply_cached_parsed_body_with_sys(item, prepared, true);
+    }
+
+    fn apply_cached_parsed_body_with_sys(&mut self, item: &pm_store::ListItem, prepared: CachedParsedBody, update_system_state: bool) {
         self.reader.reset_for_message();
-        self.reader.remote_image_allowlist = prepared.remote_image_allowlist;
+        self.reader.loading_sig = None;
+        self.reader.loaded_sig = Some((prepared.id.clone(), prepared.allow_remote, prepared.thread_count, prepared.merged_cross_account));
+        self.reader.collapse_gap = prepared.collapse_gap;
+        self.reader.attachments = prepared.attachments;
+        self.reader.auth = prepared.auth;
+        self.reader.invite = prepared.invite;
+        self.reader.blocked_trackers = prepared.blocked_trackers;
+        self.reader.blocked_image_info = prepared.blocked_image_info;
+        self.reader.cached_unsubscribe = prepared.unsubscribe.map(|u| (prepared.id.clone(), u));
+        self.body = prepared.body;
+        if update_system_state {
+            self.inbox.merged_timeline = prepared.merged_timeline;
+            self.inbox.merged_reply_account = Some(item.meta.account.clone());
+            self.sys.finish_body_load();
+            self.sys.bounce = prepared.bounce;
+            self.request_ai_summary_for_selected();
+        }
+        self.apply_ai_summary_collapse_default(item);
+        self.schedule_land_on_open();
+    }
+
+    /// Applies an off-thread [`PreparedReaderBody`] onto `AppState` with zero SQL on the UI thread,
+    /// populating the 20-body LRU and never eagerly loading attachment payloads or temp files.
+    pub fn apply_prepared_reader_body(&mut self, prepared: crate::store_service::PreparedReaderBody, update_system_state: bool) {
+        self.reader.remote_image_allowlist = prepared.remote_image_allowlist.clone();
+        if prepared.raw_present {
+            let item = prepared.item.clone();
+            let Some(cached) = prepared.into_cached() else { return };
+            if update_system_state {
+                let matches_policy = self.selected_item().is_some_and(|it| {
+                    if it.meta.id != cached.id {
+                        return false;
+                    }
+                    let from_email = it.meta.from.as_ref().map(|f| f.email.as_str()).unwrap_or("");
+                    let want_allow_remote = self.reader.remote_images_allowed_for(&it.meta.id, from_email);
+                    let want_merged = self.inbox.merged_mode
+                        && self.inbox.merged_info.get(&it.meta.id).is_some_and(pm_store::MergedConversation::is_cross_account);
+                    cached.allow_remote == want_allow_remote
+                        && cached.thread_count == it.thread_count
+                        && cached.merged_cross_account == want_merged
+                });
+                if matches_policy {
+                    self.reader.body_cache.insert(cached.clone());
+                    self.apply_cached_parsed_body(&item, cached);
+                } else if !self.reader.body_cache.contains(&cached.id) {
+                    self.reader.body_cache.insert(cached);
+                }
+            } else {
+                self.reader.body_cache.insert(cached.clone());
+                self.apply_cached_parsed_body_with_sys(&item, cached, false);
+            }
+            return;
+        }
+
+        self.reader.reset_for_message();
+        self.reader.loading_sig = None;
         self.reader.collapse_gap = prepared.collapse_gap;
         self.reader.invite = prepared.invite;
-        for (att, bytes) in prepared.attachment_bytes {
-            self.cache_attachment_bytes(&prepared.item.meta.id, &att, bytes);
-        }
         self.reader.attachments = prepared.attachments;
         self.reader.auth = prepared.auth;
         self.reader.blocked_trackers = prepared.blocked_trackers;
         self.reader.blocked_image_info = prepared.blocked_image_info;
         self.reader.cached_unsubscribe = prepared.unsubscribe.map(|u| (prepared.item.meta.id.clone(), u));
         self.body = prepared.body;
-        if !prepared.raw_present
-            && let Some(account) = self.account(&prepared.item.meta.account).cloned()
-        {
+        if let Some(account) = self.account(&prepared.item.meta.account).cloned() {
             crate::worker::load_body(account, prepared.item.meta.clone());
         }
         if update_system_state {
             self.inbox.merged_timeline = prepared.merged_timeline;
             self.inbox.merged_reply_account = Some(prepared.item.meta.account.clone());
-            if prepared.raw_present {
-                self.sys.finish_body_load();
-                self.sys.bounce = prepared.bounce;
-                self.request_ai_summary_for_selected();
-            } else {
-                self.sys.begin_body_load();
-                self.sys.bounce = None;
-            }
+            self.sys.begin_body_load();
+            self.sys.bounce = None;
         }
         self.apply_ai_summary_collapse_default(&prepared.item);
         self.schedule_land_on_open();
+    }
+
+    /// Applies an externally prepared [`CachedParsedBody`] with monotonic sequence gating (used by
+    /// unit tests and direct off-thread body delivery).
+    pub fn apply_prepared_body(&mut self, seq: u64, prepared: CachedParsedBody, allowlist: Option<HashSet<String>>) {
+        if let Some(list) = allowlist {
+            self.reader.remote_image_allowlist = list;
+        }
+        let selected = self.selected_item().cloned();
+        let matches_selected = selected.as_ref().is_some_and(|it| it.meta.id == prepared.id);
+        let matches_policy = selected.as_ref().is_some_and(|it| {
+            let from_email = it.meta.from.as_ref().map(|f| f.email.as_str()).unwrap_or("");
+            let want_allow_remote = self.reader.remote_images_allowed_for(&it.meta.id, from_email);
+            let want_merged = self.inbox.merged_mode
+                && self.inbox.merged_info.get(&it.meta.id).is_some_and(pm_store::MergedConversation::is_cross_account);
+            prepared.allow_remote == want_allow_remote
+                && prepared.thread_count == it.thread_count
+                && prepared.merged_cross_account == want_merged
+        });
+        let body_missing_for_selected = self.body.id.as_ref() != Some(&prepared.id) || self.body.text.is_none();
+        let current_seq = seq == 0 || seq == self.reader.load_seq || (body_missing_for_selected && matches_policy);
+        if matches_selected && current_seq && (seq == 0 || matches_policy) {
+            self.reader.body_cache.insert(prepared.clone());
+            if let Some(item) = selected {
+                self.apply_cached_parsed_body(&item, prepared);
+            }
+        } else if seq == 0 || seq >= self.reader.load_seq || !self.reader.body_cache.contains(&prepared.id) {
+            self.reader.body_cache.insert(prepared);
+        }
+    }
+
+    /// Clears the in-flight reader load marker if a worker body load fails.
+    pub fn body_load_failed(&mut self, seq: u64, id: &MessageId) {
+        if self.reader.load_seq == seq && self.reader.loading_sig.as_ref().is_some_and(|sig| &sig.0 == id) {
+            self.reader.loading_sig = None;
+        }
+    }
+
+    /// Serves the selected message from the 20-body LRU when warm (< 0.1 ms, zero SQL), or
+    /// dispatches a single-pass off-thread load through the long-lived store service.
+    pub fn request_selected_body(&mut self) {
+        if self.sample {
+            return;
+        }
+        let Some(item) = self.selected_item().cloned() else {
+            self.body = crate::state::Body::default();
+            self.reader.reset_for_message();
+            self.reader.loading_sig = None;
+            self.inbox.merged_timeline.clear();
+            self.sys.finish_body_load();
+            self.sys.bounce = None;
+            return;
+        };
+        let from_email = item.meta.from.as_ref().map(|f| f.email.as_str()).unwrap_or("");
+        let allow_remote = self.reader.remote_images_allowed_for(&item.meta.id, from_email);
+        let merged_cross_account =
+            self.inbox.merged_mode && self.inbox.merged_info.get(&item.meta.id).is_some_and(pm_store::MergedConversation::is_cross_account);
+
+        let want_sig = (item.meta.id.clone(), allow_remote, item.thread_count, merged_cross_account);
+
+        // Already displayed with the exact same policy, thread size, and merged-timeline mode.
+        if self.reader.loaded_sig.as_ref() == Some(&want_sig) && self.body.id.as_ref() == Some(&item.meta.id) {
+            return;
+        }
+        // Already being loaded off-thread with the same policy, thread size, and merged mode.
+        if self.reader.loading_sig.as_ref() == Some(&want_sig) {
+            return;
+        }
+
+        // Fast path: 20-message parsed and sanitized body LRU hit (< 0.1 ms on main thread).
+        if let Some(cached) = self.reader.body_cache.get(&item.meta.id, allow_remote, item.thread_count, merged_cross_account) {
+            self.apply_cached_parsed_body(&item, cached);
+            return;
+        }
+
+        // Cache miss: load and parse off-thread via the long-lived store service (zero UI-thread SQL).
+        self.reader.load_seq = self.reader.load_seq.saturating_add(1);
+        self.reader.loaded_sig = None;
+        self.reader.loading_sig = Some(want_sig);
+        self.request_body_snapshot(item.meta.id);
+    }
+
+    /// Populates `self.body` and `self.reader` for `item` from `store` and optional raw RFC 5322 bytes.
+    ///
+    /// Used by synchronous unit tests and headless real-store scenes; live UI reads run off-thread
+    /// via `StoreService` + [`PreparedReaderBody`].
+    pub fn sync_reader_for_store(&mut self, store: &pm_store::Store, item: &pm_store::ListItem, raw: Option<&[u8]>) {
+        self.reader.remote_image_allowlist = store.remote_image_allowlist().unwrap_or_default().into_iter().collect();
+        let from_email = item.meta.from.as_ref().map(|f| f.email.as_str()).unwrap_or("");
+        let allow_remote = self.reader.remote_images_allowed_for(&item.meta.id, from_email);
+        let merged_cross_account =
+            self.inbox.merged_mode && self.inbox.merged_info.get(&item.meta.id).is_some_and(pm_store::MergedConversation::is_cross_account);
+
+        if raw.is_some()
+            && let Some(cached) = self.reader.body_cache.get(&item.meta.id, allow_remote, item.thread_count, merged_cross_account)
+        {
+            self.apply_cached_parsed_body_with_sys(item, cached, false);
+            return;
+        }
+
+        let own_emails = self.own_emails_for_reader(item);
+        let now_ts = self.now_secs();
+        let offset = self.reader_offset();
+        let prepared = crate::store_service::PreparedReaderBody::load(
+            store,
+            item,
+            Some(raw.map(<[u8]>::to_vec)),
+            &own_emails,
+            now_ts,
+            offset,
+            &self.reader.remote_images_loaded,
+            merged_cross_account,
+        );
+        self.apply_prepared_reader_body(prepared, false);
     }
 
     /// Returns every earlier message in the open thread in chronological order (merging visible
@@ -935,13 +1442,40 @@ impl crate::state::AppState {
         self.reader.user_scrolled.store(true, Ordering::Relaxed);
     }
 
-    fn cache_attachment_bytes(&mut self, msg_id: &MessageId, att: &Attachment, bytes: Vec<u8>) {
+    fn cache_attachment_bytes(&mut self, msg_id: &MessageId, att: &Attachment, bytes: Arc<[u8]>) -> Arc<[u8]> {
         let key = (msg_id.clone(), att.id.clone());
-        #[cfg(target_os = "macos")]
-        if let Ok(path) = crate::macos::quicklook::materialize_temp(msg_id.as_str(), &att.id, &att.safe_filename(), &bytes) {
-            self.reader.cached_att_paths.insert(key.clone(), path);
+        self.reader.cached_att_bytes.insert(key, Arc::clone(&bytes));
+        bytes
+    }
+
+    /// Resolves an attachment's decoded bytes from the 64 MiB LRU (zero SQL on main thread, never
+    /// writing a temp file). Returns `None` when an off-thread store decode or network fetch is needed.
+    pub fn resolve_attachment_bytes(&mut self, att: &Attachment) -> Option<Arc<[u8]>> {
+        let key = (att.message.clone(), att.id.clone());
+        if let Some(bytes) = self.reader.cached_att_bytes.get(&key) {
+            return Some(bytes);
         }
-        self.reader.cached_att_bytes.insert(key, bytes);
+        if self.sample {
+            let sample = format!("Sample attachment: {} ({})\n", att.filename, pm_core::format_size(att.size)).into_bytes();
+            return Some(Arc::from(sample));
+        }
+        None
+    }
+
+    /// Materializes a restrictive temp file for `att` lazily on Quick Look, Open in Preview,
+    /// or Share. Never called on message selection.
+    #[cfg(target_os = "macos")]
+    fn materialize_attachment_temp(&mut self, att: &Attachment) -> Option<PathBuf> {
+        let key = (att.message.clone(), att.id.clone());
+        if let Some(existing) = self.reader.cached_att_paths.get(&key)
+            && existing.exists()
+        {
+            return Some(existing.clone());
+        }
+        let bytes = self.resolve_attachment_bytes(att)?;
+        let path = crate::macos::quicklook::materialize_temp(att.message.as_str(), &att.id, &att.safe_filename(), &bytes).ok()?;
+        self.reader.cached_att_paths.insert(key, path.clone());
+        Some(path)
     }
 
     /// Expands or collapses one earlier message in the selected thread.
@@ -951,6 +1485,12 @@ impl crate::state::AppState {
         }
         self.reader.expanded_earlier.insert(id.clone());
         if self.reader.expanded_bodies.contains_key(id) {
+            return;
+        }
+        if let Some(cached_text) = self.reader.body_cache.peek_text(id)
+            && !cached_text.trim().is_empty()
+        {
+            self.reader.expanded_bodies.insert(id.clone(), cached_text.to_owned());
             return;
         }
         let fallback = self
@@ -1051,8 +1591,11 @@ impl crate::state::AppState {
             }
             return;
         }
-        if let Some(svc) = self.store_service() {
-            svc.request_rerender_html(item.meta.id.clone(), true);
+        self.reader.body_cache.remove(&item.meta.id);
+        self.reader.loaded_sig = None;
+        self.reader.loading_sig = None;
+        if self.store_service().is_some() {
+            self.request_selected_body();
         }
     }
 
@@ -1115,7 +1658,7 @@ impl crate::state::AppState {
             return;
         }
         let key = (att.message.clone(), att.id.clone());
-        if self.reader.cached_att_bytes.contains_key(&key) || self.reader.loading_attachments.contains(&att.id) {
+        if self.reader.cached_att_bytes.touch(&key) || self.reader.loading_attachments.contains(&att.id) {
             return;
         }
         let Some(item) = self.selected_item().cloned() else { return };
@@ -1128,31 +1671,91 @@ impl crate::state::AppState {
         }
     }
 
-    /// Called by the worker once an attachment's bytes are fetched and sealed in the store.
-    pub fn attachment_loaded(&mut self, msg_id: &MessageId, att_id: &str, bytes: Vec<u8>) {
+    /// Called by the store service or worker once an attachment's bytes are decoded or fetched.
+    pub fn attachment_loaded(&mut self, msg_id: &MessageId, att_id: &str, bytes: Arc<[u8]>) {
         self.reader.loading_attachments.remove(att_id);
         if let Some(att) = self.reader.attachments.iter().find(|a| &a.message == msg_id && a.id == att_id).cloned() {
             self.cache_attachment_bytes(msg_id, &att, bytes);
         }
     }
 
-    /// Opens the native macOS `QLPreviewPanel` for the currently cached attachments at `idx`.
+    /// Resumes any Preview, Quick Look, Save, or Share action that was waiting for `att_id` to
+    /// finish decoding off-thread into the 64 MiB LRU.
+    pub fn complete_pending_attachment_action(&mut self, msg_id: &MessageId, att_id: &str, tx: &mut rune::Tx) {
+        let matches = matches!(
+            &self.reader.pending_att_action,
+            Some(
+                PendingAttachmentAction::Preview { msg_id: m, att_id: a, .. }
+                    | PendingAttachmentAction::QuickLook { msg_id: m, att_id: a, .. }
+                    | PendingAttachmentAction::Save { msg_id: m, att_id: a, .. }
+                    | PendingAttachmentAction::Share { msg_id: m, att_id: a, .. }
+            ) if m == msg_id && a == att_id
+        );
+        if !matches {
+            return;
+        }
+        let Some(action) = self.reader.pending_att_action.take() else { return };
+        if self.selected_item().is_none_or(|it| &it.meta.id != msg_id) {
+            return;
+        }
+        match action {
+            PendingAttachmentAction::Preview { idx, .. } => self.open_attachment_in_preview(idx),
+            PendingAttachmentAction::QuickLook { idx, .. } => self.open_native_quick_look(idx),
+            PendingAttachmentAction::Save { idx, .. } => self.save_attachment(idx, tx),
+            PendingAttachmentAction::Share { idx, anchor, .. } => self.share_attachment(idx, &anchor, tx),
+        }
+    }
+
+    /// Clears the loading marker when a background attachment fetch fails.
+    pub fn attachment_load_failed(&mut self, att_id: &str) {
+        self.reader.loading_attachments.remove(att_id);
+        let clear_pending = matches!(
+            &self.reader.pending_att_action,
+            Some(
+                PendingAttachmentAction::Preview { att_id: a, .. }
+                    | PendingAttachmentAction::QuickLook { att_id: a, .. }
+                    | PendingAttachmentAction::Save { att_id: a, .. }
+                    | PendingAttachmentAction::Share { att_id: a, .. }
+            ) if a == att_id
+        );
+        if clear_pending {
+            self.reader.pending_att_action = None;
+        }
+    }
+
+    /// Opens the native macOS `QLPreviewPanel` for the selected message's attachments at `idx`,
+    /// materializing temp files lazily on demand.
     pub fn open_native_quick_look(&mut self, idx: usize) {
         let files: Vec<Attachment> = self.reader.file_attachments().into_iter().cloned().collect();
         if files.is_empty() {
             return;
         }
         let idx = idx.min(files.len() - 1);
-        let paths: Vec<PathBuf> =
-            files.iter().filter_map(|a| self.reader.cached_att_paths.get(&(a.message.clone(), a.id.clone())).cloned()).collect();
         #[cfg(target_os = "macos")]
-        if !paths.is_empty() && crate::macos::quicklook::show(&paths, idx) {
-            return;
+        {
+            let mut paths = Vec::new();
+            let mut target_pos = 0usize;
+            for (i, att) in files.iter().enumerate() {
+                if let Some(p) = self.materialize_attachment_temp(att) {
+                    if i == idx {
+                        target_pos = paths.len();
+                    }
+                    paths.push(p);
+                }
+            }
+            if !paths.is_empty() && crate::macos::quicklook::show(&paths, target_pos) {
+                return;
+            }
+            if let Some(att) = files.get(idx) {
+                self.reader.pending_att_action =
+                    Some(PendingAttachmentAction::QuickLook { msg_id: att.message.clone(), att_id: att.id.clone(), idx });
+            }
         }
         self.open_quick_look(idx);
     }
 
-    /// Opens attachment `idx` in macOS Preview (or its default handler via NSWorkspace).
+    /// Opens attachment `idx` in macOS Preview (or its default handler via NSWorkspace),
+    /// materializing its temp file lazily on demand.
     pub fn open_attachment_in_preview(&mut self, idx: usize) {
         let files: Vec<Attachment> = self.reader.file_attachments().into_iter().cloned().collect();
         let Some(att) = files.get(idx).cloned() else { return };
@@ -1160,22 +1763,48 @@ impl crate::state::AppState {
             self.notice = Some((format!("Opened {} in Preview", att.filename), false));
             return;
         }
-        self.ensure_attachment_cached(&att);
         #[cfg(target_os = "macos")]
-        if let Some(path) = self.reader.cached_att_paths.get(&(att.message.clone(), att.id.clone()))
-            && crate::macos::quicklook::open_file(path)
+        if let Some(path) = self.materialize_attachment_temp(&att)
+            && crate::macos::quicklook::open_file(&path)
         {
             self.notice = Some((format!("Opened {}", att.filename), false));
             return;
         }
+        self.reader.pending_att_action =
+            Some(PendingAttachmentAction::Preview { msg_id: att.message.clone(), att_id: att.id.clone(), idx });
+        self.ensure_attachment_cached(&att);
         self.notice = Some((format!("Fetching {}…", att.filename), false));
     }
 
-    /// Builds a [`rune::DragItem`] for Finder drag-out from a cached/materialized attachment tile.
+    /// Builds a [`rune::DragItem`] for Finder drag-out, materializing the temp file lazily only
+    /// when the user actually starts dragging the attachment tile (zero SQL on the main thread).
     pub fn drag_out_attachment(&self, msg_id: &MessageId, att_id: &str) -> Option<rune::DragItem> {
-        let path = self.reader.cached_att_paths.get(&(msg_id.clone(), att_id.to_owned()))?;
-        if path.exists() {
+        let key = (msg_id.clone(), att_id.to_owned());
+        if let Some(path) = self.reader.cached_att_paths.get(&key)
+            && path.exists()
+        {
             return Some(rune::DragItem::new().file(path.clone()));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let att = self.reader.attachments.iter().find(|a| &a.message == msg_id && a.id == att_id)?;
+            let safe_name = att.safe_filename();
+            let deterministic = crate::macos::quicklook::temp_path(msg_id.as_str(), att_id, &safe_name);
+            if deterministic.exists() {
+                return Some(rune::DragItem::new().file(deterministic));
+            }
+            let bytes: Option<Arc<[u8]>> = self.reader.cached_att_bytes.peek(&key).or_else(|| {
+                if self.sample {
+                    let s = format!("Sample attachment: {} ({})\n", att.filename, pm_core::format_size(att.size)).into_bytes();
+                    Some(Arc::from(s))
+                } else {
+                    None
+                }
+            });
+            let bytes = bytes?;
+            if let Ok(path) = crate::macos::quicklook::materialize_temp(msg_id.as_str(), att_id, &safe_name, &bytes) {
+                return Some(rune::DragItem::new().file(path));
+            }
         }
         None
     }
@@ -1184,19 +1813,13 @@ impl crate::state::AppState {
     pub fn save_attachment(&mut self, idx: usize, tx: &mut rune::Tx) {
         let files: Vec<Attachment> = self.reader.file_attachments().into_iter().cloned().collect();
         let Some(att) = files.get(idx).cloned() else { return };
-        let key = (att.message.clone(), att.id.clone());
-        let bytes = self.reader.cached_att_bytes.get(&key).cloned().unwrap_or_else(|| {
-            if self.sample {
-                format!("Sample attachment: {} ({})\n", att.filename, pm_core::format_size(att.size)).into_bytes()
-            } else {
-                Vec::new()
-            }
-        });
-        if bytes.is_empty() && !self.sample {
+        let Some(bytes) = self.resolve_attachment_bytes(&att) else {
+            self.reader.pending_att_action =
+                Some(PendingAttachmentAction::Save { msg_id: att.message.clone(), att_id: att.id.clone(), idx });
             self.ensure_attachment_cached(&att);
-            self.notice = Some((format!("Fetching {}… try Download again in a moment", att.filename), false));
+            self.notice = Some((format!("Fetching {}…", att.filename), false));
             return;
-        }
+        };
         let name = att.safe_filename();
         let opts = rune::FileDialogOptions {
             title: "Save attachment".into(),
@@ -1204,7 +1827,7 @@ impl crate::state::AppState {
             ..rune::FileDialogOptions::default()
         };
         tx.save_file(opts, move |s: &mut crate::state::AppState, res, _| match res {
-            Ok(Some(path)) => match std::fs::write(&path, &bytes) {
+            Ok(Some(path)) => match std::fs::write(&path, &*bytes) {
                 Ok(()) => s.notice = Some((format!("Saved {name}"), false)),
                 Err(e) => s.notice = Some((format!("Couldn't save {name}: {e}"), true)),
             },
@@ -1221,14 +1844,8 @@ impl crate::state::AppState {
         }
         let mut payloads = Vec::new();
         for att in &files {
-            let key = (att.message.clone(), att.id.clone());
-            if let Some(b) = self.reader.cached_att_bytes.get(&key) {
-                payloads.push((att.safe_filename(), b.clone()));
-            } else if self.sample {
-                payloads.push((
-                    att.safe_filename(),
-                    format!("Sample attachment: {} ({})\n", att.filename, pm_core::format_size(att.size)).into_bytes(),
-                ));
+            if let Some(b) = self.resolve_attachment_bytes(att) {
+                payloads.push((att.safe_filename(), b));
             } else {
                 self.ensure_attachment_cached(att);
             }
@@ -1242,7 +1859,7 @@ impl crate::state::AppState {
             Ok(Some(dir)) => {
                 let mut saved = 0usize;
                 for (name, bytes) in &payloads {
-                    if std::fs::write(dir.join(name), bytes).is_ok() {
+                    if std::fs::write(dir.join(name), &**bytes).is_ok() {
                         saved += 1;
                     }
                 }
@@ -1253,21 +1870,22 @@ impl crate::state::AppState {
         });
     }
 
-    /// Opens the macOS Share sheet anchored to `anchor` for attachment `idx`.
+    /// Opens the macOS Share sheet anchored to `anchor` for attachment `idx`, materializing its
+    /// temp file lazily on demand.
     pub fn share_attachment(&mut self, idx: usize, anchor: &str, tx: &mut rune::Tx) {
         let files: Vec<Attachment> = self.reader.file_attachments().into_iter().cloned().collect();
         let Some(att) = files.get(idx).cloned() else { return };
-        let key = (att.message.clone(), att.id.clone());
-        let mut path = self.reader.cached_att_paths.get(&key).cloned();
         #[cfg(target_os = "macos")]
-        if path.is_none() && self.sample {
-            let bytes = format!("Sample attachment: {}\n", att.filename).into_bytes();
-            if let Ok(p) = crate::macos::quicklook::materialize_temp(att.message.as_str(), &att.id, &att.safe_filename(), &bytes) {
-                self.reader.cached_att_paths.insert(key, p.clone());
-                path = Some(p);
-            }
-        }
+        let path = self.materialize_attachment_temp(&att);
+        #[cfg(not(target_os = "macos"))]
+        let path: Option<PathBuf> = None;
         let Some(path) = path else {
+            self.reader.pending_att_action = Some(PendingAttachmentAction::Share {
+                msg_id: att.message.clone(),
+                att_id: att.id.clone(),
+                idx,
+                anchor: anchor.to_owned(),
+            });
             self.ensure_attachment_cached(&att);
             self.notice = Some((format!("Fetching {} to share…", att.filename), false));
             return;
@@ -1766,5 +2384,279 @@ mod tests {
         assert_eq!(p_lead.visible.len(), 3);
         assert_eq!(g_lead.count, 2);
         assert_eq!(g_lead.unread_count, 0);
+    }
+
+    fn mk_cached_body(id: &str, allow_remote: bool) -> CachedParsedBody {
+        CachedParsedBody {
+            id: MessageId::new(id),
+            allow_remote,
+            thread_count: 1,
+            merged_cross_account: false,
+            body: crate::state::Body {
+                id: Some(MessageId::new(id)),
+                html: Some(format!("<p>Body {id}</p>")),
+                text: Some(format!("Body {id}")),
+                blocked_images: usize::from(!allow_remote),
+                earlier: Vec::new(),
+            },
+            collapse_gap: None,
+            merged_timeline: Vec::new(),
+            attachments: Vec::new(),
+            auth: None,
+            invite: None,
+            blocked_trackers: 0,
+            blocked_image_info: Vec::new(),
+            bounce: None,
+            unsubscribe: None,
+        }
+    }
+
+    #[test]
+    fn parsed_body_cache_lru_caps_at_20_and_promotes_hits() {
+        let mut cache = ParsedBodyCache::default();
+        for i in 0..25 {
+            cache.insert(mk_cached_body(&format!("m-{i}"), false));
+        }
+        assert_eq!(cache.len(), PARSED_BODY_CACHE_CAP);
+        for i in 0..5 {
+            assert!(!cache.contains(&MessageId::new(format!("m-{i}"))));
+        }
+        for i in 5..25 {
+            assert!(cache.contains(&MessageId::new(format!("m-{i}"))));
+        }
+
+        // Access m-5 so it moves to MRU, then insert m-25: m-6 should evict while m-5 stays.
+        assert!(cache.get(&MessageId::new("m-5"), false, 1, false).is_some());
+        cache.insert(mk_cached_body("m-25", false));
+        assert!(cache.contains(&MessageId::new("m-5")));
+        assert!(!cache.contains(&MessageId::new("m-6")));
+
+        // Policy mismatch misses cleanly; reinserting replaces in place without growing len.
+        assert!(cache.get(&MessageId::new("m-5"), true, 1, false).is_none());
+        cache.insert(mk_cached_body("m-5", true));
+        assert_eq!(cache.len(), PARSED_BODY_CACHE_CAP);
+        assert!(cache.get(&MessageId::new("m-5"), true, 1, false).is_some());
+    }
+
+    #[test]
+    fn attachment_byte_cache_lru_caps_at_64_mb_across_50_messages() {
+        let mut cache = AttachmentByteCache::default();
+        let five_mb = 5 * 1024 * 1024;
+        for i in 0..50 {
+            let key = (MessageId::new(format!("msg-{i}")), "att-0".to_owned());
+            let bytes: Arc<[u8]> = Arc::from(vec![i as u8; five_mb].into_boxed_slice());
+            assert!(cache.insert(key, bytes));
+            assert!(cache.total_bytes() <= ATTACHMENT_CACHE_MAX_BYTES);
+        }
+        // 64 MiB / 5 MiB = 12 attachments = 60 MiB resident after viewing 50 messages.
+        assert_eq!(cache.len(), 12);
+        assert_eq!(cache.total_bytes(), 12 * five_mb);
+        assert!(cache.contains_key(&(MessageId::new("msg-49"), "att-0".into())));
+        assert!(cache.contains_key(&(MessageId::new("msg-38"), "att-0".into())));
+        assert!(!cache.contains_key(&(MessageId::new("msg-37"), "att-0".into())));
+
+        // Promote msg-38 via get, then insert one more 5 MiB attachment -> msg-39 evicts, msg-38 stays.
+        assert!(cache.get(&(MessageId::new("msg-38"), "att-0".into())).is_some());
+        let extra: Arc<[u8]> = Arc::from(vec![99u8; five_mb].into_boxed_slice());
+        assert!(cache.insert((MessageId::new("msg-50"), "att-0".into()), extra));
+        assert!(cache.contains_key(&(MessageId::new("msg-38"), "att-0".into())));
+        assert!(!cache.contains_key(&(MessageId::new("msg-39"), "att-0".into())));
+
+        // An attachment larger than the 64 MiB cap is rejected without evicting existing entries.
+        let huge: Arc<[u8]> = Arc::from(vec![1u8; ATTACHMENT_CACHE_MAX_BYTES + 1].into_boxed_slice());
+        let before = cache.len();
+        assert!(!cache.insert((MessageId::new("msg-huge"), "att-0".into()), huge));
+        assert_eq!(cache.len(), before);
+        assert!(cache.total_bytes() <= ATTACHMENT_CACHE_MAX_BYTES);
+    }
+
+    #[test]
+    fn selection_does_not_materialize_temp_files_or_preload_5mb_attachment_bytes() {
+        use base64::Engine as _;
+        use pm_core::{Account, AccountId, Address, Flags, Mailbox, MailboxId, MailboxRole, ProviderKind, ThreadId};
+
+        let uniq = pm_crypto::random_token(6).expect("token");
+        let dir = std::env::temp_dir().join(format!("penmail-w5-att-test-{uniq}"));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = Cleanup(dir.clone());
+
+        let mut store = pm_store::Store::open(&dir, pm_store::StoreKey::generate().expect("key")).expect("store");
+        let acc = Account {
+            id: AccountId::new("a1"),
+            provider: ProviderKind::Imap,
+            email: "alex@northwind.example".into(),
+            display_name: Some("Alex Rivera".into()),
+            color: 0,
+            imap: None,
+            aliases: Vec::new(),
+            parent: None,
+            send_mode: pm_core::SendMode::Unknown,
+        };
+        store.upsert_account(&acc).expect("acct");
+        let mb = Mailbox {
+            id: MailboxId::for_remote(&acc.id, "INBOX"),
+            account: acc.id.clone(),
+            remote_name: "INBOX".into(),
+            name: "Inbox".into(),
+            role: MailboxRole::Inbox,
+            uid_validity: Some(1),
+            unread: 1,
+            total: 1,
+        };
+        store.upsert_mailbox(&mb).expect("mb");
+
+        let payload = vec![b'%'; 5 * 1024 * 1024];
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&payload);
+        let raw = format!(
+            "From: Mira Santos <mira@lakeside.example>\r\n\
+To: Alex Rivera <alex@northwind.example>\r\n\
+Subject: Signed MSA\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=\"bnd5\"\r\n\
+\r\n\
+--bnd5\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+\r\n\
+Please find the signed MSA attached.\r\n\
+--bnd5\r\n\
+Content-Type: application/pdf; name=\"msa-5mb.pdf\"\r\n\
+Content-Disposition: attachment; filename=\"msa-5mb.pdf\"\r\n\
+Content-Transfer-Encoding: base64\r\n\
+\r\n\
+{b64}\r\n\
+--bnd5--\r\n"
+        );
+        let msg_id = MessageId::new(format!("w5-5mb-{uniq}"));
+        let mut meta = MessageMeta {
+            id: msg_id.clone(),
+            account: acc.id.clone(),
+            mailbox: mb.id.clone(),
+            uid: 1,
+            remote_id: None,
+            thread: ThreadId::new("t-5mb"),
+            message_id: Some("<msa-5mb@lakeside.example>".into()),
+            in_reply_to: None,
+            references: Vec::new(),
+            from: Some(Address::new(Some("Mira Santos"), "mira@lakeside.example")),
+            to: vec![Address::new(Some("Alex Rivera"), "alex@northwind.example")],
+            cc: Vec::new(),
+            subject: "Signed MSA".into(),
+            snippet: "Please find the signed MSA attached.".into(),
+            date: 1_796_395_260,
+            flags: Flags::default(),
+            size: raw.len() as u32,
+            has_attachments: true,
+        };
+        store.upsert_messages(std::slice::from_mut(&mut meta)).expect("upsert");
+        store.put_body(&msg_id, raw.as_bytes(), "Please find the signed MSA attached.").expect("put_body");
+
+        let mut s = crate::state::AppState::new();
+        s.accounts = vec![acc];
+        s.items = store.list(&pm_store::ListFilter::AllInboxes, 50).expect("list");
+        s.selected = Some(0);
+        let item = s.items[0].clone();
+
+        // Prepare off-thread style and apply on main thread.
+        let prepared = prepare_parsed_body(
+            &item,
+            raw.as_bytes(),
+            false,
+            false,
+            Vec::new(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            &["alex@northwind.example".into()],
+            1_796_395_260,
+            time::UtcOffset::UTC,
+            Vec::new,
+        );
+        let t0 = std::time::Instant::now();
+        s.apply_prepared_body(1, prepared, None);
+        let apply_elapsed = t0.elapsed();
+        assert!(apply_elapsed.as_millis() < 2, "applying prepared 5 MB attachment message took {apply_elapsed:?}");
+
+        // Attachment metadata is visible, but NO bytes are preloaded into RAM and NO temp file exists.
+        assert_eq!(s.reader.attachments.len(), 1);
+        let att = s.reader.attachments[0].clone();
+        assert_eq!(att.filename, "msa-5mb.pdf");
+        assert_eq!(att.size, payload.len() as u64);
+        assert!(s.reader.cached_att_bytes.is_empty());
+        assert!(s.reader.cached_att_paths.is_empty());
+        #[cfg(target_os = "macos")]
+        {
+            let expected_tmp = crate::macos::quicklook::temp_path(msg_id.as_str(), &att.id, &att.safe_filename());
+            assert!(!expected_tmp.exists(), "temp file must not exist on selection");
+
+            // Load into the 64 MiB LRU on demand (e.g. Quick Look / drag) and verify lazy temp creation.
+            let loaded = load_attachment_bytes_from_store(&store, &msg_id, &att).expect("extract from raw body");
+            assert_eq!(loaded.len(), payload.len());
+            s.cache_attachment_bytes(&msg_id, &att, Arc::from(loaded.into_boxed_slice()));
+            assert!(!expected_tmp.exists(), "caching bytes in LRU must not write a temp file");
+
+            let drag = s.drag_out_attachment(&msg_id, &att.id);
+            assert!(drag.is_some(), "drag_out_attachment materializes lazily");
+            assert!(expected_tmp.exists(), "temp file exists after drag");
+            let _ = std::fs::remove_file(&expected_tmp);
+            if let Some(parent) = expected_tmp.parent() {
+                let _ = std::fs::remove_dir(parent);
+            }
+        }
+    }
+
+    #[test]
+    fn stale_out_of_order_prepared_body_does_not_clobber_newer_policy_or_lru() {
+        use pm_core::{AccountId, Address, Flags, MailboxId, ThreadId};
+
+        let id = MessageId::new("m-race");
+        let item = pm_store::ListItem {
+            meta: MessageMeta {
+                id: id.clone(),
+                account: AccountId::new("a1"),
+                mailbox: MailboxId::new("a1/INBOX"),
+                uid: 1,
+                remote_id: None,
+                thread: ThreadId::new("t-race"),
+                message_id: None,
+                in_reply_to: None,
+                references: Vec::new(),
+                from: Some(Address::new(Some("Mira Santos"), "mira@lakeside.example")),
+                to: Vec::new(),
+                cc: Vec::new(),
+                subject: "Race".into(),
+                snippet: "Race".into(),
+                date: 1_796_395_260,
+                flags: Flags::default(),
+                size: 128,
+                has_attachments: false,
+            },
+            account_color: 0,
+            account_email: "alex@northwind.example".into(),
+            thread_count: 1,
+        };
+
+        let mut s = crate::state::AppState::new();
+        s.items = vec![item];
+        s.selected = Some(0);
+        // Simulate: seq 1 started with allow_remote=false, then user clicked "Load images" -> seq 2.
+        s.reader.remote_images_loaded.insert(id.clone());
+        s.reader.load_seq = 2;
+
+        // Seq 2 finishes first with remote images allowed.
+        s.apply_prepared_body(2, mk_cached_body("m-race", true), None);
+        assert_eq!(s.body.blocked_images, 0);
+        assert!(s.reader.body_cache.get(&id, true, 1, false).is_some());
+
+        // Stale seq 1 arrives late with allow_remote=false: must NOT overwrite UI or LRU.
+        s.apply_prepared_body(1, mk_cached_body("m-race", false), None);
+        assert_eq!(s.body.blocked_images, 0);
+        assert!(s.reader.body_cache.get(&id, true, 1, false).is_some());
+        assert!(s.reader.body_cache.get(&id, false, 1, false).is_none());
     }
 }

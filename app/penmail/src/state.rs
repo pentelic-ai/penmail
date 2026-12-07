@@ -1949,6 +1949,11 @@ impl AppState {
         self.request_snapshot_internal(scope, keep, ui_write_seq, false, None, false);
     }
 
+    pub(crate) fn request_body_snapshot(&mut self, msg_id: MessageId) {
+        let write_seq = self.store_service().map(|s| s.current_ui_write_seq()).unwrap_or(0);
+        self.request_snapshot_internal(crate::store_service::Scope::BODY, Some(msg_id), write_seq, false, None, true);
+    }
+
     fn request_snapshot_internal(
         &mut self,
         scope: crate::store_service::Scope,
@@ -2112,16 +2117,22 @@ impl AppState {
         if payload.clear_body && payload.body_for_write_seq >= current_write_seq && self.selected_item().is_none() {
             self.body = Body::default();
             self.reader.reset_for_message();
+            self.reader.loading_sig = None;
         } else if let Some(prepared) = payload.body
             && payload.body_for_write_seq >= current_write_seq
-            && self.selected_item().is_some_and(|it| it.meta.id == prepared.item.meta.id)
         {
-            self.apply_prepared_reader_body(prepared, true);
+            if self.selected_item().is_some_and(|it| it.meta.id == prepared.item.meta.id) {
+                self.apply_prepared_reader_body(prepared, true);
+            } else if let Some(cached) = prepared.into_cached()
+                && !self.reader.body_cache.contains(&cached.id)
+            {
+                self.reader.body_cache.insert(cached);
+            }
         } else if list_applied
             && let Some(cur) = self.selected_item()
             && self.body.id.as_ref() != Some(&cur.meta.id)
         {
-            self.request_snapshot(crate::store_service::Scope::BODY);
+            self.request_selected_body();
         }
         if self.phase == Phase::Inbox
             && !self.inbox.show_briefing
@@ -2193,10 +2204,12 @@ impl AppState {
     }
 
     pub fn body_loaded(&mut self, id: &MessageId) {
+        self.reader.body_cache.remove(id);
         if self.selected_item().is_some_and(|i| &i.meta.id == id) {
             self.body.id = None;
-            let write_seq = self.store_service().map(|s| s.current_ui_write_seq()).unwrap_or(0);
-            self.request_snapshot_internal(crate::store_service::Scope::BODY, Some(id.clone()), write_seq, false, None, true);
+            self.reader.loaded_sig = None;
+            self.reader.loading_sig = None;
+            self.request_selected_body();
         }
     }
 
@@ -2211,10 +2224,7 @@ impl AppState {
             self.schedule_land_on_open();
             return;
         }
-        if self.body.id.as_ref() == Some(&self.items[idx].meta.id) {
-            return;
-        }
-        self.request_snapshot(crate::store_service::Scope::BODY);
+        self.request_selected_body();
     }
 }
 

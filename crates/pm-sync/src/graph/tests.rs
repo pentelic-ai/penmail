@@ -1256,3 +1256,97 @@ async fn one_token_for_parent_and_children() {
     assert_eq!(t2.unwrap().as_str(), "eyJ0eXAi.fixture-access.sig");
     assert_eq!(token_hits.load(std::sync::atomic::Ordering::SeqCst), 1, "concurrent parent + 2 children must make exactly one /token POST");
 }
+
+#[tokio::test]
+async fn graph_fetch_raw_capped_rejects_oversized_and_accepts_within_cap() {
+    let (server, p, _) = setup().await;
+    let small_body = b"From: mira@lakeside.example\r\nSubject: Small\r\n\r\nHello within cap\r\n".to_vec();
+    let big_body = vec![b'A'; 300 * 1024];
+
+    Mock::given(method("GET"))
+        .and(path("/me/messages/m-small/$value"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(small_body.clone()))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/me/messages/m-big/$value"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(big_body.clone()))
+        .mount(&server)
+        .await;
+
+    let mk = |rid: &str| pm_core::MessageMeta {
+        id: pm_core::MessageId::new(format!("acc/{rid}")),
+        account: AccountId::new("acc"),
+        mailbox: pm_core::MailboxId::new("acc/AQMkAInbox"),
+        uid: 0,
+        remote_id: Some(rid.into()),
+        thread: pm_core::ThreadId::new(rid),
+        message_id: None,
+        in_reply_to: None,
+        references: vec![],
+        from: None,
+        to: vec![],
+        cc: vec![],
+        subject: rid.into(),
+        snippet: String::new(),
+        date: 1_796_395_260,
+        flags: pm_core::Flags::default(),
+        size: 0, // Graph deltas omit size
+        has_attachments: false,
+    };
+
+    let m_small = mk("m-small");
+    let m_big = mk("m-big");
+    let batch = p.fetch_raw_batch(&[m_small.clone(), m_big.clone()], 256 * 1024, 25 * 1024 * 1024).await;
+    assert_eq!(batch.fetched.len(), 1);
+    assert_eq!(batch.fetched[0].0, m_small.id);
+    assert_eq!(batch.fetched[0].1, small_body);
+    assert_eq!(batch.oversized.len(), 1);
+    assert_eq!(batch.oversized[0].0, m_big.id);
+    assert!(batch.oversized[0].1 >= 300 * 1024);
+}
+
+#[tokio::test]
+async fn shared_mailbox_fetch_raw_capped_uses_users_path_never_me() {
+    let (server, p, _) = setup().await;
+    let shared = p.for_mailbox("support@northwind.example").unwrap();
+    let raw = b"From: mira@lakeside.example\r\nSubject: Shared ticket\r\n\r\nHello shared\r\n".to_vec();
+
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::path_regex("^/me(/.*)?$"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("shared mailbox must never hit /me"))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/users/support%40northwind.example/messages/sh-1/$value"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(raw.clone()))
+        .mount(&server)
+        .await;
+
+    let meta = pm_core::MessageMeta {
+        id: pm_core::MessageId::new("c1/sh-1"),
+        account: AccountId::new("c1"),
+        mailbox: pm_core::MailboxId::new("c1/AQMkAInbox"),
+        uid: 0,
+        remote_id: Some("sh-1".into()),
+        thread: pm_core::ThreadId::new("sh-1"),
+        message_id: None,
+        in_reply_to: None,
+        references: vec![],
+        from: None,
+        to: vec![],
+        cc: vec![],
+        subject: "Shared ticket".into(),
+        snippet: String::new(),
+        date: 1_796_395_260,
+        flags: pm_core::Flags::default(),
+        size: 0,
+        has_attachments: false,
+    };
+    let batch = shared.fetch_raw_batch(std::slice::from_ref(&meta), 256 * 1024, 25 * 1024 * 1024).await;
+    assert!(!batch.stopped_early);
+    assert_eq!(batch.fetched.len(), 1);
+    assert_eq!(batch.fetched[0].0, meta.id);
+    assert_eq!(batch.fetched[0].1, raw);
+}

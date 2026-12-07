@@ -57,15 +57,27 @@ pub struct SystemPowerProbe;
 
 impl PowerProbe for SystemPowerProbe {
     fn snapshot(&self) -> PowerSnapshot {
-        #[cfg(target_os = "macos")]
-        {
-            mac::read_power_snapshot()
+        let mut snap = {
+            #[cfg(target_os = "macos")]
+            {
+                mac::read_power_snapshot()
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                PowerSnapshot::default()
+            }
+        };
+        if let Ok(v) = std::env::var("PENMAIL_LOW_POWER_MODE") {
+            snap.low_power = v == "1" || v.eq_ignore_ascii_case("true");
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            PowerSnapshot::default()
-        }
+        snap
     }
+}
+
+/// Pure policy helper: background body prefetch runs on any active network except while asleep or
+/// in Low Power Mode (which also covers serious/critical thermal state).
+pub const fn prefetch_allowed(online: bool, activity: Activity) -> bool {
+    online && !matches!(activity, Activity::Asleep | Activity::LowPower)
 }
 
 /// Pure cadence table (§6.1 of `instant/DESIGN.md`).
@@ -445,6 +457,18 @@ mod tests {
 
         assert_eq!(t.apply_power_event(PowerEvent::SessionInactive, ac), (Activity::Background { battery: false }, false));
         assert_eq!(t.apply_power_event(PowerEvent::SessionActive, ac), (Activity::Key, true));
+    }
+
+    #[test]
+    fn prefetch_policy_blocks_offline_asleep_and_low_power() {
+        assert!(prefetch_allowed(true, Activity::Key));
+        assert!(prefetch_allowed(true, Activity::Background { battery: false }));
+        assert!(prefetch_allowed(true, Activity::Background { battery: true }));
+        assert!(prefetch_allowed(true, Activity::Locked));
+        assert!(!prefetch_allowed(true, Activity::LowPower));
+        assert!(!prefetch_allowed(true, Activity::Asleep));
+        assert!(!prefetch_allowed(false, Activity::Key));
+        assert!(!prefetch_allowed(false, Activity::Background { battery: false }));
     }
 
     #[cfg(target_os = "macos")]

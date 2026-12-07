@@ -51,6 +51,7 @@ struct TestUiSink {
     errors: Mutex<Vec<String>>,
     error_kinds: Mutex<Vec<(pm_sync::ErrorKind, Option<u64>)>>,
     push_states: Mutex<std::collections::HashMap<AccountId, Option<pm_core::PushState>>>,
+    prefetch_saved_ids: Mutex<Vec<pm_core::MessageId>>,
     backfill_reloads: AtomicUsize,
 }
 
@@ -109,6 +110,10 @@ impl SyncUiSink for TestUiSink {
 
     fn set_push_state(&self, id: &AccountId, state: Option<pm_core::PushState>) {
         self.push_states.lock().unwrap().insert(id.clone(), state);
+    }
+
+    fn prefetch_saved(&self, saved_ids: Vec<pm_core::MessageId>) {
+        self.prefetch_saved_ids.lock().unwrap().extend(saved_ids);
     }
 }
 
@@ -499,6 +504,7 @@ async fn fresh_mail_graph() {
         shared_first_sync_sem: None,
         shared_backfill_sem: None,
         initial_stagger: Duration::ZERO,
+        prefetch_sem: None,
     };
     let gate = tokio::sync::Mutex::new(());
     let mut state = AccountLoopState { cached_mailboxes: open_store().unwrap().mailboxes(&account.id).unwrap(), ..Default::default() };
@@ -676,6 +682,7 @@ async fn fresh_mail_resend() {
         shared_first_sync_sem: None,
         shared_backfill_sem: None,
         initial_stagger: Duration::ZERO,
+        prefetch_sem: None,
     };
     let gate = tokio::sync::Mutex::new(());
     let mut state = AccountLoopState { cached_mailboxes: vec![inbox], ..Default::default() };
@@ -809,6 +816,7 @@ async fn key_cadence_graph() {
         shared_first_sync_sem: None,
         shared_backfill_sem: None,
         initial_stagger: Duration::ZERO,
+        prefetch_sem: None,
     };
 
     let task = tokio::spawn(run_account_loop(account, SyncReason::Background, env, ctrl.clone()));
@@ -890,6 +898,7 @@ async fn background_cadence_graph() {
         shared_first_sync_sem: None,
         shared_backfill_sem: None,
         initial_stagger: Duration::ZERO,
+        prefetch_sem: None,
     };
 
     let task = tokio::spawn(run_account_loop(account, SyncReason::Background, env, ctrl.clone()));
@@ -983,6 +992,7 @@ async fn focus_kick() {
         shared_first_sync_sem: None,
         shared_backfill_sem: None,
         initial_stagger: Duration::ZERO,
+        prefetch_sem: None,
     };
 
     let task = tokio::spawn(run_account_loop(account, SyncReason::Background, env, ctrl.clone()));
@@ -1045,6 +1055,7 @@ async fn wake_kick_imap() {
         shared_first_sync_sem: None,
         shared_backfill_sem: None,
         initial_stagger: Duration::ZERO,
+        prefetch_sem: None,
     };
 
     let task = tokio::spawn(run_account_loop(account, SyncReason::Initial, env, ctrl.clone()));
@@ -1098,6 +1109,7 @@ async fn path_change_kick() {
         shared_first_sync_sem: None,
         shared_backfill_sem: None,
         initial_stagger: Duration::ZERO,
+        prefetch_sem: None,
     };
 
     let task = tokio::spawn(run_account_loop(account, SyncReason::Initial, env, ctrl.clone()));
@@ -1255,6 +1267,7 @@ async fn resend_peek() {
         shared_first_sync_sem: None,
         shared_backfill_sem: None,
         initial_stagger: Duration::ZERO,
+        prefetch_sem: None,
     };
 
     let task = tokio::spawn(run_account_loop(account, SyncReason::Background, env, ctrl.clone()));
@@ -1440,6 +1453,7 @@ async fn graph_concurrency() {
         shared_first_sync_sem: None,
         shared_backfill_sem: None,
         initial_stagger: Duration::ZERO,
+        prefetch_sem: None,
     };
 
     let task = tokio::spawn(run_account_loop(account, SyncReason::Background, env, ctrl.clone()));
@@ -1538,6 +1552,7 @@ async fn token_reuse() {
         shared_first_sync_sem: None,
         shared_backfill_sem: None,
         initial_stagger: Duration::ZERO,
+        prefetch_sem: None,
     };
 
     let task = tokio::spawn(run_account_loop(account, SyncReason::Background, env, ctrl.clone()));
@@ -1765,6 +1780,7 @@ async fn idle_hour_https_budget_graph() {
         shared_first_sync_sem: None,
         shared_backfill_sem: None,
         initial_stagger: Duration::ZERO,
+        prefetch_sem: None,
     };
 
     let task = tokio::spawn(run_account_loop(account, SyncReason::Background, env, ctrl.clone()));
@@ -1951,6 +1967,7 @@ async fn shared_mailbox_runs_in_i1_loop_with_users_path_shared_token_and_fresh_m
         shared_first_sync_sem: Some(Arc::new(tokio::sync::Semaphore::new(2))),
         shared_backfill_sem: Some(Arc::new(tokio::sync::Semaphore::new(1))),
         initial_stagger: Duration::ZERO,
+        prefetch_sem: None,
     };
 
     let task = tokio::spawn(run_account_loop(child, SyncReason::Background, env, ctrl.clone()));
@@ -2077,6 +2094,7 @@ async fn shared_mailbox_403_records_no_access_never_pauses_parent_and_ignores_pa
         shared_first_sync_sem: None,
         shared_backfill_sem: None,
         initial_stagger: Duration::ZERO,
+        prefetch_sem: None,
     };
 
     let task = tokio::spawn(run_account_loop(child.clone(), SyncReason::Background, env, child_ctrl.clone()));
@@ -2250,6 +2268,7 @@ async fn shared_mailbox_loop_respects_four_concurrent_graph_cap() {
             shared_first_sync_sem: None,
             shared_backfill_sem: None,
             initial_stagger: Duration::ZERO,
+            prefetch_sem: None,
         };
         let ctrl = AccountControl::new();
         ctrls.push(ctrl.clone());
@@ -2401,6 +2420,7 @@ async fn doorbell_rings_on_exists() {
         shared_first_sync_sem: None,
         shared_backfill_sem: None,
         initial_stagger: Duration::ZERO,
+        prefetch_sem: None,
     };
 
     let task = tokio::spawn(run_account_loop(account.clone(), SyncReason::Background, env, ctrl.clone()));
@@ -2488,6 +2508,7 @@ async fn doorbell_ring_empty_delta_retries_once_after_2s() {
         shared_first_sync_sem: None,
         shared_backfill_sem: None,
         initial_stagger: Duration::ZERO,
+        prefetch_sem: None,
     };
 
     let task = tokio::spawn(run_account_loop(account.clone(), SyncReason::Background, env, ctrl.clone()));
@@ -2574,6 +2595,7 @@ async fn doorbell_bye_reconnect() {
         shared_first_sync_sem: None,
         shared_backfill_sem: None,
         initial_stagger: Duration::ZERO,
+        prefetch_sem: None,
     };
 
     let task = tokio::spawn(run_account_loop(account.clone(), SyncReason::Background, env, ctrl.clone()));
@@ -2673,6 +2695,7 @@ async fn doorbell_imap_disabled() {
         shared_first_sync_sem: None,
         shared_backfill_sem: None,
         initial_stagger: Duration::ZERO,
+        prefetch_sem: None,
     };
 
     let task = tokio::spawn(run_account_loop(account.clone(), SyncReason::Background, env, ctrl.clone()));
@@ -2774,6 +2797,7 @@ async fn doorbell_no_consent() {
         shared_first_sync_sem: None,
         shared_backfill_sem: None,
         initial_stagger: Duration::ZERO,
+        prefetch_sem: None,
     };
 
     let task = tokio::spawn(run_account_loop(account.clone(), SyncReason::Background, env, ctrl.clone()));
@@ -2915,6 +2939,7 @@ async fn doorbell_healthy_idle_hour_https_budget() {
         shared_first_sync_sem: None,
         shared_backfill_sem: None,
         initial_stagger: Duration::ZERO,
+        prefetch_sem: None,
     };
 
     let task = tokio::spawn(run_account_loop(account.clone(), SyncReason::Background, env, ctrl.clone()));
@@ -3002,6 +3027,7 @@ async fn doorbell_wake_and_path_change_reconnect() {
         shared_first_sync_sem: None,
         shared_backfill_sem: None,
         initial_stagger: Duration::ZERO,
+        prefetch_sem: None,
     };
 
     let task = tokio::spawn(run_account_loop(account.clone(), SyncReason::Background, env, ctrl.clone()));
@@ -3166,6 +3192,7 @@ async fn shared_child_never_opens_doorbell_and_shares_parent_token_source() {
         shared_first_sync_sem: None,
         shared_backfill_sem: None,
         initial_stagger: Duration::ZERO,
+        prefetch_sem: None,
     };
 
     let child_ctrl = AccountControl::new();
@@ -3199,6 +3226,7 @@ async fn shared_child_never_opens_doorbell_and_shares_parent_token_source() {
         shared_first_sync_sem: Some(Arc::new(tokio::sync::Semaphore::new(2))),
         shared_backfill_sem: Some(Arc::new(tokio::sync::Semaphore::new(1))),
         initial_stagger: Duration::ZERO,
+        prefetch_sem: None,
     };
 
     let p_task = tokio::spawn(run_account_loop(parent.clone(), SyncReason::Background, parent_env, parent_ctrl.clone()));
@@ -3255,4 +3283,492 @@ fn instant_delivery_reconsent_and_admin_approval_flow() {
     let flow_after = s.sys.reauth.as_ref().unwrap();
     assert_eq!(flow_after.admin_consent_url.as_deref(), Some(admin_url.as_str()));
     assert!(flow_after.error.is_none());
+}
+
+// ───────────────────────────── Package W5 · background body prefetch tests ─────────────────────────────
+
+#[tokio::test]
+async fn prefetch_runs_in_i1_sync_pass_respects_low_power_and_asleep_and_reuses_provider() {
+    tokio::time::pause();
+    let server = MockServer::start().await;
+    let base = server.uri();
+    let now_unix: i64 = 1_796_500_000;
+    let token_hits = Arc::new(AtomicUsize::new(0));
+    mount_token_endpoint(&server, token_hits.clone()).await;
+
+    let body_hits = Arc::new(AtomicUsize::new(0));
+    struct BodyResponder(Arc<AtomicUsize>, Vec<u8>);
+    impl Respond for BodyResponder {
+        fn respond(&self, _: &Request) -> ResponseTemplate {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_bytes(self.1.clone())
+        }
+    }
+
+    let raw_body = b"From: Mira Santos <mira@lakeside.example>\r\nTo: support@fernhill.example\r\nSubject: Prefetch check\r\n\r\nCached via I1 pass.\r\n".to_vec();
+    Mock::given(method("GET"))
+        .and(path("/me/messages/AAMkPf1/$value"))
+        .respond_with(BodyResponder(body_hits.clone(), raw_body.clone()))
+        .mount(&server)
+        .await;
+
+    // Pass 1 returns 1 unread message; subsequent passes return empty deltas.
+    Mock::given(method("GET"))
+        .and(path("/me/mailFolders/AQMkAInbox/messages/delta"))
+        .and(query_param("$deltatoken", "dt-AQMkAInbox-0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [{
+                "id": "AAMkPf1",
+                "conversationId": "conv-pf-1",
+                "internetMessageId": "<pf1@lakeside.example>",
+                "subject": "Prefetch check",
+                "bodyPreview": "Cached via I1 pass.",
+                "from": {"emailAddress": {"name": "Mira Santos", "address": "mira@lakeside.example"}},
+                "toRecipients": [{"emailAddress": {"address": "support@fernhill.example"}}],
+                "receivedDateTime": iso(now_unix - 30),
+                "isRead": false,
+                "flag": {"flagStatus": "notFlagged"},
+                "hasAttachments": false,
+                "isDraft": false
+            }],
+            "@odata.deltaLink": format!("{base}/me/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-1")
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/me/mailFolders/AQMkAInbox/messages/delta"))
+        .and(query_param("$deltatoken", "dt-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [],
+            "@odata.deltaLink": format!("{base}/me/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-1")
+        })))
+        .mount(&server)
+        .await;
+
+    let (_dir, open_store) = temp_store_opener();
+    let account = graph_account();
+    seed_graph_folders(&open_store().unwrap(), &account, &base, false);
+
+    let secrets: pm_crypto::keychain::Shared = Arc::new(Memory::new());
+    secrets.set(&account.credential_service(), &account.email, b"rt-pf", Scope::Device).unwrap();
+
+    // Start in LowPower mode: sync pass stores headers, but prefetch MUST NOT run.
+    let hub = ActivityHub::new(
+        FixedPowerProbe::new(PowerSnapshot { on_battery: true, low_power: true, thermal_serious: false }),
+        Arc::new(AtomicBool::new(true)),
+        true,
+    );
+    assert_eq!(hub.current(), Activity::LowPower);
+
+    let factory_calls = Arc::new(AtomicUsize::new(0));
+    let factory_calls_c = factory_calls.clone();
+    let acct_fac = account.clone();
+    let base_fac = base.clone();
+    let ctrl = AccountControl::new();
+    let env = AccountLoopEnv {
+        open_store: open_store.clone(),
+        provider_factory: Arc::new(move || {
+            factory_calls_c.fetch_add(1, Ordering::SeqCst);
+            Ok(AccountProvider::Generic(Arc::new(build_graph_provider(&acct_fac, &base_fac, secrets.clone(), test_http_client()))))
+        }),
+        doorbell_factory: None,
+        hub: hub.clone(),
+        ui: TestUiSink::new(),
+        backfill_paused: Arc::new(AtomicBool::new(false)),
+        backfill_resume: Arc::new(tokio::sync::Notify::new()),
+        run_initial_pass: true,
+        spawn_backfill: false,
+        now_unix: Arc::new(move || now_unix),
+        shared_graph_sem: None,
+        shared_first_sync_sem: None,
+        shared_backfill_sem: None,
+        initial_stagger: Duration::ZERO,
+        prefetch_sem: Some(Arc::new(tokio::sync::Semaphore::new(1))),
+    };
+
+    let task = tokio::spawn(run_account_loop(account.clone(), SyncReason::Background, env, ctrl.clone()));
+    let (seq, _) = ctrl.wait_parked().await;
+    assert_eq!(factory_calls.load(Ordering::SeqCst), 1, "provider built once");
+    assert_eq!(body_hits.load(Ordering::SeqCst), 0, "no prefetch in Low Power Mode");
+    let msg_id = open_store().unwrap().list(&pm_store::ListFilter::AllInboxes, 10).unwrap()[0].meta.id.clone();
+    assert!(open_store().unwrap().body(&msg_id).unwrap().is_none(), "body must not be cached while in Low Power Mode");
+
+    // While Asleep: kicking a pass still must not prefetch.
+    set_activity_and_settle(&hub, &ctrl, Activity::Asleep).await;
+    assert_eq!(body_hits.load(Ordering::SeqCst), 0, "no prefetch while Asleep");
+
+    // Returning to Key and running the next pass (even with an empty delta) runs prefetch using
+    // the pass's existing long-lived provider.
+    set_activity_and_settle(&hub, &ctrl, Activity::Key).await;
+    let (seq_key, _) = ctrl.wait_parked().await;
+    ctrl.request(PassKind::InboxOnly, SyncReason::Background, false);
+    let (seq_after_pf, _) = ctrl.wait_parked_after(seq_key.max(seq)).await;
+
+    assert_eq!(factory_calls.load(Ordering::SeqCst), 1, "prefetch must reuse the pass's long-lived provider");
+    assert_eq!(token_hits.load(Ordering::SeqCst), 1, "prefetch must reuse cached access token");
+    assert_eq!(body_hits.load(Ordering::SeqCst), 1, "prefetch must fetch uncached unread body once in Key activity");
+    let cached = open_store().unwrap().body(&msg_id).unwrap().expect("body cached after Key pass");
+    assert_eq!(cached, raw_body);
+
+    // Another empty pass makes zero additional prefetch calls.
+    ctrl.request(PassKind::InboxOnly, SyncReason::Background, false);
+    let _ = ctrl.wait_parked_after(seq_after_pf).await;
+    assert_eq!(body_hits.load(Ordering::SeqCst), 1, "subsequent empty pass must not re-prefetch");
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn shared_mailbox_prefetches_through_users_path_and_parent_token() {
+    use wiremock::matchers::path_regex;
+
+    tokio::time::pause();
+    let server = MockServer::start().await;
+    let base = server.uri();
+    let now_unix: i64 = 1_796_500_000;
+    let token_hits = Arc::new(AtomicUsize::new(0));
+    mount_token_endpoint(&server, token_hits.clone()).await;
+
+    // Shared mailbox prefetch must NEVER touch /me.
+    Mock::given(path_regex("^/me(/.*)?$"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("shared mailbox hit /me"))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let prefix = "/users/support%40northwind.example";
+    let raw_body = b"From: Mira Santos <mira@lakeside.example>\r\nTo: support@northwind.example\r\nSubject: Shared ticket\r\n\r\nShared offline body.\r\n".to_vec();
+    let body_hits = Arc::new(AtomicUsize::new(0));
+    struct SharedBodyResponder(Arc<AtomicUsize>, Vec<u8>);
+    impl Respond for SharedBodyResponder {
+        fn respond(&self, _: &Request) -> ResponseTemplate {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_bytes(self.1.clone())
+        }
+    }
+
+    Mock::given(method("GET"))
+        .and(path(format!("{prefix}/mailFolders/AQMkAInbox/messages/delta")))
+        .and(query_param("$deltatoken", "dt-0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [{
+                "id": "SHm-pf-1",
+                "conversationId": "conv-sh-pf",
+                "internetMessageId": "<sh-pf-1@lakeside.example>",
+                "subject": "Shared ticket",
+                "bodyPreview": "Shared offline body.",
+                "from": {"emailAddress": {"name": "Mira Santos", "address": "mira@lakeside.example"}},
+                "toRecipients": [{"emailAddress": {"name": "Support", "address": "support@northwind.example"}}],
+                "ccRecipients": [],
+                "receivedDateTime": iso(now_unix - 10),
+                "isRead": false,
+                "flag": {"flagStatus": "notFlagged"},
+                "hasAttachments": false,
+                "isDraft": false
+            }],
+            "@odata.deltaLink": format!("{base}{prefix}/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-1")
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{prefix}/mailFolders/AQMkAInbox/messages/delta")))
+        .and(query_param("$deltatoken", "dt-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [],
+            "@odata.deltaLink": format!("{base}{prefix}/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-1")
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{prefix}/messages/SHm-pf-1/$value")))
+        .respond_with(SharedBodyResponder(body_hits.clone(), raw_body.clone()))
+        .mount(&server)
+        .await;
+
+    let (_dir, open_store) = temp_store_opener();
+    let parent = Account {
+        id: AccountId::new("sh-parent-pf"),
+        provider: ProviderKind::Graph,
+        email: "alex@northwind.example".into(),
+        display_name: Some("Alex".into()),
+        color: 0,
+        imap: None,
+        aliases: vec![],
+        parent: None,
+        send_mode: pm_core::SendMode::Unknown,
+    };
+    let child = Account {
+        id: AccountId::new("sh-child-pf"),
+        provider: ProviderKind::Graph,
+        email: "support@northwind.example".into(),
+        display_name: Some("Support".into()),
+        color: 2,
+        imap: None,
+        aliases: vec![],
+        parent: Some(parent.id.clone()),
+        send_mode: pm_core::SendMode::SendAs,
+    };
+    {
+        let store = open_store().unwrap();
+        store.upsert_account(&parent).unwrap();
+        store.upsert_account(&child).unwrap();
+        let inbox = Mailbox {
+            id: MailboxId::for_remote(&child.id, "AQMkAInbox"),
+            account: child.id.clone(),
+            remote_name: "AQMkAInbox".into(),
+            name: "Inbox".into(),
+            role: MailboxRole::Inbox,
+            uid_validity: None,
+            unread: 0,
+            total: 1,
+        };
+        store.upsert_mailbox(&inbox).unwrap();
+        let tok = format!("{base}{prefix}/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-0");
+        store.set_sync_token(&inbox.id, Some(&tok)).unwrap();
+        store.set_backfill_done(&inbox.id, true).unwrap();
+    }
+
+    let secrets: pm_crypto::keychain::Shared = Arc::new(Memory::new());
+    secrets.set(&parent.credential_service(), &parent.email, b"rt-parent", Scope::Device).unwrap();
+    let shared_tokens = Arc::new(TokenSource::new(
+        test_http_client(),
+        format!("{base}/token"),
+        secrets,
+        parent.credential_service(),
+        parent.email.clone(),
+        pm_sync::graph::oauth::scopes(true),
+    ));
+
+    let factory_calls = Arc::new(AtomicUsize::new(0));
+    let factory_calls_c = factory_calls.clone();
+    let hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), true);
+    let ctrl = AccountControl::new();
+    let child_fac = child.clone();
+    let base_fac = base.clone();
+    let env = AccountLoopEnv {
+        open_store: open_store.clone(),
+        provider_factory: Arc::new(move || {
+            factory_calls_c.fetch_add(1, Ordering::SeqCst);
+            let p = GraphProvider::new(child_fac.id.clone(), shared_tokens.clone(), test_http_client())
+                .with_base(base_fac.clone())
+                .for_mailbox(&child_fac.email)?;
+            Ok(AccountProvider::Generic(Arc::new(p)))
+        }),
+        doorbell_factory: None,
+        hub,
+        ui: TestUiSink::new(),
+        backfill_paused: Arc::new(AtomicBool::new(false)),
+        backfill_resume: Arc::new(tokio::sync::Notify::new()),
+        run_initial_pass: true,
+        spawn_backfill: false,
+        now_unix: Arc::new(move || now_unix),
+        shared_graph_sem: Some(Arc::new(tokio::sync::Semaphore::new(4))),
+        shared_first_sync_sem: Some(Arc::new(tokio::sync::Semaphore::new(2))),
+        shared_backfill_sem: Some(Arc::new(tokio::sync::Semaphore::new(1))),
+        initial_stagger: Duration::ZERO,
+        prefetch_sem: Some(Arc::new(tokio::sync::Semaphore::new(1))),
+    };
+
+    let task = tokio::spawn(run_account_loop(child.clone(), SyncReason::Background, env, ctrl.clone()));
+    let (seq, _) = ctrl.wait_parked().await;
+
+    assert_eq!(factory_calls.load(Ordering::SeqCst), 1, "shared provider built once");
+    assert_eq!(token_hits.load(Ordering::SeqCst), 1, "parent token reused for delta and prefetch");
+    assert_eq!(body_hits.load(Ordering::SeqCst), 1, "shared mailbox body prefetched via /users/...");
+    let list = open_store().unwrap().list(&pm_store::ListFilter::AllInboxes, 10).unwrap();
+    assert_eq!(list.len(), 1);
+    assert!(!list[0].meta.flags.seen, "prefetch must never mark shared mailbox message seen");
+    assert_eq!(open_store().unwrap().body(&list[0].meta.id).unwrap(), Some(raw_body));
+
+    // Next empty pass makes zero additional prefetch calls.
+    ctrl.request(PassKind::InboxOnly, SyncReason::Background, false);
+    let _ = ctrl.wait_parked_after(seq).await;
+    assert_eq!(body_hits.load(Ordering::SeqCst), 1);
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn imap_sync_pass_prefetches_over_64kb_body_with_peek_without_marking_seen() {
+    tokio::time::pause();
+    let fake = FakeImap::new();
+    let pad_80k = "x".repeat(80 * 1024);
+    let raw = format!(
+        "From: Mira Santos <mira@lakeside.example>\r\nTo: alex@northwind.example\r\nSubject: Large 80KB digest\r\n\
+         Date: Fri, 04 Dec 2026 09:00:00 -0500\r\nMessage-ID: <imap-pf-80k@lakeside.example>\r\n\
+         Content-Type: text/html; charset=utf-8\r\n\r\n<p>IMAP-PF-BODY-OK</p><!-- {pad_80k} -->\r\n"
+    )
+    .into_bytes();
+    fake.insert_message("INBOX", 42, raw.clone());
+
+    let (_dir, open_store) = temp_store_opener();
+    let account = imap_account();
+    {
+        let store = open_store().unwrap();
+        store.upsert_account(&account).unwrap();
+    }
+
+    let provider = fake.provider(account.id.clone(), &account.email);
+    let hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), true);
+    let env = AccountLoopEnv {
+        open_store: open_store.clone(),
+        provider_factory: Arc::new(|| Err(pm_sync::Error::Other("unused".into()))),
+        doorbell_factory: None,
+        hub,
+        ui: TestUiSink::new(),
+        backfill_paused: Arc::new(AtomicBool::new(false)),
+        backfill_resume: Arc::new(tokio::sync::Notify::new()),
+        run_initial_pass: false,
+        spawn_backfill: false,
+        now_unix: Arc::new(|| 1_796_500_000),
+        shared_graph_sem: None,
+        shared_first_sync_sem: None,
+        shared_backfill_sem: None,
+        initial_stagger: Duration::ZERO,
+        prefetch_sem: Some(Arc::new(tokio::sync::Semaphore::new(1))),
+    };
+    let gate = tokio::sync::Mutex::new(());
+    let mut state = AccountLoopState::default();
+
+    run_sync_pass(&account, &provider, PassKind::WithFolderList, SyncReason::Initial, &mut state, &env, &gate).await.unwrap();
+
+    let store = open_store().unwrap();
+    let list = store.list(&pm_store::ListFilter::AllInboxes, 10).unwrap();
+    assert_eq!(list.len(), 1);
+    assert!(!list[0].meta.flags.seen, "IMAP prefetch must not mark message seen");
+    let cached = store.body(&list[0].meta.id).unwrap().expect("80 KB IMAP body must be prefetched");
+    assert!(String::from_utf8_lossy(&cached).contains("IMAP-PF-BODY-OK"));
+    assert_eq!(cached.len(), raw.len());
+}
+
+#[tokio::test]
+async fn doorbell_ring_inbox_pass_prefetches_unread_body() {
+    tokio::time::pause();
+    let server = MockServer::start().await;
+    let base = server.uri();
+    mount_dual_resource_token_endpoint(&server, 3600, None).await;
+
+    let delta_hits = Arc::new(AtomicUsize::new(0));
+    {
+        struct RingPrefetchDelta(String, Arc<AtomicUsize>);
+        impl Respond for RingPrefetchDelta {
+            fn respond(&self, _: &Request) -> ResponseTemplate {
+                let n = self.1.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "value": [{
+                            "id": "msg-ring-pf-1",
+                            "conversationId": "conv-ring-pf-1",
+                            "internetMessageId": "<ring-pf-1@northwind.example>",
+                            "subject": "Doorbell prefetch arrival",
+                            "bodyPreview": "Prefetched right after ring",
+                            "from": { "emailAddress": { "name": "Mira Santos", "address": "mira@lakeside.example" } },
+                            "toRecipients": [{ "emailAddress": { "address": "support@fernhill.example" } }],
+                            "receivedDateTime": "2026-12-07T15:00:00Z",
+                            "isRead": false,
+                            "flag": { "flagStatus": "notFlagged" },
+                            "hasAttachments": false,
+                            "isDraft": false
+                        }],
+                        "@odata.deltaLink": format!("{}/me/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-{n}", self.0)
+                    }))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "value": [],
+                        "@odata.deltaLink": format!("{}/me/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-{n}", self.0)
+                    }))
+                }
+            }
+        }
+        Mock::given(method("GET"))
+            .and(path("/me/mailFolders/AQMkAInbox/messages/delta"))
+            .respond_with(RingPrefetchDelta(base.clone(), delta_hits.clone()))
+            .mount(&server)
+            .await;
+    }
+
+    let raw_body = b"From: Mira Santos <mira@lakeside.example>\r\nTo: support@fernhill.example\r\nSubject: Doorbell prefetch arrival\r\n\r\nBody cached on doorbell ring.\r\n".to_vec();
+    let body_hits = Arc::new(AtomicUsize::new(0));
+    {
+        struct RingBodyResponder(Arc<AtomicUsize>, Vec<u8>);
+        impl Respond for RingBodyResponder {
+            fn respond(&self, _: &Request) -> ResponseTemplate {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_bytes(self.1.clone())
+            }
+        }
+        Mock::given(method("GET"))
+            .and(path("/me/messages/msg-ring-pf-1/$value"))
+            .respond_with(RingBodyResponder(body_hits.clone(), raw_body.clone()))
+            .mount(&server)
+            .await;
+    }
+
+    let fake = FakeImap::new();
+    let (_dir, open_store) = temp_store_opener();
+    let account = graph_account();
+    seed_graph_folders(&open_store().unwrap(), &account, &base, true);
+
+    let secrets: pm_crypto::keychain::Shared = Arc::new(Memory::new());
+    secrets.set(&account.credential_service(), &account.email, b"rt-0", Scope::Device).unwrap();
+    let ui = TestUiSink::new();
+    let hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), true);
+    let ctrl = AccountControl::new();
+    let _clock_guard = spawn_io_clock_guard(&ctrl);
+    let acct_for_fac = account.clone();
+    let base_for_fac = base.clone();
+    let fake_for_db = fake.clone();
+    let email_for_db = account.email.clone();
+
+    let env = AccountLoopEnv {
+        open_store: open_store.clone(),
+        provider_factory: Arc::new(move || {
+            Ok(AccountProvider::Graph(Arc::new(build_graph_provider(&acct_for_fac, &base_for_fac, secrets.clone(), test_http_client()))))
+        }),
+        doorbell_factory: Some(Arc::new(move |g| {
+            pm_sync::graph::doorbell::Doorbell::new(email_for_db.clone(), g.tokens().clone())
+                .with_stream_factory(fake_for_db.stream_factory())
+        })),
+        hub,
+        ui: ui.clone(),
+        backfill_paused: Arc::new(AtomicBool::new(false)),
+        backfill_resume: Arc::new(tokio::sync::Notify::new()),
+        run_initial_pass: false,
+        spawn_backfill: false,
+        now_unix: Arc::new(|| 1_796_655_660),
+        shared_graph_sem: None,
+        shared_first_sync_sem: None,
+        shared_backfill_sem: None,
+        initial_stagger: Duration::ZERO,
+        prefetch_sem: Some(Arc::new(tokio::sync::Semaphore::new(1))),
+    };
+
+    let task = tokio::spawn(run_account_loop(account.clone(), SyncReason::Background, env, ctrl.clone()));
+    let ((lseq, _), _) = ctrl.wait_all_parked().await;
+    assert_eq!(fake.idle_count(), 1);
+    assert_eq!(delta_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(body_hits.load(Ordering::SeqCst), 0);
+
+    // Doorbell ring triggers InboxOnly delta pass, which must prefetch the arrived unread body.
+    fake.inject_exists(1);
+    let _ = ctrl.wait_parked_after(lseq).await;
+    let ((lseq2, _), _) = ctrl.wait_all_parked().await;
+    assert_eq!(delta_hits.load(Ordering::SeqCst), 1, "doorbell ring must trigger one Graph inbox delta");
+    assert_eq!(body_hits.load(Ordering::SeqCst), 1, "doorbell InboxOnly pass must prefetch unread body");
+
+    let store = open_store().unwrap();
+    let list = store.list(&pm_store::ListFilter::AllInboxes, 10).unwrap();
+    assert_eq!(list.len(), 1);
+    assert!(!list[0].meta.flags.seen, "doorbell prefetch must not mark message seen");
+    let msg_id = list[0].meta.id.clone();
+    assert_eq!(store.body(&msg_id).unwrap(), Some(raw_body));
+    assert_eq!(ui.prefetch_saved_ids.lock().unwrap().as_slice(), std::slice::from_ref(&msg_id));
+
+    // Subsequent empty InboxOnly pass must not re-prefetch.
+    ctrl.request(PassKind::InboxOnly, SyncReason::Background, false);
+    let _ = ctrl.wait_parked_after(lseq2).await;
+    let _ = ctrl.wait_all_parked().await;
+    assert_eq!(body_hits.load(Ordering::SeqCst), 1, "subsequent empty pass must not re-prefetch");
+
+    task.abort();
 }

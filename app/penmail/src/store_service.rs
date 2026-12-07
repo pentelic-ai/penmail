@@ -21,7 +21,9 @@ use pm_render::BlockedImage;
 use pm_store::{Coverage, FollowUp, ListFilter, ListItem, ListSubfilter, MergedConversation, SmartView, Store, StoreKey, ThreadMessage};
 
 use crate::onboarding::{Progress, Upcoming, Zero};
-use crate::reader_state::{CollapseGap, partition_earlier_messages, render_body_for_reader, sender_domain};
+use crate::reader_state::{
+    CachedParsedBody, CollapseGap, allowlist_allows, load_attachment_bytes_from_store, partition_earlier_messages, prepare_parsed_body,
+};
 use crate::search::{SavedSearch, SearchFacets, SearchSort, SearchState};
 use crate::shared::SharedParentMeta;
 use crate::state::{AppState, Body, Folder};
@@ -274,14 +276,17 @@ pub struct ListSnapshot {
 }
 
 /// Everything the reader pane needs for one message, read and parsed completely off the main thread.
+///
+/// Stores attachment metadata only (never preloads attachment file payloads or creates temp files).
 #[derive(Debug)]
 pub struct PreparedReaderBody {
     pub item: ListItem,
+    pub allow_remote: bool,
+    pub merged_cross_account: bool,
     pub merged_timeline: Vec<ThreadMessage>,
     pub remote_image_allowlist: HashSet<String>,
     pub collapse_gap: Option<CollapseGap>,
     pub attachments: Vec<Attachment>,
-    pub attachment_bytes: Vec<(Attachment, Vec<u8>)>,
     pub auth: Option<AuthResults>,
     pub invite: Option<pm_core::CalendarInvite>,
     pub body: Body,
@@ -293,8 +298,32 @@ pub struct PreparedReaderBody {
 }
 
 impl PreparedReaderBody {
-    /// Reads all message/thread/attachment/bounce/unsubscribe data from `store` and renders the
-    /// sanitized body. Called off-thread by the store service (and synchronously in unit tests).
+    /// Converts a loaded body (`raw_present == true`) into a [`CachedParsedBody`] for the 20-body LRU.
+    pub fn into_cached(self) -> Option<CachedParsedBody> {
+        if !self.raw_present {
+            return None;
+        }
+        Some(CachedParsedBody {
+            id: self.item.meta.id,
+            allow_remote: self.allow_remote,
+            thread_count: self.item.thread_count,
+            merged_cross_account: self.merged_cross_account,
+            body: self.body,
+            collapse_gap: self.collapse_gap,
+            merged_timeline: self.merged_timeline,
+            attachments: self.attachments,
+            auth: self.auth,
+            invite: self.invite,
+            blocked_trackers: self.blocked_trackers,
+            blocked_image_info: self.blocked_image_info,
+            bounce: self.bounce,
+            unsubscribe: self.unsubscribe,
+        })
+    }
+
+    /// Reads message/thread/attachment-meta/bounce/unsubscribe data from `store` and parses the raw
+    /// message once (without decoding file attachments). Called off-thread by the store service
+    /// (and synchronously in unit tests).
     #[allow(clippy::too_many_arguments)]
     pub fn load(
         store: &Store,
@@ -321,79 +350,67 @@ impl PreparedReaderBody {
             .collect();
         let mut all_own = own_emails.to_vec();
         all_own.push(item.account_email.clone());
-        let partitioned = partition_earlier_messages(raw_earlier, &all_own, now_ts, offset);
-        let earlier = partitioned.visible;
-        let collapse_gap = partitioned.gap;
 
-        let mut attachments = store.attachments(&item.meta.id).unwrap_or_default();
-        let mut auth = store.auth_results(&item.meta.id).ok().flatten();
-        let mut mime_parts = Vec::new();
-        let mut invite = None;
-        let mut unsubscribe = None;
-        let mut bounce = None;
-
-        if let Some(bytes) = raw.as_deref() {
-            mime_parts = pm_sync::parse::attachments(&item.meta.id, bytes);
-            if attachments.is_empty() && !mime_parts.is_empty() {
-                attachments = mime_parts.iter().map(|(a, _)| a.clone()).collect();
-            }
-            if auth.is_none() {
-                auth = pm_sync::parse::parse(bytes).auth_results;
-            }
-            invite = pm_sync::parse::calendar_invite(bytes);
-            unsubscribe = Some(crate::unsubscribe::parse_headers(bytes));
-            if let Some(report) = pm_sync::dsn::parse_bounce(bytes) {
-                let known = store.known_contact_emails(500).unwrap_or_default();
-                let suggested = pm_sync::dsn::suggest_contact(&report.recipient, &known);
-                let subj = report.original_subject.as_deref().unwrap_or("Original message");
-                let via = report.original_from.as_deref().unwrap_or("");
-                let thread_meta = if via.is_empty() { subj.to_owned() } else { format!("{subj} · via {via}") };
-                bounce = Some(BounceCard { message_id: item.meta.id.clone(), report, suggested, thread_meta, show_raw: false });
-            }
-        }
-
-        let mut attachment_bytes = Vec::new();
-        for att in &attachments {
-            let cached = store
-                .attachment_bytes(&item.meta.id, &att.id)
-                .ok()
-                .flatten()
-                .or_else(|| mime_parts.iter().find(|(a, _)| a.id == att.id || a.filename == att.filename).map(|(_, b)| b.clone()));
-            if let Some(bytes) = cached {
-                attachment_bytes.push((att.clone(), bytes));
-            }
-        }
-
-        let auth = auth.as_deref().map(AuthResults::parse).filter(|a| !a.is_empty());
+        let store_attachments = store.attachments(&item.meta.id).unwrap_or_default();
+        let store_auth = store.auth_results(&item.meta.id).ok().flatten();
         let from_email = item.meta.from.as_ref().map(|f| f.email.as_str()).unwrap_or("");
-        let allow_remote =
-            remote_images_loaded.contains(&item.meta.id) || sender_domain(from_email).is_some_and(|d| remote_image_allowlist.contains(&d));
+        let allow_remote = remote_images_loaded.contains(&item.meta.id) || allowlist_allows(&remote_image_allowlist, from_email);
 
-        let raw_present = raw.is_some();
-        let (body, blocked_trackers, blocked_image_info) = match raw.as_deref() {
+        match raw.as_deref() {
             Some(bytes) => {
-                let (mut body, trackers, blocked_info) = render_body_for_reader(&item.meta.id, bytes, allow_remote, &mime_parts);
-                body.earlier = earlier;
-                (body, trackers, blocked_info)
+                let prepared = prepare_parsed_body(
+                    item,
+                    bytes,
+                    allow_remote,
+                    load_merged_timeline,
+                    store_attachments,
+                    store_auth,
+                    raw_earlier,
+                    merged_timeline,
+                    &all_own,
+                    now_ts,
+                    offset,
+                    || store.known_contact_emails(500).unwrap_or_default(),
+                );
+                Self {
+                    item: item.clone(),
+                    allow_remote: prepared.allow_remote,
+                    merged_cross_account: prepared.merged_cross_account,
+                    merged_timeline: prepared.merged_timeline,
+                    remote_image_allowlist,
+                    collapse_gap: prepared.collapse_gap,
+                    attachments: prepared.attachments,
+                    auth: prepared.auth,
+                    invite: prepared.invite,
+                    body: prepared.body,
+                    blocked_trackers: prepared.blocked_trackers,
+                    blocked_image_info: prepared.blocked_image_info,
+                    raw_present: true,
+                    bounce: prepared.bounce,
+                    unsubscribe: prepared.unsubscribe,
+                }
             }
-            None => (Body { id: Some(item.meta.id.clone()), earlier, ..Body::default() }, 0, Vec::new()),
-        };
-
-        Self {
-            item: item.clone(),
-            merged_timeline,
-            remote_image_allowlist,
-            collapse_gap,
-            attachments,
-            attachment_bytes,
-            auth,
-            invite,
-            body,
-            blocked_trackers,
-            blocked_image_info,
-            raw_present,
-            bounce,
-            unsubscribe,
+            None => {
+                let partitioned = partition_earlier_messages(raw_earlier, &all_own, now_ts, offset);
+                let auth = store_auth.as_deref().map(AuthResults::parse).filter(|a| !a.is_empty());
+                Self {
+                    item: item.clone(),
+                    allow_remote,
+                    merged_cross_account: load_merged_timeline,
+                    merged_timeline,
+                    remote_image_allowlist,
+                    collapse_gap: partitioned.gap,
+                    attachments: store_attachments,
+                    auth,
+                    invite: None,
+                    body: Body { id: Some(item.meta.id.clone()), earlier: partitioned.visible, ..Body::default() },
+                    blocked_trackers: 0,
+                    blocked_image_info: Vec::new(),
+                    raw_present: false,
+                    bounce: None,
+                    unsubscribe: None,
+                }
+            }
         }
     }
 }
@@ -548,10 +565,6 @@ enum ReadCmd {
     },
     EarlierBody {
         id: MessageId,
-    },
-    RerenderHtml {
-        id: MessageId,
-        allow_remote: bool,
     },
     AttachmentOrFetch {
         account: Account,
@@ -751,26 +764,15 @@ impl StoreService {
                     }
                     ControlFlow::Continue(())
                 }
-                ReadCmd::RerenderHtml { id, allow_remote } => {
-                    if let Ok(Some(raw)) = store.body(&id) {
-                        let mime_parts = pm_sync::parse::attachments(&id, &raw);
-                        let (body, trackers, blocked_info) = render_body_for_reader(&id, &raw, allow_remote, &mime_parts);
-                        sink.send(move |s, _| {
-                            if s.selected_item().is_some_and(|it| it.meta.id == id) {
-                                let earlier = s.body.earlier.clone();
-                                s.body = Body { earlier, ..body };
-                                s.reader.blocked_trackers = trackers;
-                                s.reader.blocked_image_info = blocked_info;
-                            }
-                        });
-                    }
-                    ControlFlow::Continue(())
-                }
                 ReadCmd::AttachmentOrFetch { account, meta, att } => {
-                    if let Ok(Some(bytes)) = store.attachment_bytes(&att.message, &att.id) {
+                    if let Some(bytes) = load_attachment_bytes_from_store(&store, &att.message, &att) {
                         let msg_id = att.message.clone();
                         let att_id = att.id.clone();
-                        sink.send(move |s, _| s.attachment_loaded(&msg_id, &att_id, bytes));
+                        let bytes: Arc<[u8]> = Arc::from(bytes);
+                        sink.send(move |s, tx| {
+                            s.attachment_loaded(&msg_id, &att_id, bytes);
+                            s.complete_pending_attachment_action(&msg_id, &att_id, tx);
+                        });
                     } else {
                         crate::worker::fetch_attachment(account, meta, att);
                     }
@@ -1166,10 +1168,6 @@ impl StoreService {
 
     pub fn request_earlier_body(&self, id: MessageId) {
         let _ = self.read_tx.send(ReadCmd::EarlierBody { id });
-    }
-
-    pub fn request_rerender_html(&self, id: MessageId, allow_remote: bool) {
-        let _ = self.read_tx.send(ReadCmd::RerenderHtml { id, allow_remote });
     }
 
     pub fn request_attachment_or_fetch(&self, account: Account, meta: MessageMeta, att: Attachment) {
@@ -2300,6 +2298,72 @@ mod tests {
         assert!(drain_until(&cb_rx, &mut state, Duration::from_secs(2), |s| {
             s.push_state_for(&acct_id) == Some(&pm_core::PushState::On)
         }));
+
+        svc.shutdown();
+    }
+
+    #[test]
+    fn store_service_integrates_body_lru_and_lazy_attachment_decode() {
+        use base64::Engine as _;
+
+        let tmp = TestDir::new("w5-lru-att");
+        let key = StoreKey::generate().unwrap();
+        let (acct, inbox_id) = seed_test_store(tmp.path(), key.clone(), 4);
+
+        // Put a MIME message with a 128 KB PDF attachment on message #4 (the newest item at index 0).
+        let pdf_bytes = vec![b'%'; 128 * 1024];
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&pdf_bytes);
+        let msg4_id = MessageId::imap(&inbox_id, 1, 4);
+        {
+            let store = Store::open(tmp.path(), key.clone()).unwrap();
+            let raw = format!(
+                "From: Jordan Lee <jordan@lakeside.example>\r\nTo: billing@northwind.example\r\nSubject: Signed pack\r\n\
+                 MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"w5svc\"\r\n\r\n\
+                 --w5svc\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nBody with attachment.\r\n\
+                 --w5svc\r\nContent-Type: application/pdf; name=\"pack.pdf\"\r\n\
+                 Content-Disposition: attachment; filename=\"pack.pdf\"\r\n\
+                 Content-Transfer-Encoding: base64\r\n\r\n{b64}\r\n--w5svc--\r\n"
+            );
+            store.put_body(&msg4_id, raw.as_bytes(), "Body with attachment.").unwrap();
+        }
+
+        let (cb_tx, cb_rx) = mpsc::channel::<UiCallback>();
+        let sink = UiSink::from_fn(move |cb| {
+            let _ = cb_tx.send(cb);
+        });
+        let svc = StoreService::start(tmp.path().to_path_buf(), key, sink).unwrap();
+
+        let mut state = AppState::new();
+        state.clock_now = Some(1_700_010_000);
+        state.test_store_service = Some(svc.clone());
+
+        // 1. Initial load shows msg #4: attachment metadata is visible, but NO bytes are preloaded.
+        state.request_snapshot(Scope::ALL);
+        assert!(drain_until(&cb_rx, &mut state, Duration::from_secs(2), |s| s.body.id.as_ref() == Some(&msg4_id)));
+        assert_eq!(state.reader.attachments.len(), 1);
+        assert_eq!(state.reader.attachments[0].filename, "pack.pdf");
+        assert_eq!(state.reader.attachments[0].size, pdf_bytes.len() as u64);
+        assert!(state.reader.cached_att_bytes.is_empty(), "selection must not preload attachment bytes");
+        assert!(state.reader.cached_att_paths.is_empty(), "selection must not write temp files");
+
+        // 2. Select message at index 1 (cold LRU -> runs Scope::BODY once), then select index 0 again
+        //    (warm 20-body LRU -> instant hit with 0 additional body_runs).
+        let msg3_id = state.items[1].meta.id.clone();
+        state.select(1);
+        assert!(drain_until(&cb_rx, &mut state, Duration::from_secs(2), |s| s.body.id.as_ref() == Some(&msg3_id)));
+        let body_runs_before_warm = svc.stats().body_runs.load(Ordering::Relaxed);
+        state.select(0);
+        assert_eq!(state.body.id.as_ref(), Some(&msg4_id), "warm LRU hit lands synchronously");
+        assert_eq!(svc.stats().body_runs.load(Ordering::Relaxed), body_runs_before_warm, "warm LRU must not query StoreService");
+
+        // 3. Explicit attachment demand decodes off-thread from raw .eml.pmv into the 64 MiB LRU.
+        let att = state.reader.attachments[0].clone();
+        state.ensure_attachment_cached(&att);
+        let key_att = (msg4_id.clone(), att.id.clone());
+        assert!(drain_until(&cb_rx, &mut state, Duration::from_secs(2), |s| s.reader.cached_att_bytes.contains_key(&key_att)));
+        let loaded = state.reader.cached_att_bytes.peek(&key_att).unwrap();
+        assert_eq!(loaded.as_ref(), pdf_bytes.as_slice());
+        let _ = acct;
 
         svc.shutdown();
     }

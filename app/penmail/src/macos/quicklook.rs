@@ -172,20 +172,26 @@ pub fn temp_root() -> PathBuf {
     std::env::temp_dir().join("penmail-ql")
 }
 
+/// Deterministic restrictive temp file path for `(message_id, att_id, safe_filename)` without
+/// touching the filesystem.
+pub fn temp_path(message_id: &str, att_id: &str, safe_filename: &str) -> PathBuf {
+    let key = format!("{message_id}:{att_id}");
+    let hash: String = pm_crypto::sha256(key.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect();
+    temp_root().join(hash).join(safe_filename)
+}
+
 /// Writes decrypted attachment bytes to a restrictive (`0700`) temporary file with `safe_filename`
 /// so macOS Quick Look, Preview, Calendar, Share, and drag-out see the real extension and UTI.
 pub fn materialize_temp(message_id: &str, att_id: &str, safe_filename: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
-    let key = format!("{message_id}:{att_id}");
-    let hash: String = pm_crypto::sha256(key.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect();
-    let dir = temp_root().join(hash);
-    std::fs::create_dir_all(&dir)?;
+    let path = temp_path(message_id, att_id, safe_filename);
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(temp_root(), std::fs::Permissions::from_mode(0o700));
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
     }
-    let path = dir.join(safe_filename);
     std::fs::write(&path, bytes)?;
     Ok(path)
 }
