@@ -1191,60 +1191,17 @@ impl ImapProvider {
 
 /// SMTP submission with lettre.
 pub mod smtp {
-    use lettre::message::{Attachment, Mailbox as LMailbox, MultiPart, SinglePart, header::ContentType};
     use lettre::transport::smtp::authentication::Credentials;
     use lettre::transport::smtp::client::{Tls, TlsParameters};
     use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
-    use pm_core::{Address, ImapSettings, Security};
+    use pm_core::{ImapSettings, Security};
 
     use crate::{Error, Outgoing, Result};
 
-    fn mailbox(a: &Address) -> Result<LMailbox> {
-        let email = a.email.parse().map_err(|e| Error::Smtp(format!("bad address {}: {e}", a.email)))?;
-        Ok(LMailbox::new(a.name.clone(), email))
-    }
-
-    /// Builds the RFC 5322 message: returns (Message-ID without brackets, message).
+    /// Builds the RFC 5322 message for SMTP (`keep_bcc = false`): returns
+    /// `(Message-ID without brackets, Message)`.
     pub fn build(msg: &Outgoing) -> Result<(String, Message)> {
-        let domain = msg.from.email.rsplit_once('@').map(|(_, d)| d).unwrap_or("penmail.invalid");
-        let id = format!("{}@{domain}", pm_crypto::random_token(18)?);
-        let mut b =
-            Message::builder().from(mailbox(&msg.from)?).subject(msg.subject.clone()).message_id(Some(format!("<{id}>"))).date_now();
-        for a in &msg.to {
-            b = b.to(mailbox(a)?);
-        }
-        for a in &msg.cc {
-            b = b.cc(mailbox(a)?);
-        }
-        for a in &msg.bcc {
-            b = b.bcc(mailbox(a)?);
-        }
-        if let Some(irt) = &msg.in_reply_to {
-            b = b.in_reply_to(format!("<{irt}>"));
-        }
-        if !msg.references.is_empty() {
-            b = b.references(msg.references.iter().map(|r| format!("<{r}>")).collect::<Vec<_>>().join(" "));
-        }
-        let m = match (&msg.html, msg.attachments.is_empty()) {
-            (None, true) => b.header(ContentType::TEXT_PLAIN).body(msg.text.clone()),
-            (Some(html), true) => b.multipart(MultiPart::alternative_plain_html(msg.text.clone(), html.clone())),
-            (html_opt, false) => {
-                let mut mixed = match html_opt {
-                    Some(html) => MultiPart::mixed().multipart(MultiPart::alternative_plain_html(msg.text.clone(), html.clone())),
-                    None => MultiPart::mixed().singlepart(SinglePart::plain(msg.text.clone())),
-                };
-                for att in &msg.attachments {
-                    let ct = att
-                        .content_type
-                        .parse::<ContentType>()
-                        .unwrap_or(ContentType::parse("application/octet-stream").unwrap_or(ContentType::TEXT_PLAIN));
-                    mixed = mixed.singlepart(Attachment::new(att.filename.clone()).body(att.data.clone(), ct));
-                }
-                b.multipart(mixed)
-            }
-        }
-        .map_err(|e| Error::Smtp(e.to_string()))?;
-        Ok((id, m))
+        crate::mime::build(msg, false)
     }
 
     pub async fn send(settings: &ImapSettings, password: &str, msg: &Outgoing) -> Result<String> {
@@ -1343,6 +1300,8 @@ mod tests {
             in_reply_to: Some("m2@lakeside.example".into()),
             references: vec!["m1@lakeside.example".into(), "m2@lakeside.example".into()],
             send_at: None,
+            provider_thread: None,
+            message_id: None,
         };
         let (id, m) = smtp::build(&out).unwrap();
         assert!(id.ends_with("@fernhill.example"));
@@ -1371,6 +1330,8 @@ mod tests {
             in_reply_to: None,
             references: vec![],
             send_at: None,
+            provider_thread: None,
+            message_id: None,
         };
         let (_, m) = smtp::build(&out).unwrap();
         let raw = String::from_utf8(m.formatted()).unwrap();

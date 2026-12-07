@@ -333,8 +333,15 @@ pub(super) fn toolbar(s: &AppState, i: &Ink, sb_w: f32, list_w: f32, reader_w: f
                 ))
                 .child(act(icon_button(i, "move", "Move to", &icons::FOLDER).on_press(AppState::open_move), Command::Move));
         }
+        if !s.selected_is_gmail_trash() {
+            let trash_lbl = if s.selected_mailbox_role() == Some(pm_core::MailboxRole::Trash) { "Delete forever" } else { "Delete" };
+            right_bar = right_bar.child(act_label(
+                icon_button(i, "trash", trash_lbl, &icons::TRASH).on_press(AppState::delete),
+                trash_lbl,
+                Command::Delete,
+            ));
+        }
         right_bar = right_bar
-            .child(act(icon_button(i, "trash", "Delete", &icons::TRASH).on_press(AppState::delete), Command::Delete))
             .children(crate::ui::ai::toolbar_button(s, i))
             .child(el().w(1.0).h(16.0).mx(if compact_tb { 3.0 } else { 6.0 }).fill(i.border));
         if !compact_tb {

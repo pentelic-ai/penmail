@@ -139,6 +139,8 @@ async fn connect_list_fetch_store_idle_send() {
             in_reply_to: Some("s12@lakeside.example".into()),
             references: vec!["s12@lakeside.example".into()],
             send_at: None,
+            provider_thread: None,
+            message_id: None,
         })
         .await
         .unwrap();

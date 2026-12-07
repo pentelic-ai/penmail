@@ -32,7 +32,8 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use futures::stream::{self, StreamExt};
 use pm_core::{AccountId, Flags, Mailbox, MailboxId, MailboxRole, MessageId, MessageMeta, ThreadId};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::{Applied, Delta, DeltaRequest, Error, FetchBatch, Outgoing, Provider, Result, SyncMode};
 
@@ -44,6 +45,38 @@ pub const GMAIL_UPLOAD_API: &str = "https://gmail.googleapis.com/upload/gmail/v1
 pub const POLL_SECS: u64 = 60;
 /// Synthetic `remote_name` for Gmail's "All Mail" (Archive) view, which has no label id.
 pub const ALL_MAIL_REMOTE: &str = "ALL";
+/// Gmail's per-message recipient cap across To, Cc, and Bcc.
+pub const MAX_RECIPIENTS: usize = 500;
+/// Maximum message ids per `messages.batchModify` request.
+pub const MAX_BATCH_MODIFY: usize = 1000;
+/// Minimum interval between automatic `settings.sendAs.list` refreshes (1 hour).
+pub const SEND_AS_REFRESH_SECS: i64 = 3600;
+/// Returned when `MailAction::Expunge` targets a Gmail message already in Trash (rule 6).
+pub const UNSUPPORTED_EXPUNGE_MSG: &str = "Gmail empties Trash after 30 days";
+/// Returned when `From` is neither the account's primary address nor an accepted Gmail send-as alias.
+pub const SEND_AS_REFUSED_MSG: &str = "Gmail only sends from addresses added in Gmail → Settings → Accounts";
+
+/// Device-only `kv` key storing cached Gmail send-as entries (`[{sendAsEmail, displayName, ...}]`).
+/// Never synced to the vault (GOOGLE_VERIFICATION.md §4 rule 1).
+pub fn sendas_kv_key(id: &AccountId) -> String {
+    format!("acct.{id}.gmail.sendas")
+}
+
+/// Device-only `kv` key storing the unix timestamp of the last `settings.sendAs.list` fetch.
+pub fn sendas_fetched_at_kv_key(id: &AccountId) -> String {
+    format!("acct.{id}.gmail.sendas_at")
+}
+
+/// Device-only `kv` key mapping a local compose draft id to its mirrored Gmail draft id.
+pub fn draft_kv_key(id: &AccountId, local_draft_id: &str) -> String {
+    format!("acct.{id}.gmail.draft.{local_draft_id}")
+}
+
+/// Device-only `kv` key storing the generated Message-ID of an in-flight Gmail send so retries can
+/// check `q=rfc822msgid:<id> in:sent` before uploading again (no double send).
+pub fn send_msgid_kv_key(id: &AccountId, local_draft_id: &str) -> String {
+    format!("acct.{id}.gmail.send_msgid.{local_draft_id}")
+}
 
 /// Bounded concurrency for `messages.get?format=metadata` fetches.
 const METADATA_CONCURRENCY: usize = 4;
@@ -74,15 +107,23 @@ const METADATA_HEADERS: &[&str] = &[
 pub mod cost {
     pub const PROFILE: u32 = 1;
     pub const LABELS_LIST: u32 = 1;
+    pub const SEND_AS_LIST: u32 = 1;
     pub const HISTORY_LIST: u32 = 2;
     pub const MESSAGES_LIST: u32 = 5;
     pub const MESSAGES_MODIFY: u32 = 5;
+    pub const MESSAGES_UNTRASH: u32 = 5;
+    pub const LABELS_CREATE: u32 = 5;
     pub const FILTERS_CREATE: u32 = 5;
+    pub const DRAFTS_CREATE: u32 = 10;
+    pub const DRAFTS_DELETE: u32 = 10;
+    pub const DRAFTS_UPDATE: u32 = 15;
     pub const MESSAGES_GET_METADATA: u32 = 20;
     pub const MESSAGES_TRASH: u32 = 20;
+    pub const MESSAGES_INSERT: u32 = 25;
     pub const MESSAGES_BATCH_MODIFY: u32 = 50;
     pub const MESSAGES_GET_RAW: u32 = 60;
     pub const MESSAGES_SEND: u32 = 100;
+    pub const DRAFTS_SEND: u32 = 100;
 }
 
 /// Priority tiers for Gmail quota allocation: send and user actions overtake visible mailbox
@@ -281,14 +322,18 @@ pub fn thread_id(gmail_thread_id: &str) -> ThreadId {
     ThreadId::new(format!("gthr:{gmail_thread_id}"))
 }
 
+type SendAsCache = Arc<Mutex<Option<(i64, Vec<SendAsAlias>)>>>;
+
 /// A Gmail / Google Workspace account backed by the Gmail REST API.
 pub struct GmailProvider {
     account: AccountId,
+    primary_email: Option<String>,
     base: String,
     upload_base: String,
     http: reqwest::Client,
     tokens: oauth::TokenSource,
     limiter: Arc<QuotaLimiter>,
+    send_as_cache: SendAsCache,
     backoff_scale: f64,
 }
 
@@ -302,13 +347,35 @@ impl GmailProvider {
     pub fn new(account: AccountId, tokens: oauth::TokenSource, http: reqwest::Client) -> Self {
         Self {
             account,
+            primary_email: None,
             base: GMAIL_API.into(),
             upload_base: GMAIL_UPLOAD_API.into(),
             http,
             tokens,
             limiter: Arc::new(QuotaLimiter::gmail_default()),
+            send_as_cache: Arc::new(Mutex::new(None)),
             backoff_scale: 1.0,
         }
+    }
+
+    /// Sets the account's primary Gmail address, which is always allowed as a `From` sender.
+    pub fn with_primary_email(mut self, email: impl Into<String>) -> Self {
+        let trimmed = email.into().trim().to_owned();
+        self.primary_email = (!trimmed.is_empty()).then_some(trimmed);
+        self
+    }
+
+    /// Seeds the in-memory send-as cache from device-only `kv` (`acct.{id}.gmail.sendas`).
+    pub fn with_send_as_cache(self, fetched_at: i64, aliases: Vec<SendAsAlias>) -> Self {
+        if let Ok(mut guard) = self.send_as_cache.lock() {
+            *guard = Some((fetched_at, aliases));
+        }
+        self
+    }
+
+    /// Returns the currently cached send-as list and its fetch timestamp, if any.
+    pub fn cached_send_as(&self) -> Option<(i64, Vec<SendAsAlias>)> {
+        self.send_as_cache.lock().ok().and_then(|g| g.clone())
     }
 
     /// Points at another Gmail API origin (tests: a wiremock server). Also sets `upload_base` to
@@ -354,8 +421,8 @@ impl GmailProvider {
         &self.limiter
     }
 
-    fn endpoint(&self, path: &str, params: &[(&str, &str)]) -> Result<url::Url> {
-        let raw = format!("{}{path}", self.base);
+    fn endpoint_on(&self, root: &str, path: &str, params: &[(&str, &str)]) -> Result<url::Url> {
+        let raw = format!("{root}{path}");
         let mut u = url::Url::parse(&raw).map_err(|_| Error::Other("Gmail: invalid API URL".into()))?;
         if !params.is_empty() {
             let mut q = u.query_pairs_mut();
@@ -373,28 +440,30 @@ impl GmailProvider {
     ///   (1, 2, 4 ... 64 s with jitter, honoring `Retry-After`) up to 3 tries, then returns
     ///   `Error::RateLimited`.
     /// - Non-404 errors are mapped by [`check`] without echoing Google's `error.message` or URL.
-    async fn call_bytes(
+    #[allow(clippy::too_many_arguments)]
+    async fn call_raw(
         &self,
+        use_upload_base: bool,
         method: reqwest::Method,
         path: &str,
         params: &[(&str, &str)],
+        body: Option<(&str, &[u8])>,
         priority: Priority,
         quota_cost: u32,
         allow_404: bool,
     ) -> Result<Option<Vec<u8>>> {
-        let url = self.endpoint(path, params)?;
+        let root = if use_upload_base { &self.upload_base } else { &self.base };
+        let url = self.endpoint_on(root, path, params)?;
         let mut forced_refresh = false;
         let mut rate_tries: u32 = 0;
         loop {
             self.limiter.take_with_priority(priority, quota_cost).await;
             let tok = self.tokens.access(forced_refresh).await?;
-            let res = self
-                .http
-                .request(method.clone(), url.clone())
-                .bearer_auth(tok.as_str())
-                .send()
-                .await
-                .map_err(|e| crate::reqwest_err("Gmail", e))?;
+            let mut req = self.http.request(method.clone(), url.clone()).bearer_auth(tok.as_str());
+            if let Some((ct, payload)) = body {
+                req = req.header(reqwest::header::CONTENT_TYPE, ct).body(payload.to_vec());
+            }
+            let res = req.send().await.map_err(|e| crate::reqwest_err("Gmail", e))?;
             let status = res.status();
             let headers = res.headers().clone();
             let bytes = res.bytes().await.map_err(|e| crate::reqwest_err("Gmail", e))?.to_vec();
@@ -430,6 +499,34 @@ impl GmailProvider {
             }
             return Err(check(status, &headers, parsed.as_ref()));
         }
+    }
+
+    async fn call_bytes(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        params: &[(&str, &str)],
+        priority: Priority,
+        quota_cost: u32,
+        allow_404: bool,
+    ) -> Result<Option<Vec<u8>>> {
+        self.call_raw(false, method, path, params, None, priority, quota_cost, allow_404).await
+    }
+
+    async fn post_json_opt<B: Serialize + ?Sized>(
+        &self,
+        path: &str,
+        body: Option<&B>,
+        priority: Priority,
+        quota_cost: u32,
+        allow_404: bool,
+    ) -> Result<Option<Vec<u8>>> {
+        let encoded = match body {
+            Some(b) => Some(serde_json::to_vec(b).map_err(|_| Error::Other("Gmail: couldn't encode request".into()))?),
+            None => None,
+        };
+        let payload = encoded.as_deref().map(|b| ("application/json; charset=UTF-8", b));
+        self.call_raw(false, reqwest::Method::POST, path, &[], payload, priority, quota_cost, allow_404).await
     }
 
     async fn get_json<T: serde::de::DeserializeOwned>(
@@ -592,6 +689,460 @@ impl GmailProvider {
             }
         }
         Ok(Some((records, latest_history_id)))
+    }
+
+    // ────────────────────────── Actions, labels, send, send-as, drafts ──────────────────────────
+
+    /// Creates a new user label (`POST /labels`, 5 units). Rename and delete are intentionally not
+    /// offered in v1.
+    pub async fn create_label(&self, name: &str) -> Result<Mailbox> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(Error::Invalid("Label name can't be empty".into()));
+        }
+        let body = json!({
+            "name": trimmed,
+            "labelListVisibility": "labelShow",
+            "messageListVisibility": "show",
+        });
+        let bytes = self
+            .post_json_opt("/labels", Some(&body), Priority::High, cost::LABELS_CREATE, false)
+            .await?
+            .ok_or_else(|| Error::Other("Gmail: unexpected response".into()))?;
+        let created: GLabel = serde_json::from_slice(&bytes).map_err(|_| Error::Other("Gmail: unexpected response".into()))?;
+        if created.id.trim().is_empty() {
+            return Err(Error::Other("Gmail: created label had no id".into()));
+        }
+        let display = if created.name.trim().is_empty() { trimmed.to_owned() } else { created.name };
+        Ok(Mailbox {
+            id: MailboxId::for_remote(&self.account, &created.id),
+            account: self.account.clone(),
+            remote_name: created.id,
+            name: display,
+            role: MailboxRole::Other,
+            uid_validity: None,
+            unread: created.messages_unread,
+            total: created.messages_total,
+        })
+    }
+
+    /// Calls `GET /settings/sendAs` (1 unit) and updates the in-memory send-as cache.
+    ///
+    /// Gmail signatures are intentionally ignored and never imported in v1. Callers persist the
+    /// returned entries only to device-local `kv` under [`sendas_kv_key`] (never to the vault).
+    pub async fn list_send_as(&self) -> Result<Vec<SendAsAlias>> {
+        let resp: SendAsListResponse = self.get_json("/settings/sendAs", &[], Priority::Normal, cost::SEND_AS_LIST).await?;
+        let aliases: Vec<SendAsAlias> = resp.send_as.into_iter().filter(|a| !a.send_as_email.trim().is_empty()).collect();
+        if let Ok(mut guard) = self.send_as_cache.lock() {
+            *guard = Some((crate::oauth_loopback::now_unix(), aliases.clone()));
+        }
+        Ok(aliases)
+    }
+
+    /// Refreshes `settings.sendAs.list` only when `last_fetched` is missing or at least one hour
+    /// old ([`SEND_AS_REFRESH_SECS`]).
+    pub async fn refresh_send_as_if_stale(&self, last_fetched: Option<i64>, now: i64) -> Result<Option<Vec<SendAsAlias>>> {
+        if last_fetched.is_some_and(|ts| now.saturating_sub(ts) < SEND_AS_REFRESH_SECS) {
+            return Ok(None);
+        }
+        Ok(Some(self.list_send_as().await?))
+    }
+
+    async fn ensure_from_allowed(&self, from_email: &str) -> Result<()> {
+        let want = from_email.trim();
+        if want.is_empty() {
+            return Err(Error::Invalid(SEND_AS_REFUSED_MSG.into()));
+        }
+        if self.primary_email.as_deref().is_some_and(|p| p.trim().eq_ignore_ascii_case(want)) {
+            return Ok(());
+        }
+        let now = crate::oauth_loopback::now_unix();
+        let cached = self.send_as_cache.lock().ok().and_then(|g| g.clone());
+        if let Some((fetched_at, aliases)) = cached {
+            if can_send_from(self.primary_email.as_deref(), &aliases, want) {
+                return Ok(());
+            }
+            if now.saturating_sub(fetched_at) < SEND_AS_REFRESH_SECS {
+                return Err(Error::Invalid(SEND_AS_REFUSED_MSG.into()));
+            }
+        }
+        let aliases = self.list_send_as().await?;
+        if can_send_from(self.primary_email.as_deref(), &aliases, want) { Ok(()) } else { Err(Error::Invalid(SEND_AS_REFUSED_MSG.into())) }
+    }
+
+    async fn resolve_thread_id(&self, msg: &Outgoing) -> Result<Option<String>> {
+        if let Some(raw) = msg.provider_thread.as_deref() {
+            let trimmed = raw.trim();
+            let bare = trimmed.strip_prefix("gthr:").unwrap_or(trimmed).trim();
+            if !bare.is_empty() {
+                return Ok(Some(bare.to_owned()));
+            }
+        }
+        let Some(irt) = msg.in_reply_to.as_deref() else {
+            return Ok(None);
+        };
+        let bare = crate::parse::bare_id(irt);
+        if bare.is_empty() {
+            return Ok(None);
+        }
+        let q = format!("rfc822msgid:{bare}");
+        let page: MessageListResponse =
+            self.get_json("/messages", &[("q", &q), ("maxResults", "1")], Priority::High, cost::MESSAGES_LIST).await?;
+        Ok(page.messages.into_iter().find_map(|m| m.thread_id.filter(|t| !t.trim().is_empty())))
+    }
+
+    /// Checks whether a message with RFC 5322 Message-ID `message_id` already landed in Sent.
+    async fn sent_contains_msgid(&self, message_id: &str) -> Result<bool> {
+        let bare = crate::parse::bare_id(message_id);
+        if bare.is_empty() {
+            return Ok(false);
+        }
+        let q = format!("rfc822msgid:{bare} in:sent");
+        let page: MessageListResponse =
+            self.get_json("/messages", &[("q", &q), ("maxResults", "1")], Priority::High, cost::MESSAGES_LIST).await?;
+        Ok(!page.messages.is_empty())
+    }
+
+    /// Creates a mirrored Gmail draft (`POST /upload/gmail/v1/users/me/drafts?uploadType=multipart`,
+    /// 10 units) from a raw RFC 5322 message built with `keep_bcc = true`. Returns the Gmail draft id.
+    pub async fn create_draft(&self, msg: &Outgoing) -> Result<String> {
+        let (_, built) = crate::mime::build_draft(msg, true)?;
+        let raw = built.formatted();
+        let thread_id = self.resolve_thread_id(msg).await?;
+        let meta = match thread_id {
+            Some(tid) => json!({ "message": { "threadId": tid } }),
+            None => json!({ "message": {} }),
+        };
+        let (ct, body) = build_multipart_related(&meta, &raw)?;
+        let bytes = self
+            .call_raw(
+                true,
+                reqwest::Method::POST,
+                "/drafts",
+                &[("uploadType", "multipart")],
+                Some((&ct, &body)),
+                Priority::High,
+                cost::DRAFTS_CREATE,
+                false,
+            )
+            .await?
+            .ok_or_else(|| Error::Other("Gmail: unexpected response".into()))?;
+        let resp: DraftResponse = serde_json::from_slice(&bytes).map_err(|_| Error::Other("Gmail: unexpected response".into()))?;
+        if resp.id.trim().is_empty() {
+            return Err(Error::Other("Gmail: draft response had no id".into()));
+        }
+        Ok(resp.id)
+    }
+
+    /// Updates an existing mirrored Gmail draft (`PUT /upload/gmail/v1/users/me/drafts/{id}?uploadType=multipart`,
+    /// 15 units). If the draft was already removed in Gmail (HTTP 404), creates a fresh draft instead.
+    pub async fn update_draft(&self, draft_id: &str, msg: &Outgoing) -> Result<String> {
+        let trimmed = draft_id.trim();
+        if trimmed.is_empty() {
+            return self.create_draft(msg).await;
+        }
+        let (_, built) = crate::mime::build_draft(msg, true)?;
+        let raw = built.formatted();
+        let thread_id = self.resolve_thread_id(msg).await?;
+        let meta = match thread_id {
+            Some(tid) => json!({ "id": trimmed, "message": { "threadId": tid } }),
+            None => json!({ "id": trimmed, "message": {} }),
+        };
+        let (ct, body) = build_multipart_related(&meta, &raw)?;
+        let path = format!("/drafts/{}", encode_segment(trimmed));
+        match self
+            .call_raw(
+                true,
+                reqwest::Method::PUT,
+                &path,
+                &[("uploadType", "multipart")],
+                Some((&ct, &body)),
+                Priority::High,
+                cost::DRAFTS_UPDATE,
+                true,
+            )
+            .await?
+        {
+            Some(bytes) => {
+                let resp: DraftResponse = serde_json::from_slice(&bytes).map_err(|_| Error::Other("Gmail: unexpected response".into()))?;
+                Ok(if resp.id.trim().is_empty() { trimmed.to_owned() } else { resp.id })
+            }
+            None => self.create_draft(msg).await,
+        }
+    }
+
+    /// Deletes a mirrored Gmail draft (`DELETE /drafts/{id}`, 10 units). HTTP 404 is treated as success.
+    pub async fn delete_draft(&self, draft_id: &str) -> Result<()> {
+        let trimmed = draft_id.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let path = format!("/drafts/{}", encode_segment(trimmed));
+        let _ = self.call_bytes(reqwest::Method::DELETE, &path, &[], Priority::High, cost::DRAFTS_DELETE, true).await?;
+        Ok(())
+    }
+
+    /// Sends a mirrored Gmail draft (`POST /upload/gmail/v1/users/me/drafts/send?uploadType=multipart`,
+    /// 100 units) with the final RFC 5322 message (`keep_bcc = true`), falling back to
+    /// `messages.send` if the draft was already removed in Gmail (HTTP 404). Enforces the 500
+    /// recipient limit, send-as validation, reply threading, and ambiguous-failure deduplication.
+    pub async fn send_draft(&self, draft_id: &str, msg: &Outgoing) -> Result<String> {
+        let trimmed = draft_id.trim();
+        if trimmed.is_empty() {
+            return self.send(msg).await;
+        }
+        self.send_with_dedupe(msg, Some(trimmed), false).await
+    }
+
+    /// Sends `msg` via `drafts.send` (when `draft_id` is `Some`) or `messages.send` (when `None`).
+    /// When `check_sent_first` is true (e.g. an outbox retry carrying a previously generated
+    /// `Outgoing::message_id`), queries `q=rfc822msgid:<id> in:sent` before uploading to prevent
+    /// double sends across process restarts.
+    pub async fn send_with_dedupe(&self, msg: &Outgoing, draft_id: Option<&str>, check_sent_first: bool) -> Result<String> {
+        let recipient_count = msg.to.len() + msg.cc.len() + msg.bcc.len();
+        if recipient_count == 0 {
+            return Err(Error::Invalid("add at least one recipient".into()));
+        }
+        if recipient_count > MAX_RECIPIENTS {
+            return Err(Error::Invalid("Gmail allows at most 500 recipients per message".into()));
+        }
+        self.ensure_from_allowed(&msg.from.email).await?;
+
+        let pre_supplied_id = msg.message_id.as_deref().map(crate::parse::bare_id).filter(|s| !s.is_empty());
+        let (message_id, built) = crate::mime::build_with_id(msg, true, pre_supplied_id.as_deref())?;
+        let raw = built.formatted();
+
+        // If this is a retry with an already-generated Message-ID, verify Sent before uploading.
+        if check_sent_first && pre_supplied_id.is_some() && self.sent_contains_msgid(&message_id).await? {
+            if let Some(did) = draft_id {
+                let _ = self.delete_draft(did).await;
+            }
+            return Ok(message_id);
+        }
+
+        let thread_id = self.resolve_thread_id(msg).await?;
+        let mut active_draft = draft_id;
+
+        for attempt in 0..2u8 {
+            let upload_res = if let Some(did) = active_draft {
+                let meta = match &thread_id {
+                    Some(tid) => json!({ "id": did, "message": { "threadId": tid } }),
+                    None => json!({ "id": did }),
+                };
+                let (ct, body) = build_multipart_related(&meta, &raw)?;
+                match self
+                    .call_raw(
+                        true,
+                        reqwest::Method::POST,
+                        "/drafts/send",
+                        &[("uploadType", "multipart")],
+                        Some((&ct, &body)),
+                        Priority::High,
+                        cost::DRAFTS_SEND,
+                        true,
+                    )
+                    .await
+                {
+                    Ok(Some(_)) => Ok(()),
+                    Ok(None) => {
+                        // Draft was deleted elsewhere before send: fall back to messages.send.
+                        active_draft = None;
+                        self.upload_message_send(thread_id.as_deref(), &raw).await
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                self.upload_message_send(thread_id.as_deref(), &raw).await
+            };
+
+            match upload_res {
+                Ok(()) => return Ok(message_id),
+                Err(err) if is_ambiguous_send_error(&err) => match self.sent_contains_msgid(&message_id).await {
+                    Ok(true) => return Ok(message_id),
+                    Ok(false) if attempt == 0 => continue,
+                    Ok(false) => return Err(err),
+                    Err(_) => return Err(err),
+                },
+                Err(err) => return Err(err),
+            }
+        }
+        Err(Error::Other("Gmail: send failed".into()))
+    }
+
+    async fn upload_message_send(&self, thread_id: Option<&str>, raw: &[u8]) -> Result<()> {
+        let meta = match thread_id {
+            Some(tid) => json!({ "threadId": tid }),
+            None => json!({}),
+        };
+        let (ct, body) = build_multipart_related(&meta, raw)?;
+        let _ = self
+            .call_raw(
+                true,
+                reqwest::Method::POST,
+                "/messages/send",
+                &[("uploadType", "multipart")],
+                Some((&ct, &body)),
+                Priority::High,
+                cost::MESSAGES_SEND,
+                false,
+            )
+            .await?;
+        Ok(())
+    }
+
+    fn plan_op(&self, op: &pm_store::Op) -> OpPlan {
+        use pm_core::MailAction as A;
+        let src = op.remote_name.as_str();
+        // Rule 6: never permanently delete Gmail messages; Trash empties automatically after 30 days.
+        if matches!(op.action, A::Expunge) && src == "TRASH" {
+            return OpPlan::Unsupported(UNSUPPORTED_EXPUNGE_MSG);
+        }
+        let Some(id) = op.remote_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            return OpPlan::Gone;
+        };
+        let id = id.to_owned();
+        let archive_plan = |id: String| {
+            let mut remove = vec!["INBOX".to_owned()];
+            if src == "SPAM" {
+                remove.push("SPAM".to_owned());
+            }
+            OpPlan::Modify {
+                id,
+                untrash_first: src == "TRASH",
+                change: LabelChange { add: Vec::new(), remove, dest: Some(ALL_MAIL_REMOTE.into()) },
+            }
+        };
+        let inbox_plan = |id: String| OpPlan::Modify {
+            id,
+            untrash_first: src == "TRASH",
+            change: LabelChange { add: vec!["INBOX".into()], remove: vec!["SPAM".into()], dest: Some("INBOX".into()) },
+        };
+        let junk_plan = |id: String| OpPlan::Modify {
+            id,
+            untrash_first: src == "TRASH",
+            change: LabelChange { add: vec!["SPAM".into()], remove: vec!["INBOX".into()], dest: Some("SPAM".into()) },
+        };
+        match &op.action {
+            A::Seen { on: true } => OpPlan::Modify {
+                id,
+                untrash_first: false,
+                change: LabelChange { add: Vec::new(), remove: vec!["UNREAD".into()], dest: None },
+            },
+            A::Seen { on: false } => OpPlan::Modify {
+                id,
+                untrash_first: false,
+                change: LabelChange { add: vec!["UNREAD".into()], remove: Vec::new(), dest: None },
+            },
+            A::Flagged { on: true } => OpPlan::Modify {
+                id,
+                untrash_first: false,
+                change: LabelChange { add: vec!["STARRED".into()], remove: Vec::new(), dest: None },
+            },
+            A::Flagged { on: false } => OpPlan::Modify {
+                id,
+                untrash_first: false,
+                change: LabelChange { add: Vec::new(), remove: vec!["STARRED".into()], dest: None },
+            },
+            A::MoveToRole { role: MailboxRole::Archive | MailboxRole::All } | A::CopyThenArchive { .. } => archive_plan(id),
+            A::MoveToRole { role: MailboxRole::Inbox } => inbox_plan(id),
+            A::MoveToRole { role: MailboxRole::Trash } | A::Expunge => OpPlan::Trash { id },
+            A::MoveToRole { role: MailboxRole::Junk } => junk_plan(id),
+            A::MoveToRole { .. } => OpPlan::Unsupported("Moving to this Gmail folder"),
+            A::MoveTo { mailbox } => {
+                let target = remote_name_from_mailbox_id(mailbox, &self.account);
+                match target {
+                    "" => OpPlan::Gone,
+                    "TRASH" => OpPlan::Trash { id },
+                    ALL_MAIL_REMOTE => archive_plan(id),
+                    "INBOX" => inbox_plan(id),
+                    "SPAM" => junk_plan(id),
+                    other => {
+                        let mut remove = Vec::new();
+                        if src == "SPAM" {
+                            remove.push("SPAM".to_owned());
+                        } else if is_removable_source_label(src) && src != other {
+                            remove.push(src.to_owned());
+                        }
+                        OpPlan::Modify {
+                            id,
+                            untrash_first: src == "TRASH",
+                            change: LabelChange { add: vec![other.to_owned()], remove, dest: Some(other.to_owned()) },
+                        }
+                    }
+                }
+            }
+            A::Restore { to } => {
+                let target = remote_name_from_mailbox_id(to, &self.account);
+                if target.is_empty() {
+                    return OpPlan::Gone;
+                }
+                if target == "TRASH" {
+                    return OpPlan::Trash { id };
+                }
+                let untrash_first = src == "TRASH";
+                let mut add = Vec::new();
+                let mut remove = Vec::new();
+                if target != ALL_MAIL_REMOTE && target != "SENT" && target != "DRAFT" {
+                    add.push(target.to_owned());
+                }
+                if src == "SPAM" && target != "SPAM" {
+                    remove.push("SPAM".to_owned());
+                }
+                if (target == ALL_MAIL_REMOTE || target == "SPAM") && !remove.iter().any(|l| l == "INBOX") {
+                    remove.push("INBOX".to_owned());
+                }
+                if is_removable_source_label(src) && src != target && !remove.iter().any(|l| l == src) {
+                    remove.push(src.to_owned());
+                }
+                if !untrash_first && add.is_empty() && remove.is_empty() {
+                    OpPlan::Noop(Some(target.to_owned()))
+                } else {
+                    OpPlan::Modify { id, untrash_first, change: LabelChange { add, remove, dest: Some(target.to_owned()) } }
+                }
+            }
+        }
+    }
+
+    async fn execute_plan(&self, plan: &OpPlan) -> Result<Applied> {
+        match plan {
+            OpPlan::Gone => Ok(Applied::Gone),
+            OpPlan::Noop(dest) => Ok(Applied::Done(dest.clone())),
+            OpPlan::Unsupported(msg) => Err(Error::Unsupported(msg)),
+            OpPlan::Trash { id } => {
+                let path = format!("/messages/{}/trash", encode_segment(id));
+                match self.post_json_opt::<serde_json::Value>(&path, None, Priority::High, cost::MESSAGES_TRASH, true).await? {
+                    Some(_) => Ok(Applied::Done(Some("TRASH".into()))),
+                    None => Ok(Applied::Gone),
+                }
+            }
+            OpPlan::Modify { id, untrash_first, change } => {
+                let seg = encode_segment(id);
+                if *untrash_first {
+                    let untrash_path = format!("/messages/{seg}/untrash");
+                    let Some(_) =
+                        self.post_json_opt::<serde_json::Value>(&untrash_path, None, Priority::High, cost::MESSAGES_UNTRASH, true).await?
+                    else {
+                        return Ok(Applied::Gone);
+                    };
+                }
+                if change.add.is_empty() && change.remove.is_empty() {
+                    return Ok(Applied::Done(change.dest.clone()));
+                }
+                let req = ModifyRequest { add_label_ids: &change.add, remove_label_ids: &change.remove };
+                let modify_path = format!("/messages/{seg}/modify");
+                match self.post_json_opt(&modify_path, Some(&req), Priority::High, cost::MESSAGES_MODIFY, true).await? {
+                    Some(_) => Ok(Applied::Done(change.dest.clone())),
+                    None => Ok(Applied::Gone),
+                }
+            }
+        }
+    }
+
+    /// Calls `POST /messages/batchModify` (50 units, up to 1,000 ids). Returns `Ok(true)` on
+    /// success, or `Ok(false)` on HTTP 404 (so the caller falls back to per-message modify).
+    async fn batch_modify(&self, ids: &[String], change: &LabelChange) -> Result<bool> {
+        let req = BatchModifyRequest { ids, add_label_ids: &change.add, remove_label_ids: &change.remove };
+        Ok(self.post_json_opt("/messages/batchModify", Some(&req), Priority::High, cost::MESSAGES_BATCH_MODIFY, true).await?.is_some())
     }
 }
 
@@ -824,12 +1375,95 @@ impl Provider for GmailProvider {
         Ok(crate::CappedBody::Fits(bytes))
     }
 
-    async fn send(&self, _msg: &Outgoing) -> Result<String> {
-        Err(Error::Unsupported("Sending Gmail"))
+    async fn send(&self, msg: &Outgoing) -> Result<String> {
+        self.send_with_dedupe(msg, None, false).await
     }
 
     async fn apply(&self, ops: &[pm_store::Op]) -> Vec<Result<Applied>> {
-        ops.iter().map(|_| Err(Error::Unsupported("Gmail actions"))).collect()
+        if ops.is_empty() {
+            return Vec::new();
+        }
+        let plans: Vec<OpPlan> = ops.iter().map(|op| self.plan_op(op)).collect();
+        let mut out = Vec::with_capacity(ops.len());
+        let mut i = 0;
+        while i < plans.len() {
+            if let OpPlan::Modify { untrash_first: false, ref change, .. } = plans[i]
+                && (!change.add.is_empty() || !change.remove.is_empty())
+            {
+                let mut j = i + 1;
+                while j < plans.len() && (j - i) < MAX_BATCH_MODIFY {
+                    match &plans[j] {
+                        OpPlan::Modify { untrash_first: false, change: next, .. } if next == change => j += 1,
+                        _ => break,
+                    }
+                }
+                let mut unique_ids = Vec::with_capacity(j - i);
+                let mut seen_ids = HashSet::with_capacity(j - i);
+                for plan in &plans[i..j] {
+                    if let OpPlan::Modify { id, .. } = plan
+                        && seen_ids.insert(id.as_str())
+                    {
+                        unique_ids.push(id.clone());
+                    }
+                }
+                if (j - i) >= 2 && unique_ids.len() >= 2 {
+                    match self.batch_modify(&unique_ids, change).await {
+                        Ok(true) => {
+                            for _ in i..j {
+                                out.push(Ok(Applied::Done(change.dest.clone())));
+                            }
+                        }
+                        Ok(false) => {
+                            // At least one id returned 404: fall back to per-op modify so valid
+                            // messages still succeed and only the missing one(s) report Gone.
+                            for plan in &plans[i..j] {
+                                out.push(self.execute_plan(plan).await);
+                            }
+                        }
+                        Err(e) => {
+                            for _ in i..j {
+                                out.push(Err(clone_error(&e)));
+                            }
+                        }
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+            out.push(self.execute_plan(&plans[i]).await);
+            i += 1;
+        }
+        out
+    }
+
+    async fn append_raw(&self, mailbox: &str, raw: &[u8], seen: bool) -> Result<()> {
+        let mut label_ids = Vec::new();
+        let target = mailbox.trim();
+        if !target.is_empty() && target != ALL_MAIL_REMOTE {
+            label_ids.push(target.to_owned());
+        }
+        if !seen && !label_ids.iter().any(|l| l == "UNREAD") {
+            label_ids.push("UNREAD".to_owned());
+        }
+        let meta = if label_ids.is_empty() { json!({}) } else { json!({ "labelIds": label_ids }) };
+        let (ct, body) = build_multipart_related(&meta, raw)?;
+        let _ = self
+            .call_raw(
+                true,
+                reqwest::Method::POST,
+                "/messages",
+                &[("uploadType", "multipart"), ("internalDateSource", "dateHeader")],
+                Some((&ct, &body)),
+                Priority::High,
+                cost::MESSAGES_INSERT,
+                false,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn create_mailbox(&self, name: &str) -> Result<Mailbox> {
+        self.create_label(name).await
     }
 }
 
@@ -878,7 +1512,94 @@ struct MessageListResponse {
 struct MessageStub {
     id: String,
     #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
     label_ids: Vec<String>,
+}
+
+/// One send-as entry returned by `settings.sendAs.list`.
+///
+/// Stored device-only in `kv` under [`sendas_kv_key`]; never synced to the vault.
+/// Gmail signatures are intentionally omitted in v1 (GOOGLE_VERIFICATION.md §4 rule 1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendAsAlias {
+    pub send_as_email: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub is_primary: bool,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub verification_status: Option<String>,
+}
+
+impl SendAsAlias {
+    /// True when Gmail permits sending mail from this address (either primary or `accepted`).
+    pub fn is_usable(&self) -> bool {
+        self.is_primary || self.verification_status.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("accepted"))
+    }
+}
+
+/// Returns true when Gmail permits sending from `from_email`, given the account's primary address
+/// and cached send-as entries.
+pub fn can_send_from(primary_email: Option<&str>, aliases: &[SendAsAlias], from_email: &str) -> bool {
+    let want = from_email.trim();
+    if want.is_empty() {
+        return false;
+    }
+    if primary_email.is_some_and(|p| p.trim().eq_ignore_ascii_case(want)) {
+        return true;
+    }
+    aliases.iter().any(|a| a.is_usable() && a.send_as_email.trim().eq_ignore_ascii_case(want))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SendAsListResponse {
+    #[serde(default)]
+    send_as: Vec<SendAsAlias>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DraftResponse {
+    #[serde(default)]
+    id: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModifyRequest<'a> {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    add_label_ids: &'a Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    remove_label_ids: &'a Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchModifyRequest<'a> {
+    ids: &'a [String],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    add_label_ids: &'a Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    remove_label_ids: &'a Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LabelChange {
+    add: Vec<String>,
+    remove: Vec<String>,
+    dest: Option<String>,
+}
+
+enum OpPlan {
+    Gone,
+    Noop(Option<String>),
+    Unsupported(&'static str),
+    Trash { id: String },
+    Modify { id: String, untrash_first: bool, change: LabelChange },
 }
 
 #[derive(Debug, Deserialize)]
@@ -1405,6 +2126,77 @@ fn check(status: reqwest::StatusCode, headers: &reqwest::header::HeaderMap, body
         return Error::Other(format!("Gmail: HTTP {reported}"));
     }
     Error::Other(format!("Gmail: HTTP {code}"))
+}
+
+fn remote_name_from_mailbox_id<'a>(mailbox: &'a MailboxId, account: &AccountId) -> &'a str {
+    mailbox.as_str().strip_prefix(account.as_str()).and_then(|s| s.strip_prefix('/')).unwrap_or(mailbox.as_str())
+}
+
+/// True when `label` should be removed on Gmail's "Move to <other label>" action:
+/// `INBOX` or any user label (never `SENT`, `DRAFT`, `TRASH`, `SPAM`, `ALL`, `IMPORTANT`,
+/// `STARRED`, `UNREAD`, `CHAT`, or `CATEGORY_*`).
+fn is_removable_source_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if label == "INBOX" {
+        return true;
+    }
+    !matches!(label, "ALL" | "SENT" | "DRAFT" | "TRASH" | "SPAM" | "IMPORTANT" | "STARRED" | "UNREAD" | "CHAT")
+        && !label.starts_with("CATEGORY_")
+}
+
+/// True when a send failure happened ambiguously (timeout, 5xx / backendError, or mid-request
+/// transport failure), meaning Gmail may have already accepted and sent the message.
+fn is_ambiguous_send_error(err: &Error) -> bool {
+    match err {
+        Error::Timeout(_) => true,
+        Error::Other(m) => m.contains("HTTP 5") || m.starts_with("network:"),
+        _ => false,
+    }
+}
+
+fn clone_error(err: &Error) -> Error {
+    match err {
+        Error::Login(s) => Error::Login(s.clone()),
+        Error::Timeout(s) => Error::Timeout(s.clone()),
+        Error::RateLimited { provider, host, retry_after_secs, detail } => Error::RateLimited {
+            provider: provider.clone(),
+            host: host.clone(),
+            retry_after_secs: *retry_after_secs,
+            detail: detail.clone(),
+        },
+        Error::Invalid(s) => Error::Invalid(s.clone()),
+        Error::Unsupported(s) => Error::Unsupported(s),
+        Error::NoCredentials => Error::NoCredentials,
+        other => Error::Other(other.to_string()),
+    }
+}
+
+/// Encodes a Google APIs `uploadType=multipart` (`multipart/related`) payload with a JSON metadata
+/// part followed by a `message/rfc822` part (no base64 inflation).
+fn build_multipart_related(metadata_json: &serde_json::Value, raw_rfc822: &[u8]) -> Result<(String, Vec<u8>)> {
+    let meta_bytes = serde_json::to_vec(metadata_json).map_err(|_| Error::Other("Gmail: couldn't encode upload metadata".into()))?;
+    let mut boundary = format!("penmail_{}", pm_crypto::random_token(16)?);
+    while raw_rfc822.windows(boundary.len()).any(|w| w == boundary.as_bytes())
+        || meta_bytes.windows(boundary.len()).any(|w| w == boundary.as_bytes())
+    {
+        boundary = format!("penmail_{}", pm_crypto::random_token(16)?);
+    }
+    let mut body = Vec::with_capacity(meta_bytes.len() + raw_rfc822.len() + 192);
+    body.extend_from_slice(b"--");
+    body.extend_from_slice(boundary.as_bytes());
+    body.extend_from_slice(b"\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n");
+    body.extend_from_slice(&meta_bytes);
+    body.extend_from_slice(b"\r\n--");
+    body.extend_from_slice(boundary.as_bytes());
+    body.extend_from_slice(b"\r\nContent-Type: message/rfc822\r\n\r\n");
+    body.extend_from_slice(raw_rfc822);
+    body.extend_from_slice(b"\r\n--");
+    body.extend_from_slice(boundary.as_bytes());
+    body.extend_from_slice(b"--\r\n");
+    let content_type = format!("multipart/related; boundary={boundary}");
+    Ok((content_type, body))
 }
 
 #[cfg(test)]

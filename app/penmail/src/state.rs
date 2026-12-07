@@ -786,6 +786,8 @@ pub struct AppState {
     pub shared: crate::shared::SharedUiState,
     /// Cached per-account sending identities/aliases (refreshed by counts snapshots and identity edits).
     pub account_identities: HashMap<AccountId, Vec<pm_core::Identity>>,
+    /// Device-only Gmail send-as aliases from `kv acct.{id}.gmail.sendas` (merged into From at runtime; never synced to vault).
+    pub gmail_send_as: HashMap<AccountId, Vec<pm_sync::gmail::SendAsAlias>>,
     /// Debounced off-thread live search (120 ms debounce, latest-wins, never triggers counts).
     pub search_latest: rune::Latest<Option<crate::store_service::SearchOutput>>,
     /// Monotonic sequence for folder/list changes so stale async list snapshots never overwrite newer ones.
@@ -883,6 +885,7 @@ impl AppState {
             needs_reply_cache: None,
             shared: crate::shared::SharedUiState::default(),
             account_identities: HashMap::new(),
+            gmail_send_as: HashMap::new(),
             search_latest: rune::Latest::default().debounce(crate::store_service::SEARCH_DEBOUNCE),
             store_list_seq: 0,
             #[cfg(test)]
@@ -2068,6 +2071,7 @@ impl AppState {
         self.inbox.mailboxes = c.mailboxes;
         self.inbox.folder_orders = c.folder_orders;
         self.account_identities = c.identities;
+        self.gmail_send_as = c.gmail_send_as;
         self.inbox.follow_ups = c.follow_ups;
         self.inbox.scheduled_drafts = c.scheduled_drafts;
         self.inbox.needs_reply_count = c.needs_reply_count;
@@ -2913,13 +2917,52 @@ impl AppState {
         }
     }
 
-    /// `#`: to Trash, or for good when it's already there.
+    /// `#`: to Trash, or for good when it's already there (except Gmail, which empties Trash after 30 days).
     pub fn delete(&mut self) {
         if self.selected_mailbox_role() == Some(MailboxRole::Trash) {
+            if self.selected_is_gmail_trash() {
+                self.info_toast(pm_sync::gmail::UNSUPPORTED_EXPUNGE_MSG);
+                return;
+            }
+            if self.has_bulk_selection() {
+                let non_gmail: Vec<pm_core::MessageId> = self
+                    .items
+                    .iter()
+                    .filter(|it| self.inbox.is_checked(&it.meta.id))
+                    .filter(|it| self.account(&it.meta.account).is_none_or(|a| a.provider != pm_core::ProviderKind::Gmail))
+                    .map(|it| it.meta.id.clone())
+                    .collect();
+                if non_gmail.len() < self.inbox.bulk_selected.len() {
+                    for id in non_gmail {
+                        self.act_on_message(&id, pm_core::MailAction::Expunge);
+                    }
+                    self.info_toast(pm_sync::gmail::UNSUPPORTED_EXPUNGE_MSG);
+                    return;
+                }
+            }
             self.act(pm_core::MailAction::Expunge);
         } else {
             self.act(pm_core::MailAction::MoveToRole { role: MailboxRole::Trash });
         }
+    }
+
+    /// True when the active selection is in Trash and belongs solely to Gmail account(s), where
+    /// permanent deletion is unavailable (GOOGLE_VERIFICATION.md §4 rule 6).
+    pub fn selected_is_gmail_trash(&self) -> bool {
+        if self.selected_mailbox_role() != Some(MailboxRole::Trash) {
+            return false;
+        }
+        if self.has_bulk_selection() {
+            let mut any = false;
+            for it in self.items.iter().filter(|it| self.inbox.is_checked(&it.meta.id)) {
+                any = true;
+                if !self.account(&it.meta.account).is_some_and(|a| a.provider == pm_core::ProviderKind::Gmail) {
+                    return false;
+                }
+            }
+            return any;
+        }
+        self.selected_item().and_then(|it| self.account(&it.meta.account)).is_some_and(|a| a.provider == pm_core::ProviderKind::Gmail)
     }
 
     pub fn toggle_star(&mut self) {
@@ -2951,7 +2994,7 @@ impl AppState {
         }
     }
 
-    fn selected_mailbox_role(&self) -> Option<MailboxRole> {
+    pub fn selected_mailbox_role(&self) -> Option<MailboxRole> {
         if let Folder::Role(role) = self.folder {
             return Some(role);
         }
@@ -2969,6 +3012,7 @@ impl AppState {
         let target_item =
             self.selected_item().cloned().or_else(|| self.items.iter().find(|it| self.inbox.is_checked(&it.meta.id)).cloned());
         let Some(it) = target_item else { return };
+        let is_gmail = self.account(&it.meta.account).is_some_and(|a| a.provider == pm_core::ProviderKind::Gmail);
         self.move_targets = if self.sample {
             ["Archive", "Receipts", "Projects/Fernhill", "Junk", "Trash"]
                 .iter()
@@ -2983,7 +3027,7 @@ impl AppState {
                         && m.id != it.meta.mailbox
                         && !matches!(m.role, MailboxRole::Drafts | MailboxRole::All | MailboxRole::Flagged)
                 })
-                .map(|m| (m.id.clone(), m.remote_name.clone()))
+                .map(|m| (m.id.clone(), if is_gmail { m.name.clone() } else { m.remote_name.clone() }))
                 .collect()
         };
         self.sheet = Some(Sheet::Move);
@@ -3215,20 +3259,29 @@ impl AppState {
         crate::provider::choice_for(a, self.account_provider_choice(a))
     }
 
-    /// Every address the person can send from (uses cached identities; zero SQL on the UI thread).
+    fn runtime_identities(&self, account_id: &AccountId) -> Vec<pm_core::Identity> {
+        let local = self.account_identities.get(account_id).map(Vec::as_slice).unwrap_or(&[]);
+        let Some(acct) = self.account(account_id) else {
+            return local.to_vec();
+        };
+        let aliases = self.gmail_send_as.get(account_id).map(Vec::as_slice).unwrap_or(&[]);
+        crate::compose::merge_gmail_send_as(acct, local, aliases)
+    }
+
+    /// Every address the person can send from (uses cached identities + device-only Gmail send-as;
+    /// zero SQL on the UI thread).
     pub fn sender_choices(&self) -> Vec<FromChoice> {
         if self.sample {
             return crate::compose::from_choices_with(&self.accounts, |_| Vec::new(), |a| self.account_provider_choice(a));
         }
-        crate::compose::from_choices_with(
-            &self.accounts,
-            |a| self.account_identities.get(a).cloned().unwrap_or_default(),
-            |a| self.account_provider_choice(a),
-        )
+        crate::compose::from_choices_with(&self.accounts, |a| self.runtime_identities(a), |a| self.account_provider_choice(a))
     }
 
     fn cached_reply_identity(&self, msg: &pm_core::MessageMeta) -> Option<pm_core::Identity> {
-        let ids = self.account_identities.get(&msg.account)?;
+        let ids = self.runtime_identities(&msg.account);
+        if ids.is_empty() {
+            return None;
+        }
         let to: Vec<&str> = msg.to.iter().chain(&msg.cc).map(|a| a.email.as_str()).collect();
         ids.iter()
             .find(|i| to.iter().any(|t| t.eq_ignore_ascii_case(&i.email)))
@@ -3551,6 +3604,17 @@ impl AppState {
                 let via = ch.parent_email.as_deref().unwrap_or("your own mailbox");
                 c.error = Some(format!("You can't send as {}. Use Send from {via} or pick another address.", ch.address.email));
                 return;
+            }
+            if let Some(ch) = c.choice()
+                && ch.provider_kind == pm_core::ProviderKind::Gmail
+                && !self.sample
+            {
+                let primary = self.accounts.iter().find(|a| a.id == ch.account).map(|a| a.email.as_str());
+                let aliases = self.gmail_send_as.get(&ch.account).map(Vec::as_slice).unwrap_or(&[]);
+                if !pm_sync::gmail::can_send_from(primary, aliases, &ch.address.email) {
+                    c.error = Some(pm_sync::gmail::SEND_AS_REFUSED_MSG.into());
+                    return;
+                }
             }
             if let Err(e) = c.validate() {
                 c.error = Some(e);

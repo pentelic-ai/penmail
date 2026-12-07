@@ -542,19 +542,36 @@ mod tests {
         // Device-only Gmail metadata stored under acct.{id}.gmail.* must never enter the vault.
         store.set_kv(&pm_sync::gmail::oauth::sub_kv_key(&acct.id), "google-sub-999888").unwrap();
         store.set_kv(&pm_sync::gmail::oauth::rules_scope_kv_key(&acct.id), "no").unwrap();
-        store
-            .set_kv(
-                &format!("acct.{}.gmail.sendas", acct.id),
-                r#"[{"sendAsEmail":"alias@northwind.example","displayName":"Alex From Google"}]"#,
-            )
-            .unwrap();
+        let aliases = vec![
+            pm_sync::gmail::SendAsAlias {
+                send_as_email: "alex@northwind.example".into(),
+                display_name: Some("Alex From Google".into()),
+                is_primary: true,
+                is_default: true,
+                verification_status: Some("accepted".into()),
+            },
+            pm_sync::gmail::SendAsAlias {
+                send_as_email: "alias@northwind.example".into(),
+                display_name: Some("Billing Alias".into()),
+                is_primary: false,
+                is_default: false,
+                verification_status: Some("accepted".into()),
+            },
+        ];
+        store.set_kv(&pm_sync::gmail::sendas_kv_key(&acct.id), &serde_json::to_string(&aliases).unwrap()).unwrap();
+        store.set_kv(&pm_sync::gmail::sendas_fetched_at_kv_key(&acct.id), "1796395000").unwrap();
+        store.set_kv(&pm_sync::gmail::draft_kv_key(&acct.id, "local-draft-7"), "r-gmail-draft-99").unwrap();
+        store.set_kv(&pm_sync::gmail::send_msgid_kv_key(&acct.id, "local-draft-7"), "msgid-canary@northwind.example").unwrap();
 
         let snap = snapshot(&store).unwrap();
         let serialized = serde_json::to_string(&snap).unwrap();
         assert!(!serialized.contains("google-sub-999888"), "Google sub must stay device-only");
         assert!(!serialized.contains("rules_scope"), "Gmail scope flag must stay device-only");
         assert!(!serialized.contains("Alex From Google"), "Google displayName must not enter vault");
+        assert!(!serialized.contains("Billing Alias"), "Gmail send-as displayName must not enter vault");
         assert!(!serialized.contains("alias@northwind.example"), "Gmail send-as aliases must stay device-only");
+        assert!(!serialized.contains("r-gmail-draft-99"), "Gmail draft id must stay device-only");
+        assert!(!serialized.contains("msgid-canary@northwind.example"), "Gmail send msgid must stay device-only");
         let id_rec = &snap[C::IDENTITIES]["gmail:alex@northwind.example/alex@northwind.example"];
         assert!(id_rec["name"].is_null(), "default Gmail identity name stays None until user types one");
         assert!(id_rec["signature"].is_null());

@@ -159,6 +159,8 @@ pub struct CountsSnapshot {
     pub mailboxes: Vec<Mailbox>,
     pub folder_orders: HashMap<AccountId, Vec<MailboxId>>,
     pub identities: HashMap<AccountId, Vec<Identity>>,
+    /// Device-only Gmail send-as aliases read from `kv acct.{id}.gmail.sendas` (never synced to vault).
+    pub gmail_send_as: HashMap<AccountId, Vec<pm_sync::gmail::SendAsAlias>>,
     pub follow_ups: Vec<FollowUp>,
     pub scheduled_drafts: Vec<Draft>,
     pub needs_reply_count: u32,
@@ -187,6 +189,7 @@ impl CountsSnapshot {
         let mailboxes = store.all_mailboxes().unwrap_or_default();
         let mut folder_orders = HashMap::new();
         let mut identities = HashMap::new();
+        let mut gmail_send_as = HashMap::new();
         for a in &accounts {
             if let Ok(ord) = store.folder_order(&a.id)
                 && !ord.is_empty()
@@ -195,6 +198,13 @@ impl CountsSnapshot {
             }
             if let Ok(ids) = store.identities(&a.id) {
                 identities.insert(a.id.clone(), ids);
+            }
+            if a.provider == pm_core::ProviderKind::Gmail
+                && let Ok(Some(raw)) = store.kv(&pm_sync::gmail::sendas_kv_key(&a.id))
+                && let Ok(aliases) = serde_json::from_str::<Vec<pm_sync::gmail::SendAsAlias>>(&raw)
+                && !aliases.is_empty()
+            {
+                gmail_send_as.insert(a.id.clone(), aliases);
             }
         }
         let follow_ups = store.follow_ups().unwrap_or_default();
@@ -225,6 +235,7 @@ impl CountsSnapshot {
             mailboxes,
             folder_orders,
             identities,
+            gmail_send_as,
             follow_ups,
             scheduled_drafts,
             needs_reply_count,

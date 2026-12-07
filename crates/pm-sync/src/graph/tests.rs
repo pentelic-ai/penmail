@@ -274,6 +274,8 @@ async fn send_mail_body_and_token_retry() {
         in_reply_to: Some("q3-3@lakeside.example".into()),
         references: vec!["q3-3@lakeside.example".into()],
         send_at: None,
+        provider_thread: None,
+        message_id: None,
     };
     p.send(&out).await.unwrap();
 }
@@ -532,6 +534,8 @@ fn send_later_sets_the_deferred_send_time() {
         in_reply_to: None,
         references: vec![],
         send_at: None,
+        provider_thread: None,
+        message_id: None,
     };
     assert!(send_body(&out)["message"].get("singleValueExtendedProperties").is_none());
     out.send_at = Some(1_796_461_200);
@@ -647,6 +651,8 @@ async fn graph_429_with_long_retry_after_returns_rate_limited() {
         in_reply_to: None,
         references: vec![],
         send_at: None,
+        provider_thread: None,
+        message_id: None,
     };
     let err = p.send(&out).await.unwrap_err();
     match err {
@@ -998,6 +1004,8 @@ fn shared_outgoing(from: &str) -> Outgoing {
         in_reply_to: None,
         references: vec![],
         send_at: None,
+        provider_thread: None,
+        message_id: None,
     }
 }
 

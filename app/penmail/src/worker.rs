@@ -640,6 +640,7 @@ pub(crate) enum AccountProvider {
     Generic(Arc<dyn pm_sync::Provider>),
     Imap(Arc<pm_sync::imap::ImapProvider>),
     Graph(Arc<pm_sync::graph::GraphProvider>),
+    Gmail(Arc<pm_sync::gmail::GmailProvider>),
 }
 
 impl AccountProvider {
@@ -648,20 +649,28 @@ impl AccountProvider {
             Self::Generic(p) => p.clone(),
             Self::Imap(p) => p.clone(),
             Self::Graph(p) => p.clone(),
+            Self::Gmail(p) => p.clone(),
         }
     }
 
     pub(crate) fn as_imap(&self) -> Option<&Arc<pm_sync::imap::ImapProvider>> {
         match self {
             Self::Imap(p) => Some(p),
-            Self::Generic(_) | Self::Graph(_) => None,
+            Self::Generic(_) | Self::Graph(_) | Self::Gmail(_) => None,
         }
     }
 
     pub(crate) fn as_graph(&self) -> Option<&Arc<pm_sync::graph::GraphProvider>> {
         match self {
             Self::Graph(p) => Some(p),
-            Self::Generic(_) | Self::Imap(_) => None,
+            Self::Generic(_) | Self::Imap(_) | Self::Gmail(_) => None,
+        }
+    }
+
+    pub(crate) fn as_gmail(&self) -> Option<&Arc<pm_sync::gmail::GmailProvider>> {
+        match self {
+            Self::Gmail(p) => Some(p),
+            Self::Generic(_) | Self::Imap(_) | Self::Graph(_) => None,
         }
     }
 }
@@ -803,6 +812,7 @@ pub(crate) trait SyncUiSink: Send + Sync {
     fn backfill_finished(&self, id: &AccountId, reason: state::SyncReason);
     fn set_push_state(&self, _id: &AccountId, _state: Option<pm_core::PushState>) {}
     fn prefetch_saved(&self, _saved_ids: Vec<pm_core::MessageId>) {}
+    fn send_as_refreshed(&self) {}
 }
 
 struct ProdUiSink {
@@ -932,6 +942,11 @@ impl SyncUiSink for ProdUiSink {
                 s.body_loaded(&sel);
             }
         });
+    }
+
+    fn send_as_refreshed(&self) {
+        self.ctx.notify_write();
+        self.ctx.handle.update(|s, _| s.request_snapshot(crate::store_service::Scope::COUNTS));
     }
 }
 
@@ -1093,6 +1108,91 @@ pub struct Ctx {
     prefetch_sem: Arc<tokio::sync::Semaphore>,
     /// Gates quiet background sync UI updates so unchanged passes emit no unnecessary frames.
     sync_ui_gate: QuietSyncGate,
+    /// Debounced Gmail compose draft mirroring state (at most one write every 10 s while typing).
+    gmail_drafts: GmailDraftMirror,
+}
+
+/// Minimum interval between Gmail `drafts.create` / `drafts.update` mirrors while typing.
+const GMAIL_DRAFT_DEBOUNCE: Duration = Duration::from_secs(10);
+
+struct GmailDraftSlot {
+    last_pushed: Option<tokio::time::Instant>,
+    pending: Option<tokio::task::AbortHandle>,
+    op_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl GmailDraftSlot {
+    fn new() -> Self {
+        Self { last_pushed: None, pending: None, op_lock: Arc::new(tokio::sync::Mutex::new(())) }
+    }
+}
+
+#[derive(Default)]
+struct GmailDraftMirror {
+    slots: Mutex<HashMap<String, GmailDraftSlot>>,
+}
+
+impl GmailDraftMirror {
+    fn lock_for(&self, draft_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(draft_id.to_owned()).or_insert_with(GmailDraftSlot::new).op_lock.clone()
+    }
+
+    fn cancel(&self, draft_id: &str) {
+        let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = map.get_mut(draft_id)
+            && let Some(h) = slot.pending.take()
+        {
+            h.abort();
+        }
+    }
+
+    /// Returns `Some(delay)` if no mirror task is currently pending for `draft_id`, or `None` if
+    /// one is already queued (so continuous typing coalesces into at most one Gmail draft write
+    /// every 10 s instead of starving).
+    fn pending_delay(&self, draft_id: &str) -> Option<Duration> {
+        let map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = map.get(draft_id) {
+            if slot.pending.as_ref().is_some_and(|h| !h.is_finished()) {
+                return None;
+            }
+            if let Some(last) = slot.last_pushed {
+                return Some(GMAIL_DRAFT_DEBOUNCE.saturating_sub(last.elapsed()));
+            }
+        }
+        Some(GMAIL_DRAFT_DEBOUNCE)
+    }
+
+    fn set_pending(&self, draft_id: &str, handle: tokio::task::AbortHandle) {
+        let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = map.entry(draft_id.to_owned()).or_insert_with(GmailDraftSlot::new);
+        if let Some(prev) = slot.pending.replace(handle) {
+            prev.abort();
+        }
+    }
+
+    fn clear_pending(&self, draft_id: &str) {
+        let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = map.get_mut(draft_id) {
+            slot.pending = None;
+        }
+    }
+
+    fn mark_pushed(&self, draft_id: &str) {
+        let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = map.entry(draft_id.to_owned()).or_insert_with(GmailDraftSlot::new);
+        slot.last_pushed = Some(tokio::time::Instant::now());
+        slot.pending = None;
+    }
+
+    fn remove(&self, draft_id: &str) {
+        let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut slot) = map.remove(draft_id)
+            && let Some(h) = slot.pending.take()
+        {
+            h.abort();
+        }
+    }
 }
 
 impl Ctx {
@@ -1126,8 +1226,30 @@ impl Ctx {
 /// Resolves an account's parent and recorded OAuth scopes from the local store and constructs its
 /// [`pm_sync::Provider`]. Shared mailboxes authenticate through their parent's token source.
 pub fn provider(c: &Ctx, account: &Account) -> pm_sync::Result<Box<dyn pm_sync::Provider>> {
+    if account.provider == ProviderKind::Gmail {
+        return Ok(Box::new(gmail_provider(c, account)?));
+    }
     let (parent, scopes) = resolve_graph_auth(c, account);
     pm_sync::provider_for_with_client(account, parent.as_ref(), &c.secrets, scopes.as_deref(), Some(c.http.clone()))
+}
+
+/// Constructs a [`pm_sync::gmail::GmailProvider`] seeded with the account's primary address and
+/// any device-only cached send-as aliases from `kv acct.{id}.gmail.sendas`.
+pub fn gmail_provider(c: &Ctx, account: &Account) -> pm_sync::Result<pm_sync::gmail::GmailProvider> {
+    let mut p = pm_sync::gmail_for_with_client(account, &c.secrets, Some(c.http.clone()))?;
+    if let Some(store) = open_store(c)
+        && let Ok(Some(raw)) = store.kv(&pm_sync::gmail::sendas_kv_key(&account.id))
+        && let Ok(aliases) = serde_json::from_str::<Vec<pm_sync::gmail::SendAsAlias>>(&raw)
+    {
+        let fetched_at = store
+            .kv(&pm_sync::gmail::sendas_fetched_at_kv_key(&account.id))
+            .ok()
+            .flatten()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(0);
+        p = p.with_send_as_cache(fetched_at, aliases);
+    }
+    Ok(p)
 }
 
 /// Resolves an account's parent and recorded OAuth scopes and constructs its [`pm_sync::graph::GraphProvider`].
@@ -1326,6 +1448,7 @@ fn start_background(handle: AppHandle<AppState>) {
         shared_probe_seq: AtomicU64::new(0),
         prefetch_sem: Arc::new(tokio::sync::Semaphore::new(1)),
         sync_ui_gate: QuietSyncGate::default(),
+        gmail_drafts: GmailDraftMirror::default(),
     });
     if CTX.set(ctx.clone()).is_err() {
         return;
@@ -1576,6 +1699,11 @@ async fn op_runner(ctx: Arc<Ctx>) {
             if recorded.iter().any(|o| o.result.is_err() && !o.retrying || o.result == Ok(pm_sync::Applied::Gone)) {
                 // The server disagreed: show what it has.
                 kick_or_sync_once(&ctx, account.clone(), PassKind::AllSynced, state::SyncReason::Background, false);
+            } else if account.provider == ProviderKind::Gmail {
+                // Gmail polls history.list (2 units) right after local actions (GOOGLE_VERIFICATION.md §4 rule 3).
+                if let Some(ctrl) = ctx.activity.get_loop(&account.id) {
+                    ctrl.request(PassKind::AllSynced, state::SyncReason::Background, false);
+                }
             } else {
                 // Local move/archive/delete: delta only the affected folder(s), not the inbox.
                 for folder_id in touched_folders {
@@ -4613,10 +4741,49 @@ fn build_account_provider(c: &Ctx, account: &Account) -> pm_sync::Result<Account
             let p = graph_provider(c, account)?;
             Ok(AccountProvider::Graph(Arc::new(p)))
         }
+        ProviderKind::Gmail => {
+            let p = gmail_provider(c, account)?;
+            Ok(AccountProvider::Gmail(Arc::new(p)))
+        }
         _ => {
             let p = provider(c, account)?;
             Ok(AccountProvider::Generic(Arc::from(p)))
         }
+    }
+}
+
+/// Refreshes Gmail `settings.sendAs.list` (1 unit) on connect and at most once an hour, keeping
+/// entries strictly in device-only `kv` under `acct.{id}.gmail.sendas` (never the vault).
+pub(crate) async fn maybe_refresh_gmail_send_as(gmail: &pm_sync::gmail::GmailProvider, account: &Account, env: &AccountLoopEnv) {
+    let open = env.open_store.clone();
+    let aid = account.id.clone();
+    let last_fetched = tokio::task::spawn_blocking(move || {
+        open()?.kv(&pm_sync::gmail::sendas_fetched_at_kv_key(&aid)).ok().flatten().and_then(|s| s.trim().parse::<i64>().ok())
+    })
+    .await
+    .ok()
+    .flatten();
+    let now = (env.now_unix)();
+    let Ok(Some(aliases)) = gmail.refresh_send_as_if_stale(last_fetched, now).await else {
+        return;
+    };
+    let Ok(serialized) = serde_json::to_string(&aliases) else {
+        return;
+    };
+    let open = env.open_store.clone();
+    let aid = account.id.clone();
+    let saved = tokio::task::spawn_blocking(move || {
+        let store = open()?;
+        store.set_kv(&pm_sync::gmail::sendas_kv_key(&aid), &serialized).ok()?;
+        store.set_kv(&pm_sync::gmail::sendas_fetched_at_kv_key(&aid), &now.to_string()).ok()?;
+        Some(())
+    })
+    .await
+    .ok()
+    .flatten()
+    .is_some();
+    if saved {
+        env.ui.send_as_refreshed();
     }
 }
 
@@ -4894,6 +5061,12 @@ pub(crate) async fn run_account_loop(account: Account, first_reason: state::Sync
                                 next_deadline(account.provider, has_push, act, SyncScope::InboxOnly, loop_state.backpressure_mult, now);
                         }
                         PassKind::Folder(_) => {}
+                    }
+                    if account.provider == ProviderKind::Gmail
+                        && (pass_kind == PassKind::WithFolderList || pass_reason == state::SyncReason::Initial)
+                        && let Some(gmail) = provider.as_ref().and_then(AccountProvider::as_gmail)
+                    {
+                        maybe_refresh_gmail_send_as(gmail, &account, &env).await;
                     }
                     if env.spawn_backfill && !backfilled {
                         backfilled = true;
@@ -6015,33 +6188,174 @@ pub fn load_body(account: Account, msg: pm_core::MessageMeta) {
 
 // ───────────────────────────── drafts and the outbox ─────────────────────────────
 
-/// Saves a draft on a blocking thread. Nothing leaves the Mac.
+/// Saves a draft on a blocking thread. For Gmail accounts, also schedules a debounced
+/// (at most once every 10 s while typing) mirror via `drafts.create` / `drafts.update`.
 pub fn save_draft(d: pm_core::Draft) {
     let Some(ctx) = ctx() else { return };
     let c = ctx.clone();
-    ctx.rt.spawn_blocking(move || {
-        if let Some(store) = open_store(&c) {
+    let draft_id = d.id.clone();
+    let draft_state = d.state;
+    let draft_account = d.account.clone();
+    let has_content = !d.to.trim().is_empty()
+        || !d.cc.trim().is_empty()
+        || !d.bcc.trim().is_empty()
+        || !d.subject.trim().is_empty()
+        || !d.body.trim().is_empty()
+        || !d.attachments.is_empty();
+    ctx.rt.spawn(async move {
+        let c2 = c.clone();
+        let acct = tokio::task::spawn_blocking(move || {
+            let store = open_store(&c2)?;
             let _ = store.save_draft(&d);
-            c.notify_write();
+            c2.notify_write();
+            store.account(&draft_account).ok()
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(acct) = acct
+            && acct.provider == ProviderKind::Gmail
+            && draft_state == pm_core::DraftState::Draft
+            && has_content
+            && c.is_os_online()
+        {
+            schedule_gmail_draft_mirror(&c, draft_id);
         }
     });
+}
+
+fn schedule_gmail_draft_mirror(ctx: &Arc<Ctx>, draft_id: String) {
+    let Some(delay) = ctx.gmail_drafts.pending_delay(&draft_id) else {
+        return;
+    };
+    let c = ctx.clone();
+    let id_task = draft_id.clone();
+    let jh = ctx.rt.spawn(async move {
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        c.gmail_drafts.clear_pending(&id_task);
+        if !c.is_os_online() {
+            return;
+        }
+        let op_lock = c.gmail_drafts.lock_for(&id_task);
+        let _guard = op_lock.lock().await;
+        let c_read = c.clone();
+        let id_read = id_task.clone();
+        let loaded = tokio::task::spawn_blocking(move || {
+            let store = open_store(&c_read)?;
+            let draft = store.draft(&id_read).ok().flatten()?;
+            if draft.state != pm_core::DraftState::Draft {
+                return None;
+            }
+            let account = store.account(&draft.account).ok()?;
+            if account.provider != ProviderKind::Gmail {
+                return None;
+            }
+            let existing_gid = store.kv(&pm_sync::gmail::draft_kv_key(&account.id, &draft.id)).ok().flatten();
+            let provider_thread = draft.in_reply_to.as_ref().and_then(|_| {
+                draft
+                    .source
+                    .as_ref()
+                    .and_then(|src| store.message(src).ok())
+                    .map(|m| m.thread.as_str().to_owned())
+                    .filter(|t| t.starts_with("gthr:"))
+            });
+            // If the user switched this draft from another Gmail account, clean up the old mirror.
+            let stale_other: Vec<(Account, String)> = store
+                .accounts()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|a| a.provider == ProviderKind::Gmail && a.id != account.id)
+                .filter_map(|a| {
+                    let key = pm_sync::gmail::draft_kv_key(&a.id, &draft.id);
+                    let gid = store.kv(&key).ok().flatten()?;
+                    let _ = store.delete_kv(&key);
+                    Some((a, gid))
+                })
+                .collect();
+            Some((account, draft, existing_gid, provider_thread, stale_other))
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some((account, draft, existing_gid, provider_thread, stale_other)) = loaded else {
+            return;
+        };
+        for (old_acct, old_gid) in stale_other {
+            if let Ok(old_gp) = gmail_provider(&c, &old_acct) {
+                let _ = old_gp.delete_draft(&old_gid).await;
+            }
+        }
+        let Ok(mut out) = pm_sync::Outgoing::from_draft_for_mirror(&draft) else {
+            return;
+        };
+        out.provider_thread = provider_thread;
+        let Ok(gp) = gmail_provider(&c, &account) else {
+            return;
+        };
+        let pushed = match existing_gid.as_deref() {
+            Some(gid) => gp.update_draft(gid, &out).await,
+            None => gp.create_draft(&out).await,
+        };
+        if let Ok(new_gid) = pushed {
+            c.gmail_drafts.mark_pushed(&id_task);
+            let c_save = c.clone();
+            let aid = account.id.clone();
+            let did = draft.id.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(store) = open_store(&c_save)
+                    && store.draft(&did).ok().flatten().is_some()
+                {
+                    let _ = store.set_kv(&pm_sync::gmail::draft_kv_key(&aid, &did), &new_gid);
+                }
+            })
+            .await;
+        }
+    });
+    ctx.gmail_drafts.set_pending(&draft_id, jh.abort_handle());
 }
 
 pub fn discard_draft(id: String) {
     let Some(ctx) = ctx() else { return };
     ctx.clear_send_retry(&id);
+    ctx.gmail_drafts.cancel(&id);
     let c = ctx.clone();
-    ctx.rt.spawn_blocking(move || {
-        if let Some(store) = open_store(&c) {
-            let _ = store.delete_draft(&id);
-            c.notify_write();
+    ctx.rt.spawn(async move {
+        let op_lock = c.gmail_drafts.lock_for(&id);
+        let _guard = op_lock.lock().await;
+        let c_del = c.clone();
+        let id_del = id.clone();
+        let gmail_mirrors: Vec<(Account, String)> = tokio::task::spawn_blocking(move || {
+            let Some(store) = open_store(&c_del) else { return Vec::new() };
+            let mut mirrors = Vec::new();
+            for acct in store.accounts().unwrap_or_default().into_iter().filter(|a| a.provider == ProviderKind::Gmail) {
+                let dkey = pm_sync::gmail::draft_kv_key(&acct.id, &id_del);
+                if let Ok(Some(gid)) = store.kv(&dkey) {
+                    mirrors.push((acct.clone(), gid));
+                }
+                let _ = store.delete_kv(&dkey);
+                let _ = store.delete_kv(&pm_sync::gmail::send_msgid_kv_key(&acct.id, &id_del));
+            }
+            let _ = store.delete_draft(&id_del);
+            c_del.notify_write();
+            mirrors
+        })
+        .await
+        .unwrap_or_default();
+        for (acct, gid) in gmail_mirrors {
+            if let Ok(gp) = gmail_provider(&c, &acct) {
+                let _ = gp.delete_draft(&gid).await;
+            }
         }
+        c.gmail_drafts.remove(&id);
     });
 }
 
 /// Saves the draft as queued until `send_at`, then wakes the outbox.
 pub fn queue_send(d: pm_core::Draft, send_at: i64) {
     let Some(ctx) = ctx() else { return };
+    ctx.gmail_drafts.cancel(&d.id);
     let c = ctx.clone();
     ctx.rt.spawn(async move {
         let c2 = c.clone();
@@ -6066,6 +6380,7 @@ pub fn queue_send(d: pm_core::Draft, send_at: i64) {
 /// otherwise the outbox sends it when the time comes.
 pub fn schedule_send(d: pm_core::Draft, at: i64) {
     let Some(ctx) = ctx() else { return };
+    ctx.gmail_drafts.cancel(&d.id);
     let c = ctx.clone();
     ctx.rt.spawn(async move {
         let c2 = c.clone();
@@ -6233,14 +6548,55 @@ async fn outbox(ctx: Arc<Ctx>) {
 }
 
 async fn send_now(ctx: &Arc<Ctx>, d: pm_core::Draft) {
+    ctx.gmail_drafts.cancel(&d.id);
+    let draft_lock = ctx.gmail_drafts.lock_for(&d.id);
+    let _draft_guard = draft_lock.lock().await;
     let c = ctx.clone();
     let account_id = d.account.clone();
-    let account = tokio::task::spawn_blocking(move || open_store(&c).and_then(|s| s.account(&account_id).ok())).await.ok().flatten();
+    let draft_id_load = d.id.clone();
+    let source_for_thread = d.in_reply_to.as_ref().and_then(|_| d.source.clone());
+    let from_for_id = d.from.email.clone();
+    let prepped = tokio::task::spawn_blocking(move || {
+        let store = open_store(&c)?;
+        let account = store.account(&account_id).ok()?;
+        if account.provider != ProviderKind::Gmail {
+            return Some((account, None, None, false, None));
+        }
+        let gmail_draft_id = store.kv(&pm_sync::gmail::draft_kv_key(&account.id, &draft_id_load)).ok().flatten();
+        let msg_id_key = pm_sync::gmail::send_msgid_kv_key(&account.id, &draft_id_load);
+        let existing_msg_id = store.kv(&msg_id_key).ok().flatten();
+        let (msg_id, is_retry) = match existing_msg_id {
+            Some(existing) if !existing.trim().is_empty() => (Some(existing), true),
+            _ => (
+                pm_sync::mime::generate_message_id(&from_for_id).ok().inspect(|fresh| {
+                    let _ = store.set_kv(&msg_id_key, fresh);
+                }),
+                false,
+            ),
+        };
+        let provider_thread = source_for_thread
+            .as_ref()
+            .and_then(|src| store.message(src).ok())
+            .map(|m| m.thread.as_str().to_owned())
+            .filter(|t| t.starts_with("gthr:"));
+        Some((account, gmail_draft_id, msg_id, is_retry, provider_thread))
+    })
+    .await
+    .ok()
+    .flatten();
     let result = async {
-        let account = account.ok_or_else(|| pm_sync::Error::Other("that mailbox was removed".into()))?;
-        let out = pm_sync::Outgoing::from_draft(&d)?;
-        let provider = provider(ctx, &account)?;
-        provider.send(&out).await?;
+        let (account, gmail_draft_id, msg_id, is_retry, provider_thread) =
+            prepped.ok_or_else(|| pm_sync::Error::Other("that mailbox was removed".into()))?;
+        let mut out = pm_sync::Outgoing::from_draft(&d)?;
+        if account.provider == ProviderKind::Gmail {
+            out.provider_thread = provider_thread;
+            out.message_id = msg_id;
+            let gp = gmail_provider(ctx, &account)?;
+            gp.send_with_dedupe(&out, gmail_draft_id.as_deref(), is_retry).await?;
+        } else {
+            let provider = provider(ctx, &account)?;
+            provider.send(&out).await?;
+        }
         Ok::<_, pm_sync::Error>(account)
     }
     .await;
@@ -6249,6 +6605,7 @@ async fn send_now(ctx: &Arc<Ctx>, d: pm_core::Draft) {
     match result {
         Ok(account) => {
             ctx.clear_send_retry(&d.id);
+            ctx.gmail_drafts.remove(&d.id);
             let id = d.id.clone();
             let acct = d.account.clone();
             let recipients = draft_recipients(&d);
@@ -6260,6 +6617,8 @@ async fn send_now(ctx: &Arc<Ctx>, d: pm_core::Draft) {
                     if c.activity.claim_last_sync_persist(now) && s.set_kv(crate::account::keys::LAST_SYNC_AT, &now.to_string()).is_err() {
                         c.activity.clear_last_sync_persist_if(now);
                     }
+                    let _ = s.delete_kv(&pm_sync::gmail::draft_kv_key(&acct, &id));
+                    let _ = s.delete_kv(&pm_sync::gmail::send_msgid_kv_key(&acct, &id));
                     c.notify_write();
                 }
             })
@@ -6398,7 +6757,14 @@ async fn send_now(ctx: &Arc<Ctx>, d: pm_core::Draft) {
                     ctx.clear_send_retry(&d.id);
                     let msg = e.to_string();
                     let m2 = msg.clone();
-                    let _ = tokio::task::spawn_blocking(move || open_store(&c).map(|s| s.fail_draft(&id, &m2))).await;
+                    let aid_clear = d.account.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Some(s) = open_store(&c) {
+                            let _ = s.delete_kv(&pm_sync::gmail::send_msgid_kv_key(&aid_clear, &id));
+                            let _ = s.fail_draft(&id, &m2);
+                        }
+                    })
+                    .await;
                     ctx.notify_write();
                     let c2 = ctx.clone();
                     let aid = d.account.clone();

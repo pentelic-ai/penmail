@@ -207,6 +207,8 @@ async fn send_through_the_api_with_threading_headers() {
         in_reply_to: Some("inv-q-1@oakline.example".into()),
         references: vec!["inv-q-1@oakline.example".into()],
         send_at: None,
+        provider_thread: None,
+        message_id: None,
     };
     assert_eq!(p.send(&out).await.unwrap(), "c9a0d1e2-0003-4b2c-8d3e-000000000003");
 }
@@ -263,6 +265,8 @@ fn send_later_uses_scheduled_at() {
         in_reply_to: None,
         references: vec![],
         send_at: None,
+        provider_thread: None,
+        message_id: None,
     };
     assert!(super::send_body(&out).get("scheduled_at").is_none());
     out.send_at = Some(1_796_461_200); // Sat 5 Dec 2026 09:00 UTC
@@ -366,6 +370,8 @@ async fn send_429_returns_rate_limited_with_retry_after() {
         in_reply_to: None,
         references: vec![],
         send_at: None,
+        provider_thread: None,
+        message_id: None,
     };
     let err = p.send(&out).await.unwrap_err();
     match err {

@@ -1269,6 +1269,65 @@ fn short_sig_label(name: Option<&str>, email: &str) -> String {
     email.split('@').nth(1).and_then(|d| d.split('.').next()).unwrap_or("Default").to_owned()
 }
 
+/// Merges device-only Gmail send-as entries (loaded from `kv acct.{id}.gmail.sendas`) with an
+/// account's local identities strictly in memory for the runtime From picker and reply matching.
+///
+/// Only primary or `verificationStatus=accepted` entries are included. Gmail signatures are never
+/// imported, and nothing returned here is persisted back to the synced `identities` table or vault.
+pub fn merge_gmail_send_as(account: &Account, local_identities: &[Identity], aliases: &[pm_sync::gmail::SendAsAlias]) -> Vec<Identity> {
+    if account.provider != ProviderKind::Gmail {
+        return local_identities.to_vec();
+    }
+    let usable: Vec<&pm_sync::gmail::SendAsAlias> = aliases.iter().filter(|a| a.is_usable()).collect();
+    if usable.is_empty() {
+        return local_identities.to_vec();
+    }
+    let mut merged: Vec<Identity> = Vec::with_capacity(local_identities.len() + usable.len());
+    if local_identities.is_empty() {
+        let primary_alias = usable.iter().find(|a| a.send_as_email.eq_ignore_ascii_case(&account.email));
+        merged.push(Identity {
+            id: 0,
+            account: account.id.clone(),
+            email: account.email.clone(),
+            name: primary_alias.and_then(|a| a.display_name.clone()).filter(|s| !s.trim().is_empty()),
+            signature: None,
+            is_default: true,
+        });
+    } else {
+        for ident in local_identities {
+            let mut row = ident.clone();
+            if row.name.as_deref().is_none_or(|n| n.trim().is_empty())
+                && let Some(alias) = usable.iter().find(|a| a.send_as_email.eq_ignore_ascii_case(&row.email))
+                && let Some(dn) = alias.display_name.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            {
+                row.name = Some(dn.to_owned());
+            }
+            merged.push(row);
+        }
+    }
+    for alias in &usable {
+        if merged.iter().any(|i| i.email.eq_ignore_ascii_case(&alias.send_as_email)) {
+            continue;
+        }
+        merged.push(Identity {
+            id: 0,
+            account: account.id.clone(),
+            email: alias.send_as_email.clone(),
+            name: alias.display_name.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+            signature: None,
+            is_default: alias.is_default,
+        });
+    }
+    if let Some(default_alias) = usable.iter().find(|a| a.is_default)
+        && let Some(pos) = merged.iter().position(|i| i.email.eq_ignore_ascii_case(&default_alias.send_as_email))
+        && pos > 0
+    {
+        let item = merged.remove(pos);
+        merged.insert(0, item);
+    }
+    merged
+}
+
 /// Every address the person can send as, resolving each account's provider label with its saved
 /// setup [`ProviderChoice`] when known.
 pub fn from_choices_with(

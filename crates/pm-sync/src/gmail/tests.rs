@@ -44,7 +44,10 @@ async fn setup() -> (MockServer, GmailProvider, Shared) {
         "svc".into(),
         "alex@northwind.example".into(),
     );
-    let p = GmailProvider::new(AccountId::new("acc"), tokens, http).with_base(base).with_backoff_scale(0.0);
+    let p = GmailProvider::new(AccountId::new("acc"), tokens, http)
+        .with_primary_email("alex@northwind.example")
+        .with_base(base)
+        .with_backoff_scale(0.0);
     (server, p, secrets)
 }
 
@@ -1441,6 +1444,8 @@ async fn no_subject_address_snippet_or_query_leaks_through_any_error_path() {
             in_reply_to: None,
             references: vec![],
             send_at: None,
+            provider_thread: None,
+            message_id: None,
         })
         .await
         .unwrap_err(),
@@ -1477,6 +1482,90 @@ async fn no_subject_address_snippet_or_query_leaks_through_any_error_path() {
         .unwrap_err();
     assert!(bf_err.is_transient(), "network error must be transient: {bf_err}");
     errors.push(bf_err);
+
+    // 10. G3 endpoints (modify, trash, insert, labels, sendAs, drafts, send) echoing canaries.
+    Mock::given(method("POST"))
+        .and(path("/messages/g3err/modify"))
+        .respond_with(leaky_json(400, "invalidArgument", "INVALID_ARGUMENT"))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/messages/g3err/trash"))
+        .respond_with(leaky_json(500, "backendError", "INTERNAL"))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST")).and(path("/labels")).respond_with(leaky_json(409, "alreadyExists", "ALREADY_EXISTS")).mount(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/settings/sendAs"))
+        .respond_with(leaky_json(403, "insufficientPermissions", "PERMISSION_DENIED"))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/messages"))
+        .and(query_param("uploadType", "multipart"))
+        .respond_with(leaky_json(400, "invalidArgument", "INVALID_ARGUMENT"))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/messages/send"))
+        .and(query_param("uploadType", "multipart"))
+        .respond_with(leaky_json(400, "invalidArgument", "INVALID_ARGUMENT"))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/drafts"))
+        .and(query_param("uploadType", "multipart"))
+        .respond_with(leaky_json(400, "invalidArgument", "INVALID_ARGUMENT"))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/drafts/dr1"))
+        .and(query_param("uploadType", "multipart"))
+        .respond_with(leaky_json(500, "backendError", "INTERNAL"))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/drafts/send"))
+        .and(query_param("uploadType", "multipart"))
+        .respond_with(leaky_json(400, "invalidArgument", "INVALID_ARGUMENT"))
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE")).and(path("/drafts/dr1")).respond_with(leaky_json(500, "backendError", "INTERNAL")).mount(&server).await;
+
+    let canary_out = Outgoing {
+        from: Address::new(Some("Canary"), "alex@northwind.example"),
+        to: vec![Address::new(Some("Target"), canary_email)],
+        cc: vec![],
+        bcc: vec![Address::new(None, "hidden-bcc@secret-firm.example")],
+        subject: canary_subject.into(),
+        text: canary_snippet.into(),
+        html: None,
+        attachments: vec![],
+        in_reply_to: None,
+        references: vec![],
+        send_at: None,
+        provider_thread: None,
+        message_id: None,
+    };
+    let mut bad_from_out = canary_out.clone();
+    bad_from_out.from = Address::new(None, canary_email);
+
+    let g3_ops = [
+        gmail_op(1, pm_core::MailAction::Seen { on: true }, "INBOX", "g3err"),
+        gmail_op(2, pm_core::MailAction::MoveToRole { role: MailboxRole::Trash }, "INBOX", "g3err"),
+    ];
+    for r in p.apply(&g3_ops).await {
+        errors.push(r.unwrap_err());
+    }
+    errors.push(p.append_raw("INBOX", format!("Subject: {canary_subject}\r\n\r\n{canary_snippet}").as_bytes(), false).await.unwrap_err());
+    errors.push(p.create_label(canary_subject).await.unwrap_err());
+    errors.push(p.list_send_as().await.unwrap_err());
+    errors.push(p.send(&canary_out).await.unwrap_err());
+    errors.push(p.send(&bad_from_out).await.unwrap_err());
+    errors.push(p.create_draft(&canary_out).await.unwrap_err());
+    errors.push(p.update_draft("dr1", &canary_out).await.unwrap_err());
+    errors.push(p.send_draft("dr1", &canary_out).await.unwrap_err());
+    errors.push(p.delete_draft("dr1").await.unwrap_err());
 
     for err in errors {
         let disp = err.to_string();
@@ -1534,4 +1623,923 @@ async fn gmail_fetch_raw_capped_skips_oversized_and_fetches_small() {
     assert_eq!(batch.oversized.len(), 1);
     assert_eq!(batch.oversized[0].0, m_big.id);
     assert_eq!(batch.oversized[0].1, 300 * 1024);
+}
+
+// ───────────────────────────── G3: actions, labels, send, send-as, drafts ─────────────────────────────
+
+fn gmail_op(id: i64, action: pm_core::MailAction, remote_mailbox: &str, gmail_id: &str) -> pm_store::Op {
+    let account = AccountId::new("acc");
+    let mb = MailboxId::for_remote(&account, remote_mailbox);
+    pm_store::Op {
+        id,
+        message: message_id(&account, remote_mailbox, gmail_id),
+        account,
+        action,
+        mailbox: mb,
+        remote_name: remote_mailbox.into(),
+        uid: 0,
+        remote_id: Some(gmail_id.into()),
+        header_id: Some(format!("{gmail_id}@lakeside.example")),
+        flags_before: Flags::default(),
+        state: pm_store::OpState::Running,
+        attempts: 1,
+        dest: None,
+        error: None,
+        created_at: 1_796_395_000,
+    }
+}
+
+fn sample_send_outgoing() -> Outgoing {
+    Outgoing {
+        from: Address::new(Some("Alex Rivera"), "alex@northwind.example"),
+        to: vec![Address::new(Some("Mira Santos"), "mira@lakeside.example")],
+        cc: vec![Address::new(Some("Jordan Lee"), "jordan@brightwater.example")],
+        bcc: vec![Address::new(Some("Audit"), "audit@northwind.example")],
+        subject: "Q4 plan".into(),
+        text: "Sending the updated schedule.".into(),
+        html: None,
+        attachments: vec![],
+        in_reply_to: None,
+        references: vec![],
+        send_at: None,
+        provider_thread: None,
+        message_id: None,
+    }
+}
+
+/// Parses a `multipart/related` HTTP request body into `(metadata_json, raw_rfc822_bytes)`.
+fn parse_multipart_related(req: &Request) -> (Value, Vec<u8>) {
+    let ct = req.headers.get("content-type").expect("missing content-type").to_str().unwrap();
+    let boundary =
+        ct.strip_prefix("multipart/related; boundary=").unwrap_or_else(|| panic!("expected multipart/related content-type, got {ct}"));
+    let body = &req.body;
+    let open = format!("--{boundary}\r\n");
+    let sep = format!("\r\n--{boundary}\r\n");
+    let close = format!("\r\n--{boundary}--\r\n");
+    assert!(body.starts_with(open.as_bytes()), "multipart must start with opening boundary");
+    assert!(body.ends_with(close.as_bytes()), "multipart must end with closing boundary");
+    let inner = &body[open.len()..body.len() - close.len()];
+    let split_pos =
+        inner.windows(sep.len()).position(|w| w == sep.as_bytes()).expect("multipart must contain boundary separator between parts");
+    let part1 = &inner[..split_pos];
+    let part2 = &inner[split_pos + sep.len()..];
+
+    let hdr1 = b"Content-Type: application/json; charset=UTF-8\r\n\r\n";
+    assert!(part1.starts_with(hdr1), "part 1 must be application/json; charset=UTF-8");
+    let meta: Value = serde_json::from_slice(&part1[hdr1.len()..]).expect("part 1 must be valid JSON");
+
+    let hdr2 = b"Content-Type: message/rfc822\r\n\r\n";
+    assert!(part2.starts_with(hdr2), "part 2 must be message/rfc822");
+    let raw = part2[hdr2.len()..].to_vec();
+    (meta, raw)
+}
+
+#[tokio::test]
+async fn apply_every_mail_action_row_matches_expected_gmail_request_body() {
+    use pm_core::MailAction as A;
+    use wiremock::matchers::body_json;
+
+    let (server, p, _) = setup().await;
+    let acc = AccountId::new("acc");
+
+    // 1. Seen { on: true } -> remove UNREAD.
+    Mock::given(method("POST"))
+        .and(path("/messages/m-seen-on/modify"))
+        .and(body_json(json!({"removeLabelIds": ["UNREAD"]})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "m-seen-on"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 2. Seen { on: false } -> add UNREAD.
+    Mock::given(method("POST"))
+        .and(path("/messages/m-seen-off/modify"))
+        .and(body_json(json!({"addLabelIds": ["UNREAD"]})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "m-seen-off"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 3. Flagged { on: true } -> add STARRED.
+    Mock::given(method("POST"))
+        .and(path("/messages/m-star-on/modify"))
+        .and(body_json(json!({"addLabelIds": ["STARRED"]})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "m-star-on"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 4. Flagged { on: false } -> remove STARRED.
+    Mock::given(method("POST"))
+        .and(path("/messages/m-star-off/modify"))
+        .and(body_json(json!({"removeLabelIds": ["STARRED"]})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "m-star-off"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 5. MoveToRole { Archive } from INBOX -> remove INBOX.
+    Mock::given(method("POST"))
+        .and(path("/messages/m-arch/modify"))
+        .and(body_json(json!({"removeLabelIds": ["INBOX"]})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "m-arch"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 6. MoveToRole { Archive } from TRASH -> untrash first, then remove INBOX.
+    Mock::given(method("POST"))
+        .and(path("/messages/m-arch-trash/untrash"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "m-arch-trash"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/messages/m-arch-trash/modify"))
+        .and(body_json(json!({"removeLabelIds": ["INBOX"]})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "m-arch-trash"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 7. MoveToRole { Archive } from SPAM -> remove INBOX + SPAM.
+    Mock::given(method("POST"))
+        .and(path("/messages/m-arch-spam/modify"))
+        .and(body_json(json!({"removeLabelIds": ["INBOX", "SPAM"]})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "m-arch-spam"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 8. MoveToRole { Inbox } from TRASH -> untrash, then add INBOX + remove SPAM.
+    Mock::given(method("POST"))
+        .and(path("/messages/m-inbox-trash/untrash"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "m-inbox-trash"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/messages/m-inbox-trash/modify"))
+        .and(body_json(json!({"addLabelIds": ["INBOX"], "removeLabelIds": ["SPAM"]})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "m-inbox-trash"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 9. MoveToRole { Trash } -> messages.trash.
+    Mock::given(method("POST"))
+        .and(path("/messages/m-trash/trash"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "m-trash"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 10. MoveToRole { Junk } -> add SPAM, remove INBOX.
+    Mock::given(method("POST"))
+        .and(path("/messages/m-junk/modify"))
+        .and(body_json(json!({"addLabelIds": ["SPAM"], "removeLabelIds": ["INBOX"]})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "m-junk"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 11. MoveTo { Label_1 } from INBOX -> add Label_1, remove INBOX.
+    Mock::given(method("POST"))
+        .and(path("/messages/m-mv-inbox/modify"))
+        .and(body_json(json!({"addLabelIds": ["Label_1"], "removeLabelIds": ["INBOX"]})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "m-mv-inbox"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 12. MoveTo { Label_2 } from user label Label_1 -> add Label_2, remove Label_1.
+    Mock::given(method("POST"))
+        .and(path("/messages/m-mv-user/modify"))
+        .and(body_json(json!({"addLabelIds": ["Label_2"], "removeLabelIds": ["Label_1"]})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "m-mv-user"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 13. MoveTo { Label_1 } from SENT -> add Label_1 only (never strip SENT).
+    Mock::given(method("POST"))
+        .and(path("/messages/m-mv-sent/modify"))
+        .and(body_json(json!({"addLabelIds": ["Label_1"]})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "m-mv-sent"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 14. Restore { to: INBOX } from TRASH -> untrash + add INBOX.
+    Mock::given(method("POST"))
+        .and(path("/messages/m-rest-trash/untrash"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "m-rest-trash"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/messages/m-rest-trash/modify"))
+        .and(body_json(json!({"addLabelIds": ["INBOX"]})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "m-rest-trash"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 15. Restore { to: INBOX } from Label_1 -> add INBOX, remove Label_1.
+    Mock::given(method("POST"))
+        .and(path("/messages/m-rest-lbl/modify"))
+        .and(body_json(json!({"addLabelIds": ["INBOX"], "removeLabelIds": ["Label_1"]})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "m-rest-lbl"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 16. Expunge from INBOX (not yet in Trash) -> messages.trash.
+    Mock::given(method("POST"))
+        .and(path("/messages/m-exp-inbox/trash"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "m-exp-inbox"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let ops = vec![
+        gmail_op(1, A::Seen { on: true }, "INBOX", "m-seen-on"),
+        gmail_op(2, A::Seen { on: false }, "INBOX", "m-seen-off"),
+        gmail_op(3, A::Flagged { on: true }, "INBOX", "m-star-on"),
+        gmail_op(4, A::Flagged { on: false }, "INBOX", "m-star-off"),
+        gmail_op(5, A::MoveToRole { role: MailboxRole::Archive }, "INBOX", "m-arch"),
+        gmail_op(6, A::MoveToRole { role: MailboxRole::Archive }, "TRASH", "m-arch-trash"),
+        gmail_op(7, A::MoveToRole { role: MailboxRole::Archive }, "SPAM", "m-arch-spam"),
+        gmail_op(8, A::MoveToRole { role: MailboxRole::Inbox }, "TRASH", "m-inbox-trash"),
+        gmail_op(9, A::MoveToRole { role: MailboxRole::Trash }, "INBOX", "m-trash"),
+        gmail_op(10, A::MoveToRole { role: MailboxRole::Junk }, "INBOX", "m-junk"),
+        gmail_op(11, A::MoveTo { mailbox: MailboxId::for_remote(&acc, "Label_1") }, "INBOX", "m-mv-inbox"),
+        gmail_op(12, A::MoveTo { mailbox: MailboxId::for_remote(&acc, "Label_2") }, "Label_1", "m-mv-user"),
+        gmail_op(13, A::MoveTo { mailbox: MailboxId::for_remote(&acc, "Label_1") }, "SENT", "m-mv-sent"),
+        gmail_op(14, A::Restore { to: MailboxId::for_remote(&acc, "INBOX") }, "TRASH", "m-rest-trash"),
+        gmail_op(15, A::Restore { to: MailboxId::for_remote(&acc, "INBOX") }, "Label_1", "m-rest-lbl"),
+        gmail_op(16, A::Expunge, "INBOX", "m-exp-inbox"),
+    ];
+
+    let results = p.apply(&ops).await;
+    let expected = vec![
+        Applied::Done(None),
+        Applied::Done(None),
+        Applied::Done(None),
+        Applied::Done(None),
+        Applied::Done(Some("ALL".into())),
+        Applied::Done(Some("ALL".into())),
+        Applied::Done(Some("ALL".into())),
+        Applied::Done(Some("INBOX".into())),
+        Applied::Done(Some("TRASH".into())),
+        Applied::Done(Some("SPAM".into())),
+        Applied::Done(Some("Label_1".into())),
+        Applied::Done(Some("Label_2".into())),
+        Applied::Done(Some("Label_1".into())),
+        Applied::Done(Some("INBOX".into())),
+        Applied::Done(Some("INBOX".into())),
+        Applied::Done(Some("TRASH".into())),
+    ];
+    assert_eq!(results.len(), expected.len());
+    for (idx, (got, want)) in results.into_iter().zip(expected).enumerate() {
+        assert_eq!(got.unwrap(), want, "op #{idx}");
+    }
+}
+
+#[tokio::test]
+async fn apply_coalesces_consecutive_label_changes_into_batch_modify_and_keeps_trash_individual() {
+    use pm_core::MailAction as A;
+    use wiremock::matchers::body_json;
+
+    let (server, p, _) = setup().await;
+
+    Mock::given(method("POST"))
+        .and(path("/messages/batchModify"))
+        .and(body_json(json!({"ids": ["m1", "m2", "m3"], "removeLabelIds": ["INBOX"]})))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/messages/m4/trash"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "m4"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/messages/m5/trash"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "m5"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/messages/batchModify"))
+        .and(body_json(json!({"ids": ["m6", "m7"], "removeLabelIds": ["UNREAD"]})))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let ops = vec![
+        gmail_op(1, A::MoveToRole { role: MailboxRole::Archive }, "INBOX", "m1"),
+        gmail_op(2, A::MoveToRole { role: MailboxRole::Archive }, "INBOX", "m2"),
+        gmail_op(3, A::MoveToRole { role: MailboxRole::Archive }, "INBOX", "m3"),
+        gmail_op(4, A::MoveToRole { role: MailboxRole::Trash }, "INBOX", "m4"),
+        gmail_op(5, A::MoveToRole { role: MailboxRole::Trash }, "INBOX", "m5"),
+        gmail_op(6, A::Seen { on: true }, "INBOX", "m6"),
+        gmail_op(7, A::Seen { on: true }, "INBOX", "m7"),
+    ];
+
+    let results = p.apply(&ops).await;
+    assert_eq!(results.len(), 7);
+    for r in &results[0..3] {
+        assert_eq!(r.as_ref().unwrap(), &Applied::Done(Some("ALL".into())));
+    }
+    for r in &results[3..5] {
+        assert_eq!(r.as_ref().unwrap(), &Applied::Done(Some("TRASH".into())));
+    }
+    for r in &results[5..7] {
+        assert_eq!(r.as_ref().unwrap(), &Applied::Done(None));
+    }
+}
+
+#[tokio::test]
+async fn apply_404_returns_gone_including_batch_modify_fallback() {
+    use pm_core::MailAction as A;
+
+    let (server, p, _) = setup().await;
+
+    Mock::given(method("POST"))
+        .and(path("/messages/gone-mod/modify"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({"error": {"code": 404, "message": "Not Found"}})))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/messages/gone-trash/trash"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({"error": {"code": 404, "message": "Not Found"}})))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/messages/gone-untrash/untrash"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({"error": {"code": 404, "message": "Not Found"}})))
+        .mount(&server)
+        .await;
+
+    let singles = vec![
+        gmail_op(1, A::Seen { on: true }, "INBOX", "gone-mod"),
+        gmail_op(2, A::MoveToRole { role: MailboxRole::Trash }, "INBOX", "gone-trash"),
+        gmail_op(3, A::MoveToRole { role: MailboxRole::Inbox }, "TRASH", "gone-untrash"),
+    ];
+    for res in p.apply(&singles).await {
+        assert_eq!(res.unwrap(), Applied::Gone);
+    }
+
+    // Batch where one id is missing: batchModify returns 404, fallback preserves valid id and reports Gone for missing id.
+    Mock::given(method("POST"))
+        .and(path("/messages/batchModify"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({"error": {"code": 404, "message": "Not Found"}})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/messages/ok-1/modify"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "ok-1"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/messages/missing-2/modify"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({"error": {"code": 404, "message": "Not Found"}})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let batch = vec![gmail_op(10, A::Flagged { on: true }, "INBOX", "ok-1"), gmail_op(11, A::Flagged { on: true }, "INBOX", "missing-2")];
+    let out = p.apply(&batch).await;
+    assert_eq!(out[0].as_ref().unwrap(), &Applied::Done(None));
+    assert_eq!(out[1].as_ref().unwrap(), &Applied::Gone);
+}
+
+#[tokio::test]
+async fn expunge_in_trash_returns_unsupported_without_network_call() {
+    let (server, p, _) = setup().await;
+    let op = gmail_op(1, pm_core::MailAction::Expunge, "TRASH", "m-in-trash");
+    let res = p.apply(&[op]).await;
+    assert_eq!(res.len(), 1);
+    match res[0].as_ref().unwrap_err() {
+        Error::Unsupported(msg) => assert_eq!(*msg, "Gmail empties Trash after 30 days"),
+        other => panic!("expected Error::Unsupported, got {other:?}"),
+    }
+    let received = server.received_requests().await.unwrap();
+    assert!(received.is_empty(), "Expunge in Trash must make zero HTTP calls, saw {}", received.len());
+}
+
+#[tokio::test]
+async fn create_label_posts_to_labels_and_maps_to_other_mailbox() {
+    use wiremock::matchers::body_json;
+
+    let (server, p, _) = setup().await;
+    Mock::given(method("POST"))
+        .and(path("/labels"))
+        .and(body_json(json!({
+            "name": "Projects/Q4",
+            "labelListVisibility": "labelShow",
+            "messageListVisibility": "show"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "Label_42",
+            "name": "Projects/Q4",
+            "type": "user"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mb = p.create_mailbox("Projects/Q4").await.unwrap();
+    assert_eq!(mb.remote_name, "Label_42");
+    assert_eq!(mb.name, "Projects/Q4");
+    assert_eq!(mb.role, MailboxRole::Other);
+    assert_eq!(mb.id, MailboxId::for_remote(&AccountId::new("acc"), "Label_42"));
+}
+
+type CapturedParts = Arc<Mutex<Vec<(Value, Vec<u8>)>>>;
+type CapturedDraftParts = Arc<Mutex<Vec<(String, Value, Vec<u8>)>>>;
+
+#[tokio::test]
+async fn send_keeps_bcc_header_uses_multipart_related_and_resolves_thread_id() {
+    let (server, p, _) = setup().await;
+    let captured: CapturedParts = Arc::new(Mutex::new(Vec::new()));
+
+    struct CaptureUpload(CapturedParts);
+    impl Respond for CaptureUpload {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let parsed = parse_multipart_related(req);
+            self.0.lock().unwrap().push(parsed);
+            ResponseTemplate::new(200).set_body_json(json!({"id": "sent-1", "threadId": "t-reply-7"}))
+        }
+    }
+
+    // 1. Reply with in_reply_to -> looks up threadId via messages.list?q=rfc822msgid:<id>&maxResults=1.
+    Mock::given(method("GET"))
+        .and(path("/messages"))
+        .and(query_param("q", "rfc822msgid:parent-99@lakeside.example"))
+        .and(query_param("maxResults", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "messages": [{"id": "m-parent", "threadId": "t-reply-7"}]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/messages/send"))
+        .and(query_param("uploadType", "multipart"))
+        .respond_with(CaptureUpload(captured.clone()))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let mut reply = sample_send_outgoing();
+    reply.in_reply_to = Some("parent-99@lakeside.example".into());
+    reply.references = vec!["root@lakeside.example".into(), "parent-99@lakeside.example".into()];
+    let msg_id = p.send(&reply).await.unwrap();
+    assert!(msg_id.ends_with("@northwind.example"));
+
+    // 2. Reply with cached provider_thread ("gthr:t-cached-42") skips messages.list lookup.
+    let mut fast_reply = sample_send_outgoing();
+    fast_reply.in_reply_to = Some("should-not-query@lakeside.example".into());
+    fast_reply.provider_thread = Some("gthr:t-cached-42".into());
+    let msg_id2 = p.send(&fast_reply).await.unwrap();
+    assert!(msg_id2.ends_with("@northwind.example"));
+
+    let uploads = captured.lock().unwrap();
+    assert_eq!(uploads.len(), 2);
+
+    assert_eq!(uploads[0].0, json!({"threadId": "t-reply-7"}));
+    let raw0 = String::from_utf8(uploads[0].1.clone()).unwrap();
+    assert!(raw0.contains("Bcc: Audit <audit@northwind.example>"), "Gmail send MUST keep Bcc header: {raw0}");
+    assert!(raw0.contains(&format!("Message-ID: <{msg_id}>")), "Message-ID must match returned id: {raw0}");
+    assert!(raw0.contains("In-Reply-To: <parent-99@lakeside.example>"));
+    assert!(raw0.contains("References: <root@lakeside.example> <parent-99@lakeside.example>"));
+
+    assert_eq!(uploads[1].0, json!({"threadId": "t-cached-42"}));
+    let raw1 = String::from_utf8(uploads[1].1.clone()).unwrap();
+    assert!(raw1.contains("Bcc: Audit <audit@northwind.example>"));
+}
+
+#[tokio::test]
+async fn send_dedupes_ambiguous_5xx_against_in_sent_and_retries_once_when_absent() {
+    // Case A: 503 after upload started, message IS found in Sent -> succeeds with only 1 send upload.
+    let (server, p, _) = setup().await;
+    let send_hits = Arc::new(AtomicUsize::new(0));
+    let seen_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    struct Fail503(Arc<AtomicUsize>);
+    impl Respond for Fail503 {
+        fn respond(&self, _req: &Request) -> ResponseTemplate {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(503).set_body_json(json!({"error": {"code": 503, "message": "Backend Error"}}))
+        }
+    }
+    struct SentFound(Arc<Mutex<Vec<String>>>);
+    impl Respond for SentFound {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let q = req.url.query_pairs().find(|(k, _)| k == "q").map(|(_, v)| v.into_owned()).unwrap_or_default();
+            self.0.lock().unwrap().push(q);
+            ResponseTemplate::new(200).set_body_json(json!({"messages": [{"id": "sent-ok", "threadId": "t1"}]}))
+        }
+    }
+
+    Mock::given(method("POST"))
+        .and(path("/messages/send"))
+        .and(query_param("uploadType", "multipart"))
+        .respond_with(Fail503(send_hits.clone()))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET")).and(path("/messages")).respond_with(SentFound(seen_queries.clone())).mount(&server).await;
+
+    let sent_id = p.send(&sample_send_outgoing()).await.unwrap();
+    assert_eq!(send_hits.load(Ordering::SeqCst), 1, "must NOT double-send when found in Sent");
+    {
+        let qs = seen_queries.lock().unwrap();
+        assert_eq!(qs.as_slice(), &[format!("rfc822msgid:{sent_id} in:sent")]);
+    }
+
+    // Case B: 503 on 1st upload, NOT found in Sent -> retries once with the exact same Message-ID and succeeds.
+    let (server2, p2, _) = setup().await;
+    let uploaded_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+    struct FailOnceThenOk(Arc<Mutex<Vec<String>>>);
+    impl Respond for FailOnceThenOk {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let (_, raw) = parse_multipart_related(req);
+            let parsed = crate::parse::parse(&raw);
+            let mut list = self.0.lock().unwrap();
+            list.push(parsed.message_id.unwrap_or_default());
+            if list.len() == 1 {
+                ResponseTemplate::new(503).set_body_json(json!({"error": {"code": 503, "message": "Transient"}}))
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({"id": "sent-2", "threadId": "t2"}))
+            }
+        }
+    }
+    Mock::given(method("POST"))
+        .and(path("/messages/send"))
+        .and(query_param("uploadType", "multipart"))
+        .respond_with(FailOnceThenOk(uploaded_ids.clone()))
+        .mount(&server2)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"resultSizeEstimate": 0})))
+        .expect(1)
+        .mount(&server2)
+        .await;
+
+    let retried_id = p2.send(&sample_send_outgoing()).await.unwrap();
+    {
+        let seen = uploaded_ids.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0], retried_id);
+        assert_eq!(seen[1], retried_id, "retry must reuse the exact same Message-ID");
+    }
+
+    // Case C: outbox retry (`check_sent_first = true`) finds message in Sent and skips upload completely.
+    let (server3, p3, _) = setup().await;
+    Mock::given(method("GET"))
+        .and(path("/messages"))
+        .and(query_param("q", "rfc822msgid:pre-gen-1@northwind.example in:sent"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"messages": [{"id": "sent-3"}]})))
+        .expect(1)
+        .mount(&server3)
+        .await;
+    let mut retry_out = sample_send_outgoing();
+    retry_out.message_id = Some("pre-gen-1@northwind.example".into());
+    let id3 = p3.send_with_dedupe(&retry_out, None, true).await.unwrap();
+    assert_eq!(id3, "pre-gen-1@northwind.example");
+}
+
+#[tokio::test]
+async fn send_refuses_more_than_500_recipients_before_network() {
+    let (server, p, _) = setup().await;
+    let mut out = sample_send_outgoing();
+    out.cc.clear();
+    out.bcc.clear();
+    out.to = (0..501).map(|i| Address::new(None, format!("user{i}@brightwater.example"))).collect();
+
+    let err = p.send(&out).await.unwrap_err();
+    assert!(matches!(err, Error::Invalid(_)));
+    assert!(err.to_string().contains("500"));
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn send_as_validation_refuses_unaccepted_from_and_drops_signatures() {
+    let (server, p, _) = setup().await;
+    let send_as_hits = Arc::new(AtomicUsize::new(0));
+    struct SendAsResponder(Arc<AtomicUsize>);
+    impl Respond for SendAsResponder {
+        fn respond(&self, _req: &Request) -> ResponseTemplate {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(json!({
+                "sendAs": [
+                    {
+                        "sendAsEmail": "alex@northwind.example",
+                        "displayName": "Alex Rivera",
+                        "isPrimary": true,
+                        "isDefault": true,
+                        "verificationStatus": "accepted",
+                        "signature": "<b>Do not import this Gmail signature</b>"
+                    },
+                    {
+                        "sendAsEmail": "billing@northwind.example",
+                        "displayName": "Northwind Billing",
+                        "isPrimary": false,
+                        "isDefault": false,
+                        "verificationStatus": "accepted",
+                        "signature": "<b>Also ignored</b>"
+                    },
+                    {
+                        "sendAsEmail": "pending@northwind.example",
+                        "displayName": "Pending Alias",
+                        "isPrimary": false,
+                        "isDefault": false,
+                        "verificationStatus": "pending"
+                    }
+                ]
+            }))
+        }
+    }
+
+    Mock::given(method("GET")).and(path("/settings/sendAs")).respond_with(SendAsResponder(send_as_hits.clone())).mount(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/messages/send"))
+        .and(query_param("uploadType", "multipart"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "sent-alias"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // 1. Refresh cadence: fresh (< 1h) skips API call; stale / missing calls settings.sendAs.list.
+    let now = crate::oauth_loopback::now_unix();
+    assert!(p.refresh_send_as_if_stale(Some(now - 100), now).await.unwrap().is_none());
+    assert_eq!(send_as_hits.load(Ordering::SeqCst), 0);
+
+    let aliases = p.refresh_send_as_if_stale(Some(now - 3600), now).await.unwrap().unwrap();
+    assert_eq!(send_as_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(aliases.len(), 3);
+    let serialized = serde_json::to_string(&aliases).unwrap();
+    assert!(!serialized.contains("signature"), "Gmail signatures must not be imported: {serialized}");
+    assert!(!serialized.contains("Do not import"));
+
+    // 2. Accepted send-as alias succeeds.
+    let mut from_accepted = sample_send_outgoing();
+    from_accepted.from = Address::new(Some("Northwind Billing"), "billing@northwind.example");
+    p.send(&from_accepted).await.unwrap();
+
+    // 3. Pending send-as alias is refused with exact message.
+    let mut from_pending = sample_send_outgoing();
+    from_pending.from = Address::new(None, "pending@northwind.example");
+    let err_pending = p.send(&from_pending).await.unwrap_err();
+    assert_eq!(err_pending.to_string(), "Gmail only sends from addresses added in Gmail → Settings → Accounts");
+
+    // 4. Unknown From address is refused with exact message.
+    let mut from_unknown = sample_send_outgoing();
+    from_unknown.from = Address::new(None, "spoof@other.example");
+    let err_unknown = p.send(&from_unknown).await.unwrap_err();
+    assert_eq!(err_unknown.to_string(), "Gmail only sends from addresses added in Gmail → Settings → Accounts");
+}
+
+#[tokio::test]
+async fn drafts_create_update_send_and_delete_mirror_with_bcc_and_fallbacks() {
+    let (server, p, _) = setup().await;
+    let uploads: CapturedDraftParts = Arc::new(Mutex::new(Vec::new()));
+
+    struct DraftUploadResponder {
+        uploads: CapturedDraftParts,
+        status: u16,
+        resp_id: &'static str,
+    }
+    impl Respond for DraftUploadResponder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let (meta, raw) = parse_multipart_related(req);
+            self.uploads.lock().unwrap().push((format!("{} {}", req.method, req.url.path()), meta, raw));
+            if self.status == 404 {
+                ResponseTemplate::new(404).set_body_json(json!({"error": {"code": 404, "message": "Not Found"}}))
+            } else {
+                ResponseTemplate::new(self.status).set_body_json(json!({"id": self.resp_id}))
+            }
+        }
+    }
+
+    Mock::given(method("POST"))
+        .and(path("/drafts"))
+        .and(query_param("uploadType", "multipart"))
+        .respond_with(DraftUploadResponder { uploads: uploads.clone(), status: 200, resp_id: "r-draft-1" })
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/drafts/r-draft-1"))
+        .and(query_param("uploadType", "multipart"))
+        .respond_with(DraftUploadResponder { uploads: uploads.clone(), status: 200, resp_id: "r-draft-1" })
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/drafts/r-deleted"))
+        .and(query_param("uploadType", "multipart"))
+        .respond_with(DraftUploadResponder { uploads: uploads.clone(), status: 404, resp_id: "" })
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/drafts/send"))
+        .and(query_param("uploadType", "multipart"))
+        .respond_with(DraftUploadResponder { uploads: uploads.clone(), status: 200, resp_id: "sent-from-draft" })
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE")).and(path("/drafts/r-draft-1")).respond_with(ResponseTemplate::new(204)).expect(1).mount(&server).await;
+    Mock::given(method("DELETE"))
+        .and(path("/drafts/r-already-gone"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // 1. Create draft with empty recipients (work in progress) succeeds.
+    let mut wip = sample_send_outgoing();
+    wip.to.clear();
+    wip.cc.clear();
+    wip.bcc.clear();
+    wip.provider_thread = Some("gthr:t-55".into());
+    let gid = p.create_draft(&wip).await.unwrap();
+    assert_eq!(gid, "r-draft-1");
+
+    // 2. Update draft keeps Bcc header.
+    let mut filled = sample_send_outgoing();
+    filled.provider_thread = Some("gthr:t-55".into());
+    let gid2 = p.update_draft(&gid, &filled).await.unwrap();
+    assert_eq!(gid2, "r-draft-1");
+
+    // 3. Update on a 404'd draft recreates via POST /drafts.
+    let recreated = p.update_draft("r-deleted", &filled).await.unwrap();
+    assert_eq!(recreated, "r-draft-1");
+
+    // 4. Send draft posts to /drafts/send?uploadType=multipart with draft id, threadId, and Bcc.
+    let sent_msgid = p.send_draft(&gid, &filled).await.unwrap();
+    assert!(sent_msgid.ends_with("@northwind.example"));
+
+    // 5. Delete draft succeeds on both 204 and 404.
+    p.delete_draft("r-draft-1").await.unwrap();
+    p.delete_draft("r-already-gone").await.unwrap();
+
+    let recorded = uploads.lock().unwrap();
+    assert_eq!(recorded.len(), 5);
+    assert_eq!(recorded[0].0, "POST /drafts");
+    assert_eq!(recorded[0].1, json!({"message": {"threadId": "t-55"}}));
+    assert_eq!(recorded[1].0, "PUT /drafts/r-draft-1");
+    assert_eq!(recorded[1].1, json!({"id": "r-draft-1", "message": {"threadId": "t-55"}}));
+    assert!(String::from_utf8(recorded[1].2.clone()).unwrap().contains("Bcc: Audit <audit@northwind.example>"));
+    assert_eq!(recorded[2].0, "PUT /drafts/r-deleted");
+    assert_eq!(recorded[3].0, "POST /drafts");
+    assert_eq!(recorded[4].0, "POST /drafts/send");
+    assert_eq!(recorded[4].1, json!({"id": "r-draft-1", "message": {"threadId": "t-55"}}));
+    let send_raw = String::from_utf8(recorded[4].2.clone()).unwrap();
+    assert!(send_raw.contains("Bcc: Audit <audit@northwind.example>"));
+    assert!(send_raw.contains(&format!("Message-ID: <{sent_msgid}>")));
+}
+
+#[tokio::test]
+async fn append_raw_and_cross_account_copy_into_and_out_of_gmail() {
+    use wiremock::matchers::body_json;
+
+    let (server, p, _) = setup().await;
+    let inserts: CapturedParts = Arc::new(Mutex::new(Vec::new()));
+
+    struct CaptureInsert(CapturedParts);
+    impl Respond for CaptureInsert {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let parsed = parse_multipart_related(req);
+            self.0.lock().unwrap().push(parsed);
+            ResponseTemplate::new(200).set_body_json(json!({"id": "ins-1"}))
+        }
+    }
+
+    Mock::given(method("POST"))
+        .and(path("/messages"))
+        .and(query_param("uploadType", "multipart"))
+        .and(query_param("internalDateSource", "dateHeader"))
+        .respond_with(CaptureInsert(inserts.clone()))
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    let raw = b"From: Sam Okafor <sam@oakline.example>\r\nTo: alex@northwind.example\r\nSubject: Copied\r\nDate: Fri, 04 Dec 2026 09:41:00 -0500\r\n\r\nHello\r\n";
+
+    // 1. Unseen insert into Label_9 -> labelIds: ["Label_9", "UNREAD"].
+    p.append_raw("Label_9", raw, false).await.unwrap();
+    // 2. Seen insert into Label_9 -> labelIds: ["Label_9"].
+    p.append_raw("Label_9", raw, true).await.unwrap();
+    // 3. Seen insert into ALL (All Mail) -> {} (never sends synthetic "ALL").
+    p.append_raw("ALL", raw, true).await.unwrap();
+
+    {
+        let list = inserts.lock().unwrap();
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].0, json!({"labelIds": ["Label_9", "UNREAD"]}));
+        assert_eq!(list[0].1, raw);
+        assert_eq!(list[1].0, json!({"labelIds": ["Label_9"]}));
+        assert_eq!(list[2].0, json!({}));
+    }
+
+    // 4. Full CopyThenArchive with source = Gmail and target = FakeImap.
+    let raw_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
+    Mock::given(method("GET"))
+        .and(path("/messages/g-src-1"))
+        .and(query_param("format", "raw"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "g-src-1", "raw": raw_b64})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/messages/g-src-1/modify"))
+        .and(body_json(json!({"removeLabelIds": ["INBOX"]})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "g-src-1"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dst_imap = crate::fake_imap::FakeImap::new();
+    dst_imap.ensure_mailbox("Invoices");
+    let dst_provider = dst_imap.provider(AccountId::new("dst"), "billing@northwind.example");
+    let copy_op = gmail_op(
+        42,
+        pm_core::MailAction::CopyThenArchive {
+            target_account: AccountId::new("dst"),
+            target_mailbox: MailboxId::for_remote(&AccountId::new("dst"), "Invoices"),
+            target_remote_name: "Invoices".into(),
+        },
+        "INBOX",
+        "g-src-1",
+    );
+
+    let mut events = Vec::new();
+    let applied = crate::cross_account_copy(&copy_op, None, &p, &dst_provider, "Invoices", |ev| events.push(ev)).await.unwrap();
+    assert_eq!(applied, Applied::Done(Some("ALL".into())));
+    let appended = dst_imap.appended();
+    assert_eq!(appended.len(), 1);
+    assert_eq!(appended[0].mailbox, "Invoices");
+    assert_eq!(appended[0].raw, raw);
+}
+
+#[tokio::test]
+async fn send_draft_falls_back_to_messages_send_on_404_and_dedupes_503() {
+    let (server, p, _) = setup().await;
+    Mock::given(method("POST"))
+        .and(path("/drafts/send"))
+        .and(query_param("uploadType", "multipart"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({"error": {"code": 404, "message": "Not Found"}})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/messages/send"))
+        .and(query_param("uploadType", "multipart"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "sent-fallback"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let id = p.send_draft("r-vanished", &sample_send_outgoing()).await.unwrap();
+    assert!(id.ends_with("@northwind.example"));
+
+    // Ambiguous 503 on drafts.send -> checks in:sent -> found -> succeeds without double send.
+    let (server2, p2, _) = setup().await;
+    Mock::given(method("POST"))
+        .and(path("/drafts/send"))
+        .and(query_param("uploadType", "multipart"))
+        .respond_with(ResponseTemplate::new(503).set_body_json(json!({"error": {"code": 503, "message": "Backend Error"}})))
+        .expect(1)
+        .mount(&server2)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"messages": [{"id": "sent-ok"}]})))
+        .expect(1)
+        .mount(&server2)
+        .await;
+
+    let id2 = p2.send_draft("r-503", &sample_send_outgoing()).await.unwrap();
+    assert!(id2.ends_with("@northwind.example"));
+}
+
+#[tokio::test]
+async fn batch_modify_chunks_over_1000_consecutive_ops() {
+    let (server, p, _) = setup().await;
+    let sizes = Arc::new(Mutex::new(Vec::<usize>::new()));
+
+    struct BatchSizeRecorder(Arc<Mutex<Vec<usize>>>);
+    impl Respond for BatchSizeRecorder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let v: Value = serde_json::from_slice(&req.body).unwrap();
+            self.0.lock().unwrap().push(v["ids"].as_array().unwrap().len());
+            ResponseTemplate::new(204)
+        }
+    }
+
+    Mock::given(method("POST"))
+        .and(path("/messages/batchModify"))
+        .respond_with(BatchSizeRecorder(sizes.clone()))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let ops: Vec<pm_store::Op> = (0..1002)
+        .map(|i| gmail_op(i as i64, pm_core::MailAction::MoveToRole { role: MailboxRole::Archive }, "INBOX", &format!("m-{i}")))
+        .collect();
+    let results = p.apply(&ops).await;
+    assert_eq!(results.len(), 1002);
+    assert!(results.iter().all(|r| matches!(r, Ok(Applied::Done(Some(d))) if d == "ALL")));
+    assert_eq!(*sizes.lock().unwrap(), vec![1000, 2]);
 }
