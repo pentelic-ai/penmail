@@ -126,8 +126,8 @@ pub fn queued_reply_card(s: &AppState, i: &Ink, draft: &Draft, initials: &str, q
             button(i, "queued-cancel-send", "Cancel send", None, Tone::Quiet, Size::Sm)
                 .on_press(move |s: &mut AppState| s.cancel_outbox_draft(&id_cancel)),
         )
-        .child(el().grow(1.0))
-        .child(text(foot_note).font(mono(size::XS)).color(i.muted));
+        .child(el().grow(1.0).min_w(0.0))
+        .child(text(foot_note).font(mono(size::XS)).color(i.muted).truncate());
     let _ = s;
     col()
         .key(format!("queued-card-{}", draft.id))
@@ -154,6 +154,9 @@ pub fn offline_toast(s: &AppState, i: &Ink) -> Option<El> {
         .role("status")
         .label(msg.clone())
         .h(40.0)
+        .max_w(680.0)
+        .shrink()
+        .min_w(0.0)
         .pl(16.0)
         .pr(12.0)
         .gap(16.0)
@@ -161,7 +164,7 @@ pub fn offline_toast(s: &AppState, i: &Ink) -> Option<El> {
         .fill(i.subtle)
         .border(1.0, i.border_strong)
         .shadow(12.0, 32.0, i.shadow)
-        .child(text(msg.clone()).font(sans(size::SM, 400.0)).color(i.emphasis))
+        .child(text(msg.clone()).font(sans(size::SM, 400.0)).color(i.emphasis).truncate())
         .child(
             row()
                 .key("offline-toast-outbox")
@@ -170,6 +173,7 @@ pub fn offline_toast(s: &AppState, i: &Ink) -> Option<El> {
                 .focusable(true)
                 .h(24.0)
                 .px(6.0)
+                .shrink_by(0.0)
                 .center_y()
                 .hover_fill(i.hover)
                 .on_press(|s: &mut AppState| {
@@ -179,7 +183,7 @@ pub fn offline_toast(s: &AppState, i: &Ink) -> Option<El> {
                 .child(text("View outbox").font(sans(size::SM, 500.0)).color(i.accent)),
         )
         .enter(motion::rise(8.0), motion::PANE);
-    Some(el().key("offline-toast-wrap").pin(Some(40.0), None, None, Some(18.0)).w(680.0).child(row().w_full().justify_center().child(body)))
+    Some(el().key("offline-toast-wrap").pin(Some(24.0), None, Some(24.0), Some(18.0)).child(row().w_full().justify_center().child(body)))
 }
 
 // ───────────────────────────── states-04 auth-expired banner ─────────────────────────────

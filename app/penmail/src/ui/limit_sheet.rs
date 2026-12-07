@@ -45,6 +45,7 @@ pub fn plan_badge(i: &Ink, plan: &str) -> El {
     row()
         .h(20.0)
         .px(7.0)
+        .shrink_by(0.0)
         .center()
         .fill(if plus { i.ink } else { i.subtle })
         .border(1.0, if plus { i.ink } else { i.border_strong })

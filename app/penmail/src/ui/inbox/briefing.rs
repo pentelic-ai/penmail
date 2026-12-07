@@ -58,8 +58,13 @@ pub(super) fn card(s: &AppState, i: &Ink) -> El {
         );
 
     // Digest headline + deterministic counts.
-    let mut headline =
-        col().w_full().pt(9.0).px(12.0).pb(8.0).child(text(b.greeting.clone()).font(mono(size::BASE).tracking(-0.3)).color(i.ink)).child(
+    let mut headline = col()
+        .w_full()
+        .pt(9.0)
+        .px(12.0)
+        .pb(8.0)
+        .child(text(b.greeting.clone()).font(mono(size::BASE).tracking(-0.3)).color(i.ink).truncate())
+        .child(
             col()
                 .mt(3.0)
                 .gap(2.0)
@@ -196,6 +201,7 @@ pub(super) fn card(s: &AppState, i: &Ink) -> El {
         .w_full()
         .h(28.0)
         .px(12.0)
+        .gap(10.0)
         .center_y()
         .justify_between()
         .fill(i.subtle)

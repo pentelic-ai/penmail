@@ -183,7 +183,7 @@ fn item_row(i: &Ink, n: usize, it: &Item, on: bool, filter_q: &str, dim_unselect
         .child(row_lead(i, it.icon, on))
         .child(main);
     if !it.meta.is_empty() {
-        r = r.child(text(it.meta.clone()).font(mono(size::XS)).color(if on { i.emphasis } else { i.muted }));
+        r = r.child(text(it.meta.clone()).font(mono(size::XS)).color(if on { i.emphasis } else { i.muted }).truncate());
     }
     if !it.keys.is_empty() || (it.has_submenu && !filter_q.is_empty()) {
         r = r.child(keys_box);
@@ -225,15 +225,16 @@ fn sub_row_el(i: &Ink, n: usize, sr: &SubRow, on: bool) -> El {
                 .min_w(0.0)
                 .gap(12.0)
                 .center_y()
-                .child(text(sr.title.clone()).font(sans(size::MD, if on { 500.0 } else { 400.0 })).color(if on {
-                    i.ink
-                } else {
-                    i.emphasis
-                }))
+                .child(
+                    text(sr.title.clone())
+                        .font(sans(size::MD, if on { 500.0 } else { 400.0 }))
+                        .color(if on { i.ink } else { i.emphasis })
+                        .truncate(),
+                )
                 .child(text(sr.hint.clone()).font(sans(size::SM, 400.0)).color(if on { i.text } else { i.muted }).grow(1.0).truncate()),
         );
     if !sr.meta.is_empty() {
-        r = r.child(text(sr.meta.clone()).font(mono(size::XS)).color(if on { i.emphasis } else { i.muted }));
+        r = r.child(text(sr.meta.clone()).font(mono(size::XS)).color(if on { i.emphasis } else { i.muted }).truncate());
     }
     if !sr.key.is_empty() {
         r = r.child(row().min_w(36.0).ml(8.0).justify_end().child(kbd_cap(i, &sr.key, on, 20.0)));
@@ -284,11 +285,14 @@ fn submenu_panel(s: &AppState, i: &Ink, sub: &Submenu) -> El {
                 .h(24.0)
                 .px(8.0)
                 .gap(6.0)
+                .max_w(220.0)
+                .shrink()
+                .min_w(0.0)
                 .center_y()
                 .fill(i.subtle)
                 .border(1.0, i.border)
                 .child(account_dot(it.account_color, 6.0))
-                .child(text(who).font(mono(size::XS)).color(i.icon)),
+                .child(text(who).font(mono(size::XS)).color(i.icon).truncate()),
         );
     }
 
@@ -323,14 +327,16 @@ fn submenu_panel(s: &AppState, i: &Ink, sub: &Submenu) -> El {
         .child(foot_item(i, &["↵"], if sub.kind == palette::SubmenuKind::Snooze { "snooze" } else { "move" }))
         .child(text("·").font(mono(size::XS)).color(i.border_strong))
         .child(foot_item(i, &["esc"], "close"))
-        .child(el().grow(1.0))
-        .child(text(tz).font(mono(size::XS)).color(i.muted));
+        .child(el().grow(1.0).min_w(0.0))
+        .child(text(tz).font(mono(size::XS)).color(i.muted).truncate());
 
     col()
         .key("palette-submenu")
         .role("dialog")
         .label(format!("{} submenu", sub.breadcrumb()))
-        .w(W_CASCADE)
+        .grow(1.0)
+        .max_w(W_CASCADE)
+        .min_w(0.0)
         .mt(68.0)
         .fill(i.surface)
         .border(1.0, i.border_strong)
@@ -389,11 +395,14 @@ pub fn palette(s: &AppState, i: &Ink) -> [El; 2] {
                 .h(24.0)
                 .px(8.0)
                 .gap(6.0)
+                .max_w(240.0)
+                .shrink()
+                .min_w(0.0)
                 .center_y()
                 .fill(i.subtle)
                 .border(1.0, i.border)
                 .child(account_dot(it.account_color, 6.0))
-                .child(text(it.account_email.clone()).font(mono(size::XS)).color(i.icon)),
+                .child(text(it.account_email.clone()).font(mono(size::XS)).color(i.icon).truncate()),
         );
     }
 
@@ -441,8 +450,8 @@ pub fn palette(s: &AppState, i: &Ink) -> [El; 2] {
             .child(foot_item(i, &["↵"], if selected_has_sub { "submenu" } else { "run" }))
             .child(text("·").font(mono(size::XS)).color(i.border_strong))
             .child(foot_item(i, &["esc"], "clear"))
-            .child(el().grow(1.0))
-            .child(text("fuzzy match").font(mono(size::XS)).color(i.icon))
+            .child(el().grow(1.0).min_w(0.0))
+            .child(text("fuzzy match").font(mono(size::XS)).color(i.icon).truncate())
     } else {
         row()
             .w_full()
@@ -459,15 +468,14 @@ pub fn palette(s: &AppState, i: &Ink) -> [El; 2] {
             .child(foot_item(i, &["⇥"], "actions"))
             .child(text("·").font(mono(size::XS)).color(i.border_strong))
             .child(foot_item(i, &["esc"], "close"))
-            .child(el().grow(1.0))
-            .child(text(format!("{} commands", palette::commands(s).len())).font(mono(size::XS)).color(i.icon))
+            .child(el().grow(1.0).min_w(0.0))
+            .child(text(format!("{} commands", palette::commands(s).len())).font(mono(size::XS)).color(i.icon).truncate())
     };
 
     let mut panel = col()
         .key("palette")
         .role("dialog")
         .label("Command palette")
-        .w(if has_sub { W_CASCADE } else { W })
         .fill(i.surface)
         .border(1.0, if has_sub { i.border } else { i.border_strong })
         .border_layout()
@@ -475,6 +483,7 @@ pub fn palette(s: &AppState, i: &Ink) -> [El; 2] {
         .child(input_bar)
         .child(list)
         .child(foot);
+    panel = if has_sub { panel.grow(1.0).max_w(W_CASCADE).min_w(0.0) } else { panel.w(W) };
     if !has_sub {
         panel = panel.modal(true, |s: &mut AppState| s.palette = None);
     }
@@ -486,6 +495,7 @@ pub fn palette(s: &AppState, i: &Ink) -> [El; 2] {
         Some(sub) => {
             let connector = row()
                 .w(44.0)
+                .shrink_by(0.0)
                 .pt(90.0)
                 .center_y()
                 .child(el().size(5.0, 5.0).radius(2.5).fill(i.accent))
@@ -493,6 +503,8 @@ pub fn palette(s: &AppState, i: &Ink) -> [El; 2] {
                 .child(el().size(5.0, 5.0).radius(2.5).fill(i.accent));
             let cascade = row()
                 .key("palette-cascade")
+                .w_full()
+                .max_w(W_CASCADE * 2.0 + 44.0)
                 .items_start()
                 .modal(true, |s: &mut AppState| s.palette = None)
                 .child(panel)
@@ -502,7 +514,7 @@ pub fn palette(s: &AppState, i: &Ink) -> [El; 2] {
                 "palette-layer",
                 i,
                 0.56,
-                |c| row().justify_center().items_start().pt(38.0 + 96.0).child(c),
+                |c| row().w_full().px(24.0).justify_center().items_start().pt(38.0 + 96.0).child(c),
                 cascade,
                 motion::palette_in,
                 (0.5, 0.18),

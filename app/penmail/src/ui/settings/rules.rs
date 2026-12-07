@@ -147,6 +147,8 @@ pub(super) fn rules(s: &AppState, i: &Ink) -> El {
             .h(24.0)
             .px(8.0)
             .gap(8.0)
+            .shrink()
+            .min_w(0.0)
             .center_y()
             .border(1.0, if attention { i.warning } else { i.border_strong })
             .child(icon(badge_icon, 14.0).color(if attention {
@@ -156,7 +158,7 @@ pub(super) fn rules(s: &AppState, i: &Ink) -> El {
             } else {
                 i.muted
             }))
-            .child(text(r.badge()).font(mono(size::XS)).color(if attention { i.warning } else { i.emphasis }));
+            .child(text(r.badge()).font(mono(size::XS)).color(if attention { i.warning } else { i.emphasis }).truncate());
         if attention {
             badge = badge.child(el().w(1.0).h(14.0).fill(i.warning)).child(
                 text("Repair")
@@ -194,7 +196,9 @@ pub(super) fn rules(s: &AppState, i: &Ink) -> El {
                 .child(el().size(8.0, 8.0).radius(4.0).fill(account_hue(r.hue)).mx(4.0))
                 .child(
                     col()
-                        .w(320.0)
+                        .grow(1.3)
+                        .min_w(140.0)
+                        .max_w(320.0)
                         .gap(3.0)
                         .child(
                             text(r.rule.name.clone())
@@ -204,8 +208,8 @@ pub(super) fn rules(s: &AppState, i: &Ink) -> El {
                         )
                         .child(text(r.rule.summary()).font(mono(size::XS)).color(i.muted).truncate()),
                 )
-                .child(text(r.address.clone()).font(mono(size::XS)).color(i.text).w(210.0).truncate())
-                .child(row().grow(1.0).child(badge))
+                .child(text(r.address.clone()).font(mono(size::XS)).color(i.text).grow(0.9).min_w(120.0).max_w(210.0).truncate())
+                .child(row().grow(1.0).min_w(0.0).child(badge))
                 .child(
                     toggle(i, &format!("rule-on-{}", r.rule.id), "Enabled", r.rule.enabled)
                         .on_press(move |s: &mut AppState| toggle_rule(s, &id)),
@@ -240,7 +244,7 @@ pub(super) fn rules(s: &AppState, i: &Ink) -> El {
             "Penmail installs each rule as your provider's own, so it runs 24/7 even when your Mac is asleep.",
             header_actions,
         ))
-        .child(row().w_full().pt(20.0).justify_between().items_end().child(chips).child(lim.w(300.0)));
+        .child(row().w_full().pt(20.0).gap(16.0).justify_between().items_end().child(chips).child(lim.w(300.0)));
     if st.loaded.apply_rules.running {
         let ar = &st.loaded.apply_rules;
         let frac = if ar.total == 0 { 0.0 } else { ar.scanned as f32 / ar.total as f32 };
@@ -281,7 +285,7 @@ pub(super) fn rules(s: &AppState, i: &Ink) -> El {
             .fill(i.bg)
             .border(1.0, i.border_strong)
             .child(icon(&icons::CHECK, 14.0).color(i.success))
-            .child(text(msg.clone()).font(sans(size::SM, 400.0)).color(i.emphasis).grow(1.0));
+            .child(text(msg.clone()).font(sans(size::SM, 400.0)).color(i.emphasis).grow(1.0).truncate());
         if has_undo {
             bar = bar.child(button(i, "rules-apply-undo", "Undo", None, Tone::Ghost, Size::Sm).on_press(undo_apply_existing));
         }
@@ -302,8 +306,8 @@ pub(super) fn rules(s: &AppState, i: &Ink) -> El {
             .pt(14.0)
             .gap(24.0)
             .justify_between()
-            .child(text(foot).font(sans(size::SM, 400.0).lh(19.0)).color(i.muted).wrap().max_w(640.0))
-            .child(text(attn).font(mono(size::XS)).color(i.warning)),
+            .child(text(foot).font(sans(size::SM, 400.0).lh(19.0)).color(i.muted).grow(1.0).min_w(0.0).wrap().max_w(640.0))
+            .child(text(attn).font(mono(size::XS)).color(i.warning).shrink_by(0.0)),
     )
 }
 
@@ -325,7 +329,7 @@ fn toggle_rule(s: &mut AppState, id: &str) {
 }
 
 fn pick(i: &Ink, key: &str, options: &[&str], at: usize, f: fn(&mut AppState, usize)) -> El {
-    let mut r = row().key(key).gap(4.0).wrap();
+    let mut r = row().key(key).w_full().min_w(0.0).gap(4.0).flex_wrap();
     for (n, o) in options.iter().enumerate() {
         r = r.child(chip(i, o, None, false, n == at).key(format!("{key}-{n}")).on_press(move |s: &mut AppState| f(s, n)));
     }

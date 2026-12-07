@@ -78,6 +78,7 @@ pub(super) fn plan(s: &AppState, i: &Ink) -> El {
         .child(
             col()
                 .grow(1.0)
+                .min_w(0.0)
                 .gap(6.0)
                 .child(
                     text("Founder offer. The first 100 subscribers pay $0.99/mo for their first 3 months, then $4.99/mo.")

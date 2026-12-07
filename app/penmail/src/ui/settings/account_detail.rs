@@ -197,10 +197,12 @@ pub(super) fn account_detail(s: &AppState, i: &Ink) -> El {
 
     // Header
     let mut title_line = row()
+        .w_full()
+        .min_w(0.0)
         .gap(10.0)
         .center_y()
         .child(account_dot(a.color, 10.0))
-        .child(text(a.email.clone()).font(mono(size::XXL).tracking(-0.48)).color(i.ink));
+        .child(text(a.email.clone()).font(mono(size::XXL).tracking(-0.48)).color(i.ink).truncate());
     if ap.shared_mailbox {
         title_line = title_line.child(chip(i, "Shared mailbox", None, false, false));
     }
@@ -229,18 +231,21 @@ pub(super) fn account_detail(s: &AppState, i: &Ink) -> El {
         .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
         .child(
             row().gap(14.0).center_y().grow(1.0).min_w(0.0).child(provider_badge(i, provider_choice, ProviderBadgeSize::Md)).child(
-                col().gap(4.0).min_w(0.0).child(title_line).child(
+                col().grow(1.0).gap(4.0).min_w(0.0).child(title_line).child(
                     row()
+                        .w_full()
+                        .min_w(0.0)
                         .gap(8.0)
                         .center_y()
                         .child(sync_status)
                         .child(text("·").font(mono(size::XS)).color(i.icon))
-                        .child(text(provider_name).font(mono(size::XS)).color(i.muted))
+                        .child(text(provider_name).font(mono(size::XS)).color(i.muted).truncate())
                         .child(text("·").font(mono(size::XS)).color(i.icon))
                         .child(
                             text(format!("{} messages · {} local", format_count(stats.messages), format_bytes(stats.local_bytes)))
                                 .font(mono(size::XS))
-                                .color(i.muted),
+                                .color(i.muted)
+                                .truncate(),
                         ),
                 ),
             ),
@@ -248,6 +253,7 @@ pub(super) fn account_detail(s: &AppState, i: &Ink) -> El {
         .child(
             row()
                 .gap(8.0)
+                .shrink_by(0.0)
                 .center_y()
                 .child(button(i, "detail-reauth", "Re-authorise", None, Tone::Ghost, Size::Sm).on_press(move |s: &mut AppState| {
                     if s.sample {
@@ -407,14 +413,21 @@ pub(super) fn account_detail(s: &AppState, i: &Ink) -> El {
             .child(
                 row()
                     .w_full()
+                    .gap(20.0)
                     .justify_between()
                     .center_y()
                     .child(
-                        col().gap(2.0).child(text("Send-as addresses").font(sans(size::MD, 500.0)).color(i.emphasis)).child(
-                            text("Addresses available in the From picker when composing or replying from this mailbox.")
-                                .font(sans(size::SM, 400.0))
-                                .color(i.muted),
-                        ),
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(text("Send-as addresses").font(sans(size::MD, 500.0)).color(i.emphasis).truncate())
+                            .child(
+                                text("Addresses available in the From picker when composing or replying from this mailbox.")
+                                    .font(sans(size::SM, 400.0))
+                                    .color(i.muted)
+                                    .wrap(),
+                            ),
                     )
                     .child(button(i, "detail-add-alias", "Add alias", None, Tone::Ghost, Size::Sm).on_press(|s: &mut AppState| {
                         if let Some(st) = &mut s.settings {

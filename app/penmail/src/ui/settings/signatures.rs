@@ -147,7 +147,7 @@ fn render_markdown_line(i: &Ink, line: &str) -> El {
     if trimmed == "---" || trimmed == "***" {
         return el().w_full().h(1.0).my(4.0).fill(i.border);
     }
-    let mut r = row().gap(0.0).wrap().center_y();
+    let mut r = row().w_full().min_w(0.0).gap(0.0).flex_wrap().center_y();
     let bytes = line.as_bytes();
     let mut pos = 0usize;
     let mut plain = String::new();
@@ -361,21 +361,30 @@ pub(super) fn signatures(s: &AppState, i: &Ink) -> El {
             .center_y()
             .gap(12.0)
             .child(
-                row().gap(10.0).center_y().min_w(0.0).child(text(sig.name.clone()).font(mono(size::LG)).color(i.ink).truncate()).child(
-                    row()
-                        .h(22.0)
-                        .px(8.0)
-                        .gap(6.0)
-                        .center_y()
-                        .fill(i.subtle)
-                        .border(1.0, i.border)
-                        .child(account_dot(hue, 6.0))
-                        .child(text(sig.account_email.clone()).font(mono(size::XS)).color(i.emphasis)),
-                ),
+                row()
+                    .grow(1.0)
+                    .gap(10.0)
+                    .center_y()
+                    .min_w(0.0)
+                    .child(text(sig.name.clone()).font(mono(size::LG)).color(i.ink).truncate())
+                    .child(
+                        row()
+                            .h(22.0)
+                            .px(8.0)
+                            .gap(6.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .center_y()
+                            .fill(i.subtle)
+                            .border(1.0, i.border)
+                            .child(account_dot(hue, 6.0))
+                            .child(text(sig.account_email.clone()).font(mono(size::XS)).color(i.emphasis).truncate()),
+                    ),
             )
             .child(
                 row()
                     .gap(8.0)
+                    .shrink_by(0.0)
                     .center_y()
                     .child(mode_seg)
                     .child(icon_button(i, "sig-delete", "Delete signature", &icons::TRASH_2).on_press(delete_active_signature)),
@@ -407,7 +416,9 @@ pub(super) fn signatures(s: &AppState, i: &Ink) -> El {
                     .child(fmt_btn(i, "sig-fmt-code", "Inline code", &icons::CODE, "`code`"))
                     .child(fmt_btn(i, "sig-fmt-hr", "Horizontal rule", &icons::MINUS, "\n---\n"))
                     .child(el().grow(1.0))
-                    .child(text(format!("MARKDOWN · {line_count} LINES · {char_count} CHARS")).font(mono(size::XS)).color(i.muted)),
+                    .child(
+                        text(format!("MARKDOWN · {line_count} LINES · {char_count} CHARS")).font(mono(size::XS)).color(i.muted).truncate(),
+                    ),
             )
             .child(
                 row().w_full().items_start().child(ln_col).child(crate::ui::markdown_raw::apply_to_input(
@@ -523,6 +534,7 @@ pub(super) fn signatures(s: &AppState, i: &Ink) -> El {
         let scope_bar = row()
             .w_full()
             .pt(2.0)
+            .gap(12.0)
             .justify_between()
             .center_y()
             .child(
@@ -537,7 +549,7 @@ pub(super) fn signatures(s: &AppState, i: &Ink) -> El {
                     }))
                     .child(scope_menu),
             )
-            .child(text("Saved automatically · 4s ago").font(mono(size::XS)).color(i.muted));
+            .child(text("Saved automatically · 4s ago").font(mono(size::XS)).color(i.muted).truncate());
 
         let mut rc = col().grow(1.0).min_w(0.0).pl(24.0).pb(14.0).gap(14.0).child(top_bar);
         if st.sig_mode != SignatureMode::Preview {

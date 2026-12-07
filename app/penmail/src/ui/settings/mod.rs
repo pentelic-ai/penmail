@@ -287,6 +287,7 @@ fn sidebar(s: &AppState, i: &Ink) -> El {
             items.child(row().w_full().px(20.0).pt(16.0).child(text("No matching settings").font(sans(size::XS, 400.0)).color(i.muted)));
     }
 
+    let version_line = format!("v{} · {}", s.display_version(), sync_word(s));
     col()
         .key("settings-nav")
         .role("navigation")
@@ -301,6 +302,7 @@ fn sidebar(s: &AppState, i: &Ink) -> El {
         .child(col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(items))
         .child(
             row()
+                .key("settings-footer")
                 .mx(8.0)
                 .px(12.0)
                 .pt(10.0)
@@ -312,10 +314,18 @@ fn sidebar(s: &AppState, i: &Ink) -> El {
                     col()
                         .grow(1.0)
                         .min_w(0.0)
-                        .child(text(name).font(sans(size::SM, 400.0)).color(i.emphasis).truncate())
-                        .child(text(format!("v{} · {}", env!("PENMAIL_VERSION"), sync_word(s))).font(mono(size::XS)).color(i.muted)),
+                        .gap(1.0)
+                        .child(text(name).key("settings-footer-name").font(sans(size::SM, 400.0)).color(i.emphasis).truncate())
+                        .child(
+                            text(version_line.clone())
+                                .key("settings-footer-version")
+                                .help(version_line)
+                                .font(mono(size::XS))
+                                .color(i.muted)
+                                .truncate(),
+                        ),
                 )
-                .child(plan_badge(i, plan)),
+                .child(plan_badge(i, plan).key("settings-footer-plan").shrink_by(0.0)),
         )
 }
 
@@ -333,7 +343,7 @@ pub(super) fn page_header(i: &Ink, eyebrow: &str, title: &str, subtitle: &str, r
         copy = copy.child(label(eyebrow, i.muted));
     }
     copy = copy
-        .child(text(title).font(mono(size::XXL).tracking(-0.48)).color(i.ink))
+        .child(text(title).font(mono(size::XXL).tracking(-0.48)).color(i.ink).truncate())
         .child(text(subtitle).font(sans(size::SM, 400.0).lh(18.0)).color(i.muted).wrap());
     row().w_full().pb(18.0).gap(20.0).items_end().justify_between().border_sides([0.0, 0.0, 1.0, 0.0], i.border).child(copy).child(right)
 }
@@ -347,8 +357,8 @@ pub(super) fn sec_head(i: &Ink, title: &str, meta: &str) -> El {
         .items_end()
         .justify_between()
         .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
-        .child(label(title, i.muted))
-        .child(text(meta).font(mono(size::XS)).color(i.icon))
+        .child(label(title, i.muted).shrink_by(0.0))
+        .child(text(meta).font(mono(size::XS)).color(i.icon).truncate())
 }
 
 /// Compact section header (12 pt top gap) for dense multi-section pages like Account detail.
@@ -361,8 +371,8 @@ pub(super) fn sec_head_sm(i: &Ink, title: &str, meta: &str) -> El {
         .items_end()
         .justify_between()
         .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
-        .child(label(title, i.muted))
-        .child(text(meta).font(mono(size::XS)).color(i.icon))
+        .child(label(title, i.muted).shrink_by(0.0))
+        .child(text(meta).font(mono(size::XS)).color(i.icon).truncate())
 }
 
 /// First section header directly below a card or page header (no extra top gap).
@@ -374,8 +384,8 @@ pub(super) fn sec_head_tight(i: &Ink, title: &str, meta: &str) -> El {
         .items_end()
         .justify_between()
         .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
-        .child(label(title, i.muted))
-        .child(text(meta).font(mono(size::XS)).color(i.icon))
+        .child(label(title, i.muted).shrink_by(0.0))
+        .child(text(meta).font(mono(size::XS)).color(i.icon).truncate())
 }
 
 /// Dense settings row (`data-dense="true"`, 9 pt vertical padding).
@@ -398,7 +408,7 @@ pub(super) fn set_row_styled(i: &Ink, title: &str, desc: &str, control: El, py: 
             .grow(1.0)
             .min_w(0.0)
             .gap(2.0)
-            .child(text(title).font(sans(size::MD, 500.0)).color(title_color))
+            .child(text(title).font(sans(size::MD, 500.0)).color(title_color).truncate())
             .child(text(desc).font(sans(size::SM, 400.0).lh(18.0)).color(i.muted).wrap()),
     )
     .child(control)
@@ -489,18 +499,26 @@ fn filter_banner(s: &AppState, i: &Ink) -> El {
             .mb(14.0)
             .px(14.0)
             .py(10.0)
+            .gap(12.0)
             .justify_between()
             .center_y()
             .fill(i.subtle)
             .border(1.0, i.border)
-            .child(text(format!("No settings matching \"{query}\"")).font(sans(size::SM, 400.0)).color(i.muted))
+            .child(
+                text(format!("No settings matching \"{query}\""))
+                    .font(sans(size::SM, 400.0))
+                    .color(i.muted)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            )
             .child(button(i, "filter-reset", "Clear filter", None, Tone::Quiet, Size::Sm).on_press(|s: &mut AppState| {
                 if let Some(st) = &mut s.settings {
                     st.search = TextEdit::new("");
                 }
             }));
     }
-    let mut chips = row().gap(6.0).wrap();
+    let mut chips = row().gap(6.0).flex_wrap();
     for (n, (sec, lbl)) in hits.into_iter().take(6).enumerate() {
         let active = s.settings.as_ref().is_some_and(|st| st.section == sec);
         chips = chips.child(
@@ -535,9 +553,10 @@ fn filter_banner(s: &AppState, i: &Ink) -> El {
         .child(
             row()
                 .w_full()
+                .gap(12.0)
                 .justify_between()
                 .center_y()
-                .child(label(format!("Matches for \"{query}\""), i.muted))
+                .child(label(format!("Matches for \"{query}\""), i.muted).grow(1.0).min_w(0.0).truncate())
                 .child(text("Click to jump · Esc clears").font(mono(size::XS)).color(i.icon)),
         )
         .child(chips)
@@ -572,7 +591,7 @@ fn confirm_remove_account_sheet(s: &AppState, i: &Ink, id: &pm_core::AccountId) 
             col()
                 .padding(28.0)
                 .child(label("Remove mailbox", i.danger))
-                .child(text(format!("Remove {email}?")).font(mono(size::XL).tracking(-0.4)).color(i.ink).mt(12.0))
+                .child(text(format!("Remove {email}?")).font(mono(size::XL).tracking(-0.4)).color(i.ink).wrap().mt(12.0))
                 .child(
                     text(format!(
                         "Penmail will stop syncing {email}, clear its {cache} local cache, and remove its credentials from this Mac's Keychain. Your mail on {provider} is never touched."
@@ -864,6 +883,8 @@ pub fn view(s: &AppState, i: &Ink) -> El {
         Section::AccountDetail => {
             let email = st.detail_account.as_ref().and_then(|id| s.account(id)).map(|a| a.email.as_str()).unwrap_or("Account");
             row()
+                .grow(1.0)
+                .min_w(0.0)
                 .gap(8.0)
                 .center_y()
                 .child(
@@ -875,6 +896,7 @@ pub fn view(s: &AppState, i: &Ink) -> El {
                         .h(24.0)
                         .px(6.0)
                         .gap(4.0)
+                        .shrink_by(0.0)
                         .center_y()
                         .hover_fill(i.hover)
                         .on_press(|s: &mut AppState| open(s, Section::Accounts))
@@ -882,12 +904,13 @@ pub fn view(s: &AppState, i: &Ink) -> El {
                         .child(label("Settings · Accounts", i.muted)),
                 )
                 .child(text("/").font(mono(size::XS)).color(i.icon))
-                .child(label(email, i.emphasis))
+                .child(label(email, i.emphasis).truncate())
         }
-        sec => label(format!("Settings · {}", sec.title()), i.muted),
+        sec => label(format!("Settings · {}", sec.title()), i.muted).grow(1.0).min_w(0.0).truncate(),
     };
     let filter_box = row()
         .w(236.0)
+        .shrink_by(0.0)
         .h(26.0)
         .px(8.0)
         .gap(8.0)
@@ -951,7 +974,7 @@ pub fn view(s: &AppState, i: &Ink) -> El {
                     .child(text("Inbox").font(sans(size::XS, 400.0)).color(i.muted)),
             ),
         )
-        .child(row().grow(1.0).min_w(0.0).h_full().px(20.0).center_y().justify_between().child(breadcrumb).child(filter_box));
+        .child(row().grow(1.0).min_w(0.0).h_full().px(20.0).gap(12.0).center_y().justify_between().child(breadcrumb).child(filter_box));
 
     let max_w = match st.section {
         Section::Rules => 1040.0,
@@ -975,22 +998,25 @@ pub fn view(s: &AppState, i: &Ink) -> El {
 
     let (dot_color, left_text, center_text, right_text) = status_copy(s, i);
     let status = row()
+        .key("settings-status")
         .h(24.0)
         .w_full()
         .px(12.0)
+        .gap(16.0)
         .center_y()
-        .justify_between()
         .fill(i.bg)
         .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
         .child(
             row()
+                .grow(1.0)
+                .min_w(200.0)
                 .gap(6.0)
                 .center_y()
-                .child(el().size(6.0, 6.0).radius(3.0).fill(dot_color))
-                .child(text(left_text).font(mono(size::XS)).color(if dot_color == i.warning { i.warning } else { i.muted })),
+                .child(el().size(6.0, 6.0).shrink_by(0.0).radius(3.0).fill(dot_color))
+                .child(text(left_text).font(mono(size::XS)).color(if dot_color == i.warning { i.warning } else { i.muted }).truncate()),
         )
-        .child(text(center_text).font(mono(size::XS)).color(i.muted))
-        .child(text(right_text).font(mono(size::XS)).color(i.muted));
+        .child(text(center_text).font(mono(size::XS)).color(i.muted).truncate())
+        .child(row().grow(1.0).min_w(200.0).justify_end().child(text(right_text).font(mono(size::XS)).color(i.muted).truncate()));
 
     let mut shell = col()
         .key("settings")

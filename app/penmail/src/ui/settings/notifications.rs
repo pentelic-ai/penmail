@@ -73,14 +73,16 @@ fn header_bar(i: &Ink) -> El {
     row()
         .w_full()
         .pb(14.0)
+        .gap(20.0)
         .items_end()
         .justify_between()
         .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
         .child(
-            col().gap(4.0).child(text("Notifications").font(mono(size::XXL).tracking(-0.48)).color(i.ink)).child(
+            col().grow(1.0).min_w(0.0).gap(4.0).child(text("Notifications").font(mono(size::XXL).tracking(-0.48)).color(i.ink)).child(
                 text("Filter noise down to messages that need a reply, schedule quiet hours, and tune per-account alerts.")
                     .font(sans(size::SM, 400.0))
-                    .color(i.muted),
+                    .color(i.muted)
+                    .wrap(),
             ),
         )
         .child(send_test)
@@ -91,11 +93,12 @@ fn sec_head_compact(i: &Ink, title: &str, meta: &str) -> El {
         .w_full()
         .pt(6.0)
         .pb(7.0)
+        .gap(12.0)
         .justify_between()
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
-        .child(label(title, i.muted))
-        .child(text(meta).font(mono(size::XS)).color(i.icon))
+        .child(label(title, i.muted).shrink_by(0.0))
+        .child(text(meta).font(mono(size::XS)).color(i.icon).truncate())
 }
 
 fn dense_row(i: &Ink, title: &str, desc: &str, control: El) -> El {
@@ -110,7 +113,7 @@ fn dense_row(i: &Ink, title: &str, desc: &str, control: El) -> El {
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(2.0)
-                .child(text(title).font(sans(size::MD, 500.0)).color(i.emphasis))
+                .child(text(title).font(sans(size::MD, 500.0)).color(i.emphasis).truncate())
                 .child(text(desc).font(sans(size::XS, 400.0).lh(16.0)).color(i.muted).wrap()),
         )
         .child(control)
@@ -155,9 +158,12 @@ fn banner_preview(s: &AppState, i: &Ink) -> El {
         )
         .child(
             row()
-                .gap(8.0)
+                .w_full()
+                .min_w(0.0)
+                .gaps(4.0, 8.0)
                 .mt(2.0)
                 .center_y()
+                .flex_wrap()
                 .child(text("Style ").font(mono(size::XS)).color(i.muted))
                 .child(text("Banner").font(mono(size::XS)).color(i.emphasis))
                 .child(text("·").font(mono(size::XS)).color(i.icon))
@@ -594,7 +600,7 @@ fn vip_section(s: &AppState, i: &Ink) -> El {
                 tx.focus("vip-add-input", false);
             })
             .child(icon(&USER_PLUS, 14.0).color(i.muted))
-            .child(text("Add VIP sender or domain").font(sans(size::SM, 400.0)).color(i.muted).grow(1.0))
+            .child(text("Add VIP sender or domain").font(sans(size::SM, 400.0)).color(i.muted).grow(1.0).truncate())
             .child(kbd(i, "+"))
     };
     list = list.child(add_row);
@@ -602,10 +608,11 @@ fn vip_section(s: &AppState, i: &Ink) -> El {
     let quiet_override = row()
         .w_full()
         .h(44.0)
+        .gap(16.0)
         .center_y()
         .justify_between()
         .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
-        .child(text("Allow VIPs during quiet hours").font(sans(size::SM, 400.0)).color(i.emphasis))
+        .child(text("Allow VIPs during quiet hours").font(sans(size::SM, 400.0)).color(i.emphasis).grow(1.0).min_w(0.0).truncate())
         .child(toggle(i, "notify-vip-quiet", "Allow VIPs during quiet hours", prefs.allow_vips_quiet).on_press(|s: &mut AppState| {
             s.macos.notify.allow_vips_quiet = !s.macos.notify.allow_vips_quiet;
             s.persist_notify_prefs();

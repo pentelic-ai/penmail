@@ -63,7 +63,7 @@ fn import_config(tx: &mut Tx) {
 }
 
 fn code_line(i: &Ink, ln: usize, raw: &str) -> El {
-    let mut body = row().grow(1.0).min_w(0.0);
+    let mut body = row().grow(1.0).min_w(0.0).clip_soft(0.0);
     let bytes = raw.as_bytes();
     let mut pos = 0usize;
     while pos < bytes.len() {
@@ -251,12 +251,16 @@ pub(super) fn privacy(s: &AppState, i: &Ink) -> El {
                 row()
                     .w_full()
                     .pt(2.0)
+                    .gap(12.0)
                     .justify_between()
                     .center_y()
                     .child(
                         row()
-                            .gap(12.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gaps(4.0, 12.0)
                             .center_y()
+                            .flex_wrap()
                             .child(swatch(i.ink, format!("Index {}", format_bytes(stats.index_bytes))))
                             .child(swatch(i.muted, format!("Files {}", format_bytes(stats.files_bytes))))
                             .child(swatch(i.icon, format!("Meta {}", format_bytes(stats.meta_bytes)))),
@@ -299,11 +303,12 @@ pub(super) fn privacy(s: &AppState, i: &Ink) -> El {
                 .w_full()
                 .h(28.0)
                 .px(10.0)
+                .gap(8.0)
                 .justify_between()
                 .center_y()
                 .fill(i.subtle)
                 .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
-                .child(text("~/.config/penmail/penmail.json").font(mono(size::XS)).color(i.emphasis))
+                .child(text("~/.config/penmail/penmail.json").font(mono(size::XS)).color(i.emphasis).truncate())
                 .child(
                     row()
                         .key("config-copy")

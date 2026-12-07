@@ -55,7 +55,7 @@ fn compose_body_shell(s: &AppState, i: &Ink, c: &Compose, native_chrome: bool) -
         .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
         .window_drag()
         .child(left_hdr)
-        .child(text(c.title()).font(LABEL).text_case(TextCase::Uppercase).color(i.emphasis))
+        .child(text(c.title()).font(LABEL).text_case(TextCase::Uppercase).color(i.emphasis).truncate())
         .child(
             row()
                 .w(side_w)
@@ -76,29 +76,33 @@ fn compose_body_shell(s: &AppState, i: &Ink, c: &Compose, native_chrome: bool) -
         && !c.from_pinned
     {
         row()
+            .shrink()
             .min_w(0.0)
             .gap(6.0)
             .center_y()
-            .child(text("Auto-switches to").font(mono(size::XS)).color(i.muted))
+            .child(text("Auto-switches to").font(mono(size::XS)).color(i.muted).shrink_by(0.0))
             .child(account_dot(row_sel.from_color, 7.0))
             .child(text(row_sel.from_email.clone()).font(mono(size::XS)).color(i.emphasis).truncate())
     } else if c.markdown && c.choice().is_some_and(|ch| ch.provider_kind == ProviderKind::Resend) {
         row()
+            .shrink()
             .min_w(0.0)
             .gap(8.0)
             .center_y()
             .child(icon(&icons::RESEND, 13.0).color(i.emphasis))
-            .child(text("Sending via Resend").font(mono(size::XS)).color(i.muted))
+            .child(text("Sending via Resend").font(mono(size::XS)).color(i.muted).truncate())
             .child(el().w(1.0).h(12.0).fill(i.border))
             .child(
                 row()
                     .gap(5.0)
+                    .shrink_by(0.0)
                     .center_y()
                     .child(icon(&icons::CHECK, 13.0).color(i.success))
                     .child(text("SPF · DKIM pass").font(mono(size::XS)).color(i.success)),
             )
     } else if let Some(hint) = &c.from_hint {
         row()
+            .shrink()
             .min_w(0.0)
             .gap(6.0)
             .center_y()
@@ -322,14 +326,15 @@ pub fn focus_titlebar(s: &AppState, i: &Ink, c: &Compose) -> El {
         .h(38.0)
         .pl(16.0)
         .pr(12.0)
+        .gap(12.0)
         .center_y()
-        .justify_between()
         .fill(i.bg)
         .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
         .window_drag()
         .child(
             row()
-                .w(280.0)
+                .grow(1.0)
+                .min_w(180.0)
                 .gap(14.0)
                 .center_y()
                 .child(if rune::is_headless() || s.sample { traffic_lights(i, true) } else { el().w(68.0) })
@@ -337,14 +342,22 @@ pub fn focus_titlebar(s: &AppState, i: &Ink, c: &Compose) -> El {
                     text("Focus mode").key("focus-mode-badge").font(mono(size::XS)).color(i.muted).enter(motion::rise(-4.0), motion::PANE),
                 ),
         )
-        .child(text(c.title()).font(LABEL).text_case(TextCase::Uppercase).color(i.emphasis))
+        .child(text(c.title()).font(LABEL).text_case(TextCase::Uppercase).color(i.emphasis).truncate())
         .child(
             row()
-                .w(280.0)
+                .grow(1.0)
+                .min_w(180.0)
                 .justify_end()
                 .gap(8.0)
                 .center_y()
-                .child(row().gap(6.0).center_y().child(kbd(i, "Esc")).child(text("to minimize").font(mono(size::XS)).color(i.muted)))
+                .child(
+                    row()
+                        .gap(6.0)
+                        .shrink_by(0.0)
+                        .center_y()
+                        .child(kbd(i, "Esc"))
+                        .child(text("to minimize").font(mono(size::XS)).color(i.muted)),
+                )
                 .child(el().w(1.0).h(14.0).fill(i.border))
                 .child(
                     parts::icon_button(i, "compose-focus-exit", "Exit focus mode", &MINIMIZE_2)
@@ -365,8 +378,8 @@ pub fn focus_canvas(s: &AppState, i: &Ink, c: &Compose) -> El {
         .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
         .child(text("From").font(LABEL).text_case(TextCase::Uppercase).color(i.muted).w(52.0))
         .child(from_pill(i, c, true))
-        .child(el().grow(1.0))
-        .children(c.from_hint.as_ref().map(|h| text(h.clone()).font(mono(size::XS)).color(i.muted)));
+        .child(el().grow(1.0).min_w(0.0))
+        .children(c.from_hint.as_ref().map(|h| text(h.clone()).font(mono(size::XS)).color(i.muted).truncate()));
 
     let mut env = col().w_full().child(from_row).child(recipient_row(i, c, RecipientField::To, "To", 52.0, 0.0, true));
     if c.show_cc {
@@ -502,19 +515,27 @@ pub fn focus_status(s: &AppState, i: &Ink, c: &Compose) -> El {
         .w_full()
         .h(24.0)
         .px(12.0)
+        .gap(16.0)
         .center_y()
-        .justify_between()
         .fill(i.bg)
         .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
         .child(
             row()
+                .grow(1.0)
+                .min_w(200.0)
                 .gap(6.0)
                 .center_y()
                 .child(parts::dot(i.success, None).key("focus-saved-dot"))
-                .child(text(format!("{saved_lbl} · {from_email}")).font(mono(size::XS)).color(i.muted)),
+                .child(text(format!("{saved_lbl} · {from_email}")).font(mono(size::XS)).color(i.muted).truncate()),
         )
-        .child(text(format!("{words} words · {chars} chars · Focus mode")).font(mono(size::XS)).color(i.muted))
-        .child(text("Esc to minimize · ⌘↵ send").font(mono(size::XS)).color(i.muted))
+        .child(text(format!("{words} words · {chars} chars · Focus mode")).font(mono(size::XS)).color(i.muted).truncate())
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(200.0)
+                .justify_end()
+                .child(text("Esc to minimize · ⌘↵ send").font(mono(size::XS)).color(i.muted).truncate()),
+        )
 }
 
 /// Fallback fullscreen Focus Mode overlay when opened above non-inbox screens (`triage` / `search`).

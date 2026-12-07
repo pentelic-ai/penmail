@@ -71,13 +71,23 @@ pub(super) fn bulk_summary(s: &AppState, i: &Ink) -> El {
             .child(provider_badge(i, s.provider_choice(acct), ProviderBadgeSize::Sm))
             .child(
                 row()
+                    .shrink()
+                    .min_w(0.0)
                     .gap(6.0)
                     .center_y()
                     .child(account_dot(acct.color, 6.0))
-                    .child(text(acct.email.clone()).font(mono(size::XS)).color(i.ink)),
+                    .child(text(acct.email.clone()).font(mono(size::XS)).color(i.ink).truncate()),
             )
-            .child(text(senders.join(", ")).font(sans(size::XS, 400.0)).color(i.muted).grow(1.0).truncate().align(rune::Align::End))
-            .child(text(count.to_string()).font(mono(size::XS)).color(i.emphasis).w(20.0).align(rune::Align::End));
+            .child(
+                text(senders.join(", "))
+                    .font(sans(size::XS, 400.0))
+                    .color(i.muted)
+                    .grow(1.0)
+                    .min_w(48.0)
+                    .truncate()
+                    .align(rune::Align::End),
+            )
+            .child(text(count.to_string()).font(mono(size::XS)).color(i.emphasis).w(20.0).shrink_by(0.0).align(rune::Align::End));
         if idx + 1 < rows_len {
             r = r.border_sides([0.0, 0.0, 1.0, 0.0], i.border);
         }
@@ -97,7 +107,7 @@ pub(super) fn bulk_summary(s: &AppState, i: &Ink) -> El {
             .center_y()
             .hover_fill(i.hover)
             .child(icon(ic, 16.0).color(i.icon))
-            .child(text(title).font(sans(size::SM, 400.0)).color(i.emphasis).grow(1.0))
+            .child(text(title).font(sans(size::SM, 400.0)).color(i.emphasis).grow(1.0).min_w(0.0).truncate())
             .child(kbd(i, shortcut));
         if !last {
             r = r.border_sides([0.0, 0.0, 1.0, 0.0], i.border);
@@ -132,17 +142,19 @@ pub(super) fn bulk_summary(s: &AppState, i: &Ink) -> El {
     let ctas = row()
         .w_full()
         .mt(20.0)
-        .gap(10.0)
+        .gaps(8.0, 10.0)
         .center_y()
+        .flex_wrap()
         .child(button(i, "bulk-cta-archive", &archive_lbl, Some("E"), Tone::Ink, Size::Md).on_press(AppState::archive))
         .child(button(i, "bulk-cta-snooze", "Snooze", Some("H"), Tone::Ghost, Size::Md).on_press(AppState::open_snooze))
-        .child(el().grow(1.0))
+        .child(el().grow(1.0).min_w(0.0))
         .child(
             row()
                 .key("bulk-cta-clear")
                 .role("button")
                 .label("Clear selection")
                 .gap(6.0)
+                .shrink_by(0.0)
                 .center_y()
                 .on_press(|s: &mut AppState| s.inbox.clear_bulk())
                 .child(text("Clear selection").font(mono(size::XS)).color(i.muted))
@@ -180,6 +192,7 @@ pub(super) fn snooze_banner(s: &AppState, i: &Ink, item: &ListItem, until: i64) 
             .h(26.0)
             .px(8.0)
             .gap(6.0)
+            .shrink_by(0.0)
             .center_y()
             .border(1.0, i.border)
             .hover_fill(i.hover)
@@ -192,28 +205,44 @@ pub(super) fn snooze_banner(s: &AppState, i: &Ink, item: &ListItem, until: i64) 
         .mt(8.0)
         .py(10.0)
         .px(12.0)
-        .gap(10.0)
+        .gaps(8.0, 10.0)
         .center_y()
+        .flex_wrap()
         .fill(i.bg)
         .border(1.0, i.border_strong)
-        .child(icon(&icons::CLOCK, 16.0).color(i.warning))
         .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(
-                    row()
-                        .gap(4.0)
-                        .center_y()
-                        .child(text("Returns").font(sans(size::SM, 400.0)).color(i.ink))
-                        .child(text(when).font(mono(size::XS)).color(i.warning))
-                        .child(text("to All Inboxes").font(sans(size::SM, 400.0)).color(i.ink)),
-                )
-                .child(text(format!("Cancels automatically if {first} replies before then")).font(sans(size::XS, 400.0)).color(i.muted)),
+            row().grow(1.0).min_w(200.0).gap(10.0).center_y().child(icon(&icons::CLOCK, 16.0).color(i.warning)).child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gaps(2.0, 4.0)
+                            .center_y()
+                            .flex_wrap()
+                            .child(text("Returns").font(sans(size::SM, 400.0)).color(i.ink))
+                            .child(text(when).font(mono(size::XS)).color(i.warning))
+                            .child(text("to All Inboxes").font(sans(size::SM, 400.0)).color(i.ink)),
+                    )
+                    .child(
+                        text(format!("Cancels automatically if {first} replies before then"))
+                            .font(sans(size::XS, 400.0))
+                            .color(i.muted)
+                            .wrap(),
+                    ),
+            ),
         )
-        .child(quiet_btn("snooze-reschedule", "Reschedule", "H").on_press(AppState::open_snooze))
-        .child(quiet_btn("snooze-unsnooze", "Unsnooze", "U").on_press(AppState::unsnooze_selected))
+        .child(
+            row()
+                .gap(8.0)
+                .shrink_by(0.0)
+                .center_y()
+                .child(quiet_btn("snooze-reschedule", "Reschedule", "H").on_press(AppState::open_snooze))
+                .child(quiet_btn("snooze-unsnooze", "Unsnooze", "U").on_press(AppState::unsnooze_selected)),
+        )
 }
 
 /// Dual-mailbox route bar for cross-account merged conversations (`inbox-06`).
@@ -226,17 +255,20 @@ pub(super) fn merged_route_bar(s: &AppState, i: &Ink, conv: &MergedConversation)
         let choice = s.account(&ma.account).map(|a| s.provider_choice(a)).unwrap_or(crate::state::ProviderChoice::OtherImap);
         r = r.child(
             row()
+                .shrink()
+                .min_w(0.0)
                 .gap(6.0)
                 .center_y()
                 .child(provider_badge(i, choice, ProviderBadgeSize::Sm))
                 .child(account_dot(ma.color, 6.0))
-                .child(text(ma.email.clone()).font(mono(size::XS)).color(i.emphasis))
-                .child(text(format!("({})", ma.count)).font(mono(size::XS)).color(i.muted)),
+                .child(text(ma.email.clone()).font(mono(size::XS)).color(i.emphasis).truncate())
+                .child(text(format!("({})", ma.count)).font(mono(size::XS)).color(i.muted).shrink_by(0.0)),
         );
     }
-    r.child(el().grow(1.0)).child(
+    r.child(el().grow(1.0).min_w(0.0)).child(
         row()
             .gap(5.0)
+            .shrink_by(0.0)
             .center_y()
             .child(icon(&icons::CHECK, 13.0).color(i.success))
             .child(text("SPF · DKIM").font(mono(size::XS)).color(i.success)),
@@ -270,8 +302,8 @@ pub(super) fn merged_timeline(s: &AppState, i: &Ink, _conv: &MergedConversation)
                     .child(avatar(i, &initials, 24.0))
                     .child(text(from).font(sans(size::SM, 400.0)).color(i.emphasis).w(78.0).truncate())
                     .child(text(tm.meta.snippet.clone()).font(sans(size::SM, 400.0)).color(i.muted).grow(1.0).truncate())
-                    .child(parts::tag(i, &local, TagTone::Account(tm.account_color), true, false))
-                    .child(text(short_time(tm.meta.date, now_ts)).font(mono(size::XS)).color(i.muted)),
+                    .child(parts::tag(i, &local, TagTone::Account(tm.account_color), true, false).shrink().min_w(0.0))
+                    .child(text(short_time(tm.meta.date, now_ts)).font(mono(size::XS)).color(i.muted).shrink_by(0.0)),
             );
         }
         stack = stack.child(col_el);
@@ -280,38 +312,37 @@ pub(super) fn merged_timeline(s: &AppState, i: &Ink, _conv: &MergedConversation)
     for (idx, tm) in open.iter().enumerate() {
         let from = tm.meta.from.as_ref().map(|f| f.display().to_owned()).unwrap_or_default();
         let initials = tm.meta.from.as_ref().map(|f| f.initials()).unwrap_or_default();
-        let mut sender_row = row().gap(8.0).center_y().child(text(from).font(sans(size::MD, 600.0)).color(i.ink)).child(parts::tag(
-            i,
-            &tm.account_email,
-            TagTone::Account(tm.account_color),
-            true,
-            false,
-        ));
+        let mut sender_row = row()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(8.0)
+            .center_y()
+            .child(text(from).font(sans(size::MD, 600.0)).color(i.ink).truncate())
+            .child(parts::tag(i, &tm.account_email, TagTone::Account(tm.account_color), true, false).shrink().min_w(0.0));
         if tm.merged_by_ref {
             sender_row = sender_row.child(
                 row()
+                    .shrink()
+                    .min_w(0.0)
                     .gap(5.0)
                     .center_y()
                     .child(icon(&icons::GIT_MERGE, 12.0).color(i.accent))
-                    .child(text("merged via Message-ID").font(mono(size::XS)).color(i.muted)),
+                    .child(text("merged via Message-ID").font(mono(size::XS)).color(i.muted).truncate()),
             );
         }
-        let mut art = col()
-            .w_full()
-            .py(16.0)
-            .pl(14.0)
-            .gap(10.0)
-            .child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(2.0).fill(account_hue(tm.account_color)))
-            .child(
-                row()
-                    .w_full()
-                    .gap(10.0)
-                    .center_y()
-                    .child(avatar(i, &initials, 32.0))
-                    .child(sender_row.grow(1.0))
-                    .child(text(format!("Today {}", short_time(tm.meta.date, now_ts))).font(mono(size::XS)).color(i.muted)),
-            )
-            .child(text(tm.meta.snippet.clone()).font(sans(size::BASE, 400.0).lh(24.0)).color(i.emphasis).wrap());
+        let mut art =
+            col()
+                .w_full()
+                .py(16.0)
+                .pl(14.0)
+                .gap(10.0)
+                .child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(2.0).fill(account_hue(tm.account_color)))
+                .child(
+                    row().w_full().gap(10.0).center_y().child(avatar(i, &initials, 32.0)).child(sender_row).child(
+                        text(format!("Today {}", short_time(tm.meta.date, now_ts))).font(mono(size::XS)).color(i.muted).shrink_by(0.0),
+                    ),
+                )
+                .child(text(tm.meta.snippet.clone()).font(sans(size::BASE, 400.0).lh(24.0)).color(i.emphasis).wrap());
         if idx + 1 < open.len() {
             art = art.border_sides([0.0, 0.0, 1.0, 0.0], i.border);
         }
@@ -343,17 +374,19 @@ pub(super) fn merged_reply_bar(s: &AppState, i: &Ink, conv: &MergedConversation)
                 .gap(8.0)
                 .center_y()
                 .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
-                .child(label("From", i.muted))
+                .child(label("From", i.muted).shrink_by(0.0))
                 .child(
                     row()
                         .h(24.0)
                         .px(8.0)
                         .gap(6.0)
+                        .shrink()
+                        .min_w(0.0)
                         .center_y()
                         .fill(i.surface)
                         .border(1.0, i.border_strong)
                         .child(account_dot(primary.color, 6.0))
-                        .child(text(primary.email.clone()).font(mono(size::XS)).color(i.ink)),
+                        .child(text(primary.email.clone()).font(mono(size::XS)).color(i.ink).truncate()),
                 )
                 .child(
                     row()
@@ -364,12 +397,14 @@ pub(super) fn merged_reply_bar(s: &AppState, i: &Ink, conv: &MergedConversation)
                         .h(24.0)
                         .px(8.0)
                         .gap(6.0)
+                        .shrink()
+                        .min_w(0.0)
                         .center_y()
                         .border(1.0, i.border)
                         .hover_fill(i.hover)
                         .on_press(move |s: &mut AppState| s.inbox.merged_reply_account = Some(other_id.clone()))
                         .child(account_dot(other.color, 6.0))
-                        .child(text(format!("switch to {}", other.email)).font(mono(size::XS)).color(i.muted)),
+                        .child(text(format!("switch to {}", other.email)).font(mono(size::XS)).color(i.muted).truncate()),
                 ),
         )
         .child(

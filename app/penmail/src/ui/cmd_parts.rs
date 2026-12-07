@@ -348,6 +348,7 @@ pub fn cmd_triage_key(i: &Ink, key: &str, kbd_label: &str, label_text: &str, hin
         .child(cap)
         .child(
             col()
+                .grow(1.0)
                 .min_w(0.0)
                 .gap(2.0)
                 .child(text(label_text).font(sans(size::MD, 500.0)).color(if active { i.ink } else { i.emphasis }).truncate())

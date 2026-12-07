@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 use pm_store::ListItem;
-use rune::{El, Tx, col, el, icon, row, text};
+use rune::{El, ScrollSpec, Tx, col, el, icon, row, text};
 
 use crate::icons;
 use crate::motion::{self, Enter};
@@ -177,12 +177,12 @@ pub fn view(s: &AppState, i: &Ink) -> El {
     // 3. Focused Triage Stage.
     let stage = if let Some(cur) = t.current() {
         let pos_num = (t.processed + 1).min(t.total.max(1));
-        let mut up_next = row().gap(6.0).center_y();
+        let mut up_next = row().shrink().min_w(0.0).gap(6.0).center_y();
         if let Some(next) = t.up_next() {
             up_next = up_next
-                .child(text("Up next").font(mono(size::XS)).color(i.muted))
+                .child(text("Up next").font(mono(size::XS)).color(i.muted).shrink_by(0.0))
                 .child(account_dot(next.account_color, 6.0))
-                .child(text(sender_name(next)).font(mono(size::XS)).color(i.text))
+                .child(text(sender_name(next)).font(mono(size::XS)).color(i.text).truncate())
                 .child(text(format!("· {}", next.meta.subject)).font(mono(size::XS)).color(i.muted).truncate());
         } else {
             up_next = up_next.child(text("Last message in queue").font(mono(size::XS)).color(i.muted));
@@ -191,9 +191,10 @@ pub fn view(s: &AppState, i: &Ink) -> El {
         let meta_row = row()
             .w(STAGE_W)
             .mb(10.0)
+            .gap(16.0)
             .justify_between()
             .center_y()
-            .child(label(format!("Message {pos_num} of {}", t.total.max(1)), i.emphasis))
+            .child(label(format!("Message {pos_num} of {}", t.total.max(1)), i.emphasis).shrink_by(0.0))
             .child(up_next);
 
         let provider = s.account(&cur.meta.account).map(|a| s.provider_name(a)).unwrap_or("IMAP");
@@ -201,21 +202,25 @@ pub fn view(s: &AppState, i: &Ink) -> El {
             .w_full()
             .h(38.0)
             .px(28.0)
+            .gap(12.0)
             .center_y()
             .justify_between()
             .fill(i.subtle)
             .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
             .child(
                 row()
+                    .grow(1.0)
+                    .min_w(0.0)
                     .gap(8.0)
                     .center_y()
                     .child(account_dot(cur.account_color, 8.0))
-                    .child(text(cur.account_email.clone()).font(mono(size::XS)).color(i.ink))
-                    .child(text(format!("· {provider}")).font(mono(size::XS)).color(i.muted)),
+                    .child(text(cur.account_email.clone()).font(mono(size::XS)).color(i.ink).truncate())
+                    .child(text(format!("· {provider}")).font(mono(size::XS)).color(i.muted).truncate()),
             )
             .child(
                 row()
                     .gap(5.0)
+                    .shrink_by(0.0)
                     .center_y()
                     .child(icon(&icons::CHECK, 14.0).color(i.success))
                     .child(text("SPF · DKIM pass").font(mono(size::XS)).color(i.success)),
@@ -248,16 +253,20 @@ pub fn view(s: &AppState, i: &Ink) -> El {
                     .gap(2.0)
                     .child(
                         row()
+                            .w_full()
+                            .min_w(0.0)
                             .gap(8.0)
                             .center_y()
-                            .child(text(sender_name(cur)).font(sans(size::MD, 600.0)).color(i.ink))
-                            .child(text(sender_email(cur)).font(mono(size::XS)).color(i.muted).truncate()),
+                            .child(text(sender_name(cur)).font(sans(size::MD, 600.0)).color(i.ink).truncate())
+                            .child(text(sender_email(cur)).font(mono(size::XS)).color(i.muted).grow(1.0).truncate()),
                     )
                     .child(
                         row()
+                            .w_full()
+                            .min_w(0.0)
                             .gap(4.0)
-                            .child(text("to").font(sans(size::SM, 400.0)).color(i.muted))
-                            .child(text(cur.account_email.clone()).font(sans(size::SM, 400.0)).color(i.text)),
+                            .child(text("to").font(sans(size::SM, 400.0)).color(i.muted).shrink_by(0.0))
+                            .child(text(cur.account_email.clone()).font(sans(size::SM, 400.0)).color(i.text).truncate()),
                     ),
             )
             .child(text(date_label(cur, now)).font(mono(size::XS)).color(i.muted));
@@ -466,20 +475,19 @@ pub fn view(s: &AppState, i: &Ink) -> El {
             )
             .child(cmd_triage_key(i, "triage-next", "J", "Next", "skip", t.active_key == 4, false).on_press(AppState::triage_next));
 
-        col()
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .items_center()
-            .pt(24.0)
-            .px(32.0)
-            .pb(24.0)
-            .fill(i.bg)
-            .child(meta_row)
-            .child(el().w(732.0).h(5.0).fill(i.bg).border_sides([1.0, 1.0, 0.0, 1.0], i.border))
-            .child(el().w(756.0).h(6.0).fill(i.subtle).border_sides([1.0, 1.0, 0.0, 1.0], i.border_strong))
-            .child(card)
-            .child(dock)
+        col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).fill(i.bg).child(
+            col()
+                .w_full()
+                .items_center()
+                .pt(24.0)
+                .px(32.0)
+                .pb(24.0)
+                .child(meta_row)
+                .child(el().w(732.0).h(5.0).fill(i.bg).border_sides([1.0, 1.0, 0.0, 1.0], i.border))
+                .child(el().w(756.0).h(6.0).fill(i.subtle).border_sides([1.0, 1.0, 0.0, 1.0], i.border_strong))
+                .child(card)
+                .child(dock),
+        )
     } else {
         col().w_full().grow(1.0).min_h(0.0).center().fill(i.bg).child(
             col()
@@ -517,7 +525,7 @@ pub fn view(s: &AppState, i: &Ink) -> El {
         .fill(i.bg)
         .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
         .child(
-            row().grow(1.0).min_w(0.0).gap(6.0).center_y().child(parts::dot(i.success, None)).child(
+            row().grow(1.0).min_w(200.0).gap(6.0).center_y().child(parts::dot(i.success, None)).child(
                 text(format!("synced just now · {n_acc} account{}", if n_acc == 1 { "" } else { "s" }))
                     .font(mono(size::XS))
                     .color(i.muted)
@@ -528,9 +536,9 @@ pub fn view(s: &AppState, i: &Ink) -> El {
         .child(
             row()
                 .grow(1.0)
-                .min_w(0.0)
+                .min_w(200.0)
                 .justify_end()
-                .child(text("⌘K commands · ? shortcuts · esc exit").font(mono(size::XS)).color(i.muted)),
+                .child(text("⌘K commands · ? shortcuts · esc exit").font(mono(size::XS)).color(i.muted).truncate()),
         );
 
     let mut root = col().key("triage-screen").w_full().h_full().fill(i.bg).child(titlebar).child(progress_strip).child(stage).child(status);
