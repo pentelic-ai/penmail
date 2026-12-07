@@ -1152,6 +1152,52 @@ impl AppState {
         self.set_appearance(next, tx);
     }
 
+    /// Current UI text-size percentage (`90..=150`).
+    pub fn text_scale_pct(&self) -> u16 {
+        crate::settings::clamp_text_scale(self.prefs.appearance.text_scale)
+    }
+
+    /// Effective Rune `Cx::zoom` scale combining the Appearance text-size preference with the
+    /// system text scale (`RUNE_TEXT_SCALE` / OS text scale).
+    pub fn effective_zoom(&self, system_text_scale: f32) -> f32 {
+        let user = self.prefs.appearance.text_scale_factor();
+        let sys = if system_text_scale.is_finite() && system_text_scale > 0.0 { system_text_scale } else { 1.0 };
+        (user * sys).clamp(0.9, 1.5)
+    }
+
+    /// Sets the UI text-size percentage (`90..=150`) and persists `AppearancePrefs`.
+    pub fn set_text_scale(&mut self, pct: u16) {
+        let clamped = crate::settings::clamp_text_scale(pct);
+        if self.prefs.appearance.text_scale == clamped {
+            return;
+        }
+        self.prefs.appearance.text_scale = clamped;
+        if !self.sample {
+            crate::worker::save_setting(crate::settings::setting_keys::APPEARANCE, self.prefs.appearance.clone());
+        }
+    }
+
+    /// Steps UI text size up by 10 % (up to 150 %, `⌘+`).
+    pub fn increase_text_size(&mut self) {
+        let cur = self.text_scale_pct();
+        let next =
+            ((cur / crate::settings::TEXT_SCALE_STEP) * crate::settings::TEXT_SCALE_STEP).saturating_add(crate::settings::TEXT_SCALE_STEP);
+        self.set_text_scale(next);
+    }
+
+    /// Steps UI text size down by 10 % (down to 90 %, `⌘−`).
+    pub fn decrease_text_size(&mut self) {
+        let cur = self.text_scale_pct();
+        let snapped = (cur / crate::settings::TEXT_SCALE_STEP) * crate::settings::TEXT_SCALE_STEP;
+        let next = if snapped < cur { snapped } else { cur.saturating_sub(crate::settings::TEXT_SCALE_STEP) };
+        self.set_text_scale(next);
+    }
+
+    /// Resets UI text size to 100 % (`⌘0`).
+    pub fn reset_text_size(&mut self) {
+        self.set_text_scale(crate::settings::TEXT_SCALE_DEFAULT);
+    }
+
     /// Opens Settings at `section` and loads what it shows.
     pub fn open_settings(&mut self, section: crate::settings::Section) {
         let mut st = crate::settings::Settings::new(section);

@@ -148,7 +148,7 @@ fn test_panel(s: &AppState, i: &Ink) -> El {
                         .single_line()
                         .key("routing-test-input")
                         .label("Test address or subject")
-                        .placeholder("mira@fernhill.example or Invoice #1042", i.icon)
+                        .placeholder("mira@fernhill.example or Invoice #1042", i.muted)
                         .caret_color(i.accent)
                         .color(i.ink)
                         .grow(1.0)
@@ -223,7 +223,7 @@ fn builder_box(s: &AppState, i: &Ink) -> El {
                 .single_line()
                 .key("rb-token-input")
                 .label("Match pattern")
-                .placeholder("*@lakeside.example", i.icon)
+                .placeholder("*@lakeside.example", i.muted)
                 .caret_color(i.accent)
                 .color(i.ink)
                 .w(188.0)
@@ -313,7 +313,7 @@ fn builder_box(s: &AppState, i: &Ink) -> El {
                         .center_y()
                         .child(kbd(i, "Esc"))
                         .child(text("cancel").font(mono(size::XS)).color(i.muted))
-                        .child(text("·").font(mono(size::XS)).color(i.icon))
+                        .child(text("·").font(mono(size::XS)).color(i.muted))
                         .child(kbd(i, "⌘↵"))
                         .child(text("add rule").font(mono(size::XS)).color(i.muted)),
                 ),
@@ -434,7 +434,7 @@ pub(super) fn identities(s: &AppState, i: &Ink) -> El {
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(3.0)
-                .child(text("Automatic reply matching is always on").font(sans(size::MD, 500.0)).color(i.ink))
+                .child(text("Automatic reply matching is always on").font(sans(size::MD, 500.0)).color(i.ink).wrap())
                 .child(
                     text("By default, Penmail replies from the exact address or alias where mail arrived. Rules below run top to bottom when you need a domain or recipient override.")
                         .font(sans(size::SM, 400.0).lh(18.0))
@@ -479,9 +479,9 @@ pub(super) fn identities(s: &AppState, i: &Ink) -> El {
                 .center_y()
                 .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
                 .child(label("#", i.muted).w(28.0))
-                .child(label("Condition", i.muted).grow(1.45).w(1.0).min_w(0.0))
+                .child(label("Condition", i.muted).grow(1.45).w(1.0).min_w(0.0).truncate())
                 .child(el().w(24.0))
-                .child(label("Reply as & signature", i.muted).grow(1.0).w(1.0).min_w(0.0))
+                .child(label("Reply as & signature", i.muted).grow(1.0).w(1.0).min_w(0.0).truncate())
                 .child(row().w(64.0).justify_end().child(label("30d hits", i.muted)))
                 .child(row().w(44.0).justify_end().child(label("On", i.muted))),
         );
@@ -503,7 +503,7 @@ pub(super) fn identities(s: &AppState, i: &Ink) -> El {
             );
             let mut rest = row().w_full().min_w(0.0).gaps(4.0, 6.0).center_y().flex_wrap();
             for tok in &r.tokens[1..] {
-                rest = rest.child(text("or").font(mono(size::XS)).color(i.icon)).child(cond_chip(i, tok));
+                rest = rest.child(text("or").font(mono(size::XS)).color(i.muted)).child(cond_chip(i, tok));
             }
             lines.child(rest)
         } else {
@@ -518,7 +518,7 @@ pub(super) fn identities(s: &AppState, i: &Ink) -> El {
                 .child(text(r.kind.table_prefix()).font(sans(size::SM, 400.0)).color(i.muted));
             for (ti, tok) in r.tokens.iter().enumerate() {
                 if ti > 0 {
-                    single = single.child(text("or").font(mono(size::XS)).color(i.icon));
+                    single = single.child(text("or").font(mono(size::XS)).color(i.muted));
                 }
                 single = single.child(cond_chip(i, tok));
             }

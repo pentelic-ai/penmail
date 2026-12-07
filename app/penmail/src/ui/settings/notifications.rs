@@ -98,7 +98,7 @@ fn sec_head_compact(i: &Ink, title: &str, meta: &str) -> El {
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
         .child(label(title, i.muted).shrink_by(0.0))
-        .child(text(meta).font(mono(size::XS)).color(i.icon).truncate())
+        .child(text(meta).font(mono(size::XS)).color(i.muted).truncate())
 }
 
 fn dense_row(i: &Ink, title: &str, desc: &str, control: El) -> El {
@@ -148,7 +148,13 @@ fn banner_preview(s: &AppState, i: &Ink) -> El {
         .min_w(0.0)
         .gap(5.0)
         .child(
-            row().gap(7.0).center_y().child(icon(&icons::BELL, 14.0).color(i.muted)).child(label("Live macOS banner preview", i.emphasis)),
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(7.0)
+                .center_y()
+                .child(icon(&icons::BELL, 14.0).color(i.muted).shrink_by(0.0))
+                .child(label("Live macOS banner preview", i.emphasis).grow(1.0).min_w(0.0).wrap()),
         )
         .child(
             text("Shows sender, subject, receiving mailbox dot, and thread snippet in macOS Notification Center.")
@@ -166,10 +172,10 @@ fn banner_preview(s: &AppState, i: &Ink) -> El {
                 .flex_wrap()
                 .child(text("Style ").font(mono(size::XS)).color(i.muted))
                 .child(text("Banner").font(mono(size::XS)).color(i.emphasis))
-                .child(text("·").font(mono(size::XS)).color(i.icon))
+                .child(text("·").font(mono(size::XS)).color(i.muted))
                 .child(text("Sound ").font(mono(size::XS)).color(i.muted))
                 .child(text(prefs.sound.label()).font(mono(size::XS)).color(i.emphasis))
-                .child(text("·").font(mono(size::XS)).color(i.icon))
+                .child(text("·").font(mono(size::XS)).color(i.muted))
                 .child(text("Account dot ").font(mono(size::XS)).color(i.muted))
                 .child(text(if route_shown { "Shown" } else { "Hidden" }).font(mono(size::XS)).color(i.emphasis)),
         );
@@ -192,12 +198,14 @@ fn banner_preview(s: &AppState, i: &Ink) -> El {
         .child(text("Can't export case to PDF").font(sans(size::SM, 500.0)).color(i.emphasis).truncate())
         .child(text("Export on the Q3 report spins and stalls.").font(sans(size::XS, 400.0)).color(i.muted).truncate());
     if route_shown {
-        banner_body = banner_body.child(text("→ support@fernhill.example").font(mono(size::XS)).color(i.icon).mt(1.0).truncate());
+        banner_body = banner_body.child(text("→ support@fernhill.example").font(mono(size::XS)).color(i.muted).mt(1.0).truncate());
     }
 
     let banner = row()
         .key(format!("notify-preview-banner-{}", s.macos.test_banner_seq))
-        .w(388.0)
+        .w_full()
+        .max_w(388.0)
+        .min_w(260.0)
         .py(10.0)
         .px(12.0)
         .gap(12.0)
@@ -214,12 +222,13 @@ fn banner_preview(s: &AppState, i: &Ink) -> El {
         .w_full()
         .py(10.0)
         .px(16.0)
-        .gap(28.0)
+        .gaps(12.0, 28.0)
         .center_y()
         .justify_between()
+        .flex_wrap()
         .fill(i.bg)
         .border(1.0, i.border)
-        .child(left)
+        .child(left.min_w(220.0))
         .child(banner)
 }
 
@@ -553,7 +562,7 @@ fn vip_section(s: &AppState, i: &Ink) -> El {
             .single_line()
             .key("vip-add-input")
             .label("VIP sender email or @domain")
-            .placeholder("name@company.example or @domain.example", i.icon)
+            .placeholder("name@company.example or @domain.example", i.muted)
             .caret_color(i.accent)
             .color(i.ink)
             .grow(1.0)

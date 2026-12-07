@@ -113,7 +113,7 @@ pub fn sheet(s: &AppState, i: &Ink) -> [El; 2] {
         text_input(&sh.input, mono(size::SM).lh(20.0))
             .key("shared-sheet-input")
             .label("Shared mailbox addresses")
-            .placeholder("support@fernhill.example\nbilling@fernhill.example", i.icon)
+            .placeholder("support@fernhill.example\nbilling@fernhill.example", i.muted)
             .caret_color(i.accent)
             .color(i.ink)
             .w_full()

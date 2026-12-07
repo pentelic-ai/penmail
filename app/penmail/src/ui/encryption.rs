@@ -120,7 +120,7 @@ fn grid(i: &Ink, groups: &[String]) -> El {
             .gap(16.0)
             .center_y()
             .border_sides([0.0, 0.0, 0.0, if n.is_multiple_of(3) { 0.0 } else { 1.0 }], i.border)
-            .child(text(format!("{:02}", n + 1)).font(mono(size::XS)).color(i.icon))
+            .child(text(format!("{:02}", n + 1)).font(mono(size::XS)).color(i.muted))
             .child(text(g).font(mono(size::XXL).tracking(4.8)).color(i.ink).selectable(true))
     };
     let mut c = col().key("recovery-grid").role("group").label("Recovery key").w_full().fill(i.bg).border(1.0, i.border_strong);
@@ -205,7 +205,7 @@ pub fn setup(s: &AppState, i: &Ink) -> El {
             row()
                 .gap(16.0)
                 .center_y()
-                .child(text(if st.saved { "" } else { "Tick the box to continue" }).font(mono(size::XS)).color(i.icon))
+                .child(text(if st.saved { "" } else { "Tick the box to continue" }).font(mono(size::XS)).color(i.muted))
                 .child(if st.saved && !st.busy {
                     cont
                 } else {
@@ -348,7 +348,7 @@ pub fn unlock(s: &AppState, i: &Ink) -> El {
         .single_line()
         .key("recovery-input")
         .label("Recovery key")
-        .placeholder("K7QFM-2X9PL-4D8RT-…", i.icon)
+        .placeholder("K7QFM-2X9PL-4D8RT-…", i.muted)
         .caret_color(i.accent)
         .color(i.ink)
         .w_full()

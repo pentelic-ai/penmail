@@ -259,7 +259,7 @@ fn submenu_panel(s: &AppState, i: &Ink, sub: &Submenu) -> El {
         .single_line()
         .key("palette-submenu-input")
         .label(sub.breadcrumb())
-        .placeholder(sub.placeholder(), i.icon)
+        .placeholder(sub.placeholder(), i.muted)
         .caret_color(i.accent)
         .color(i.ink)
         .grow(1.0)
@@ -292,7 +292,7 @@ fn submenu_panel(s: &AppState, i: &Ink, sub: &Submenu) -> El {
                 .fill(i.subtle)
                 .border(1.0, i.border)
                 .child(account_dot(it.account_color, 6.0))
-                .child(text(who).font(mono(size::XS)).color(i.icon).truncate()),
+                .child(text(who).font(mono(size::XS)).color(i.muted).truncate()),
         );
     }
 
@@ -321,11 +321,11 @@ fn submenu_panel(s: &AppState, i: &Ink, sub: &Submenu) -> El {
         .fill(i.subtle)
         .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
         .child(foot_item(i, &["⌫"], "back"))
-        .child(text("·").font(mono(size::XS)).color(i.border_strong))
+        .child(text("·").font(mono(size::XS)).color(i.muted))
         .child(foot_item(i, &["↑", "↓"], "select"))
-        .child(text("·").font(mono(size::XS)).color(i.border_strong))
+        .child(text("·").font(mono(size::XS)).color(i.muted))
         .child(foot_item(i, &["↵"], if sub.kind == palette::SubmenuKind::Snooze { "snooze" } else { "move" }))
-        .child(text("·").font(mono(size::XS)).color(i.border_strong))
+        .child(text("·").font(mono(size::XS)).color(i.muted))
         .child(foot_item(i, &["esc"], "close"))
         .child(el().grow(1.0).min_w(0.0))
         .child(text(tz).font(mono(size::XS)).color(i.muted).truncate());
@@ -363,7 +363,7 @@ pub fn palette(s: &AppState, i: &Ink) -> [El; 2] {
         .single_line()
         .key("palette-input")
         .label("Command")
-        .placeholder("Search commands, mail, or accounts…", i.icon)
+        .placeholder("Search commands, mail, or accounts…", i.muted)
         .caret_color(i.accent)
         .color(if has_sub { i.emphasis } else { i.ink })
         .grow(1.0)
@@ -402,7 +402,7 @@ pub fn palette(s: &AppState, i: &Ink) -> [El; 2] {
                 .fill(i.subtle)
                 .border(1.0, i.border)
                 .child(account_dot(it.account_color, 6.0))
-                .child(text(it.account_email.clone()).font(mono(size::XS)).color(i.icon).truncate()),
+                .child(text(it.account_email.clone()).font(mono(size::XS)).color(i.muted).truncate()),
         );
     }
 
@@ -446,12 +446,12 @@ pub fn palette(s: &AppState, i: &Ink) -> [El; 2] {
             .fill(i.subtle)
             .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
             .child(foot_item(i, &["↑", "↓"], "navigate"))
-            .child(text("·").font(mono(size::XS)).color(i.border_strong))
+            .child(text("·").font(mono(size::XS)).color(i.muted))
             .child(foot_item(i, &["↵"], if selected_has_sub { "submenu" } else { "run" }))
-            .child(text("·").font(mono(size::XS)).color(i.border_strong))
+            .child(text("·").font(mono(size::XS)).color(i.muted))
             .child(foot_item(i, &["esc"], "clear"))
             .child(el().grow(1.0).min_w(0.0))
-            .child(text("fuzzy match").font(mono(size::XS)).color(i.icon).truncate())
+            .child(text("fuzzy match").font(mono(size::XS)).color(i.muted).truncate())
     } else {
         row()
             .w_full()
@@ -462,14 +462,14 @@ pub fn palette(s: &AppState, i: &Ink) -> [El; 2] {
             .fill(i.subtle)
             .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
             .child(foot_item(i, &["↑", "↓"], "navigate"))
-            .child(text("·").font(mono(size::XS)).color(i.border_strong))
+            .child(text("·").font(mono(size::XS)).color(i.muted))
             .child(foot_item(i, &["↵"], "open"))
-            .child(text("·").font(mono(size::XS)).color(i.border_strong))
+            .child(text("·").font(mono(size::XS)).color(i.muted))
             .child(foot_item(i, &["⇥"], "actions"))
-            .child(text("·").font(mono(size::XS)).color(i.border_strong))
+            .child(text("·").font(mono(size::XS)).color(i.muted))
             .child(foot_item(i, &["esc"], "close"))
             .child(el().grow(1.0).min_w(0.0))
-            .child(text(format!("{} commands", palette::commands(s).len())).font(mono(size::XS)).color(i.icon).truncate())
+            .child(text(format!("{} commands", palette::commands(s).len())).font(mono(size::XS)).color(i.muted).truncate())
     };
 
     let mut panel = col()

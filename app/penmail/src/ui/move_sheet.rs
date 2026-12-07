@@ -47,7 +47,7 @@ pub fn sheet(s: &AppState, i: &Ink) -> El {
                 .fill(i.subtle)
                 .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
                 .child(label("Move to", i.muted))
-                .child(label("1-9 · esc", i.icon)),
+                .child(label("1-9 · esc", i.muted)),
         );
     if s.move_targets.is_empty() {
         list = list.child(text("No other folders on this account").font(sans(size::SM, 400.0)).color(i.muted).padding(14.0));

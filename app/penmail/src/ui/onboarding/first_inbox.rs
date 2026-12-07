@@ -593,13 +593,12 @@ fn illustration(i: &Ink) -> El {
                 el().key("inbox-zero-nib").pin(Some(169.0), Some(113.0), None, None).size(3.0, 3.0).fill(i.accent),
                 NIB,
             ))
-            .child(
-                text("00")
-                    .font(pixel(size::XL4))
-                    .color(if i.is_dark() { i.border_strong } else { i.muted })
-                    .opacity(if i.is_dark() { 0.72 } else { 0.45 })
-                    .pin(None, Some(4.0), Some(16.0), None),
-            ),
+            .child(text("00").font(pixel(size::XL4)).color(i.muted).opacity(if i.is_dark() { 0.72 } else { 0.45 }).pin(
+                None,
+                Some(4.0),
+                Some(16.0),
+                None,
+            )),
     )
 }
 

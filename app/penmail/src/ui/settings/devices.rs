@@ -51,20 +51,20 @@ pub(super) fn devices(s: &AppState, i: &Ink) -> El {
                 .w_full()
                 .px(20.0)
                 .py(16.0)
-                .gap(28.0)
+                .gaps(14.0, 28.0)
                 .center_y()
+                .flex_wrap()
                 .fill(i.bg)
                 .border(1.0, i.border)
                 .child(
                     meter(i, "Devices", &format!("{used} of {l} devices on {plan}"), if l == 0 { 1.0 } else { used as f32 / l as f32 })
                         .grow(1.0)
-                        .min_w(180.0),
+                        .min_w(220.0),
                 )
-                .child(el().w(1.0).h(32.0).fill(i.border))
                 .child(
                     row()
                         .grow(1.0)
-                        .min_w(0.0)
+                        .min_w(220.0)
                         .gap(12.0)
                         .center_y()
                         .child(
@@ -81,6 +81,7 @@ pub(super) fn devices(s: &AppState, i: &Ink) -> El {
                         )
                         .child(
                             button(i, "see-plus", "See Plus", None, Tone::Ghost, Size::Sm)
+                                .shrink_by(0.0)
                                 .on_press(|s: &mut AppState| open(s, Section::Plan)),
                         ),
                 ),

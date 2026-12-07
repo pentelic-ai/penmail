@@ -63,7 +63,7 @@ fn binding_caps(i: &Ink, bindings: &[Binding], warning: bool) -> El {
     let mut seq = row().gap(4.0).center_y();
     for (bi, b) in bindings.iter().enumerate() {
         if bi > 0 {
-            seq = seq.child(text("/").font(mono(size::XS)).color(i.icon).mx(2.0));
+            seq = seq.child(text("/").font(mono(size::XS)).color(i.muted).mx(2.0));
         }
         for cap in b.caps() {
             seq = seq.child(if warning { warn_kbd(i, &cap) } else { kbd(i, &cap) });
@@ -72,7 +72,10 @@ fn binding_caps(i: &Ink, bindings: &[Binding], warning: bool) -> El {
     seq
 }
 
-fn command_row(s: &AppState, i: &Ink, cmd: Command) -> El {
+fn command_row(s: &AppState, i: &Ink, cmd: Command, narrow: bool) -> El {
+    let cmd_w = if narrow { 140.0 } else { 176.0 };
+    let sc_w = if narrow { 136.0 } else { 220.0 };
+    let st_w = if narrow { 82.0 } else { 124.0 };
     let recording = s.settings.as_ref().is_some_and(|st| st.kb_recording == Some(cmd));
     let conflicts = s.keymap.conflicts_for(cmd);
     let has_conflict = !conflicts.is_empty();
@@ -103,23 +106,23 @@ fn command_row(s: &AppState, i: &Ink, cmd: Command) -> El {
             .border(1.0, i.accent)
             .child(dot)
             .child(text("Press new shortcut…").font(mono(size::XS)).color(i.ink));
-        row().w(220.0).child(motion::looped(pill, motion::PULSE_CHECK))
+        row().w(sc_w).child(motion::looped(pill, motion::PULSE_CHECK))
     } else if has_conflict {
         let other = conflicts[0].label();
         row()
-            .w(220.0)
+            .w(sc_w)
             .gap(8.0)
             .center_y()
             .child(binding_caps(i, &bindings, true))
             .child(text(format!("Conflicts with {other}")).font(mono(size::XS)).color(i.warning).truncate())
     } else {
-        row().w(220.0).center_y().child(binding_caps(i, &bindings, false))
+        row().w(sc_w).center_y().child(binding_caps(i, &bindings, false))
     };
 
     let status_cell = if recording {
-        row().w(124.0).justify_end().gap(5.0).center_y().child(kbd(i, "Esc")).child(text("cancel").font(mono(size::XS)).color(i.muted))
+        row().w(st_w).justify_end().gap(5.0).center_y().child(kbd(i, "Esc")).child(text("cancel").font(mono(size::XS)).color(i.muted))
     } else if has_conflict && custom {
-        row().w(124.0).justify_end().child(
+        row().w(st_w).justify_end().child(
             row()
                 .key(format!("kb-reset-{}", cmd.id()))
                 .role("button")
@@ -135,7 +138,7 @@ fn command_row(s: &AppState, i: &Ink, cmd: Command) -> El {
                 .child(text(format!("Reset to {default_label}")).font(mono(size::XS)).color(i.warning)),
         )
     } else if has_conflict {
-        row().w(124.0).justify_end().child(
+        row().w(st_w).justify_end().child(
             row()
                 .key(format!("kb-rebind-{}", cmd.id()))
                 .role("button")
@@ -153,12 +156,12 @@ fn command_row(s: &AppState, i: &Ink, cmd: Command) -> El {
         )
     } else if custom {
         row()
-            .w(124.0)
+            .w(st_w)
             .justify_end()
             .gap(5.0)
             .center_y()
             .child(text("Custom").font(mono(size::XS)).color(i.muted))
-            .child(text("·").font(mono(size::XS)).color(i.icon))
+            .child(text("·").font(mono(size::XS)).color(i.muted))
             .child(
                 row()
                     .key(format!("kb-reset-{}", cmd.id()))
@@ -175,7 +178,7 @@ fn command_row(s: &AppState, i: &Ink, cmd: Command) -> El {
                     .child(text("Reset").font(mono(size::XS)).color(i.emphasis)),
             )
     } else {
-        row().w(124.0).justify_end().child(text("Default").font(mono(size::XS)).color(i.icon))
+        row().w(st_w).justify_end().child(text("Default").font(mono(size::XS)).color(i.muted))
     };
 
     row()
@@ -201,7 +204,7 @@ fn command_row(s: &AppState, i: &Ink, cmd: Command) -> El {
             text(cmd.label())
                 .font(sans(size::SM, 500.0))
                 .color(if recording || has_conflict { i.ink } else { i.emphasis })
-                .w(176.0)
+                .w(cmd_w)
                 .truncate(),
         )
         .child(
@@ -222,7 +225,10 @@ fn command_row(s: &AppState, i: &Ink, cmd: Command) -> El {
         .child(status_cell)
 }
 
-fn table_header(i: &Ink) -> El {
+fn table_header(i: &Ink, narrow: bool) -> El {
+    let cmd_w = if narrow { 140.0 } else { 176.0 };
+    let sc_w = if narrow { 136.0 } else { 220.0 };
+    let st_w = if narrow { 82.0 } else { 124.0 };
     row()
         .w_full()
         .h(26.0)
@@ -230,13 +236,13 @@ fn table_header(i: &Ink) -> El {
         .gap(14.0)
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
-        .child(label("Command", i.muted).w(176.0))
-        .child(label("Description", i.muted).grow(1.0).min_w(0.0))
-        .child(label("Shortcut", i.muted).w(220.0))
-        .child(row().w(124.0).justify_end().child(label("Status", i.muted)))
+        .child(label("Command", i.muted).w(cmd_w))
+        .child(label("Description", i.muted).grow(1.0).min_w(0.0).truncate())
+        .child(label("Shortcut", i.muted).w(sc_w))
+        .child(row().w(st_w).justify_end().child(label("Status", i.muted)))
 }
 
-pub(super) fn keyboard(s: &AppState, i: &Ink) -> El {
+pub(super) fn keyboard(s: &AppState, i: &Ink, narrow: bool) -> El {
     let Some(st) = &s.settings else { return el() };
     let all = Command::ALL;
     let triage_cmds: Vec<Command> = all.iter().copied().filter(|c| c.category() == Category::Triage).collect();
@@ -254,8 +260,9 @@ pub(super) fn keyboard(s: &AppState, i: &Ink) -> El {
     };
 
     let chips = row()
-        .gap(6.0)
+        .gaps(6.0, 6.0)
         .center_y()
+        .flex_wrap()
         .child(
             chip(i, "All", Some(all.len() as u32), false, st.kb_filter == KeyFilter::All).key("kb-f-all").on_press(set_f(KeyFilter::All)),
         )
@@ -310,7 +317,8 @@ pub(super) fn keyboard(s: &AppState, i: &Ink) -> El {
         .w_full()
         .justify_between()
         .center_y()
-        .gap(12.0)
+        .gaps(10.0, 12.0)
+        .flex_wrap()
         .child(chips)
         .child(row().gap(8.0).center_y().child(label("Preset", i.muted)).child(preset_seg));
 
@@ -342,7 +350,7 @@ pub(super) fn keyboard(s: &AppState, i: &Ink) -> El {
                             .font(sans(size::SM, 500.0))
                             .color(i.warning),
                     )
-                    .child(text("·").font(mono(size::XS)).color(i.icon))
+                    .child(text("·").font(mono(size::XS)).color(i.muted))
                     .child(binding_caps(i, &[*binding], true))
                     .child(
                         text(format!("is bound to both {} and {} in Inbox scope.", a.label(), b.label()))
@@ -400,9 +408,9 @@ pub(super) fn keyboard(s: &AppState, i: &Ink) -> El {
         let rec_part = if st.kb_recording.is_some_and(|c| shown_triage.contains(&c)) { " · 1 recording" } else { "" };
         let conf_part = if conflict_count > 0 { format!(" · {conflict_count} conflict") } else { String::new() };
         let meta = format!("{} of {} shown{rec_part}{conf_part}", shown_triage.len(), triage_cmds.len());
-        let mut sec = col().w_full().child(sec_head(i, "Triage & actions", &meta)).child(table_header(i));
+        let mut sec = col().w_full().child(sec_head(i, "Triage & actions", &meta)).child(table_header(i, narrow));
         for cmd in shown_triage {
-            sec = sec.child(command_row(s, i, cmd));
+            sec = sec.child(command_row(s, i, cmd, narrow));
         }
         page = page.child(sec);
     }
@@ -410,10 +418,10 @@ pub(super) fn keyboard(s: &AppState, i: &Ink) -> El {
     if !shown_other.is_empty() {
         let mut sec = col().w_full().child(sec_head(i, "Navigation & compose", "Global & composer scope"));
         if st.kb_filter != KeyFilter::All {
-            sec = sec.child(table_header(i));
+            sec = sec.child(table_header(i, narrow));
         }
         for cmd in shown_other {
-            sec = sec.child(command_row(s, i, cmd));
+            sec = sec.child(command_row(s, i, cmd, narrow));
         }
         page = page.child(sec);
     }

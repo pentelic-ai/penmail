@@ -25,26 +25,28 @@ const COMPARE: [(&str, &str, &str); 12] = [
     ("Extra themes and app icons, early-access builds", "–", "✓"),
 ];
 
-pub(super) fn plan(s: &AppState, i: &Ink) -> El {
+pub(super) fn plan(s: &AppState, i: &Ink, narrow: bool) -> El {
     let plus = s.me.as_ref().is_some_and(|m| m.is_plus());
+    let col_w = if narrow { 132.0 } else { 180.0 };
+    let cell_px = if narrow { 10.0 } else { 16.0 };
     let cell = |t: &str, emph: bool| {
         let c = if t == "✓" {
             icon(&icons::CHECK, 14.0).color(i.emphasis)
         } else {
-            text(t).font(mono(size::SM)).color(if emph { i.ink } else { i.muted })
+            text(t).font(mono(size::SM)).color(if emph { i.ink } else { i.muted }).truncate()
         };
-        row().w(180.0).px(16.0).h_full().center_y().border_sides([0.0, 0.0, 0.0, 1.0], i.border).child(c)
+        row().w(col_w).px(cell_px).h_full().center_y().border_sides([0.0, 0.0, 0.0, 1.0], i.border).child(c)
     };
     let head = |name: &str, price: &str, note: &str, mine: bool| {
         col()
-            .w(180.0)
-            .px(16.0)
+            .w(col_w)
+            .px(cell_px)
             .py(16.0)
             .gap(6.0)
             .border_sides([0.0, 0.0, 0.0, 1.0], i.border)
             .child(text(name).font(mono(size::MD)).color(i.ink))
             .child(text(price).font(mono(size::XL)).color(i.ink))
-            .child(text(note).font(mono(size::XS)).color(if mine { i.accent } else { i.muted }))
+            .child(text(note).font(mono(size::XS)).color(if mine { i.accent } else { i.muted }).truncate())
     };
     let mut table = col().mt(20.0).w_full().border(1.0, i.border).child(
         row()

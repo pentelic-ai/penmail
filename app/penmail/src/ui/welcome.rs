@@ -56,7 +56,7 @@ fn link(i: &Ink, key: &'static str, label_text: &str, url: &'static str) -> El {
 }
 
 pub fn welcome(_s: &AppState, i: &Ink) -> El {
-    let sep = || text("·").font(mono(size::XS)).color(i.icon);
+    let sep = || text("·").font(mono(size::XS)).color(i.muted);
     let cta =
         button(i, "sign-in", "Continue with Pentelic account", Some("↵"), Tone::Ink, Size::Lg).default_button().on_press_tx(start_sign_in);
     let content = col()

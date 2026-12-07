@@ -181,7 +181,7 @@ pub(super) fn autocomplete_popover(s: &AppState, i: &Ink, c: &Compose) -> Option
                 .border_sides([if first { 0.0 } else { 1.0 }, 0.0, 1.0, 0.0], i.border)
                 .child(account_dot(item.from_color, 7.0))
                 .child(text(hdr_label).font(LABEL).text_case(TextCase::Uppercase).color(i.text).grow(1.0).truncate())
-                .child(text(item.provider.clone()).font(mono(size::XS)).color(i.icon));
+                .child(text(item.provider.clone()).font(mono(size::XS)).color(i.muted));
             list = list.child(hdr);
         }
 
@@ -234,7 +234,7 @@ pub(super) fn autocomplete_popover(s: &AppState, i: &Ink, c: &Compose) -> Option
                             .gap(6.0)
                             .center_y()
                             .child(account_dot(item.from_color, 6.0))
-                            .child(text(via).font(mono(size::XS)).color(if selected { i.text } else { i.icon })),
+                            .child(text(via).font(mono(size::XS)).color(if selected { i.text } else { i.muted })),
                     ),
             )
             .child(text(recent).font(mono(size::XS)).color(i.muted));
@@ -265,7 +265,7 @@ pub(super) fn autocomplete_popover(s: &AppState, i: &Ink, c: &Compose) -> Option
                 .child(row().gap(5.0).center_y().child(kbd(i, "↵")).child(text("select").font(mono(size::XS)).color(i.muted)))
                 .child(row().gap(5.0).center_y().child(kbd(i, "Esc")).child(text("dismiss").font(mono(size::XS)).color(i.muted))),
         )
-        .child(text(format!("{count} contact{}", if count == 1 { "" } else { "s" })).font(mono(size::XS)).color(i.icon));
+        .child(text(format!("{count} contact{}", if count == 1 { "" } else { "s" })).font(mono(size::XS)).color(i.muted));
 
     let top = match ac.field {
         crate::compose::RecipientField::To => 127.0,
@@ -318,7 +318,7 @@ pub(super) fn schedule_popover(s: &AppState, i: &Ink, c: &Compose) -> El {
         .w(268.0)
         .border_sides([0.0, 1.0, 0.0, 0.0], i.border)
         .fill(i.surface)
-        .child(text("Quick options").font(LABEL).text_case(TextCase::Uppercase).color(i.icon).pt(10.0).pb(6.0).px(14.0));
+        .child(text("Quick options").font(LABEL).text_case(TextCase::Uppercase).color(i.muted).pt(10.0).pb(6.0).px(14.0));
 
     for (idx, p) in presets.iter().take(3).enumerate() {
         let at = p.until;
@@ -434,7 +434,7 @@ pub(super) fn schedule_popover(s: &AppState, i: &Ink, c: &Compose) -> El {
 
     let mut wk_row = row().w_full().gap(2.0);
     for wd in ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"] {
-        wk_row = wk_row.child(row().grow(1.0).h(20.0).center().child(text(wd).font(mono(size::XS)).color(i.icon)));
+        wk_row = wk_row.child(row().grow(1.0).h(20.0).center().child(text(wd).font(mono(size::XS)).color(i.muted)));
     }
 
     let today: Date = OffsetDateTime::from_unix_timestamp(now).unwrap_or(OffsetDateTime::UNIX_EPOCH).to_offset(offset).date();
@@ -470,7 +470,7 @@ pub(super) fn schedule_popover(s: &AppState, i: &Ink, c: &Compose) -> El {
                 .child(text(d.to_string()).font(mono(size::XS)).color(if is_sel {
                     i.on_accent
                 } else if !in_month {
-                    i.icon
+                    i.muted
                 } else if is_today {
                     i.ink
                 } else {
@@ -608,7 +608,7 @@ pub(super) fn templates_popover(s: &AppState, i: &Ink, c: &Compose) -> El {
                 .single_line()
                 .key("tpl-query")
                 .label("Filter templates")
-                .placeholder("Filter snippets & templates by name or shortcut", i.icon)
+                .placeholder("Filter snippets & templates by name or shortcut", i.muted)
                 .caret_color(i.accent)
                 .color(i.ink)
                 .grow(1.0)
@@ -616,7 +616,9 @@ pub(super) fn templates_popover(s: &AppState, i: &Ink, c: &Compose) -> El {
                 .on_edit(|s: &mut AppState| &mut s.compose.as_mut().expect("compose open").templates.query)
                 .on_input_key(|s: &mut AppState, ev: &KeyEvent, _| tpl_query_key(s, ev)),
         )
-        .child(text(format!("{} template{}", matches.len(), if matches.len() == 1 { "" } else { "s" })).font(mono(size::XS)).color(i.icon));
+        .child(
+            text(format!("{} template{}", matches.len(), if matches.len() == 1 { "" } else { "s" })).font(mono(size::XS)).color(i.muted),
+        );
 
     // Left list (256 pt)
     let mut list_col = col().w(256.0).h_full().min_h(0.0).border_sides([0.0, 1.0, 0.0, 0.0], i.border).fill(i.surface).child(
@@ -627,7 +629,7 @@ pub(super) fn templates_popover(s: &AppState, i: &Ink, c: &Compose) -> El {
             .px(12.0)
             .justify_between()
             .center_y()
-            .child(text("Snippets").font(LABEL).text_case(TextCase::Uppercase).color(i.icon))
+            .child(text("Snippets").font(LABEL).text_case(TextCase::Uppercase).color(i.muted))
             .child(
                 row()
                     .key("tpl-new")
@@ -699,7 +701,7 @@ pub(super) fn templates_popover(s: &AppState, i: &Ink, c: &Compose) -> El {
                         )
                         .child(text(tpl.shortcut.clone()).font(mono(size::XS)).color(if on { i.accent } else { i.muted })),
                 )
-                .child(text(meta).font(mono(size::XS)).color(i.icon)),
+                .child(text(meta).font(mono(size::XS)).color(i.muted)),
         );
     }
     list_col = list_col.child(rows_wrap);
@@ -722,7 +724,7 @@ pub(super) fn templates_popover(s: &AppState, i: &Ink, c: &Compose) -> El {
                             text_input(&c.templates.edit_title, sans(size::SM, 400.0))
                                 .single_line()
                                 .key("tpl-edit-title")
-                                .placeholder("Template title", i.icon)
+                                .placeholder("Template title", i.muted)
                                 .caret_color(i.accent)
                                 .color(i.ink)
                                 .w_full()
@@ -734,7 +736,7 @@ pub(super) fn templates_popover(s: &AppState, i: &Ink, c: &Compose) -> El {
                             text_input(&c.templates.edit_shortcut, mono(size::XS))
                                 .single_line()
                                 .key("tpl-edit-shortcut")
-                                .placeholder(";short", i.icon)
+                                .placeholder(";short", i.muted)
                                 .caret_color(i.accent)
                                 .color(i.accent)
                                 .w_full()
@@ -746,7 +748,7 @@ pub(super) fn templates_popover(s: &AppState, i: &Ink, c: &Compose) -> El {
                 col().grow(1.0).w_full().padding(8.0).fill(i.bg).border(1.0, i.border).child(
                     text_input(&c.templates.edit_body, sans(size::SM, 400.0))
                         .key("tpl-edit-body")
-                        .placeholder("Hi {{first_name}},\n\nBody text...", i.icon)
+                        .placeholder("Hi {{first_name}},\n\nBody text...", i.muted)
                         .caret_color(i.accent)
                         .color(i.emphasis)
                         .w_full()
@@ -801,7 +803,7 @@ pub(super) fn templates_popover(s: &AppState, i: &Ink, c: &Compose) -> El {
             .gap(6.0)
             .center_y()
             .flex_wrap()
-            .child(text("Vars").font(LABEL).text_case(TextCase::Uppercase).color(i.icon).mr(2.0));
+            .child(text("Vars").font(LABEL).text_case(TextCase::Uppercase).color(i.muted).mr(2.0));
         for v in &vars {
             var_strip = var_strip.child(
                 row()
@@ -1085,7 +1087,7 @@ pub(super) fn follow_up_menu(s: &AppState, i: &Ink, c: &Compose) -> El {
                 .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
                 .child(text("Remind if no reply").font(LABEL).text_case(TextCase::Uppercase).color(i.muted))
                 .child(if plus {
-                    text("esc").font(mono(size::XS)).color(i.icon)
+                    text("esc").font(mono(size::XS)).color(i.muted)
                 } else {
                     row().h(18.0).px(6.0).center().border(1.0, i.accent).child(text("Plus").font(mono(size::XS)).color(i.accent))
                 }),

@@ -234,7 +234,7 @@ pub(super) fn recipient_row(
         .single_line()
         .key(input_key)
         .label(label_text)
-        .placeholder(placeholder, i.icon)
+        .placeholder(placeholder, i.muted)
         .caret_color(i.accent)
         .color(i.ink)
         .grow(1.0)
@@ -446,7 +446,7 @@ pub(super) fn format_bar(i: &Ink, c: &Compose, flush: bool, focus_mode: bool) ->
                 .gap(6.0)
                 .center_y()
                 .on_press(|s: &mut AppState| toggle_markdown(s))
-                .child(text("Markdown").font(mono(size::XS)).color(i.icon))
+                .child(text("Markdown").font(mono(size::XS)).color(i.muted))
                 .child(kbd(i, "⌘⇧M")),
             "Turn on Markdown mode",
             ["⌘⇧M"],
@@ -474,7 +474,7 @@ pub(super) fn format_bar(i: &Ink, c: &Compose, flush: bool, focus_mode: bool) ->
                 .child(text(if tpl_open { "templates open" } else { "templates" }).font(mono(size::XS)).color(if tpl_open {
                     i.accent
                 } else {
-                    i.icon
+                    i.muted
                 })),
             "Insert template",
             [";"],
@@ -613,7 +613,7 @@ pub(super) fn markdown_preview(i: &Ink, raw: &str) -> El {
     let blocks = markdown_blocks(raw);
     let mut stack = col().w_full().gap(12.0);
     if blocks.is_empty() {
-        stack = stack.child(text("Preview updates as you type Markdown.").font(sans(size::SM, 400.0)).color(i.icon));
+        stack = stack.child(text("Preview updates as you type Markdown.").font(sans(size::SM, 400.0)).color(i.muted));
     }
     for block in blocks {
         let node = match block {
@@ -630,7 +630,7 @@ pub(super) fn markdown_preview(i: &Ink, raw: &str) -> El {
                 let mut box_col = col().w_full().fill(i.bg).border(1.0, i.border).px(14.0).py(12.0).gap(4.0);
                 if !lang.trim().is_empty() {
                     box_col = box_col.child(
-                        el().pin(None, Some(8.0), Some(10.0), None).child(text(lang.to_ascii_uppercase()).font(LABEL).color(i.icon)),
+                        el().pin(None, Some(8.0), Some(10.0), None).child(text(lang.to_ascii_uppercase()).font(LABEL).color(i.muted)),
                     );
                 }
                 for line in code.lines() {
@@ -913,7 +913,7 @@ pub(super) fn bottom_bar(s: &AppState, i: &Ink, c: &Compose, focus_mode: bool) -
                         .center_y()
                         .child(parts::dot(i.warning, Some(motion::PULSE_QUEUE)).key("compose-offline-dot"))
                         .child(text("Will send when online").font(sans(size::SM, 400.0)).color(i.emphasis))
-                        .child(text("· Outbox").font(mono(size::XS)).color(i.icon)),
+                        .child(text("· Outbox").font(mono(size::XS)).color(i.muted)),
                 )
                 .child(row().gap(10.0).center_y().child(text("offline").font(mono(size::XS)).color(i.warning)).child(queue_btn));
         }
@@ -977,7 +977,7 @@ pub(super) fn bottom_bar(s: &AppState, i: &Ink, c: &Compose, focus_mode: bool) -
             let mut actions = row().gap(8.0).center_y();
             if *is_auth {
                 actions = actions.child(
-                    parts::button(i, "compose-reauth", "Re-auth", None, Tone::Ghost, Size::Sm).on_press(AppState::reauth_compose_account),
+                    parts::button(i, "compose-reauth", "Reconnect", None, Tone::Ghost, Size::Sm).on_press(AppState::reauth_compose_account),
                 );
             }
             actions = actions

@@ -87,6 +87,9 @@ pub enum Cmd {
     PrevThreadMessage,
     ToggleThreadMessage,
     ToggleExpandThread,
+    TextSizeIncrease,
+    TextSizeDecrease,
+    TextSizeReset,
 }
 
 /// Leading glyph category for `ui/palette.rs`.
@@ -793,6 +796,38 @@ pub fn commands(s: &AppState) -> Vec<Item> {
         false,
         Cmd::ToggleTheme,
     );
+    add(
+        "View",
+        Command::TextSizeIncrease.label(),
+        format!("Current text size: {}%", s.text_scale_pct()),
+        String::new(),
+        key_for(Command::TextSizeIncrease),
+        RowIcon::Gear,
+        false,
+        Cmd::TextSizeIncrease,
+    );
+    add(
+        "View",
+        Command::TextSizeDecrease.label(),
+        format!("Current text size: {}%", s.text_scale_pct()),
+        String::new(),
+        key_for(Command::TextSizeDecrease),
+        RowIcon::Gear,
+        false,
+        Cmd::TextSizeDecrease,
+    );
+    if s.text_scale_pct() != settings::TEXT_SCALE_DEFAULT {
+        add(
+            "View",
+            Command::TextSizeReset.label(),
+            "Back to 100%".into(),
+            String::new(),
+            key_for(Command::TextSizeReset),
+            RowIcon::Gear,
+            false,
+            Cmd::TextSizeReset,
+        );
+    }
     if s.ai.active() {
         add(
             "View",
@@ -1191,6 +1226,9 @@ pub fn run(s: &mut AppState, cmd: Cmd, tx: &mut Tx) {
             s.toggle_focused_thread_item(tx);
         }
         Cmd::ToggleExpandThread => s.toggle_expand_thread(),
+        Cmd::TextSizeIncrease => s.increase_text_size(),
+        Cmd::TextSizeDecrease => s.decrease_text_size(),
+        Cmd::TextSizeReset => s.reset_text_size(),
     }
 }
 

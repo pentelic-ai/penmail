@@ -104,7 +104,7 @@ impl Section {
                 ("Theme & colour", "theme dark light system monochrome link blue accent"),
                 ("Message list density", "density comfortable compact"),
                 ("List preview lines", "preview lines snippet 1 2 3"),
-                ("Font size", "font size 12 13 14 15 16"),
+                ("Text size", "text size font size zoom scale 90 100 110 120 130 140 150 bigger smaller"),
                 ("Reading pane font", "reading font inter newsreader"),
                 ("App icon", "app icon dock dark nib light paper pixel"),
             ],
@@ -533,6 +533,26 @@ impl AppIcon {
     }
 }
 
+/// Minimum UI text scale percentage (Settings > Appearance > Text size, `⌘−`).
+pub const TEXT_SCALE_MIN: u16 = 90;
+/// Maximum UI text scale percentage (Settings > Appearance > Text size, `⌘+`).
+pub const TEXT_SCALE_MAX: u16 = 150;
+/// Default UI text scale percentage (`⌘0`).
+pub const TEXT_SCALE_DEFAULT: u16 = 100;
+/// Step per `⌘+` / `⌘−` keypress or slider tick (10 %).
+pub const TEXT_SCALE_STEP: u16 = 10;
+
+/// Clamps a requested UI text scale percentage to `90..=150`.
+pub const fn clamp_text_scale(pct: u16) -> u16 {
+    if pct < TEXT_SCALE_MIN {
+        TEXT_SCALE_MIN
+    } else if pct > TEXT_SCALE_MAX {
+        TEXT_SCALE_MAX
+    } else {
+        pct
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppearancePrefs {
     // Theme and density aren't here: they're `AppState::appearance` (H, `pref.appearance`) and
@@ -541,6 +561,8 @@ pub struct AppearancePrefs {
     pub preview_lines: u8,
     #[serde(default = "default_font_size")]
     pub font_size: u8,
+    #[serde(default = "default_text_scale")]
+    pub text_scale: u16,
     #[serde(default)]
     pub reading_font: ReadingFont,
     #[serde(default)]
@@ -555,9 +577,26 @@ fn default_font_size() -> u8 {
     14
 }
 
+fn default_text_scale() -> u16 {
+    TEXT_SCALE_DEFAULT
+}
+
+impl AppearancePrefs {
+    /// Clamped text-size scale factor (`0.90..=1.50`).
+    pub fn text_scale_factor(&self) -> f32 {
+        f32::from(clamp_text_scale(self.text_scale)) / 100.0
+    }
+}
+
 impl Default for AppearancePrefs {
     fn default() -> Self {
-        Self { preview_lines: 1, font_size: 14, reading_font: ReadingFont::Inter, app_icon: AppIcon::DarkNib }
+        Self {
+            preview_lines: 1,
+            font_size: 14,
+            text_scale: TEXT_SCALE_DEFAULT,
+            reading_font: ReadingFont::Inter,
+            app_icon: AppIcon::DarkNib,
+        }
     }
 }
 
@@ -866,14 +905,14 @@ impl PortableConfig {
     pub fn preview_json(&self) -> Vec<String> {
         let undo = self.privacy.undo_send_secs;
         let theme = self.theme.as_str();
-        let font_sz = self.appearance.font_size;
+        let text_scale = clamp_text_scale(self.appearance.text_scale);
         let preset = self.keymap.preset.name().to_lowercase();
         let sigs = self.signatures.items.len();
         let rules = self.routing.rules.len();
         vec![
             "{".into(),
             format!("  \"version\": {},", self.version),
-            format!("  \"theme\": \"{theme}\", \"fontSize\": {font_sz},"),
+            format!("  \"theme\": \"{theme}\", \"textScale\": {text_scale},"),
             "  \"privacy\": {".into(),
             format!("    \"blockRemoteImages\": {},", self.privacy.block_remote_images),
             format!("    \"stripTrackers\": {},", self.privacy.strip_trackers),

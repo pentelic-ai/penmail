@@ -19,7 +19,10 @@ pub fn window_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     }
     let system_dark = cx.system_dark();
     s.record_system_dark(system_dark);
-    let i = Ink::for_dark(s.effective_dark(system_dark));
+    let zoom = s.effective_zoom(cx.system_text_scale());
+    cx.zoom(zoom);
+    let increased_contrast = crate::theme::effective_increased_contrast(cx.system_increased_contrast());
+    let i = Ink::resolve(s.effective_dark(system_dark), increased_contrast);
     cx.help_look(crate::ui::tooltip::look(&i, false));
     let (hover_in, hover_out) = (motion::out(motion::FAST), motion::out(motion::ROW));
     col().key("menubar-window-root").w(POPOVER_W).fill(Color::TRANSPARENT).hover_motion_within(hover_in, hover_out).child(popover(s, &i))
@@ -380,7 +383,7 @@ pub fn notification_card(i: &Ink, spec: NotificationCard<'_>) -> El {
         .child(header)
         .child(text(spec.subject).font(sans(size::SM, 500.0)).color(i.emphasis).truncate())
         .child(text(spec.body).font(sans(size::XS, 400.0).lh(17.0)).color(i.muted).wrap())
-        .child(text(spec.route).font(mono(size::XS)).color(i.icon).mt(2.0).truncate());
+        .child(text(spec.route).font(mono(size::XS)).color(i.muted).mt(2.0).truncate());
 
     let mut card = col()
         .key(spec.key)

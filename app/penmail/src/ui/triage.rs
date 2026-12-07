@@ -167,7 +167,7 @@ pub fn view(s: &AppState, i: &Ink) -> El {
                                 .gap(8.0)
                                 .center_y()
                                 .child(text(format!("{} / {} processed", t.processed, t.total)).font(mono(size::XS)).color(i.muted))
-                                .child(text("·").font(mono(size::XS)).color(i.border_strong))
+                                .child(text("·").font(mono(size::XS)).color(i.muted))
                                 .child(text(format!("{}%", t.percent())).font(mono(size::XS)).color(i.accent)),
                         ),
                 )
@@ -425,7 +425,7 @@ pub fn view(s: &AppState, i: &Ink) -> El {
                             .child(kbd_cap(i, "K", false, 20.0))
                             .child(text("previous").font(mono(size::XS)).color(i.muted)),
                     )
-                    .child(text("·").font(mono(size::XS)).color(i.border_strong))
+                    .child(text("·").font(mono(size::XS)).color(i.muted))
                     .child(
                         row()
                             .key("triage-keep-unread")

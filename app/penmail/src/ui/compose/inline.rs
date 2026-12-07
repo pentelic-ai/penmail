@@ -68,7 +68,7 @@ fn resting_quick_reply(s: &AppState, i: &Ink) -> El {
                     .child(text(format!("Reply to {first} as")).font(sans(size::SM, 400.0)).color(i.muted).truncate())
                     .child(text(it.account_email.clone()).font(mono(size::SM)).color(i.text).truncate()),
             )
-            .child(row().gap(6.0).center_y().child(kbd(i, &reply_k)).child(text("reply").font(mono(size::XS)).color(i.icon))),
+            .child(row().gap(6.0).center_y().child(kbd(i, &reply_k)).child(text("reply").font(mono(size::XS)).color(i.muted))),
         &s.keymap,
         format!("Reply to {first}"),
         Command::Reply,
@@ -256,7 +256,7 @@ fn expanded_inline(s: &AppState, i: &Ink, c: &Compose) -> El {
             text_input(&c.body, sans(size::BASE, 400.0).lh(23.0))
                 .key("compose-body")
                 .label("Reply body")
-                .placeholder(if is_forward { "Add a note..." } else { "Write a reply..." }, i.icon)
+                .placeholder(if is_forward { "Add a note..." } else { "Write a reply..." }, i.muted)
                 .caret_color(i.accent)
                 .color(i.emphasis)
                 .w_full()
@@ -460,7 +460,7 @@ fn expanded_inline(s: &AppState, i: &Ink, c: &Compose) -> El {
     }
 
     let status_txt = c.saved_label(s.now_secs());
-    let status_col = if c.error.is_some() { i.danger } else { i.icon };
+    let status_col = if c.error.is_some() { i.danger } else { i.muted };
     let send_label = if is_forward { "Send forward" } else { "Send" };
     footer = footer.child(el().grow(1.0).min_w(0.0)).child(
         row()

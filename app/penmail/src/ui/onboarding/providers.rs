@@ -79,7 +79,7 @@ fn picker(s: &AppState, i: &Ink) -> El {
         .gap(6.0)
         .center_y()
         .child(kbd(i, "1"))
-        .child(text("-").font(mono(size::XS)).color(i.icon))
+        .child(text("-").font(mono(size::XS)).color(i.muted))
         .child(kbd(i, "8"))
         .child(text("quick pick").font(mono(size::XS)).color(i.muted));
     col()

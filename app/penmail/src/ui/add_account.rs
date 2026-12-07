@@ -1126,7 +1126,7 @@ fn resend(s: &AppState, i: &Ink) -> El {
                             .single_line()
                             .key(format!("resend-new-addr-{d_idx}"))
                             .label("New Resend address")
-                            .placeholder(format!("team@{dom}"), i.icon)
+                            .placeholder(format!("team@{dom}"), i.muted)
                             .caret_color(i.accent)
                             .color(i.ink)
                             .grow(1.0)

@@ -1,7 +1,7 @@
 #!/bin/zsh
 # Penmail's CI gate. It runs on this Mac only: Penmail uses no hosted CI.
 #
-#   scripts/check.sh             # Rune pins, fmt, clippy -D warnings, tests
+#   scripts/check.sh             # Rune pins, contrast, fmt, clippy -D warnings, tests
 #   scripts/check.sh --release   # ... then scripts/bundle.sh (pass more bundle flags after it,
 #                                #     e.g. --release --dev --notarize --dist)
 #
@@ -67,6 +67,7 @@ run_step() {
 }
 
 run_step rune-pins 'git show HEAD:Cargo.toml >/dev/null && rev=$(grep -m1 -o "rev = \"[0-9a-f]*\"" Cargo.toml | cut -d\" -f2) && curl -fsSL "https://raw.githubusercontent.com/anomalyco/rune/$rev/Cargo.toml" -o "$OUT/rune-Cargo.toml" && python3 scripts/check_rune_pins.py --rune-manifest "$OUT/rune-Cargo.toml"'
+run_step contrast 'python3 scripts/check_contrast.py'
 run_step fmt 'cargo fmt --all --check'
 # Unset build-time release env vars for debug clippy/test so release bumps and local Google
 # credentials do not invalidate the debug cache (and tests exercise the no-Google-client build).

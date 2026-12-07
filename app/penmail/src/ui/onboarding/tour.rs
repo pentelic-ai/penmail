@@ -188,7 +188,7 @@ fn demo(i: &Ink, cmd: Command, key: String, play: bool) -> El {
                     .center_y()
                     .border_sides([0.0, 0.0, 0.0, 2.0], account_hue(1))
                     .child(icon(&icons::ARCHIVE, 12.0).color(i.icon))
-                    .child(text("Stripe · Payout sent").font(sans(size::SM, 400.0)).color(i.icon).grow(1.0))
+                    .child(text("Stripe · Payout sent").font(sans(size::SM, 400.0)).color(i.muted).grow(1.0))
                     .child(accent("archived")),
                 ARCHIVE_GO,
             ))

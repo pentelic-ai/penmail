@@ -18,10 +18,10 @@ use crate::theme::{Ink, account_hue, mono, sans, size};
 use crate::ui::parts::{self, TagTone, account_dot, chip, kbd, label};
 use crate::ui::tooltip;
 
+use super::ROW_H;
 use super::briefing;
 use super::row::{arriving_row, header_height_for, local_offset_secs, msg_row, now, row_height_for, total_row_height};
 use super::status::coverage_bar;
-use super::{LIST_W, ROW_H};
 
 pub(crate) fn list_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if tx.text_focused() {
@@ -113,10 +113,26 @@ pub(crate) fn list_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 focus_idx(s, tx, Some(n));
             }
         }
-        #[cfg(target_os = "macos")]
-        Key::Tab if !ev.mods.shift && pm_render::reader::focus() => {
-            s.reader_focused = true;
-            tx.blur();
+        Key::Tab if plain && !ev.mods.shift => {
+            #[cfg(target_os = "macos")]
+            if pm_render::reader::focus() {
+                s.reader_focused = true;
+                tx.blur();
+                return true;
+            }
+            if s.reader.html_preview.is_some() {
+                tx.focus("html-email-canvas", true);
+                return true;
+            }
+            if s.body.text.is_some() {
+                tx.focus("reader-text", true);
+                return true;
+            }
+            if s.body.html.is_some() {
+                tx.focus("reader-slot", true);
+                return true;
+            }
+            return false;
         }
         _ => return false,
     }
@@ -219,18 +235,18 @@ fn account_filter_row(s: &AppState, i: &Ink) -> El {
         } else {
             "one mailbox"
         };
-        text(txt).font(mono(size::XS)).color(i.icon)
+        text(txt).font(mono(size::XS)).color(i.muted)
     };
 
     row()
         .w_full()
         .mt(10.0)
         .pb(if filtering { 10.0 } else { 0.0 })
-        .gap(if filtering { 6.0 } else { 10.0 })
+        .gaps(6.0, 10.0)
+        .justify_between()
         .center_y()
-        .child(label("From", i.muted))
-        .child(dots)
-        .child(el().grow(1.0))
+        .flex_wrap()
+        .child(row().gap(if filtering { 6.0 } else { 10.0 }).center_y().child(label("From", i.muted)).child(dots))
         .child(right)
 }
 
@@ -741,7 +757,7 @@ fn scheduled_drafts_list(s: &AppState, i: &Ink) -> El {
                                 .mt(4.0)
                                 .gap(6.0)
                                 .center_y()
-                                .child(text(format!("from {}", d.from.email)).font(mono(size::XS)).color(i.icon).grow(1.0).truncate())
+                                .child(text(format!("from {}", d.from.email)).font(mono(size::XS)).color(i.muted).grow(1.0).truncate())
                                 .child(parts::tag(i, &when, TagTone::Accent, true, false)),
                         ),
                 ),
@@ -751,7 +767,7 @@ fn scheduled_drafts_list(s: &AppState, i: &Ink) -> El {
 }
 
 /// Follow-ups smart view list (Plus, lead decision 6).
-fn follow_ups_view(s: &AppState, i: &Ink) -> El {
+fn follow_ups_view(s: &AppState, i: &Ink, list_w: f32) -> El {
     let now_ts = now(s);
     let n_due = s.inbox.follow_ups.iter().filter(|f| f.triggered || f.remind_at <= now_ts).count();
     let n_all = s.inbox.follow_ups.len();
@@ -874,7 +890,7 @@ fn follow_ups_view(s: &AppState, i: &Ink) -> El {
                                     .mt(4.0)
                                     .gap(6.0)
                                     .center_y()
-                                    .child(text(format!("↗ {email}")).font(mono(size::XS)).color(i.icon).grow(1.0).truncate())
+                                    .child(text(format!("↗ {email}")).font(mono(size::XS)).color(i.muted).grow(1.0).truncate())
                                     .child(parts::tag(i, &pill, if due { TagTone::Accent } else { TagTone::Warning }, true, false)),
                             ),
                     ),
@@ -885,7 +901,7 @@ fn follow_ups_view(s: &AppState, i: &Ink) -> El {
 
     col()
         .key("list")
-        .w(LIST_W)
+        .w(list_w)
         .h_full()
         .min_h(0.0)
         .fill(i.surface)
@@ -1022,19 +1038,19 @@ fn account_header(s: &AppState, i: &Ink, acct_id: &pm_core::AccountId) -> El {
                 .center_y()
                 .justify_between()
                 .child(text(acct.email.clone()).font(mono(size::XS)).color(i.muted).truncate())
-                .child(text(format!("⌘{slot}")).font(mono(size::XS)).color(i.icon)),
+                .child(text(format!("⌘{slot}")).font(mono(size::XS)).color(i.muted)),
         )
 }
 
-pub(super) fn list(s: &AppState, i: &Ink) -> El {
+pub(super) fn list(s: &AppState, i: &Ink, list_w: f32) -> El {
     if let Folder::Search(q) = &s.folder {
-        return search_list(s, i, q);
+        return search_list(s, i, q, list_w);
     }
     if s.folder == Folder::SmartView(SmartView::FollowUps) {
-        return follow_ups_view(s, i);
+        return follow_ups_view(s, i, list_w);
     }
     if s.folder == Folder::Outbox {
-        return outbox_list(s, i);
+        return outbox_list(s, i, list_w);
     }
     let vis = s.visible();
     let vis_len = vis.len();
@@ -1184,8 +1200,10 @@ pub(super) fn list(s: &AppState, i: &Ink) -> El {
                     )
             } else {
                 row()
+                    .w_full()
                     .mt(if briefing_visible { 8.0 } else { 10.0 })
-                    .gap(6.0)
+                    .gaps(6.0, 6.0)
+                    .flex_wrap()
                     .child(chip(i, "All", None, false, all_selected).key("chip-all").help("Show all messages in this view").on_press(
                         |s: &mut AppState| {
                             s.unread_only = false;
@@ -1232,10 +1250,11 @@ pub(super) fn list(s: &AppState, i: &Ink) -> El {
                 .child(
                     row()
                         .w_full()
-                        .gap(10.0)
+                        .gaps(2.0, 10.0)
                         .justify_between()
                         .items_end()
-                        .child(text(s.folder_title()).font(mono(size::XL).tracking(-0.4)).color(i.ink).truncate())
+                        .flex_wrap()
+                        .child(text(s.folder_title()).font(mono(size::XL).tracking(-0.4)).color(i.ink).shrink_by(0.0))
                         .child(title_right),
                 )
                 .child(chips);
@@ -1274,7 +1293,7 @@ pub(super) fn list(s: &AppState, i: &Ink) -> El {
 
     let mut pane = col()
         .key("list")
-        .w(LIST_W)
+        .w(list_w)
         .h_full()
         .min_h(0.0)
         .fill(i.surface)
@@ -1291,10 +1310,10 @@ pub(super) fn list(s: &AppState, i: &Ink) -> El {
                 parts::progress_indeterminate(i, "sync-list-prog", 0.0, i.accent, parts::ProgressSize::Xs).key("list-coverage")
             }
         } else {
-            match crate::ui::skeleton::check_all_drawer(s, i, LIST_W) {
+            match crate::ui::skeleton::check_all_drawer(s, i, list_w) {
                 // F (`states-06`): ⌘R's "Checking N accounts…" drawer takes the coverage bar's place.
                 Some(drawer) => col().key("list-coverage").w_full().child(drawer),
-                None => match coverage_bar(s, i) {
+                None => match coverage_bar(s, i, list_w) {
                     Some(bar) => col().key("list-coverage").w_full().child(bar),
                     None => el().key("list-coverage"),
                 },
@@ -1398,7 +1417,7 @@ fn message_rows(s: &AppState, i: &Ink, vis: Vec<usize>, label: &str) -> El {
 
 /// The list in search mode, after "Command · 03 Search": the operators as chips, the count,
 /// and the matches (scoped to `account_filter` when active).
-fn search_list(s: &AppState, i: &Ink, q: &str) -> El {
+fn search_list(s: &AppState, i: &Ink, q: &str, list_w: f32) -> El {
     if s.items.is_empty() {
         return crate::ui::search::no_results_list(s, i, q);
     }
@@ -1456,7 +1475,7 @@ fn search_list(s: &AppState, i: &Ink, q: &str) -> El {
     };
     let mut pane = col()
         .key("list")
-        .w(LIST_W)
+        .w(list_w)
         .h_full()
         .min_h(0.0)
         .fill(i.surface)
@@ -1585,7 +1604,7 @@ fn empty_list(s: &AppState, i: &Ink) -> El {
     c
 }
 
-fn outbox_list(s: &AppState, i: &Ink) -> El {
+fn outbox_list(s: &AppState, i: &Ink, list_w: f32) -> El {
     let n = s.sys.outbox.len();
     let status_txt = if !s.sys.network_online {
         format!("{n} queued · offline")
@@ -1604,7 +1623,7 @@ fn outbox_list(s: &AppState, i: &Ink) -> El {
     );
     let mut pane = col()
         .key("list")
-        .w(LIST_W)
+        .w(list_w)
         .h_full()
         .min_h(0.0)
         .fill(i.surface)
@@ -1697,7 +1716,7 @@ fn outbox_list(s: &AppState, i: &Ink) -> El {
                 .mt(3.0)
                 .gap(6.0)
                 .center_y()
-                .child(text(format!("as {}", d.from.email)).font(mono(size::XS)).color(i.icon).truncate())
+                .child(text(format!("as {}", d.from.email)).font(mono(size::XS)).color(i.muted).truncate())
                 .child(badge),
         );
         let r = row()

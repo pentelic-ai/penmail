@@ -180,7 +180,7 @@ fn render_group_header(s: &AppState, i: &Ink, vis: &[usize], vis_pos: usize, gro
                 .border_sides([0.0, 0.0, 1.0, 0.0], i.border)
                 .child(account_dot(color, 6.0))
                 .child(text(email).font(mono(size::XS)).color(i.emphasis).truncate())
-                .child(text(format!("· {provider}")).font(mono(size::XS)).color(i.icon).grow(1.0).truncate())
+                .child(text(format!("· {provider}")).font(mono(size::XS)).color(i.muted).grow(1.0).truncate())
                 .child(text(count.to_string()).font(mono(size::XS)).color(i.muted))
         }
         RowGroup::SnoozeDate(title) => {
@@ -216,7 +216,7 @@ fn render_group_header(s: &AppState, i: &Ink, vis: &[usize], vis_pos: usize, gro
             } else if vis_pos == 0 && s.folder == Folder::AllInboxes && s.inbox.show_briefing && !s.inbox.briefing_dismissed {
                 let total = s.unread.max(vis.len() as u32);
                 let shown = vis.len().min(4);
-                r = r.child(label(format!("{shown} shown of {total}"), i.icon));
+                r = r.child(label(format!("{shown} shown of {total}"), i.muted));
             }
             r
         }
@@ -368,6 +368,7 @@ fn bulk_row(s: &AppState, i: &Ink, vis: &[usize], vis_pos: usize, idx: usize) ->
         .key(format!("chk-{}", m.id))
         .role("checkbox")
         .label(format!("Select {from}"))
+        .checked(checked)
         .focusable(true)
         .size(14.0, 14.0)
         .mt(3.0)
@@ -403,7 +404,7 @@ fn bulk_row(s: &AppState, i: &Ink, vis: &[usize], vis_pos: usize, idx: usize) ->
         .gap(6.0)
         .mt(3.0)
         .center_y()
-        .child(text(format!("→ {}", it.account_email)).font(mono(size::XS)).color(i.icon).truncate());
+        .child(text(format!("→ {}", it.account_email)).font(mono(size::XS)).color(i.muted).truncate());
 
     let mut body = col()
         .grow(1.0)
@@ -520,7 +521,7 @@ fn standard_row(s: &AppState, i: &Ink, vis_pos: usize, idx: usize) -> El {
             .child(dots)
             .child(text(format!("Merged across {} mailboxes", conv.accounts.len())).font(mono(size::XS)).color(i.muted).truncate());
     } else {
-        meta = meta.child(text(format!("→ {}", it.account_email)).font(mono(size::XS)).color(i.icon).grow(1.0).truncate());
+        meta = meta.child(text(format!("→ {}", it.account_email)).font(mono(size::XS)).color(i.muted).grow(1.0).truncate());
         // Package F (`states-03`): amber queued/retrying tag whenever the outbox holds a draft for this thread.
         if let Some(qd) = s.sys.queued_reply_for(&m.id) {
             let lbl = if crate::system::SystemState::is_draft_retrying(qd) { "retrying" } else { "queued" };

@@ -176,6 +176,7 @@ thread_local! {
     static LAST_FRAMES: Cell<Option<ViewFrames>> = const { Cell::new(None) };
     static HIDDEN: Cell<bool> = const { Cell::new(false) };
     static THEME: Cell<crate::Theme> = const { Cell::new(crate::Theme::Dark) };
+    static ZOOM: Cell<f32> = const { Cell::new(1.0) };
     static ON_EXIT: RefCell<ExitHook> = const { RefCell::new(None) };
     static ON_CONTEXT: RefCell<ContextMenuHook> = const { RefCell::new(None) };
     static ON_HEIGHT: RefCell<ContentHeightHook> = const { RefCell::new(None) };
@@ -656,11 +657,15 @@ pub fn attach(ns_view: *mut std::ffi::c_void) {
             let this = Delegate::alloc(mtm).set_ivars(DelegateIvars::default());
             msg_send![super(this), init]
         };
+        let a11y_label = NSString::from_str("Message body");
+        let _: () = msg_send![&*clip, setAccessibilityLabel: &*a11y_label];
+        let _: () = msg_send![&*web, setAccessibilityLabel: &*a11y_label];
         web.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         web.setUIDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         web.setInspectable(cfg!(debug_assertions));
         web.setHidden(true);
         apply_theme(&web, THEME.with(Cell::get));
+        apply_zoom(&web, ZOOM.with(Cell::get));
         clip.addSubview(&web);
         parent.addSubview(&clip);
         (clip, web, delegate)
@@ -872,6 +877,32 @@ fn apply_visibility(r: &Reader) {
     }
     r.clip.setHidden(hidden);
     r.web.setHidden(hidden);
+}
+
+/// Sets the WKWebView page zoom (`0.9..=1.5`) so HTML mail scales in lockstep with Penmail's UI
+/// text size setting (`⌘+` / `⌘−` / `⌘0`).
+pub fn set_zoom(zoom: f32) {
+    let clamped = if zoom.is_finite() { zoom.clamp(0.5, 3.0) } else { 1.0 };
+    let prev = ZOOM.with(Cell::get);
+    if (prev - clamped).abs() < 1e-4 {
+        return;
+    }
+    ZOOM.with(|z| z.set(clamped));
+    READER.with(|r| {
+        if let Some(r) = r.borrow().as_ref() {
+            apply_zoom(&r.web, clamped);
+        }
+    });
+}
+
+fn apply_zoom(web: &WKWebView, zoom: f32) {
+    // SAFETY: `WKWebView.pageZoom` (macOS 11+) setter called on the main thread.
+    unsafe {
+        let responds: bool = msg_send![web, respondsToSelector: sel!(setPageZoom:)];
+        if responds {
+            let _: () = msg_send![web, setPageZoom: f64::from(zoom)];
+        }
+    }
 }
 
 /// Moves the reader to `slot` (`[x, y, w, h]` in window points, top-left origin) clipped to
