@@ -49,7 +49,7 @@ fn on_window_focus(s: &mut AppState, focused: bool, tx: &mut Tx) {
     let now = tx.clock();
     let grace = std::time::Duration::from_secs_f64(crate::state::OAUTH_FOCUS_GRACE_SECS);
     if s.add.form
-        && s.add.choice == ProviderChoice::Microsoft
+        && matches!(s.add.choice, ProviderChoice::Microsoft | ProviderChoice::Gmail)
         && s.add.busy
         && !s.add.oauth_received
         && !s.add.oauth_abandoned
@@ -59,7 +59,7 @@ fn on_window_focus(s: &mut AppState, focused: bool, tx: &mut Tx) {
         tx.wake_after_key(rune::WakeKey::new(44), grace);
     }
     if let Some(r) = s.sys.reauth.as_mut()
-        && r.account.provider == pm_core::ProviderKind::Graph
+        && r.is_oauth_provider()
         && r.busy
         && !r.oauth_received
         && !r.oauth_abandoned
@@ -184,12 +184,12 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             root = root.child(reader_overflow_menu(s, &i));
         }
         root = root.children(onboarding::first_inbox::coach(s, cx, &i));
-        if s.sys.reauth.is_some() {
-            root = root.children(banners::reauth_sheet(s, &i));
-        }
         if s.sys.cert_inspect.is_some() {
             root = root.children(banners::cert_inspect_sheet(s, &i));
         }
+    }
+    if s.phase == Phase::Inbox && s.sys.board.is_none() && !s.vault.needs_screen() && !s.onboarding.screen() && s.sys.reauth.is_some() {
+        root = root.children(banners::reauth_sheet(s, &i));
     }
     if s.phase == Phase::Inbox
         && s.sys.board.is_none()

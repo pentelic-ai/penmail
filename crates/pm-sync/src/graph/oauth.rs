@@ -11,39 +11,15 @@
 //! - The refresh token goes to the Keychain (device scope) under the account's credential
 //!   service; access tokens live in memory only and are refreshed a minute before expiry.
 
-use std::future::Future;
-use std::sync::Mutex;
-use std::time::Duration;
-
 use serde::Deserialize;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zeroize::Zeroizing;
 
+pub use crate::oauth_loopback::{Loopback, OAUTH_TIMEOUT, RedirectOutcome, TokenSource, WaitOutcome, loopback_html};
 use crate::{Error, Result};
 
 pub const CLIENT_ID: &str = "9e2676ab-23b1-4a89-a324-cacd2295ec93";
 pub const AUTHORITY: &str = "https://login.microsoftonline.com/common";
 pub const SCOPES: &str = "offline_access User.Read Mail.ReadWrite Mail.Send MailboxSettings.ReadWrite";
-/// Hard timeout for waiting on the browser redirect.
-pub const OAUTH_TIMEOUT: Duration = Duration::from_secs(300);
-
-/// Result of validating a Microsoft OAuth redirect query string.
-#[derive(Debug, PartialEq, Eq)]
-pub enum RedirectOutcome {
-    /// Authorization code ready to exchange for tokens.
-    Code(Zeroizing<String>),
-    /// The user cancelled or declined consent on Microsoft's sign-in page.
-    Cancelled(String),
-}
-
-/// Result of waiting on the local loopback listener.
-#[derive(Debug, PartialEq, Eq)]
-pub enum WaitOutcome {
-    /// Browser redirected back with this query string.
-    Redirect(String),
-    /// Cancelled locally before a redirect arrived.
-    Cancelled,
-}
 
 /// One sign-in attempt.
 pub struct Attempt {
@@ -132,75 +108,6 @@ impl Attempt {
     }
 }
 
-/// A one-shot HTTP listener on 127.0.0.1 for the redirect (RFC 8252 §7.3).
-#[derive(Debug)]
-pub struct Loopback {
-    listener: tokio::net::TcpListener,
-    pub redirect_uri: String,
-}
-
-impl Loopback {
-    pub async fn bind() -> Result<Self> {
-        let listener =
-            tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.map_err(|source| Error::Connect { host: "127.0.0.1".into(), source })?;
-        let port = listener.local_addr().map_err(|source| Error::Connect { host: "127.0.0.1".into(), source })?.port();
-        // Entra matches `http://localhost` with any port for public clients.
-        Ok(Self { listener, redirect_uri: format!("http://localhost:{port}") })
-    }
-
-    /// Waits for the browser's redirect and answers it with a short page. Returns the query.
-    pub async fn wait(self, timeout: Duration) -> Result<String> {
-        match self.wait_cancellable(timeout, std::future::pending()).await? {
-            WaitOutcome::Redirect(q) => Ok(q),
-            WaitOutcome::Cancelled => Err(Error::Other("Microsoft sign-in cancelled".into())),
-        }
-    }
-
-    /// Waits for the browser's redirect until `timeout` or `cancel` resolves. Dropping `self`
-    /// closes the loopback socket immediately and frees the port.
-    pub async fn wait_cancellable<F: Future<Output = ()>>(self, timeout: Duration, cancel: F) -> Result<WaitOutcome> {
-        let fut = async {
-            loop {
-                let (mut sock, _) = self.listener.accept().await.map_err(|e| Error::Other(e.to_string()))?;
-                let mut buf = vec![0u8; 8192];
-                let n = sock.read(&mut buf).await.map_err(|e| Error::Other(e.to_string()))?;
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/").to_owned();
-                let Some(query) = path.split_once('?').map(|(_, q)| q.to_owned()) else {
-                    // favicon and friends
-                    let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-                    continue;
-                };
-                let is_error = url::form_urlencoded::parse(query.as_bytes()).any(|(k, _)| k == "error");
-                let body = loopback_html(is_error);
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = sock.write_all(resp.as_bytes()).await;
-                return Ok(WaitOutcome::Redirect(query));
-            }
-        };
-        tokio::select! {
-            biased;
-            () = cancel => Ok(WaitOutcome::Cancelled),
-            res = tokio::time::timeout(timeout, fut) => {
-                res.map_err(|_| Error::Timeout("Microsoft sign-in".into()))?
-            }
-        }
-    }
-}
-
-/// Self-contained loopback confirmation page in Penmail's house style (dark and light neutral
-/// scales, square corners, 1 px hairlines, monospace eyebrow/heading, system sans body).
-fn loopback_html(is_error: bool) -> &'static str {
-    if is_error {
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"color-scheme\" content=\"dark light\"><title>Penmail · Sign-in cancelled</title><style>:root{--bg:#0C0C0C;--surface:#161616;--border:#2E2E2E;--ink:#FAFAFA;--text:#AEAEAE;--muted:#8F8F8F;--dot:#8F8F8F}@media(prefers-color-scheme:light){:root{--bg:#FBFBFB;--surface:#FFFFFF;--border:#E0E0E0;--ink:#161616;--text:#5C5C5C;--muted:#6B6B6B;--dot:#888888}}*{box-sizing:border-box;margin:0}html,body{height:100%}body{background:var(--bg);color:var(--text);font:400 14px/1.55 -apple-system,BlinkMacSystemFont,\"Inter\",sans-serif;display:grid;place-items:center;padding:24px;-webkit-font-smoothing:antialiased}.card{width:100%;max-width:440px;background:var(--surface);border:1px solid var(--border);border-radius:0;padding:24px 28px}.meta{display:flex;align-items:center;gap:8px;font:500 11px/1 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}.dot{width:6px;height:6px;border-radius:999px;background:var(--dot);flex:none}h1{margin-top:16px;font:400 18px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:-.02em;color:var(--ink)}p{margin-top:8px;color:var(--text)}</style></head><body><main class=\"card\"><div class=\"meta\"><span class=\"dot\"></span><span>Penmail · Microsoft 365</span></div><h1>Sign-in cancelled</h1><p>Sign-in cancelled. You can close this tab.</p></main></body></html>"
-    } else {
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"color-scheme\" content=\"dark light\"><title>Penmail · Signed in</title><style>:root{--bg:#0C0C0C;--surface:#161616;--border:#2E2E2E;--ink:#FAFAFA;--text:#AEAEAE;--muted:#8F8F8F;--dot:#4FB477}@media(prefers-color-scheme:light){:root{--bg:#FBFBFB;--surface:#FFFFFF;--border:#E0E0E0;--ink:#161616;--text:#5C5C5C;--muted:#6B6B6B;--dot:#1F8A4C}}*{box-sizing:border-box;margin:0}html,body{height:100%}body{background:var(--bg);color:var(--text);font:400 14px/1.55 -apple-system,BlinkMacSystemFont,\"Inter\",sans-serif;display:grid;place-items:center;padding:24px;-webkit-font-smoothing:antialiased}.card{width:100%;max-width:440px;background:var(--surface);border:1px solid var(--border);border-radius:0;padding:24px 28px}.meta{display:flex;align-items:center;gap:8px;font:500 11px/1 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}.dot{width:6px;height:6px;border-radius:999px;background:var(--dot);flex:none}h1{margin-top:16px;font:400 18px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:-.02em;color:var(--ink)}p{margin-top:8px;color:var(--text)}</style></head><body><main class=\"card\"><div class=\"meta\"><span class=\"dot\"></span><span>Penmail · Microsoft 365</span></div><h1>Signed in to Microsoft</h1><p>Signed in to Microsoft. You can close this tab and go back to Penmail.</p></main></body></html>"
-    }
-}
-
 #[derive(Deserialize)]
 struct TokenResponse {
     #[serde(default)]
@@ -280,53 +187,13 @@ pub fn token_url() -> String {
     format!("{AUTHORITY}/oauth2/v2.0/token")
 }
 
-/// Access tokens for one account, refreshed from the Keychain's refresh token. Rotated refresh
-/// tokens are written back.
-pub struct TokenSource {
-    http: reqwest::Client,
-    token_url: String,
-    secrets: pm_crypto::keychain::Shared,
-    service: String,
-    account: String,
-    cached: Mutex<Option<(Zeroizing<String>, i64)>>,
-}
-
-impl std::fmt::Debug for TokenSource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TokenSource").field("service", &self.service).finish_non_exhaustive()
-    }
-}
-
-impl TokenSource {
-    pub fn new(http: reqwest::Client, token_url: String, secrets: pm_crypto::keychain::Shared, service: String, account: String) -> Self {
-        Self { http, token_url, secrets, service, account, cached: Mutex::new(None) }
-    }
-
-    /// A valid access token, refreshing when it's within a minute of expiry (or `force`).
-    pub async fn access(&self, force: bool) -> Result<Zeroizing<String>> {
-        if !force
-            && let Ok(c) = self.cached.lock()
-            && let Some((tok, exp)) = c.as_ref()
-            && *exp - 60 > now()
-        {
-            return Ok(tok.clone());
-        }
-        let stored = self.secrets.get(&self.service, &self.account, pm_crypto::keychain::Scope::Device)?.ok_or(Error::NoCredentials)?;
-        let rt = String::from_utf8(stored.to_vec()).map_err(|_| Error::NoCredentials)?;
-        let t = refresh(&self.http, &self.token_url, &rt).await?;
-        if let Some(new_rt) = &t.refresh {
-            self.secrets.set(&self.service, &self.account, new_rt.as_bytes(), pm_crypto::keychain::Scope::Device)?;
-        }
-        if let Ok(mut c) = self.cached.lock() {
-            *c = Some((t.access.clone(), t.expires_at));
-        }
-        Ok(t.access)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     use super::*;
 
     #[test]

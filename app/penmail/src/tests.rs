@@ -6422,3 +6422,203 @@ fn bulk_select_tooltips_labels_palette_and_shortcuts_follow_keymap() {
     assert_eq!(desel_all.title, crate::keys::Command::DeselectAll.label());
     assert_eq!(desel_all.keys, "⌘⇧A");
 }
+
+#[test]
+fn gmail_reauth_cancel_restart_esc_consent_and_abandonment() {
+    let mut ui = rt(|s| {
+        crate::system::scene_reauth_gmail(s);
+        s.sample = false;
+    });
+    let cb = rune::clipboard::memory();
+    ui.use_clipboard(&cb);
+
+    // First attempt: login_hint set, 127.0.0.1 redirect, NO prompt=consent.
+    click(&mut ui, "reauth-submit");
+    let seq1 = ui.state.sys.reauth.as_ref().unwrap().oauth_seq;
+    let url1 = ui.state.sys.reauth.as_ref().unwrap().oauth_url.clone().unwrap();
+    assert!(seq1 > 0);
+    let q1: std::collections::HashMap<_, _> = url::Url::parse(&url1).unwrap().query_pairs().into_owned().collect();
+    assert_eq!(q1.get("redirect_uri").map(String::as_str), Some("http://127.0.0.1:53682"));
+    assert_eq!(q1.get("login_hint").map(String::as_str), Some("alex@northwind.example"));
+    assert!(!q1.contains_key("prompt"));
+    assert!(ui.find("reauth-cancel-oauth").is_some());
+    assert!(ui.find("reauth-open-again").is_some());
+    assert!(ui.find("reauth-copy-url").is_some());
+
+    // Focus return reveals abandonment prompt after 2 s grace.
+    ui.window_focus(false);
+    ui.frame(0.1);
+    ui.window_focus(true);
+    ui.frame(0.1);
+    ui.frame(2.1);
+    assert!(ui.find("reauth-abandoned").is_some());
+    assert!(find_text(&ui, "Still signing in? If you closed the browser, cancel or open Google again."));
+
+    // Restart produces a fresh URL and seq; Copy copies it.
+    click(&mut ui, "reauth-open-again");
+    let seq2 = ui.state.sys.reauth.as_ref().unwrap().oauth_seq;
+    let url2 = ui.state.sys.reauth.as_ref().unwrap().oauth_url.clone().unwrap();
+    assert!(seq2 > seq1);
+    assert_ne!(url2, url1);
+    click(&mut ui, "reauth-copy-url");
+    assert_eq!(cb.text().as_deref().map(String::as_str), Some(url2.as_str()));
+
+    // No refresh_token -> consent needed ("Continue") -> restarts with prompt=consent.
+    ui.update(|s, _| {
+        assert!(s.reauth_consent_needed_for_seq(seq2, "Google needs you to approve Penmail again".into(), "Continue", false));
+    });
+    ui.frame(1.0 / 60.0);
+    assert!(!ui.state.sys.reauth.as_ref().unwrap().busy);
+    assert!(ui.find("reauth-consent-needed").is_some());
+    assert!(find_text(&ui, "Google needs you to approve Penmail again"));
+    assert!(find_text(&ui, "Continue"));
+
+    click(&mut ui, "reauth-submit");
+    let seq3 = ui.state.sys.reauth.as_ref().unwrap().oauth_seq;
+    let url3 = ui.state.sys.reauth.as_ref().unwrap().oauth_url.clone().unwrap();
+    let q3: std::collections::HashMap<_, _> = url::Url::parse(&url3).unwrap().query_pairs().into_owned().collect();
+    assert_eq!(q3.get("prompt").map(String::as_str), Some("consent"));
+
+    // Browser cancel -> calm idle note for Google.
+    ui.update(|s, _| {
+        assert!(s.finish_reauth_browser_cancelled(seq3));
+    });
+    ui.frame(1.0 / 60.0);
+    let r = ui.state.sys.reauth.as_ref().unwrap();
+    assert!(!r.busy);
+    assert!(r.error.is_none());
+    assert_eq!(r.note.as_deref(), Some("You cancelled in Google."));
+    assert!(ui.find("reauth-note").is_some());
+
+    // Start again, then Esc cancels to idle, second Esc closes sheet.
+    click(&mut ui, "reauth-submit");
+    assert!(ui.state.sys.reauth.as_ref().unwrap().busy);
+    press(&mut ui, Key::Escape);
+    assert!(ui.state.sys.reauth.is_some());
+    assert!(!ui.state.sys.reauth.as_ref().unwrap().busy);
+    press(&mut ui, Key::Escape);
+    assert!(ui.state.sys.reauth.is_none());
+}
+
+#[test]
+fn gmail_add_form_consent_escalation_and_abandonment() {
+    let mut ui = rt(|s| {
+        crate::sample::inbox(s);
+        s.open_add_account();
+        s.add.choice = ProviderChoice::Gmail;
+        s.add.form = true;
+        s.add.email = rune::TextEdit::new("alex@northwind.example");
+        s.sample = false;
+    });
+
+    click(&mut ui, "connect");
+    let seq1 = ui.state.add.oauth_seq;
+    let url1 = ui.state.add.oauth_url.clone().unwrap();
+    let q1: std::collections::HashMap<_, _> = url::Url::parse(&url1).unwrap().query_pairs().into_owned().collect();
+    assert_eq!(q1.get("scope").map(String::as_str), Some(pm_sync::gmail::oauth::SCOPES));
+    assert!(!q1.contains_key("prompt"));
+
+    // Missing gmail.modify -> error-styled consent prompt ("Try again") -> prompt=consent.
+    ui.update(|s, _| {
+        assert!(s.add.need_oauth_consent(seq1, "Penmail needs permission to read, organise and send your Gmail".into(), "Try again", true));
+    });
+    ui.frame(1.0 / 60.0);
+    assert!(ui.find("oauth-consent-needed").is_some());
+    assert!(find_text(&ui, "Penmail needs permission to read, organise and send your Gmail"));
+    assert!(find_text(&ui, "Try again"));
+
+    click(&mut ui, "connect");
+    let url2 = ui.state.add.oauth_url.clone().unwrap();
+    let q2: std::collections::HashMap<_, _> = url::Url::parse(&url2).unwrap().query_pairs().into_owned().collect();
+    assert_eq!(q2.get("prompt").map(String::as_str), Some("consent"));
+
+    // Focus return shows Google abandonment prompt after 2 s grace.
+    ui.window_focus(false);
+    ui.frame(0.1);
+    ui.window_focus(true);
+    ui.frame(0.1);
+    ui.frame(2.1);
+    assert!(ui.state.add.oauth_abandoned);
+    assert!(find_text(&ui, "Still signing in? If you closed the browser, cancel or open Google again."));
+}
+
+#[test]
+fn gmail_remove_account_sheet_has_revoke_checkbox_off_by_default_and_permissions_link() {
+    let mut ui = rt(|s| {
+        crate::sample::settings(s, crate::settings::Section::Accounts);
+        let gmail_id = pm_core::AccountId::new("g-rem-1");
+        s.accounts.insert(
+            0,
+            pm_core::Account {
+                id: gmail_id.clone(),
+                provider: pm_core::ProviderKind::Gmail,
+                email: "alex@northwind.example".into(),
+                display_name: None,
+                color: 0,
+                imap: None,
+                aliases: vec![],
+            },
+        );
+        if let Some(st) = &mut s.settings {
+            st.confirm_remove_account = Some(gmail_id);
+        }
+    });
+    settle(&mut ui);
+    assert!(ui.find("remove-acct-revoke-google").is_some());
+    assert!(ui.find("remove-acct-google-permissions").is_some());
+    assert!(!ui.state.settings.as_ref().unwrap().confirm_remove_revoke_google, "checkbox starts off");
+    assert!(find_text(&ui, "Also remove Penmail's access in your Google Account (your other Macs will need to reconnect)"));
+
+    // Ticking turns it on; Esc closes and resets it to off.
+    click(&mut ui, "remove-acct-revoke-google");
+    assert!(ui.state.settings.as_ref().unwrap().confirm_remove_revoke_google);
+    press(&mut ui, Key::Escape);
+    assert!(ui.state.settings.as_ref().unwrap().confirm_remove_account.is_none());
+    assert!(!ui.state.settings.as_ref().unwrap().confirm_remove_revoke_google);
+
+    // Non-Gmail accounts do not show the Google revoke checkbox.
+    let non_gmail_id = ui.state.accounts[1].id.clone();
+    ui.update(|s, _| {
+        if let Some(st) = &mut s.settings {
+            st.confirm_remove_account = Some(non_gmail_id);
+        }
+    });
+    ui.frame(1.0 / 60.0);
+    assert!(ui.find("remove-acct-revoke-google").is_none());
+}
+
+#[test]
+fn gmail_rules_missing_filter_scope_banner_reauthorises_with_consent() {
+    let mut ui = rt(|s| {
+        crate::sample::settings(s, crate::settings::Section::Rules);
+        s.sample = false;
+        let gmail_id = pm_core::AccountId::new("g-rules-1");
+        s.accounts.insert(
+            0,
+            pm_core::Account {
+                id: gmail_id.clone(),
+                provider: pm_core::ProviderKind::Gmail,
+                email: "alex@northwind.example".into(),
+                display_name: None,
+                color: 0,
+                imap: None,
+                aliases: vec![],
+            },
+        );
+        if let Some(st) = &mut s.settings {
+            st.loaded.gmail_rules_needs_scope = vec![gmail_id];
+        }
+    });
+    settle(&mut ui);
+    assert!(find_text(&ui, "Allow Penmail to manage Gmail filters to run rules 24/7"));
+    click(&mut ui, "gmail-rules-scope-allow-g-rules-1");
+
+    let reauth = ui.state.sys.reauth.as_ref().expect("reauth sheet opened over Settings -> Rules");
+    assert!(reauth.busy);
+    assert!(reauth.oauth_consent);
+    let url = reauth.oauth_url.as_ref().expect("authorize URL populated");
+    let q: std::collections::HashMap<_, _> = url::Url::parse(url).unwrap().query_pairs().into_owned().collect();
+    assert_eq!(q.get("prompt").map(String::as_str), Some("consent"));
+    assert_eq!(q.get("login_hint").map(String::as_str), Some("alex@northwind.example"));
+    assert!(ui.find("reauth-sheet").is_some(), "reauth sheet renders over Settings -> Rules");
+}

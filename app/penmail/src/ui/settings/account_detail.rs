@@ -757,6 +757,7 @@ pub(super) fn account_detail(s: &AppState, i: &Ink) -> El {
         button(i, "detail-remove-account", "Remove account", None, Tone::Danger, Size::Sm).on_press(move |s: &mut AppState| {
             if let Some(st) = &mut s.settings {
                 st.confirm_remove_account = Some(remove_id.clone());
+                st.confirm_remove_revoke_google = false;
             }
         }),
         8.0,

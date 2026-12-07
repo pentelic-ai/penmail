@@ -664,6 +664,7 @@ fn scenes() -> &'static [Scene] {
         ("compose-06", system::scene_compose_06),
         ("outbox", system::scene_outbox),
         ("reauth-microsoft", system::scene_reauth_microsoft),
+        ("reauth-gmail", system::scene_reauth_gmail),
         ("reauth-imap", system::scene_reauth_imap),
         ("reauth-resend", system::scene_reauth_resend),
         ("check-all", system::scene_check_all),

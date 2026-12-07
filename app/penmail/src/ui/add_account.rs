@@ -144,7 +144,7 @@ pub fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     if !open {
         return false;
     }
-    if s.add.choice == ProviderChoice::Microsoft && s.add.busy {
+    if matches!(s.add.choice, ProviderChoice::Microsoft | ProviderChoice::Gmail) && s.add.busy {
         if !s.add.oauth_received && !s.add.oauth_abandoned {
             if let Some(ret) = s.add.oauth_focus_returned_at {
                 let elapsed = now - ret;
@@ -390,6 +390,266 @@ fn back_from_microsoft(s: &mut AppState) {
     s.add.form = false;
     s.add.error = None;
     s.add.note = None;
+}
+
+/// Starts or restarts a Google browser sign-in attempt, cancelling any prior attempt.
+pub(crate) fn start_google_attempt(s: &mut AppState, clock: Option<f64>, consent: bool) {
+    crate::worker::cancel_add_google();
+    let seq = s.add.begin_oauth(clock);
+    s.add.oauth_consent = consent;
+    s.copied = false;
+    let hint = s.add.email.text.trim().to_owned();
+    let hint = (!hint.is_empty()).then_some(hint);
+    if crate::worker::ctx().is_some() && !s.sample {
+        crate::worker::add_google_account(seq, hint, consent);
+    } else {
+        let client = pm_sync::gmail::oauth::GoogleClient::built_in()
+            .unwrap_or_else(|| pm_sync::gmail::oauth::GoogleClient::new("test-google-client", "test-google-secret"));
+        if let Ok(attempt) = pm_sync::gmail::oauth::Attempt::new(&client, "http://127.0.0.1:53682", hint.as_deref(), consent) {
+            s.add.apply_oauth_url(seq, attempt.url);
+        }
+    }
+}
+
+fn start_google(s: &mut AppState, tx: &mut Tx) {
+    if s.add.busy {
+        return;
+    }
+    let consent = s.add.oauth_consent_needed.is_some();
+    start_google_attempt(s, Some(tx.clock()), consent);
+}
+
+fn restart_google(s: &mut AppState, tx: &mut Tx) {
+    let consent = s.add.oauth_consent || s.add.oauth_consent_needed.is_some();
+    start_google_attempt(s, Some(tx.clock()), consent);
+}
+
+/// Cancels an active Google browser sign-in attempt, frees the loopback listener, and returns
+/// the form to its idle state.
+pub(crate) fn cancel_google(s: &mut AppState) {
+    crate::worker::cancel_add_google();
+    s.copied = false;
+    s.add.cancel_oauth();
+}
+
+fn back_from_google(s: &mut AppState) {
+    if s.add.busy {
+        cancel_google(s);
+    }
+    s.add.form = false;
+    s.add.error = None;
+    s.add.note = None;
+    s.add.oauth_consent_needed = None;
+}
+
+/// Google: browser PKCE sign-in with optional email prefill, consent escalation, cancel/restart,
+/// and abandonment prompt. G5 adds the approved-only gate and verification disclosure copy.
+fn google(s: &AppState, i: &Ink) -> El {
+    let a = &s.add;
+    let state_line = match (&a.error, a.busy, &a.note) {
+        (Some(e), _, _) => row()
+            .gap(8.0)
+            .center_y()
+            .child(el().size(6.0, 6.0).radius(3.0).fill(i.danger))
+            .child(text(e.clone()).font(mono(size::XS)).color(i.danger).wrap().grow(1.0)),
+        (None, true, _) => {
+            row().gap(8.0).center_y().child(crate::ui::parts::spinner("add-busy", crate::ui::parts::Spin::Sm, i.accent)).child(
+                text(if a.oauth_received { "finishing sign-in with Google" } else { "waiting for Google in your browser" })
+                    .font(mono(size::XS))
+                    .color(i.accent),
+            )
+        }
+        (None, false, Some(n)) => row()
+            .key("oauth-note")
+            .gap(8.0)
+            .center_y()
+            .child(el().size(6.0, 6.0).radius(3.0).fill(i.muted))
+            .child(text(n.clone()).font(mono(size::XS)).color(i.muted).wrap().grow(1.0)),
+        (None, false, None) => row()
+            .gap(8.0)
+            .center_y()
+            .child(el().size(6.0, 6.0).radius(3.0).fill(i.icon))
+            .child(text("nothing sent yet").font(mono(size::XS)).color(i.muted)),
+    };
+    let mut status_section = col().w_full().mt(8.0).pt(10.0).border_sides([1.0, 0.0, 0.0, 0.0], i.border).child(state_line);
+    if !a.busy
+        && let Some(consent_prompt) = &a.oauth_consent_needed
+    {
+        let bar_color = if consent_prompt.is_error { i.danger } else { i.accent };
+        let bg_color = if consent_prompt.is_error { crate::theme::srgb_mix(i.surface, i.danger, 0.08) } else { i.subtle };
+        status_section = status_section.child(
+            row()
+                .key("oauth-consent-needed")
+                .mt(12.0)
+                .w_full()
+                .py(12.0)
+                .px(14.0)
+                .gap(12.0)
+                .fill(bg_color)
+                .border(1.0, if consent_prompt.is_error { i.danger } else { i.border })
+                .child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(2.0).fill(bar_color))
+                .child(
+                    text(consent_prompt.message.clone())
+                        .font(sans(size::SM, 400.0).lh(18.0))
+                        .color(if consent_prompt.is_error { i.danger } else { i.text })
+                        .wrap()
+                        .grow(1.0),
+                ),
+        );
+    }
+    if a.busy && !a.oauth_received && a.oauth_abandoned {
+        status_section = status_section.child(
+            row()
+                .key("oauth-abandoned")
+                .mt(12.0)
+                .w_full()
+                .py(12.0)
+                .px(14.0)
+                .gap(12.0)
+                .fill(i.subtle)
+                .border(1.0, i.border)
+                .enter(motion::rise(4.0), motion::PANE)
+                .child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(2.0).fill(i.accent))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .gap(10.0)
+                        .child(
+                            text("Still signing in? If you closed the browser, cancel or open Google again.")
+                                .font(sans(size::SM, 400.0).lh(18.0))
+                                .color(i.text)
+                                .wrap(),
+                        )
+                        .child(
+                            row()
+                                .gap(8.0)
+                                .center_y()
+                                .child(
+                                    button(i, "abandoned-cancel", "Cancel", None, Tone::Quiet, Size::Sm).ml(-12.0).on_press(cancel_google),
+                                )
+                                .child(
+                                    button(i, "abandoned-open-again", "Open again", None, Tone::Ghost, Size::Sm)
+                                        .on_press_tx(restart_google),
+                                ),
+                        ),
+                ),
+        );
+    }
+    let line = |l: &str, v: &str| {
+        row()
+            .w_full()
+            .h(22.0)
+            .center_y()
+            .child(text(l.to_owned()).font(mono(size::XS)).color(i.muted).w(180.0))
+            .child(text(v.to_owned()).font(mono(size::XS)).color(i.emphasis).grow(1.0).truncate())
+    };
+    let mut card = col()
+        .mt(22.0)
+        .w_full()
+        .fill(i.surface)
+        .border(1.0, i.border)
+        .border_layout()
+        .child(col().w_full().py(22.0).px(24.0).gap(18.0).border_sides([0.0, 0.0, 1.0, 0.0], i.border).child(field(
+            i,
+            "email",
+            "Email address (optional)",
+            &a.email,
+            "you@northwind.example",
+            Some("Prefills the Google sign-in page."),
+            false,
+            |s| &mut s.add.email,
+        )))
+        .child(
+            col()
+                .w_full()
+                .pt(16.0)
+                .pb(18.0)
+                .px(24.0)
+                .fill(i.bg)
+                .child(
+                    row()
+                        .w_full()
+                        .mb(10.0)
+                        .justify_between()
+                        .child(label("Connection", i.muted))
+                        .child(text("direct from this Mac").font(mono(size::XS)).color(i.muted)),
+                )
+                .child(line("Sign-in", "Google, in your browser (no password here)"))
+                .child(line("Access", "Read, organise, draft, send, Gmail filters"))
+                .child(line("Token", "macOS Keychain · this Mac only"))
+                .child(line("New mail", "checked every 60 s while Penmail is open"))
+                .child(status_section),
+        );
+    if a.busy {
+        let open_again = row()
+            .key("open-google-again")
+            .role("button")
+            .label("Open Google again")
+            .focusable(true)
+            .gap(5.0)
+            .center_y()
+            .px(4.0)
+            .py(2.0)
+            .hover_fill(i.subtle)
+            .focus_ring(2.0, 2.0, i.accent)
+            .on_press_tx(restart_google)
+            .child(text("Open Google again").font(sans(size::SM, 500.0)).color(i.accent))
+            .child(icon(&icons::EXTERNAL, 13.0).color(i.accent));
+        let mut bar =
+            row().w_full().py(12.0).px(24.0).gap(12.0).center_y().justify_between().border_sides([1.0, 0.0, 0.0, 0.0], i.border).child(
+                row().gap(4.0).center_y().child(text("Didn't finish?").font(sans(size::SM, 400.0)).color(i.muted)).child(open_again),
+            );
+        if a.oauth_url.is_some() {
+            bar = bar.child(parts::copy_button(i, "copy-oauth", "Copy the sign-in link", s.copied, None, Size::Sm).on_press_tx(
+                |s: &mut AppState, tx: &mut Tx| {
+                    if let Some(url) = s.add.oauth_url.clone() {
+                        tx.copy(url);
+                        s.copied = true;
+                        s.fx.copied_at = Some(tx.clock());
+                    }
+                },
+            ));
+        }
+        card = card.child(bar);
+    }
+    let cta_label = a.oauth_consent_needed.as_ref().map(|c| c.action_label).unwrap_or("Sign in with Google");
+    let go = if a.busy {
+        button(i, "cancel-oauth", "Cancel", Some("esc"), Tone::Ghost, Size::Md).on_press(cancel_google)
+    } else {
+        button(i, "connect", cta_label, Some("↵"), Tone::Ink, Size::Md).on_press_tx(start_google).default_button()
+    };
+    let mut view = col()
+        .w_full()
+        .max_w(600.0)
+        .child(
+            row()
+                .gap(12.0)
+                .center_y()
+                .child(badge(i, ProviderChoice::Gmail).size(32.0, 32.0))
+                .child(label("Gmail / Google Workspace · Gmail API", i.muted)),
+        )
+        .child(text("Connect Gmail").font(mono(size::XXL).tracking(-0.48)).color(i.ink).mt(16.0))
+        .child(
+            text("Penmail talks to Google directly from this Mac; your mail never touches Pentelic servers.")
+                .font(sans(size::MD, 400.0))
+                .color(i.muted)
+                .mt(6.0)
+                .wrap(),
+        )
+        .child(card)
+        .child(
+            row()
+                .mt(22.0)
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(button(i, "back", "Back", None, Tone::Quiet, Size::Md).ml(-16.0).on_press(back_from_google))
+                .child(go),
+        );
+    if a.busy {
+        view = view.on_escape(|s: &mut AppState, _: &mut Tx| cancel_google(s));
+    }
+    view
 }
 
 /// Microsoft: browser PKCE sign-in with optional email prefill, cancel/restart, and abandonment prompt.
@@ -1029,6 +1289,9 @@ pub(crate) fn form(s: &AppState, i: &Ink) -> El {
     if s.add.choice == ProviderChoice::Microsoft {
         return microsoft(s, i);
     }
+    if s.add.choice == ProviderChoice::Gmail {
+        return google(s, i);
+    }
     if s.add.choice == ProviderChoice::Resend {
         return resend(s, i);
     }
@@ -1438,10 +1701,13 @@ pub fn sheet(s: &AppState, i: &Ink) -> El {
             if s.add.form {
                 if s.add.choice == ProviderChoice::Microsoft && s.add.busy {
                     cancel_microsoft(s);
+                } else if s.add.choice == ProviderChoice::Gmail && s.add.busy {
+                    cancel_google(s);
                 } else if !s.add.busy {
                     s.add.form = false;
                     s.add.error = None;
                     s.add.note = None;
+                    s.add.oauth_consent_needed = None;
                 }
             } else {
                 close(s);
@@ -1456,6 +1722,8 @@ pub fn sheet(s: &AppState, i: &Ink) -> El {
             i,
             if s.add.form && s.add.choice == ProviderChoice::Microsoft {
                 "Microsoft sign-in token stored in macOS Keychain · Direct to Microsoft Graph"
+            } else if s.add.form && s.add.choice == ProviderChoice::Gmail {
+                "Google sign-in token stored in macOS Keychain · Direct to Gmail API"
             } else if s.add.form && s.add.choice == ProviderChoice::Resend {
                 "API key stored in macOS Keychain · Direct to api.resend.com"
             } else if s.add.form && s.add.choice == ProviderChoice::Proton {
@@ -1465,7 +1733,7 @@ pub fn sheet(s: &AppState, i: &Ink) -> El {
             } else {
                 "Direct connections only · Mail never touches Pentelic servers"
             },
-            if s.add.form && s.add.choice == ProviderChoice::Microsoft && s.add.busy {
+            if s.add.form && matches!(s.add.choice, ProviderChoice::Microsoft | ProviderChoice::Gmail) && s.add.busy {
                 "esc cancel"
             } else if s.add.form {
                 "↵ connect · esc back"

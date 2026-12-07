@@ -572,12 +572,91 @@ fn confirm_remove_account_sheet(s: &AppState, i: &Ink, id: &pm_core::AccountId) 
         .and_then(|st| st.loaded.account_stats.get(id))
         .map(|st| format_bytes(st.local_bytes))
         .unwrap_or_else(|| "local".into());
+    let is_gmail = a.provider == pm_core::ProviderKind::Gmail;
+    let revoke_on = s.settings.as_ref().is_some_and(|st| st.confirm_remove_revoke_google);
     let remove_id = id.clone();
     let close = |s: &mut AppState| {
         if let Some(st) = &mut s.settings {
             st.confirm_remove_account = None;
+            st.confirm_remove_revoke_google = false;
         }
     };
+    let mut body = col()
+        .padding(28.0)
+        .child(label("Remove mailbox", i.danger))
+        .child(text(format!("Remove {email}?")).font(mono(size::XL).tracking(-0.4)).color(i.ink).wrap().mt(12.0))
+        .child(
+            text(format!(
+                "Penmail will stop syncing {email}, clear its {cache} local cache, and remove its credentials from this Mac's Keychain. Your mail on {provider} is never touched."
+            ))
+            .font(sans(size::SM, 400.0).lh(20.0))
+            .color(i.muted)
+            .wrap()
+            .mt(8.0),
+        );
+    if is_gmail {
+        let revoke_box = row()
+            .key("remove-acct-revoke-box")
+            .size(16.0, 16.0)
+            .shrink_by(0.0)
+            .center()
+            .border(1.0, if revoke_on { i.accent } else { i.border_strong })
+            .fill(if revoke_on { i.accent } else { i.subtle })
+            .motion(crate::motion::spring(crate::motion::ROW));
+        let revoke_box = if revoke_on {
+            revoke_box.child(crate::motion::draw_on(icon(&icons::CHECK, 12.0).color(i.on_accent).key("remove-acct-revoke-tick")))
+        } else {
+            revoke_box
+        };
+        body = body
+            .child(
+                row()
+                    .key("remove-acct-revoke-google")
+                    .role("checkbox")
+                    .checked(revoke_on)
+                    .label("Also remove Penmail's access in your Google Account (your other Macs will need to reconnect)")
+                    .focusable(true)
+                    .w_full()
+                    .mt(16.0)
+                    .pt(14.0)
+                    .gap(10.0)
+                    .items_start()
+                    .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
+                    .on_press(|s: &mut AppState| {
+                        if let Some(st) = &mut s.settings {
+                            st.confirm_remove_revoke_google = !st.confirm_remove_revoke_google;
+                        }
+                    })
+                    .child(revoke_box.mt(2.0))
+                    .child(
+                        text("Also remove Penmail's access in your Google Account (your other Macs will need to reconnect)")
+                            .font(sans(size::SM, 400.0).lh(19.0))
+                            .color(i.text)
+                            .wrap()
+                            .grow(1.0),
+                    ),
+            )
+            .child(
+                row()
+                    .key("remove-acct-google-permissions")
+                    .role("link")
+                    .label("Manage permissions in Google Account")
+                    .focusable(true)
+                    .mt(10.0)
+                    .gap(5.0)
+                    .center_y()
+                    .px(4.0)
+                    .py(2.0)
+                    .ml(-4.0)
+                    .hover_fill(i.subtle)
+                    .focus_ring(2.0, 2.0, i.accent)
+                    .on_press_tx(|_: &mut AppState, tx: &mut Tx| {
+                        crate::ui::parts::open(tx, pm_sync::gmail::oauth::PERMISSIONS_URL);
+                    })
+                    .child(text("myaccount.google.com/permissions").font(mono(size::XS)).color(i.accent))
+                    .child(icon(&icons::EXTERNAL, 13.0).color(i.accent)),
+            );
+    }
     let panel = col()
         .key("remove-account-sheet")
         .role("alertdialog")
@@ -587,21 +666,7 @@ fn confirm_remove_account_sheet(s: &AppState, i: &Ink, id: &pm_core::AccountId) 
         .fill(i.surface)
         .border(1.0, i.border_strong)
         .shadow(12.0, 32.0, i.shadow)
-        .child(
-            col()
-                .padding(28.0)
-                .child(label("Remove mailbox", i.danger))
-                .child(text(format!("Remove {email}?")).font(mono(size::XL).tracking(-0.4)).color(i.ink).wrap().mt(12.0))
-                .child(
-                    text(format!(
-                        "Penmail will stop syncing {email}, clear its {cache} local cache, and remove its credentials from this Mac's Keychain. Your mail on {provider} is never touched."
-                    ))
-                    .font(sans(size::SM, 400.0).lh(20.0))
-                    .color(i.muted)
-                    .wrap()
-                    .mt(8.0),
-                ),
-        )
+        .child(body)
         .child(
             row()
                 .w_full()
@@ -727,6 +792,7 @@ fn keys(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let Some(st) = &mut s.settings else { return false };
         if st.confirm_remove_account.is_some() {
             st.confirm_remove_account = None;
+            st.confirm_remove_revoke_google = false;
             return true;
         }
         if st.confirm_delete_account {

@@ -20,6 +20,17 @@ pub const OAUTH_ABANDON_FALLBACK_SECS: f64 = 45.0;
 pub const OAUTH_TIMED_OUT_NOTE: &str = "Sign-in timed out. Try again.";
 /// Friendly status note shown when the user cancels in Microsoft's browser page.
 pub const OAUTH_CANCELLED_NOTE: &str = "You cancelled in Microsoft.";
+/// Friendly status note shown when the user cancels in Google's browser page.
+pub const GOOGLE_OAUTH_CANCELLED_NOTE: &str = "You cancelled in Google.";
+
+/// Prompt shown when Google requires explicit consent (`prompt=consent`), e.g. missing
+/// `refresh_token` ("Continue") or missing `gmail.modify` scope ("Try again").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OAuthConsentNeeded {
+    pub message: String,
+    pub action_label: &'static str,
+    pub is_error: bool,
+}
 
 static NEXT_OAUTH_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -271,6 +282,10 @@ pub struct AddAccount {
     pub oauth_focus_returned_at: Option<f64>,
     /// True once the grace period elapsed after returning to Penmail with no redirect.
     pub oauth_abandoned: bool,
+    /// Whether the active Google browser sign-in attempt requests `prompt=consent`.
+    pub oauth_consent: bool,
+    /// When Google requires explicit consent before continuing ("Continue" or "Try again").
+    pub oauth_consent_needed: Option<OAuthConsentNeeded>,
     /// Resend: more receiving addresses on the domain, comma-separated (legacy/reconnect seed).
     pub aliases: TextEdit,
     pub discover: ImapDiscoverState,
@@ -302,6 +317,8 @@ impl Default for AddAccount {
             oauth_started_at: None,
             oauth_focus_returned_at: None,
             oauth_abandoned: false,
+            oauth_consent: false,
+            oauth_consent_needed: None,
             aliases: TextEdit::new(""),
             discover: ImapDiscoverState::default(),
             resend: ResendSetupState::default(),
@@ -316,12 +333,12 @@ impl AddAccount {
         self.note = None;
     }
 
-    /// Whether `seq` still matches the active Microsoft browser sign-in attempt.
+    /// Whether `seq` still matches the active Microsoft or Google browser sign-in attempt.
     pub fn is_active_oauth(&self, seq: u64) -> bool {
-        seq != 0 && self.busy && self.choice == ProviderChoice::Microsoft && self.oauth_seq == seq
+        seq != 0 && self.busy && matches!(self.choice, ProviderChoice::Microsoft | ProviderChoice::Gmail) && self.oauth_seq == seq
     }
 
-    /// Starts a new Microsoft browser sign-in attempt and returns its unique sequence id.
+    /// Starts a new browser sign-in attempt and returns its unique sequence id.
     pub fn begin_oauth(&mut self, clock: Option<f64>) -> u64 {
         let seq = next_oauth_seq();
         self.busy = true;
@@ -333,10 +350,12 @@ impl AddAccount {
         self.oauth_started_at = clock;
         self.oauth_focus_returned_at = None;
         self.oauth_abandoned = false;
+        self.oauth_consent = false;
+        self.oauth_consent_needed = None;
         seq
     }
 
-    /// Resets the Microsoft browser sign-in state to idle and invalidates the active seq.
+    /// Resets the browser sign-in state to idle and invalidates the active seq.
     pub fn cancel_oauth(&mut self) {
         self.busy = false;
         self.error = None;
@@ -347,6 +366,8 @@ impl AddAccount {
         self.oauth_started_at = None;
         self.oauth_focus_returned_at = None;
         self.oauth_abandoned = false;
+        self.oauth_consent = false;
+        self.oauth_consent_needed = None;
     }
 
     /// Records the authorize URL for `seq`, ignoring stale attempts.
@@ -384,8 +405,19 @@ impl AddAccount {
         if !self.is_active_oauth(seq) {
             return false;
         }
+        let note = if self.choice == ProviderChoice::Gmail { GOOGLE_OAUTH_CANCELLED_NOTE } else { OAUTH_CANCELLED_NOTE };
         self.cancel_oauth();
-        self.note = Some(OAUTH_CANCELLED_NOTE.into());
+        self.note = Some(note.into());
+        true
+    }
+
+    /// Resets to idle with a consent escalation prompt ("Continue" or "Try again") if `seq` is still current.
+    pub fn need_oauth_consent(&mut self, seq: u64, msg: String, action_label: &'static str, is_error: bool) -> bool {
+        if !self.is_active_oauth(seq) {
+            return false;
+        }
+        self.cancel_oauth();
+        self.oauth_consent_needed = Some(OAuthConsentNeeded { message: msg, action_label, is_error });
         true
     }
 
@@ -1123,6 +1155,8 @@ impl AppState {
     /// updates vault tombstones, and refreshes UI state.
     pub fn remove_account(&mut self, id: &AccountId) {
         let email = self.account(id).map(|a| a.email.clone()).unwrap_or_default();
+        let is_gmail = self.account(id).is_some_and(|a| a.provider == pm_core::ProviderKind::Gmail);
+        let mut revoke_google = false;
         self.accounts.retain(|a| &a.id != id);
         self.clear_sync(id);
         self.finish_check_all_account_outcome(id, false);
@@ -1132,7 +1166,9 @@ impl AppState {
         }
         if let Some(st) = &mut self.settings {
             if st.confirm_remove_account.as_ref() == Some(id) {
+                revoke_google = is_gmail && st.confirm_remove_revoke_google;
                 st.confirm_remove_account = None;
+                st.confirm_remove_revoke_google = false;
             }
             if st.detail_account.as_ref() == Some(id) {
                 st.detail_account = None;
@@ -1140,6 +1176,7 @@ impl AppState {
             }
             st.loaded.account_stats.remove(id);
             st.loaded.identities.remove(id);
+            st.loaded.gmail_rules_needs_scope.retain(|a| a != id);
         }
         if self.sample {
             self.items.retain(|it| &it.meta.account != id);
@@ -1151,7 +1188,7 @@ impl AppState {
             return;
         }
         self.notice = Some((format!("Removing {email}…"), false));
-        crate::worker::remove_account(id.clone());
+        crate::worker::remove_account(id.clone(), revoke_google);
     }
 
     /// Reorders accounts in memory and persists the new order to SQLite and the vault.
@@ -1209,7 +1246,7 @@ impl AppState {
     }
 
     pub fn open_add_account(&mut self) {
-        crate::worker::cancel_add_microsoft();
+        crate::worker::cancel_add_oauth();
         self.add = AddAccount::default();
         self.sheet = Some(Sheet::AddAccount);
     }

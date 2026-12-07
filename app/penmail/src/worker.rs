@@ -94,6 +94,10 @@ pub struct Ctx {
     add_microsoft_oauth: OAuthSlot,
     /// Active Microsoft re-authentication browser OAuth attempt.
     reauth_microsoft_oauth: OAuthSlot,
+    /// Active Google add-account browser OAuth attempt.
+    add_google_oauth: OAuthSlot,
+    /// Active Google re-authentication browser OAuth attempt.
+    reauth_google_oauth: OAuthSlot,
     /// Active Pentelic account sign-in callback exchange task.
     sign_in_oauth: OAuthSlot,
     /// Live OS network reachability from `NWPathMonitor` (self-healed on any successful sync).
@@ -176,6 +180,8 @@ pub fn start(handle: AppHandle<AppState>) {
         backfill_resume: tokio::sync::Notify::new(),
         add_microsoft_oauth: OAuthSlot::default(),
         reauth_microsoft_oauth: OAuthSlot::default(),
+        add_google_oauth: OAuthSlot::default(),
+        reauth_google_oauth: OAuthSlot::default(),
         sign_in_oauth: OAuthSlot::default(),
         os_online: Arc::new(AtomicBool::new(true)),
         send_retry_attempts: Mutex::new(HashMap::new()),
@@ -768,6 +774,32 @@ pub fn cancel_reauth_microsoft() {
     }
 }
 
+/// Cancels any active Google add-account browser OAuth attempt and frees its loopback port.
+pub fn cancel_add_google() {
+    if let Some(ctx) = ctx() {
+        ctx.add_google_oauth.cancel();
+    }
+}
+
+/// Cancels any active Google re-authentication browser OAuth attempt and frees its loopback port.
+pub fn cancel_reauth_google() {
+    if let Some(ctx) = ctx() {
+        ctx.reauth_google_oauth.cancel();
+    }
+}
+
+/// Cancels any active add-account browser OAuth attempt (Microsoft or Google).
+pub fn cancel_add_oauth() {
+    cancel_add_microsoft();
+    cancel_add_google();
+}
+
+/// Cancels any active re-authentication browser OAuth attempt (Microsoft or Google).
+pub fn cancel_reauth_oauth() {
+    cancel_reauth_microsoft();
+    cancel_reauth_google();
+}
+
 /// Opens the sign-in page and remembers the attempt; the callback arrives through
 /// `App::on_open_url` and lands in [`finish_sign_in`].
 pub fn begin_sign_in(device_name: String) -> Option<SignIn> {
@@ -1187,8 +1219,10 @@ pub fn remove_device(device: pm_cloud::Device) {
 
 /// Disconnects and completely removes a mailbox: stops its background sync/backfill tasks,
 /// removes its password/token from Keychain, deletes local data and cached bodies, and kicks
-/// vault sync so other Macs learn of the removal.
-pub fn remove_account(id: AccountId) {
+/// Removes a connected mailbox: aborts sync tasks, optionally revokes Google OAuth access when
+/// requested, removes Keychain credentials, deletes local store data and `acct.{id}.*` kv, and
+/// kicks vault sync so other Macs learn of the removal.
+pub fn remove_account(id: AccountId, revoke_google: bool) {
     let Some(ctx) = ctx() else { return };
     if let Ok(mut map) = ctx.account_tasks.lock()
         && let Some(handles) = map.remove(&id)
@@ -1198,29 +1232,79 @@ pub fn remove_account(id: AccountId) {
         }
     }
     let c = ctx.clone();
-    ctx.rt.spawn_blocking(move || {
-        let Some(store) = open_store(&c) else { return };
-        let acct = store.account(&id).ok();
-        let email = acct.as_ref().map(|a| a.email.clone()).unwrap_or_default();
-        // Remove all possible Keychain credential entries for this mailbox.
-        if let Some(a) = &acct {
-            let service = a.credential_service();
-            let _ = c.secrets.delete(&service, &a.email, Scope::Device);
-            if let Some(imap) = &a.imap
-                && imap.username != a.email
+    ctx.rt.spawn(async move {
+        let c_read = c.clone();
+        let id_read = id.clone();
+        let (acct, google_refresh) = tokio::task::spawn_blocking(move || {
+            let Some(store) = open_store(&c_read) else { return (None, None) };
+            let acct = store.account(&id_read).ok();
+            let refresh = if revoke_google
+                && let Some(a) = &acct
+                && a.provider == ProviderKind::Gmail
             {
-                let _ = c.secrets.delete(&service, &imap.username, Scope::Device);
+                c_read
+                    .secrets
+                    .get(&a.credential_service(), &a.email, Scope::Device)
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| String::from_utf8(raw.to_vec()).ok())
+                    .map(pm_sync::oauth_loopback::Zeroizing::new)
+            } else {
+                None
+            };
+            (acct, refresh)
+        })
+        .await
+        .unwrap_or((None, None));
+
+        let revoke_outcome = if let Some(rt) = google_refresh {
+            match reqwest::Client::builder().timeout(Duration::from_secs(10)).build() {
+                Ok(http) => Some(pm_sync::gmail::oauth::revoke(&http, &pm_sync::gmail::oauth::revoke_url(), rt.as_str()).await.is_ok()),
+                Err(_) => Some(false),
             }
-        }
-        let deleted = store.delete_account(&id);
-        let _ = store.delete_kv(&format!("rules.sieve.{id}"));
-        let _ = store.delete_kv_prefix(&format!("acct.{id}."));
+        } else {
+            None
+        };
+
+        let email = acct.as_ref().map(|a| a.email.clone()).unwrap_or_default();
+        let c_del = c.clone();
+        let deleted = tokio::task::spawn_blocking(move || {
+            let store = open_store(&c_del)?;
+            // Remove all possible Keychain credential entries for this mailbox.
+            if let Some(a) = &acct {
+                let service = a.credential_service();
+                let _ = c_del.secrets.delete(&service, &a.email, Scope::Device);
+                if let Some(imap) = &a.imap
+                    && imap.username != a.email
+                {
+                    let _ = c_del.secrets.delete(&service, &imap.username, Scope::Device);
+                }
+            }
+            let res = store.delete_account(&id);
+            let _ = store.delete_kv(&format!("rules.sieve.{id}"));
+            let _ = store.delete_kv_prefix(&format!("acct.{id}."));
+            Some(res)
+        })
+        .await
+        .ok()
+        .flatten();
+
+        let Some(deleted) = deleted else { return };
         match deleted {
             Ok(()) => {
                 crate::sync::kick();
+                let notice = match revoke_outcome {
+                    Some(true) => format!("Removed {email} and revoked Google access"),
+                    Some(false) => {
+                        format!(
+                            "Removed {email} (couldn't reach Google to revoke access; remove Penmail at myaccount.google.com/permissions)"
+                        )
+                    }
+                    None => format!("Removed {email}"),
+                };
                 c.handle.update(move |s, _| {
                     s.reload_from_store();
-                    s.notice = Some((format!("Removed {email}"), false));
+                    s.notice = Some((notice, false));
                 });
                 settings_opened(crate::settings::Section::Accounts);
             }
@@ -2038,177 +2122,478 @@ pub fn add_resend_account(new: NewResend) {
     });
 }
 
-/// Outcome of a cancellable Microsoft browser sign-in attempt.
-enum MicrosoftOAuthOutcome<T> {
+/// Outcome of a cancellable browser OAuth sign-in or reconnect attempt (Microsoft or Google).
+enum OAuthOutcome<T> {
     Done(T),
+    /// Google omitted `refresh_token`: prompt the user to approve Penmail again (`consent=true`).
+    ConsentNeeded(String),
+    /// Google granular consent omitted `gmail.modify`: store nothing, let user retry (`consent=true`).
+    MissingModifyScope(String),
     CancelledLocally,
     CancelledInBrowser,
     TimedOut,
     Failed(String),
 }
 
-/// Signs in to Microsoft in the browser (loopback redirect, PKCE), checks the mailbox, then saves
-/// the account with its refresh token in the Keychain and starts syncing it. Cancels any prior
-/// attempt and ignores results if `seq` is superseded or cancelled.
-pub fn add_microsoft_account(seq: u64, login_hint: Option<String>) {
+#[derive(Clone, Copy)]
+enum OAuthProvider {
+    Microsoft,
+    Google,
+}
+
+#[derive(Clone, Copy)]
+enum OAuthSlotKind {
+    AddMicrosoft,
+    ReauthMicrosoft,
+    AddGoogle,
+    ReauthGoogle,
+}
+
+impl Ctx {
+    fn oauth_slot(&self, kind: OAuthSlotKind) -> &OAuthSlot {
+        match kind {
+            OAuthSlotKind::AddMicrosoft => &self.add_microsoft_oauth,
+            OAuthSlotKind::ReauthMicrosoft => &self.reauth_microsoft_oauth,
+            OAuthSlotKind::AddGoogle => &self.add_google_oauth,
+            OAuthSlotKind::ReauthGoogle => &self.reauth_google_oauth,
+        }
+    }
+}
+
+enum OAuthMode {
+    Add { login_hint: Option<String> },
+    Reauth { account: Account },
+}
+
+enum OAuthAttempt {
+    Microsoft(pm_sync::graph::oauth::Attempt),
+    Google { client: pm_sync::gmail::oauth::GoogleClient, attempt: pm_sync::gmail::oauth::Attempt },
+}
+
+impl OAuthAttempt {
+    fn url(&self) -> &str {
+        match self {
+            Self::Microsoft(a) => &a.url,
+            Self::Google { attempt, .. } => &attempt.url,
+        }
+    }
+
+    fn accept_redirect(&self, query: &str) -> pm_sync::Result<pm_sync::oauth_loopback::RedirectOutcome> {
+        match self {
+            Self::Microsoft(a) => a.accept_redirect(query),
+            Self::Google { attempt, .. } => attempt.accept_redirect(query),
+        }
+    }
+}
+
+struct ExchangedOAuth {
+    access: pm_sync::oauth_loopback::Zeroizing<String>,
+    refresh: pm_sync::oauth_loopback::Zeroizing<String>,
+    id_token: Option<pm_sync::oauth_loopback::Zeroizing<String>>,
+    /// For Google: whether `gmail.settings.basic` was granted (filters 24/7 vs device-only).
+    gmail_settings_basic: bool,
+}
+
+struct IdentifiedOAuth {
+    email: String,
+    /// Display name for Microsoft only; always `None` for Gmail (GOOGLE_VERIFICATION.md §4 rule 1).
+    display_name: Option<String>,
+    /// Stable Google `sub` identifier (stored in device-only `kv`, never synced to vault).
+    google_sub: Option<String>,
+}
+
+async fn oauth_begin_attempt(
+    provider: OAuthProvider,
+    hint: Option<&str>,
+    consent: bool,
+) -> Result<(pm_sync::oauth_loopback::Loopback, OAuthAttempt), String> {
+    match provider {
+        OAuthProvider::Microsoft => {
+            let lb = pm_sync::graph::oauth::Loopback::bind().await.map_err(|e| e.to_string())?;
+            let attempt = pm_sync::graph::oauth::Attempt::new(&lb.redirect_uri, hint).map_err(|e| e.to_string())?;
+            Ok((lb, OAuthAttempt::Microsoft(attempt)))
+        }
+        OAuthProvider::Google => {
+            let client =
+                pm_sync::gmail::oauth::GoogleClient::built_in().ok_or_else(|| "Gmail isn't available in this build.".to_owned())?;
+            let lb = pm_sync::gmail::oauth::bind_loopback().await.map_err(|e| e.to_string())?;
+            let attempt = pm_sync::gmail::oauth::Attempt::new(&client, &lb.redirect_uri, hint, consent).map_err(|e| e.to_string())?;
+            Ok((lb, OAuthAttempt::Google { client, attempt }))
+        }
+    }
+}
+
+async fn oauth_exchange(http: &reqwest::Client, attempt: &OAuthAttempt, code: &str) -> OAuthOutcome<ExchangedOAuth> {
+    match attempt {
+        OAuthAttempt::Microsoft(a) => {
+            let tokens = match pm_sync::graph::oauth::exchange(http, &pm_sync::graph::oauth::token_url(), a, code).await {
+                Ok(t) => t,
+                Err(e) => return OAuthOutcome::Failed(e.to_string()),
+            };
+            let Some(refresh) = tokens.refresh else {
+                return OAuthOutcome::Failed("Microsoft didn't return a refresh token".into());
+            };
+            OAuthOutcome::Done(ExchangedOAuth { access: tokens.access, refresh, id_token: None, gmail_settings_basic: false })
+        }
+        OAuthAttempt::Google { client, attempt } => {
+            let tokens = match pm_sync::gmail::oauth::exchange(http, &pm_sync::gmail::oauth::token_url(), client, attempt, code).await {
+                Ok(t) => t,
+                Err(e) => return OAuthOutcome::Failed(e.to_string()),
+            };
+            if !tokens.has_modify() {
+                return OAuthOutcome::MissingModifyScope("Penmail needs permission to read, organise and send your Gmail".into());
+            }
+            let gmail_settings_basic = tokens.has_settings_basic();
+            let Some(refresh) = tokens.refresh else {
+                return OAuthOutcome::ConsentNeeded("Google needs you to approve Penmail again".into());
+            };
+            OAuthOutcome::Done(ExchangedOAuth { access: tokens.access, refresh, id_token: tokens.id_token, gmail_settings_basic })
+        }
+    }
+}
+
+async fn oauth_identify(
+    http: &reqwest::Client,
+    provider: OAuthProvider,
+    mode: &OAuthMode,
+    exchanged: &ExchangedOAuth,
+) -> Result<IdentifiedOAuth, String> {
+    match (provider, mode) {
+        (OAuthProvider::Microsoft, OAuthMode::Reauth { account }) => {
+            Ok(IdentifiedOAuth { email: account.email.clone(), display_name: None, google_sub: None })
+        }
+        (OAuthProvider::Microsoft, OAuthMode::Add { .. }) => {
+            let me_res = http
+                .get(format!("{}/me?$select=displayName,mail,userPrincipalName", pm_sync::graph::GRAPH))
+                .bearer_auth(exchanged.access.as_str())
+                .send()
+                .await
+                .map_err(|e| e.without_url().to_string())?;
+            let me: serde_json::Value = me_res.json().await.map_err(|e| e.without_url().to_string())?;
+            let Some(email) = me["mail"].as_str().or(me["userPrincipalName"].as_str()).map(str::to_owned) else {
+                return Err("Microsoft didn't say which mailbox this is".into());
+            };
+            let display_name = me["displayName"].as_str().map(str::to_owned);
+            Ok(IdentifiedOAuth { email, display_name, google_sub: None })
+        }
+        (OAuthProvider::Google, _) => {
+            let tokens = pm_sync::gmail::oauth::Tokens {
+                access: exchanged.access.clone(),
+                refresh: Some(exchanged.refresh.clone()),
+                id_token: exchanged.id_token.clone(),
+                expires_at: 0,
+                granted: std::collections::BTreeSet::new(),
+            };
+            let ident =
+                pm_sync::gmail::oauth::identify(http, &pm_sync::gmail::oauth::profile_url(), &tokens).await.map_err(|e| e.to_string())?;
+            // Rule 1: never take Google's display name for the synced identity row.
+            Ok(IdentifiedOAuth { email: ident.email, display_name: None, google_sub: Some(ident.sub) })
+        }
+    }
+}
+
+/// Shared browser PKCE OAuth runner for Microsoft and Google (both add-account and reconnect).
+/// Provider hooks handle: attempt creation, token exchange, account identification, and persistence.
+fn run_browser_oauth(provider: OAuthProvider, seq: u64, slot: OAuthSlotKind, mode: OAuthMode, consent: bool) {
     let Some(ctx) = ctx() else { return };
-    ctx.add_microsoft_oauth.cancel();
+    ctx.oauth_slot(slot).cancel();
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
     let c = ctx.clone();
+    let is_reauth = matches!(mode, OAuthMode::Reauth { .. });
     let jh = ctx.rt.spawn(async move {
-        use pm_sync::graph::oauth::{self, RedirectOutcome, WaitOutcome};
+        use pm_sync::oauth_loopback::{OAUTH_TIMEOUT, RedirectOutcome, WaitOutcome};
 
-        let outcome: MicrosoftOAuthOutcome<Account> = async {
-            let lb = match oauth::Loopback::bind().await {
-                Ok(lb) => lb,
-                Err(e) => return MicrosoftOAuthOutcome::Failed(e.to_string()),
+        let outcome: OAuthOutcome<Account> = async {
+            let hint = match &mode {
+                OAuthMode::Add { login_hint } => login_hint.as_deref(),
+                OAuthMode::Reauth { account } => Some(account.email.as_str()),
             };
-            let attempt = match oauth::Attempt::new(&lb.redirect_uri, login_hint.as_deref()) {
-                Ok(a) => a,
-                Err(e) => return MicrosoftOAuthOutcome::Failed(e.to_string()),
+            let (lb, attempt) = match oauth_begin_attempt(provider, hint, consent).await {
+                Ok(pair) => pair,
+                Err(msg) => return OAuthOutcome::Failed(msg),
             };
-            let url = attempt.url.clone();
+            let url = attempt.url().to_owned();
             c.handle.update(move |s, tx| {
-                if s.add.apply_oauth_url(seq, url.clone()) {
+                let applied = if is_reauth { s.apply_reauth_oauth_url(seq, url.clone()) } else { s.add.apply_oauth_url(seq, url.clone()) };
+                if applied {
                     crate::ui::parts::open(tx, &url);
                 }
             });
             let query = match lb
-                .wait_cancellable(oauth::OAUTH_TIMEOUT, async move {
+                .wait_cancellable(OAUTH_TIMEOUT, async move {
                     let _ = cancel_rx.await;
                 })
                 .await
             {
                 Ok(WaitOutcome::Redirect(q)) => q,
-                Ok(WaitOutcome::Cancelled) => return MicrosoftOAuthOutcome::CancelledLocally,
-                Err(pm_sync::Error::Timeout(_)) => return MicrosoftOAuthOutcome::TimedOut,
-                Err(e) => return MicrosoftOAuthOutcome::Failed(e.to_string()),
+                Ok(WaitOutcome::Cancelled) => return OAuthOutcome::CancelledLocally,
+                Err(pm_sync::Error::Timeout(_)) => return OAuthOutcome::TimedOut,
+                Err(e) => return OAuthOutcome::Failed(e.to_string()),
             };
-            if !c.add_microsoft_oauth.is_current(seq) {
-                return MicrosoftOAuthOutcome::CancelledLocally;
+            if !c.oauth_slot(slot).is_current(seq) {
+                return OAuthOutcome::CancelledLocally;
             }
             c.handle.update(move |s, _| {
-                s.add.mark_oauth_received(seq);
+                if is_reauth {
+                    s.mark_reauth_oauth_received(seq);
+                } else {
+                    s.add.mark_oauth_received(seq);
+                }
             });
             let code = match attempt.accept_redirect(&query) {
                 Ok(RedirectOutcome::Code(code)) => code,
-                Ok(RedirectOutcome::Cancelled(_)) => return MicrosoftOAuthOutcome::CancelledInBrowser,
-                Err(e) => return MicrosoftOAuthOutcome::Failed(e.to_string()),
+                Ok(RedirectOutcome::Cancelled(_)) => return OAuthOutcome::CancelledInBrowser,
+                Err(e) => return OAuthOutcome::Failed(e.to_string()),
             };
             let http = reqwest::Client::new();
-            let tokens = match oauth::exchange(&http, &oauth::token_url(), &attempt, &code).await {
-                Ok(t) => t,
-                Err(e) => return MicrosoftOAuthOutcome::Failed(e.to_string()),
+            let exchanged = match oauth_exchange(&http, &attempt, &code).await {
+                OAuthOutcome::Done(t) => t,
+                OAuthOutcome::ConsentNeeded(m) => return OAuthOutcome::ConsentNeeded(m),
+                OAuthOutcome::MissingModifyScope(m) => return OAuthOutcome::MissingModifyScope(m),
+                OAuthOutcome::CancelledLocally => return OAuthOutcome::CancelledLocally,
+                OAuthOutcome::CancelledInBrowser => return OAuthOutcome::CancelledInBrowser,
+                OAuthOutcome::TimedOut => return OAuthOutcome::TimedOut,
+                OAuthOutcome::Failed(m) => return OAuthOutcome::Failed(m),
             };
-            let Some(refresh) = tokens.refresh else {
-                return MicrosoftOAuthOutcome::Failed("Microsoft didn't return a refresh token".into());
+            let identified = match oauth_identify(&http, provider, &mode, &exchanged).await {
+                Ok(id) => id,
+                Err(msg) => return OAuthOutcome::Failed(msg),
             };
-            // Who signed in.
-            let me_res = http
-                .get(format!("{}/me?$select=displayName,mail,userPrincipalName", pm_sync::graph::GRAPH))
-                .bearer_auth(tokens.access.as_str())
-                .send()
-                .await;
-            let me: serde_json::Value = match me_res {
-                Ok(r) => match r.json().await {
-                    Ok(v) => v,
-                    Err(e) => return MicrosoftOAuthOutcome::Failed(e.to_string()),
-                },
-                Err(e) => return MicrosoftOAuthOutcome::Failed(e.to_string()),
+            let provider_kind = match provider {
+                OAuthProvider::Microsoft => ProviderKind::Graph,
+                OAuthProvider::Google => ProviderKind::Gmail,
             };
-            let Some(email) = me["mail"].as_str().or(me["userPrincipalName"].as_str()).map(str::to_owned) else {
-                return MicrosoftOAuthOutcome::Failed("Microsoft didn't say which mailbox this is".into());
+            let provider_choice = match provider {
+                OAuthProvider::Microsoft => crate::state::ProviderChoice::Microsoft,
+                OAuthProvider::Google => crate::state::ProviderChoice::Gmail,
             };
-            let name = me["displayName"].as_str().map(str::to_owned);
-            let existing = c.existing(ProviderKind::Graph, &email).await;
-            if existing.is_none()
-                && let Err(msg) = c.mailbox_allowed(&email).await
-            {
-                return MicrosoftOAuthOutcome::Failed(msg);
-            }
-            if !c.add_microsoft_oauth.is_current(seq) {
-                return MicrosoftOAuthOutcome::CancelledLocally;
-            }
-            let c2 = c.clone();
-            match tokio::task::spawn_blocking(move || -> Result<Account, String> {
-                let store = open_store(&c2).ok_or("couldn't open the local store")?;
-                let account = Account {
-                    id: match &existing {
-                        Some(a) => a.id.clone(),
-                        None => AccountId::new(pm_crypto::random_token(9).map_err(|e| e.to_string())?),
-                    },
-                    provider: ProviderKind::Graph,
-                    email: email.clone(),
-                    display_name: existing.as_ref().and_then(|a| a.display_name.clone()),
-                    color: match &existing {
-                        Some(a) => a.color,
-                        None => store.next_account_color().map_err(|e| e.to_string())?,
-                    },
-                    imap: None,
-                    aliases: vec![],
-                };
-                c2.secrets.set(&account.credential_service(), &email, refresh.as_bytes(), Scope::Device).map_err(|e| e.to_string())?;
-                store.upsert_account(&account).map_err(|e| e.to_string())?;
-                store
-                    .upsert_identity(&pm_core::Identity {
-                        id: 0,
-                        account: account.id.clone(),
-                        email,
-                        name,
-                        signature: None,
-                        is_default: true,
+
+            match mode {
+                OAuthMode::Add { .. } => {
+                    let existing = c.existing(provider_kind, &identified.email).await;
+                    if existing.is_none()
+                        && let Err(msg) = c.mailbox_allowed(&identified.email).await
+                    {
+                        return OAuthOutcome::Failed(msg);
+                    }
+                    if !c.oauth_slot(slot).is_current(seq) {
+                        return OAuthOutcome::CancelledLocally;
+                    }
+                    let c2 = c.clone();
+                    let refresh = exchanged.refresh;
+                    let gmail_settings_basic = exchanged.gmail_settings_basic;
+                    match tokio::task::spawn_blocking(move || -> Result<Account, String> {
+                        let store = open_store(&c2).ok_or("couldn't open the local store")?;
+                        if let (Some(ex), Some(sub)) = (&existing, &identified.google_sub) {
+                            let stored_sub = store.kv(&pm_sync::gmail::oauth::sub_kv_key(&ex.id)).ok().flatten();
+                            let ident = pm_sync::gmail::oauth::GoogleIdentity {
+                                sub: sub.clone(),
+                                email: identified.email.clone(),
+                                email_verified: true,
+                                history_id: String::new(),
+                            };
+                            pm_sync::gmail::oauth::verify_reconnect_account(stored_sub.as_deref(), &ex.email, &ident)?;
+                        }
+                        let account = Account {
+                            id: match &existing {
+                                Some(a) => a.id.clone(),
+                                None => AccountId::new(pm_crypto::random_token(9).map_err(|e| e.to_string())?),
+                            },
+                            provider: provider_kind,
+                            email: identified.email.clone(),
+                            display_name: existing.as_ref().and_then(|a| a.display_name.clone()),
+                            color: match &existing {
+                                Some(a) => a.color,
+                                None => store.next_account_color().map_err(|e| e.to_string())?,
+                            },
+                            imap: None,
+                            aliases: vec![],
+                        };
+                        c2.secrets
+                            .set(&account.credential_service(), &account.email, refresh.as_bytes(), Scope::Device)
+                            .map_err(|e| e.to_string())?;
+                        store.upsert_account(&account).map_err(|e| e.to_string())?;
+                        // Preserve any user-typed identity name/signature; for Gmail never write a
+                        // Google-supplied name into the synced default identity row (rule 1).
+                        let prev_default = existing
+                            .as_ref()
+                            .and_then(|a| store.identities(&a.id).ok())
+                            .and_then(|ids| ids.into_iter().find(|i| i.is_default));
+                        let (id_name, id_sig) = match provider {
+                            OAuthProvider::Microsoft => (
+                                prev_default.as_ref().and_then(|i| i.name.clone()).or(identified.display_name),
+                                prev_default.and_then(|i| i.signature),
+                            ),
+                            OAuthProvider::Google => {
+                                (prev_default.as_ref().and_then(|i| i.name.clone()), prev_default.and_then(|i| i.signature))
+                            }
+                        };
+                        store
+                            .upsert_identity(&pm_core::Identity {
+                                id: 0,
+                                account: account.id.clone(),
+                                email: account.email.clone(),
+                                name: id_name,
+                                signature: id_sig,
+                                is_default: true,
+                            })
+                            .map_err(|e| e.to_string())?;
+                        if let Some(sub) = &identified.google_sub {
+                            let _ = store.set_kv(&pm_sync::gmail::oauth::sub_kv_key(&account.id), sub);
+                            let _ = store.set_kv(
+                                &pm_sync::gmail::oauth::rules_scope_kv_key(&account.id),
+                                if gmail_settings_basic { "yes" } else { "no" },
+                            );
+                        }
+                        persist_provider_choice(&store, &account, provider_choice);
+                        Ok(account)
                     })
-                    .map_err(|e| e.to_string())?;
-                persist_provider_choice(&store, &account, crate::state::ProviderChoice::Microsoft);
-                Ok(account)
-            })
-            .await
-            {
-                Ok(Ok(account)) => MicrosoftOAuthOutcome::Done(account),
-                Ok(Err(msg)) => MicrosoftOAuthOutcome::Failed(msg),
-                Err(e) => MicrosoftOAuthOutcome::Failed(e.to_string()),
+                    .await
+                    {
+                        Ok(Ok(account)) => OAuthOutcome::Done(account),
+                        Ok(Err(msg)) => OAuthOutcome::Failed(msg),
+                        Err(e) => OAuthOutcome::Failed(e.to_string()),
+                    }
+                }
+                OAuthMode::Reauth { account } => {
+                    if !c.oauth_slot(slot).is_current(seq) {
+                        return OAuthOutcome::CancelledLocally;
+                    }
+                    let c2 = c.clone();
+                    let refresh = exchanged.refresh;
+                    let gmail_settings_basic = exchanged.gmail_settings_basic;
+                    let now = crate::compose::now();
+                    match tokio::task::spawn_blocking(move || -> Result<Account, String> {
+                        let store = open_store(&c2).ok_or("couldn't open the local store")?;
+                        if let Some(sub) = &identified.google_sub {
+                            let stored_sub = store.kv(&pm_sync::gmail::oauth::sub_kv_key(&account.id)).ok().flatten();
+                            let ident = pm_sync::gmail::oauth::GoogleIdentity {
+                                sub: sub.clone(),
+                                email: identified.email.clone(),
+                                email_verified: true,
+                                history_id: String::new(),
+                            };
+                            pm_sync::gmail::oauth::verify_reconnect_account(stored_sub.as_deref(), &account.email, &ident)?;
+                        }
+                        c2.secrets
+                            .set(&account.credential_service(), &account.email, refresh.as_bytes(), Scope::Device)
+                            .map_err(|e| e.to_string())?;
+                        if let Some(sub) = &identified.google_sub {
+                            let _ = store.set_kv(&pm_sync::gmail::oauth::sub_kv_key(&account.id), sub);
+                            let _ = store.set_kv(
+                                &pm_sync::gmail::oauth::rules_scope_kv_key(&account.id),
+                                if gmail_settings_basic { "yes" } else { "no" },
+                            );
+                        }
+                        let _ = store.requeue_account_drafts(&account.id, now);
+                        Ok(account)
+                    })
+                    .await
+                    {
+                        Ok(Ok(account)) => OAuthOutcome::Done(account),
+                        Ok(Err(msg)) => OAuthOutcome::Failed(msg),
+                        Err(e) => OAuthOutcome::Failed(e.to_string()),
+                    }
+                }
             }
         }
         .await;
 
-        let current = c.add_microsoft_oauth.is_current(seq);
-        c.add_microsoft_oauth.clear_if(seq);
+        let current = c.oauth_slot(slot).is_current(seq);
+        c.oauth_slot(slot).clear_if(seq);
         if !current {
             return;
         }
+        let provider_choice = match provider {
+            OAuthProvider::Microsoft => crate::state::ProviderChoice::Microsoft,
+            OAuthProvider::Google => crate::state::ProviderChoice::Gmail,
+        };
         match outcome {
-            MicrosoftOAuthOutcome::Done(account) => {
+            OAuthOutcome::Done(account) => {
                 let id = account.id.clone();
-                let key = crate::rules::mailbox_key(&account);
-                c.handle.update(move |s, tx| {
-                    if !s.add.is_active_oauth(seq) {
-                        return;
+                if is_reauth {
+                    c.handle.update(move |s, _| {
+                        s.reauth_succeeded_for_seq(seq, &id);
+                    });
+                    c.outbox.notify_one();
+                    spawn_account_after_auth(&c, account).await;
+                    crate::rules::refresh(false, false);
+                } else {
+                    let key = crate::rules::mailbox_key(&account);
+                    c.handle.update(move |s, tx| {
+                        if !s.add.is_active_oauth(seq) {
+                            return;
+                        }
+                        s.prefs.account_prefs_mut(&key).provider_choice = Some(provider_choice);
+                        mailbox_added(s, tx, &id);
+                    });
+                    crate::sync::kick();
+                    spawn_account(&c, account, state::SyncReason::Initial);
+                }
+            }
+            OAuthOutcome::ConsentNeeded(msg) => {
+                c.handle.update(move |s, _| {
+                    if is_reauth {
+                        s.reauth_consent_needed_for_seq(seq, msg, "Continue", false);
+                    } else {
+                        s.add.need_oauth_consent(seq, msg, "Continue", false);
                     }
-                    s.prefs.account_prefs_mut(&key).provider_choice = Some(crate::state::ProviderChoice::Microsoft);
-                    mailbox_added(s, tx, &id);
-                });
-                crate::sync::kick();
-                spawn_account(&c, account, state::SyncReason::Initial);
-            }
-            MicrosoftOAuthOutcome::CancelledLocally => {}
-            MicrosoftOAuthOutcome::CancelledInBrowser => {
-                c.handle.update(move |s, _| {
-                    s.add.finish_oauth_browser_cancelled(seq);
                 });
             }
-            MicrosoftOAuthOutcome::TimedOut => {
+            OAuthOutcome::MissingModifyScope(msg) => {
                 c.handle.update(move |s, _| {
-                    s.add.finish_oauth_timeout(seq);
+                    if is_reauth {
+                        s.reauth_consent_needed_for_seq(seq, msg, "Try again", true);
+                    } else {
+                        s.add.need_oauth_consent(seq, msg, "Try again", true);
+                    }
                 });
             }
-            MicrosoftOAuthOutcome::Failed(msg) => {
+            OAuthOutcome::CancelledLocally => {}
+            OAuthOutcome::CancelledInBrowser => {
                 c.handle.update(move |s, _| {
-                    s.add.fail_oauth(seq, msg);
+                    if is_reauth {
+                        s.finish_reauth_browser_cancelled(seq);
+                    } else {
+                        s.add.finish_oauth_browser_cancelled(seq);
+                    }
+                });
+            }
+            OAuthOutcome::TimedOut => {
+                c.handle.update(move |s, _| {
+                    if is_reauth {
+                        s.finish_reauth_timeout(seq);
+                    } else {
+                        s.add.finish_oauth_timeout(seq);
+                    }
+                });
+            }
+            OAuthOutcome::Failed(msg) => {
+                c.handle.update(move |s, _| {
+                    if is_reauth {
+                        s.reauth_failed_for_seq(seq, msg);
+                    } else {
+                        s.add.fail_oauth(seq, msg);
+                    }
                 });
             }
         }
     });
-    ctx.add_microsoft_oauth.replace(seq, Some(cancel_tx), jh.abort_handle());
+    ctx.oauth_slot(slot).replace(seq, Some(cancel_tx), jh.abort_handle());
+}
+
+/// Signs in to Microsoft in the browser (loopback redirect, PKCE), checks the mailbox, then saves
+/// the account with its refresh token in the Keychain and starts syncing it. Cancels any prior
+/// attempt and ignores results if `seq` is superseded or cancelled.
+pub fn add_microsoft_account(seq: u64, login_hint: Option<String>) {
+    run_browser_oauth(OAuthProvider::Microsoft, seq, OAuthSlotKind::AddMicrosoft, OAuthMode::Add { login_hint }, false);
+}
+
+/// Signs in to Google in the browser (loopback `127.0.0.1` redirect, PKCE), checks scopes,
+/// verifies Gmail is enabled, stores `sub` and scope flags in device-only `kv`, and saves the
+/// refresh token in Keychain.
+pub fn add_google_account(seq: u64, login_hint: Option<String>, consent: bool) {
+    run_browser_oauth(OAuthProvider::Google, seq, OAuthSlotKind::AddGoogle, OAuthMode::Add { login_hint }, consent);
 }
 
 impl Ctx {
@@ -2991,105 +3376,13 @@ pub fn check_all_accounts() {
 /// Microsoft Graph PKCE re-authentication for an existing account (prefills `login_hint`).
 /// Cancellable via [`cancel_reauth_microsoft`]; stale `seq` results are ignored.
 pub fn reauth_microsoft(seq: u64, account: Account) {
-    let Some(ctx) = ctx() else { return };
-    ctx.reauth_microsoft_oauth.cancel();
-    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-    let c = ctx.clone();
-    let jh = ctx.rt.spawn(async move {
-        use pm_sync::graph::oauth::{self, RedirectOutcome, WaitOutcome};
+    run_browser_oauth(OAuthProvider::Microsoft, seq, OAuthSlotKind::ReauthMicrosoft, OAuthMode::Reauth { account }, false);
+}
 
-        let outcome: MicrosoftOAuthOutcome<()> = async {
-            let lb = match oauth::Loopback::bind().await {
-                Ok(lb) => lb,
-                Err(e) => return MicrosoftOAuthOutcome::Failed(e.to_string()),
-            };
-            let attempt = match oauth::Attempt::new(&lb.redirect_uri, Some(&account.email)) {
-                Ok(a) => a,
-                Err(e) => return MicrosoftOAuthOutcome::Failed(e.to_string()),
-            };
-            let url = attempt.url.clone();
-            c.handle.update(move |s, tx| {
-                if s.apply_reauth_oauth_url(seq, url.clone()) {
-                    crate::ui::parts::open(tx, &url);
-                }
-            });
-            let query = match lb
-                .wait_cancellable(oauth::OAUTH_TIMEOUT, async move {
-                    let _ = cancel_rx.await;
-                })
-                .await
-            {
-                Ok(WaitOutcome::Redirect(q)) => q,
-                Ok(WaitOutcome::Cancelled) => return MicrosoftOAuthOutcome::CancelledLocally,
-                Err(pm_sync::Error::Timeout(_)) => return MicrosoftOAuthOutcome::TimedOut,
-                Err(e) => return MicrosoftOAuthOutcome::Failed(e.to_string()),
-            };
-            if !c.reauth_microsoft_oauth.is_current(seq) {
-                return MicrosoftOAuthOutcome::CancelledLocally;
-            }
-            c.handle.update(move |s, _| {
-                s.mark_reauth_oauth_received(seq);
-            });
-            let code = match attempt.accept_redirect(&query) {
-                Ok(RedirectOutcome::Code(code)) => code,
-                Ok(RedirectOutcome::Cancelled(_)) => return MicrosoftOAuthOutcome::CancelledInBrowser,
-                Err(e) => return MicrosoftOAuthOutcome::Failed(e.to_string()),
-            };
-            let http = reqwest::Client::new();
-            let tokens = match oauth::exchange(&http, &oauth::token_url(), &attempt, &code).await {
-                Ok(t) => t,
-                Err(e) => return MicrosoftOAuthOutcome::Failed(e.to_string()),
-            };
-            let Some(refresh) = tokens.refresh else {
-                return MicrosoftOAuthOutcome::Failed("Microsoft didn't return a refresh token".into());
-            };
-            if !c.reauth_microsoft_oauth.is_current(seq) {
-                return MicrosoftOAuthOutcome::CancelledLocally;
-            }
-            if let Err(e) = c.secrets.set(&account.credential_service(), &account.email, refresh.as_bytes(), Scope::Device) {
-                return MicrosoftOAuthOutcome::Failed(e.to_string());
-            }
-            let c2 = c.clone();
-            let aid = account.id.clone();
-            let now = crate::compose::now();
-            let _ = tokio::task::spawn_blocking(move || open_store(&c2).map(|s| s.requeue_account_drafts(&aid, now))).await;
-            MicrosoftOAuthOutcome::Done(())
-        }
-        .await;
-
-        let current = c.reauth_microsoft_oauth.is_current(seq);
-        c.reauth_microsoft_oauth.clear_if(seq);
-        if !current {
-            return;
-        }
-        match outcome {
-            MicrosoftOAuthOutcome::Done(()) => {
-                let id = account.id.clone();
-                c.handle.update(move |s, _| {
-                    s.reauth_succeeded_for_seq(seq, &id);
-                });
-                c.outbox.notify_one();
-                spawn_account_after_auth(&c, account).await;
-            }
-            MicrosoftOAuthOutcome::CancelledLocally => {}
-            MicrosoftOAuthOutcome::CancelledInBrowser => {
-                c.handle.update(move |s, _| {
-                    s.finish_reauth_browser_cancelled(seq);
-                });
-            }
-            MicrosoftOAuthOutcome::TimedOut => {
-                c.handle.update(move |s, _| {
-                    s.finish_reauth_timeout(seq);
-                });
-            }
-            MicrosoftOAuthOutcome::Failed(msg) => {
-                c.handle.update(move |s, _| {
-                    s.reauth_failed_for_seq(seq, msg);
-                });
-            }
-        }
-    });
-    ctx.reauth_microsoft_oauth.replace(seq, Some(cancel_tx), jh.abort_handle());
+/// Google PKCE re-authentication for an existing Gmail account (prefills `login_hint`, verifies
+/// `sub` matches the mailbox, and escalates to `consent=true` when needed).
+pub fn reauth_google(seq: u64, account: Account, consent: bool) {
+    run_browser_oauth(OAuthProvider::Google, seq, OAuthSlotKind::ReauthGoogle, OAuthMode::Reauth { account }, consent);
 }
 
 /// IMAP app-password re-entry: verifies against the server before updating the Keychain, then

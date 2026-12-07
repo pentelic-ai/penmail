@@ -1084,6 +1084,8 @@ pub struct Loaded {
     pub storage: pm_store::StorageStats,
     pub storage_compacting: bool,
     pub apply_rules: ApplyRulesState,
+    /// Gmail accounts connected without `gmail.settings.basic` (rules run on device until granted).
+    pub gmail_rules_needs_scope: Vec<AccountId>,
 }
 
 #[derive(Clone, Debug)]
@@ -1100,6 +1102,8 @@ pub struct Settings {
     pub confirm_remove: Option<String>,
     /// A mailbox asked to be removed (confirm modal).
     pub confirm_remove_account: Option<AccountId>,
+    /// Gmail remove-account modal: also revoke Penmail's grant in Google Account (off by default).
+    pub confirm_remove_revoke_google: bool,
     /// Pentelic account deletion confirmation modal.
     pub confirm_delete_account: bool,
     /// Inline hue swatch picker open for a mailbox row in Settings -> Accounts.
@@ -1144,6 +1148,7 @@ impl Settings {
             form: None,
             confirm_remove: None,
             confirm_remove_account: None,
+            confirm_remove_revoke_google: false,
             confirm_delete_account: false,
             hue_picker_for: None,
             dragging_account: None,

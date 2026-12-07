@@ -16,11 +16,16 @@ pub(super) fn view(s: &AppState, i: &Ink) -> (El, El) {
     if s.add.form {
         let status = match s.add.choice {
             ProviderChoice::Microsoft => "Microsoft sign-in token stored in macOS Keychain · Direct to Microsoft Graph",
+            ProviderChoice::Gmail => "Google sign-in token stored in macOS Keychain · Direct to Gmail API",
             ProviderChoice::Resend => "API key stored in macOS Keychain · Direct to api.resend.com",
             ProviderChoice::Proton => "Bridge password stored in macOS Keychain · Local Proton Bridge (127.0.0.1)",
             _ => "App password stored in macOS Keychain · Direct IMAP/SMTP",
         };
-        let hint = if s.add.choice == ProviderChoice::Microsoft && s.add.busy { "esc cancel" } else { "↵ connect · esc back" };
+        let hint = if matches!(s.add.choice, ProviderChoice::Microsoft | ProviderChoice::Gmail) && s.add.busy {
+            "esc cancel"
+        } else {
+            "↵ connect · esc back"
+        };
         return (add_account::form(s, i), parts::status_plain(i, status, hint));
     }
     if !onboarding::to_reconnect(s).is_empty() && !s.onboarding.picker {
