@@ -284,6 +284,161 @@ pub fn account_unreachable_banner(s: &AppState, i: &Ink, account: &Account, info
     .enter(motion::rise(-6.0), motion::BANNER_IN)
 }
 
+/// Non-auth warning banner for a shared mailbox (`NoAccess`, `NotFound`, `Consent`).
+/// Never opens the parent's reconnect sheet.
+pub fn shared_warning_banner(s: &AppState, i: &Ink, w: &crate::shared::SharedWarning) -> El {
+    let aid_dismiss = w.account.clone();
+    let aid_detail = w.account.clone();
+    let pid = w.parent.clone();
+    let tenant = s.shared.parents.get(&w.parent).and_then(|m| m.tenant.clone());
+    let well = row()
+        .gap(8.0)
+        .py(3.0)
+        .px(8.0)
+        .center_y()
+        .fill(i.bg)
+        .border(1.0, i.border)
+        .child(account_dot(w.color, 6.0))
+        .child(text(w.email.clone()).font(mono(size::XS)).color(i.emphasis).truncate());
+
+    let (tone, ic, title, detail, actions): (BannerTone, &'static rune::Icon, String, String, Vec<El>) = match w.kind {
+        crate::shared::SharedWarningKind::NoAccess => (
+            BannerTone::Warning,
+            &icons::ALERT_TRIANGLE,
+            format!("No access to {}", w.email),
+            format!("Ask your admin for Full Access. {} keeps syncing.", w.parent_email),
+            vec![button(i, "shared-warn-details", "Account details", None, Tone::Ghost, Size::Sm).on_press(move |s: &mut AppState| {
+                s.open_settings(crate::settings::Section::AccountDetail);
+                if let Some(st) = &mut s.settings {
+                    st.detail_account = Some(aid_detail.clone());
+                }
+            })],
+        ),
+        crate::shared::SharedWarningKind::NotFound => (
+            BannerTone::Danger,
+            &icons::ALERT,
+            format!("Mailbox not found: {}", w.email),
+            format!("No Exchange Online mailbox with that address. {} keeps syncing.", w.parent_email),
+            vec![button(i, "shared-warn-remove", "Remove", None, Tone::Danger, Size::Sm).on_press(move |s: &mut AppState| {
+                s.open_settings(crate::settings::Section::AccountDetail);
+                if let Some(st) = &mut s.settings {
+                    st.detail_account = Some(aid_detail.clone());
+                    st.confirm_remove_account = Some(aid_detail.clone());
+                }
+            })],
+        ),
+        crate::shared::SharedWarningKind::Consent { admin: true } => {
+            let admin_url = pm_sync::graph::oauth::admin_consent_url(tenant.as_deref());
+            (
+                BannerTone::Warning,
+                &icons::ALERT_TRIANGLE,
+                "Shared mailboxes need admin approval".to_owned(),
+                format!("Your organisation needs an admin to approve Penmail for shared mailboxes. {} keeps syncing.", w.parent_email),
+                vec![
+                    button(i, "shared-warn-copy-admin", "Copy admin link", None, Tone::Ink, Size::Sm).on_press_tx(
+                        move |s: &mut AppState, tx: &mut rune::Tx| {
+                            tx.copy(admin_url.clone());
+                            s.notice = Some(("Copied admin approval link".into(), false));
+                        },
+                    ),
+                    button(i, "shared-warn-open-parent", "Settings", None, Tone::Ghost, Size::Sm).on_press(move |s: &mut AppState| {
+                        s.open_settings(crate::settings::Section::AccountDetail);
+                        if let Some(st) = &mut s.settings {
+                            st.detail_account = Some(pid.clone());
+                        }
+                    }),
+                ],
+            )
+        }
+        crate::shared::SharedWarningKind::Consent { admin: false } => {
+            let consent = s.shared.parent_meta(&w.parent).consent;
+            match consent {
+                crate::shared::SharedConsentState::Waiting { received, abandoned, .. } => {
+                    let cancel_pid = pid.clone();
+                    let restart_pid = pid.clone();
+                    let detail_msg = if received {
+                        format!("Finishing sign-in with Microsoft... {} keeps syncing.", w.parent_email)
+                    } else if abandoned {
+                        "Still signing in? If you closed the browser, cancel or open Microsoft again.".to_owned()
+                    } else {
+                        format!("Waiting for Microsoft sign-in in your browser... {} keeps syncing.", w.parent_email)
+                    };
+                    let mut btns = Vec::new();
+                    if !received {
+                        btns.push(
+                            button(i, "shared-warn-open-again", "Open again", None, Tone::Ink, Size::Sm)
+                                .on_press_tx(move |s: &mut AppState, tx: &mut rune::Tx| s.restart_allow_shared(&restart_pid, tx)),
+                        );
+                    }
+                    btns.push(button(i, "shared-warn-cancel", "Cancel", None, Tone::Ghost, Size::Sm).on_press(move |s: &mut AppState| {
+                        s.cancel_allow_shared(&cancel_pid);
+                    }));
+                    (BannerTone::Warning, &icons::ALERT_TRIANGLE, "Allow access to shared mailboxes".to_owned(), detail_msg, btns)
+                }
+                _ => (
+                    BannerTone::Warning,
+                    &icons::ALERT_TRIANGLE,
+                    "Allow access to shared mailboxes".to_owned(),
+                    format!("Microsoft needs permission again to read shared mailboxes. {} keeps syncing.", w.parent_email),
+                    vec![
+                        button(i, "shared-warn-allow", "Allow in browser", None, Tone::Ink, Size::Sm)
+                            .on_press_tx(move |s: &mut AppState, tx: &mut rune::Tx| s.start_allow_shared(&pid, false, tx)),
+                    ],
+                ),
+            }
+        }
+    };
+
+    banner(
+        i,
+        Banner {
+            key: "shared-warning-banner",
+            tone,
+            layout: BannerLayout::Banner,
+            icon: ic,
+            title: &title,
+            code: None,
+            detail: Some(&detail),
+            extra: Some(row().w_full().child(well)),
+            actions,
+            dismiss: Some(close_btn(i, "shared-warn-dismiss").on_press(move |s: &mut AppState| {
+                if let Some(entry) = s.sys.shared_warnings.iter_mut().find(|x| x.account == aid_dismiss) {
+                    entry.dismissed = true;
+                }
+            })),
+        },
+    )
+    .enter(motion::rise(-6.0), motion::BANNER_IN)
+}
+
+/// Banner shown when sending from a shared mailbox returned `ErrorSendAsDenied`.
+/// Never falls back silently; the user must explicitly confirm sending from the parent address.
+pub fn send_denied_banner(i: &Ink, prompt: &crate::shared::SendDeniedPrompt) -> El {
+    let title = format!("You can't send as {}", prompt.shared_email);
+    let detail = "Recipients would see your own address, and the copy goes to your Sent Items.";
+    let parent_btn = format!("Send from {}", prompt.parent_email);
+    banner(
+        i,
+        Banner {
+            key: "send-denied-banner",
+            tone: BannerTone::Warning,
+            layout: BannerLayout::Banner,
+            icon: &icons::ALERT_TRIANGLE,
+            title: &title,
+            code: Some("SEND DENIED"),
+            detail: Some(detail),
+            extra: None,
+            actions: vec![
+                button(i, "send-denied-parent", &parent_btn, None, Tone::Ink, Size::Sm).on_press(AppState::send_denied_use_parent),
+                button(i, "send-denied-outbox", "Open in Outbox", None, Tone::Ghost, Size::Sm)
+                    .on_press(|s: &mut AppState| s.set_folder(Folder::Outbox)),
+            ],
+            dismiss: Some(close_btn(i, "send-denied-dismiss").on_press(|s: &mut AppState| s.sys.send_denied = None)),
+        },
+    )
+    .enter(motion::rise(-6.0), motion::BANNER_IN)
+}
+
 // ───────────────────────────── states-05 all 6 error cards ─────────────────────────────
 
 /// 01 · Send failed (`SMTP 535`) card: composer footer / Outbox row (`states-05`).

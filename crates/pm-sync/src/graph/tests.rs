@@ -30,8 +30,37 @@ async fn setup() -> (MockServer, GraphProvider, Shared) {
     let secrets: Shared = Arc::new(Memory::new());
     secrets.set("svc", "support@fernhill.example", b"M.C5_stored-refresh", Scope::Device).unwrap();
     let http = reqwest::Client::new();
-    let tokens =
-        oauth::TokenSource::new(http.clone(), format!("{base}/token"), secrets.clone(), "svc".into(), "support@fernhill.example".into());
+    let tokens = Arc::new(oauth::TokenSource::new(
+        http.clone(),
+        format!("{base}/token"),
+        secrets.clone(),
+        "svc".into(),
+        "support@fernhill.example".into(),
+        oauth::scopes(false),
+    ));
+    let p = GraphProvider::new(AccountId::new("acc"), tokens, http).with_base(base);
+    (server, p, secrets)
+}
+
+async fn setup_shared() -> (MockServer, GraphProvider, Shared) {
+    let server = MockServer::start().await;
+    let base = server.uri();
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(fixture("shared/token.json", &base)))
+        .mount(&server)
+        .await;
+    let secrets: Shared = Arc::new(Memory::new());
+    secrets.set("svc", "alex@xogent.example", b"M.C5_stored-refresh", Scope::Device).unwrap();
+    let http = reqwest::Client::new();
+    let tokens = Arc::new(oauth::TokenSource::new(
+        http.clone(),
+        format!("{base}/token"),
+        secrets.clone(),
+        "svc".into(),
+        "alex@xogent.example".into(),
+        oauth::scopes(true),
+    ));
     let p = GraphProvider::new(AccountId::new("acc"), tokens, http).with_base(base);
     (server, p, secrets)
 }
@@ -120,6 +149,8 @@ async fn delta_pages_then_incremental_with_removals() {
         color: 0,
         imap: None,
         aliases: vec![],
+        parent: None,
+        send_mode: pm_core::SendMode::Unknown,
     };
     let mut store = pm_store::Store::open_in_memory().unwrap();
     store.upsert_account(&account).unwrap();
@@ -664,6 +695,7 @@ async fn well_known_is_memoised_and_batch_folds_four_folders_with_fallback() {
 
     let first = p.list_mailboxes().await.unwrap();
     assert_eq!(wk_hits.load(std::sync::atomic::Ordering::SeqCst), 4);
+    p.invalidate_folder_cache();
     let second = p.list_mailboxes().await.unwrap();
     assert_eq!(first.len(), second.len());
     assert_eq!(wk_hits.load(std::sync::atomic::Ordering::SeqCst), 4, "well_known must be memoised");
@@ -729,4 +761,498 @@ async fn well_known_is_memoised_and_batch_folds_four_folders_with_fallback() {
     assert_eq!(fallback.len(), 4);
     assert!(fallback[0].token.as_deref().unwrap().ends_with("fallback-AQMkASent"));
     assert!(fallback[3].token.as_deref().unwrap().ends_with("fallback-AQMkADeleted"));
+}
+
+struct CountingResponder {
+    count: Arc<std::sync::atomic::AtomicUsize>,
+    template: ResponseTemplate,
+}
+
+impl Respond for CountingResponder {
+    fn respond(&self, _: &Request) -> ResponseTemplate {
+        self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.template.clone()
+    }
+}
+
+#[tokio::test]
+async fn shared_owner_paths_use_users_segment() {
+    use wiremock::matchers::path_regex;
+
+    let (server, parent_p, _) = setup_shared().await;
+    let base = server.uri();
+    let p = parent_p.for_mailbox("support@xogent.example").unwrap();
+    let prefix = "/users/support%40xogent.example";
+
+    // Catch-all on /me to prove ZERO requests hit /me/...
+    Mock::given(path_regex("^/me(/.*)?$"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("must never hit /me"))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(format!("{prefix}/mailFolders")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(fixture("folders.json", &base)))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{prefix}/mailFolders/AQMkAArchive/childFolders")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(fixture("archive-children.json", &base)))
+        .mount(&server)
+        .await;
+    for (name, id) in [("inbox", "AQMkAInbox"), ("sentitems", "AQMkASent"), ("archive", "AQMkAArchive"), ("deleteditems", "AQMkADeleted")] {
+        Mock::given(method("GET"))
+            .and(path(format!("{prefix}/mailFolders/{name}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": id})))
+            .mount(&server)
+            .await;
+    }
+    for name in ["drafts", "junkemail"] {
+        Mock::given(method("GET"))
+            .and(path(format!("{prefix}/mailFolders/{name}")))
+            .respond_with(ResponseTemplate::new(404).set_body_json(fixture("error-404.json", "")))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path(format!("{prefix}/mailFolders/AQMkAInbox")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"id": "AQMkAInbox", "displayName": "Inbox", "totalItemCount": 3, "unreadItemCount": 2})),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{prefix}/mailFolders/AQMkAInbox/messages/delta")))
+        .and(query_param("$skiptoken", "page2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(fixture("shared/delta-page2.json", &base)))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{prefix}/mailFolders/AQMkAInbox/messages/delta")))
+        .and(query_param("$deltatoken", "dt-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(fixture("shared/delta-next.json", &base)))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{prefix}/mailFolders/AQMkAInbox/messages/delta")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(fixture("shared/delta-page1.json", &base)))
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path(format!("{prefix}/messages/AAMkAGm1")))
+        .and(body_partial_json(json!({"isRead": true})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let boxes = p.list_mailboxes().await.unwrap();
+    let inbox = boxes.iter().find(|m| m.role == MailboxRole::Inbox).unwrap();
+    let req1 = DeltaRequest {
+        mailbox: inbox.clone(),
+        state: Default::default(),
+        lowest_uid: None,
+        token: None,
+        oldest_date: None,
+        oldest_remote_id: None,
+    };
+    let d1 = p.sync_deltas(&[req1], 100).await.unwrap().remove(0);
+    assert_eq!(d1.mode, SyncMode::Full);
+    assert_eq!(d1.messages.len(), 3);
+    assert!(d1.token.as_deref().unwrap().contains("/users/support%40xogent.example/"));
+
+    let req2 = DeltaRequest {
+        mailbox: inbox.clone(),
+        state: Default::default(),
+        lowest_uid: None,
+        token: d1.token,
+        oldest_date: None,
+        oldest_remote_id: None,
+    };
+    let d2 = p.sync_deltas(&[req2], 100).await.unwrap().remove(0);
+    assert_eq!(d2.mode, SyncMode::Token);
+    assert_eq!(d2.removed_ids, [message_id(&AccountId::new("acc"), "AAMkAGm2")]);
+
+    let res = p.apply(&[op(MailAction::Seen { on: true }, "AAMkAGm1")]).await;
+    assert_eq!(res[0].as_ref().unwrap(), &Applied::Done(None));
+}
+
+#[tokio::test]
+async fn shared_owner_rejects_unsafe_addresses() {
+    let (server, p, _) = setup().await;
+    let base = server.uri();
+    for bad in ["a/b@x", "a?b@x", "%2F@x", "not-an-email", "a/b@x.example", "a?b@x.example", "%2F@x.example", "a#b@x.example"] {
+        let p2 = GraphProvider::new(AccountId::new("acc"), p.tokens().clone(), reqwest::Client::new()).with_base(base.clone());
+        let err = p2.for_mailbox(bad).unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "expected Invalid for {bad}, got {err:?}");
+    }
+    assert!(server.received_requests().await.unwrap().is_empty(), "unsafe addresses must not send any HTTP request");
+}
+
+#[tokio::test]
+async fn probe_maps_200_403_404() {
+    let (server, p, _) = setup().await;
+    Mock::given(method("GET"))
+        .and(path("/users/support%40xogent.example/mailFolders/inbox"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "AQMkAInbox", "totalItemCount": 4210})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/users/denied%40xogent.example/mailFolders/inbox"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(fixture("shared/error-403-access-denied.json", "")))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/users/missing%40xogent.example/mailFolders/inbox"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(fixture("shared/error-404-invalid-user.json", "")))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/users/onprem%40xogent.example/mailFolders/inbox"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(fixture("shared/error-404-not-rest.json", "")))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/users/boom%40xogent.example/mailFolders/inbox"))
+        .respond_with(ResponseTemplate::new(500).set_body_json(json!({"error": {"code": "InternalServerError"}})))
+        .mount(&server)
+        .await;
+
+    assert_eq!(p.probe("support@xogent.example").await, Probe::Opens { total: 4210, unread: 0 });
+    assert_eq!(p.probe("denied@xogent.example").await, Probe::NoAccess);
+    assert_eq!(p.probe("missing@xogent.example").await, Probe::NotFound);
+    assert_eq!(p.probe("onprem@xogent.example").await, Probe::NotFound);
+    assert!(matches!(p.probe("boom@xogent.example").await, Probe::Failed(_)));
+}
+
+#[tokio::test]
+async fn shared_403_is_no_access_not_login() {
+    let (server, parent, _) = setup_shared().await;
+    let base = server.uri();
+    let shared = GraphProvider::new(AccountId::new("child"), parent.tokens().clone(), reqwest::Client::new())
+        .with_base(base.clone())
+        .for_mailbox("support@xogent.example")
+        .unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/users/support%40xogent.example/mailFolders/AQMkAInbox/messages/delta"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(fixture("shared/error-403-access-denied.json", "")))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/me/mailFolders/AQMkAInbox/messages/delta"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(fixture("shared/error-403-access-denied.json", "")))
+        .mount(&server)
+        .await;
+
+    let mb = |acc: &str| Mailbox {
+        id: MailboxId::new(format!("{acc}/AQMkAInbox")),
+        account: AccountId::new(acc),
+        remote_name: "AQMkAInbox".into(),
+        name: "Inbox".into(),
+        role: MailboxRole::Inbox,
+        uid_validity: None,
+        unread: 0,
+        total: 0,
+    };
+
+    let shared_req = DeltaRequest {
+        mailbox: mb("child"),
+        state: Default::default(),
+        lowest_uid: None,
+        token: Some(format!("{base}/users/support%40xogent.example/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-1")),
+        oldest_date: None,
+        oldest_remote_id: None,
+    };
+    let err = shared.sync_deltas(&[shared_req], 50).await.unwrap_err();
+    assert!(matches!(err, Error::NoAccess { ref mailbox, .. } if mailbox == "support@xogent.example"), "{err:?}");
+    assert!(!matches!(err.classify(), crate::ErrorKind::Auth { .. }), "shared 403 must never classify as Auth");
+    assert!(matches!(err.classify(), crate::ErrorKind::NoAccess { .. }));
+
+    // Regression: Owner::Me 403 still maps to Error::Login -> Auth.
+    let me_req = DeltaRequest {
+        mailbox: mb("acc"),
+        state: Default::default(),
+        lowest_uid: None,
+        token: Some(format!("{base}/me/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-1")),
+        oldest_date: None,
+        oldest_remote_id: None,
+    };
+    let me_err = parent.sync_deltas(&[me_req], 50).await.unwrap_err();
+    assert!(matches!(me_err, Error::Login(_)), "{me_err:?}");
+    assert!(matches!(me_err.classify(), crate::ErrorKind::Auth { .. }));
+}
+
+fn shared_outgoing(from: &str) -> Outgoing {
+    Outgoing {
+        from: Address::new(Some("XOGENT Support"), from),
+        to: vec![Address::new(Some("Mira Santos"), "mira@lakeside.example")],
+        cc: vec![],
+        bcc: vec![],
+        subject: "Re: Portal access".into(),
+        text: "All set.".into(),
+        html: None,
+        attachments: vec![],
+        in_reply_to: None,
+        references: vec![],
+        send_at: None,
+    }
+}
+
+#[tokio::test]
+async fn shared_send_posts_to_users_sendmail_with_from() {
+    let (server, parent, _) = setup_shared().await;
+    let shared = parent.for_mailbox("support@xogent.example").unwrap();
+    Mock::given(method("POST"))
+        .and(path("/users/support%40xogent.example/sendMail"))
+        .and(body_partial_json(json!({
+            "saveToSentItems": true,
+            "message": {
+                "from": {"emailAddress": {"address": "support@xogent.example"}}
+            }
+        })))
+        .respond_with(ResponseTemplate::new(202))
+        .expect(1)
+        .mount(&server)
+        .await;
+    shared.send(&shared_outgoing("support@xogent.example")).await.unwrap();
+}
+
+#[tokio::test]
+async fn shared_send_falls_back_to_me_on_access_denied() {
+    let (server, parent, _) = setup_shared().await;
+    let shared = parent.for_mailbox("support@xogent.example").unwrap();
+    Mock::given(method("POST"))
+        .and(path("/users/support%40xogent.example/sendMail"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(fixture("shared/error-403-access-denied.json", "")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/me/sendMail"))
+        .and(body_partial_json(json!({
+            "message": {"from": {"emailAddress": {"address": "support@xogent.example"}}}
+        })))
+        .respond_with(ResponseTemplate::new(202))
+        .expect(1)
+        .mount(&server)
+        .await;
+    shared.send(&shared_outgoing("support@xogent.example")).await.unwrap();
+}
+
+#[tokio::test]
+async fn shared_send_as_denied_is_send_denied() {
+    let (server, parent, _) = setup_shared().await;
+    let shared = parent.for_mailbox("support@xogent.example").unwrap();
+    Mock::given(method("POST"))
+        .and(path("/users/support%40xogent.example/sendMail"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(fixture("shared/error-403-send-as-denied.json", "")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST")).and(path("/me/sendMail")).respond_with(ResponseTemplate::new(202)).expect(0).mount(&server).await;
+    let err = shared.send(&shared_outgoing("support@xogent.example")).await.unwrap_err();
+    assert!(matches!(err, Error::SendDenied { ref mailbox } if mailbox == "support@xogent.example"), "{err:?}");
+    assert!(matches!(err.classify(), crate::ErrorKind::SendDenied { .. }));
+}
+
+#[tokio::test]
+async fn learn_send_mode_from_sent_items() {
+    let (server, parent, _) = setup_shared().await;
+    let base = server.uri();
+    let mk = |addr: &str| {
+        GraphProvider::new(AccountId::new("c"), parent.tokens().clone(), reqwest::Client::new())
+            .with_base(base.clone())
+            .for_mailbox(addr)
+            .unwrap()
+    };
+
+    Mock::given(method("GET"))
+        .and(path("/users/support%40xogent.example/mailFolders/sentitems/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(fixture("shared/sent-send-as.json", "")))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/users/billing%40xogent.example/mailFolders/sentitems/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(fixture("shared/sent-on-behalf.json", "")))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/users/empty%40xogent.example/mailFolders/sentitems/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": []})))
+        .mount(&server)
+        .await;
+
+    assert_eq!(mk("support@xogent.example").learn_send_mode().await.unwrap(), SendMode::SendAs);
+    assert_eq!(mk("billing@xogent.example").learn_send_mode().await.unwrap(), SendMode::OnBehalf);
+    assert_eq!(mk("empty@xogent.example").learn_send_mode().await.unwrap(), SendMode::Unknown);
+}
+
+#[tokio::test]
+async fn shared_rules_are_refused_without_a_request() {
+    let (server, parent, _) = setup().await;
+    let shared = parent.for_mailbox("support@xogent.example").unwrap();
+    let e1 = shared.message_rules().await.unwrap_err();
+    assert!(matches!(e1, Error::Unsupported(_)), "{e1:?}");
+    let e2 = shared.install_rules(&penmail_rules()).await.unwrap_err();
+    assert!(matches!(e2, Error::Unsupported(_)), "{e2:?}");
+    assert!(server.received_requests().await.unwrap().is_empty(), "shared rules must make zero HTTP requests");
+}
+
+#[tokio::test]
+async fn token_pass_skips_folder_gets() {
+    let (server, p, _) = setup().await;
+    let base = server.uri();
+    let folder_list_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let folder_get_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let delta_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    Mock::given(method("GET"))
+        .and(path("/me/mailFolders"))
+        .respond_with(CountingResponder {
+            count: folder_list_hits.clone(),
+            template: ResponseTemplate::new(200).set_body_json(fixture("folders.json", &base)),
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/me/mailFolders/AQMkAArchive/childFolders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(fixture("archive-children.json", &base)))
+        .mount(&server)
+        .await;
+    for (name, id) in [("inbox", "AQMkAInbox"), ("sentitems", "AQMkASent"), ("archive", "AQMkAArchive"), ("deleteditems", "AQMkADeleted")] {
+        Mock::given(method("GET"))
+            .and(path(format!("/me/mailFolders/{name}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": id})))
+            .mount(&server)
+            .await;
+    }
+    for name in ["drafts", "junkemail"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/me/mailFolders/{name}")))
+            .respond_with(ResponseTemplate::new(404).set_body_json(fixture("error-404.json", "")))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/me/mailFolders/AQMkAInbox"))
+        .respond_with(CountingResponder {
+            count: folder_get_hits.clone(),
+            template: ResponseTemplate::new(200)
+                .set_body_json(json!({"id": "AQMkAInbox", "displayName": "Inbox", "totalItemCount": 3, "unreadItemCount": 2})),
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/me/mailFolders/AQMkAInbox/messages/delta"))
+        .and(query_param("$skiptoken", "page2"))
+        .respond_with(CountingResponder {
+            count: delta_hits.clone(),
+            template: ResponseTemplate::new(200).set_body_json(fixture("delta-page2.json", &base)),
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/me/mailFolders/AQMkAInbox/messages/delta"))
+        .and(query_param("$deltatoken", "dt-1"))
+        .respond_with(CountingResponder {
+            count: delta_hits.clone(),
+            template: ResponseTemplate::new(200).set_body_json(fixture("delta-next.json", &base)),
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/me/mailFolders/AQMkAInbox/messages/delta"))
+        .respond_with(CountingResponder {
+            count: delta_hits.clone(),
+            template: ResponseTemplate::new(200).set_body_json(fixture("delta-page1.json", &base)),
+        })
+        .mount(&server)
+        .await;
+
+    // Pass 1: populates folder cache and does initial full delta without a per-folder GET.
+    let boxes1 = p.list_mailboxes().await.unwrap();
+    let inbox = boxes1.iter().find(|m| m.role == MailboxRole::Inbox).unwrap().clone();
+    let req1 = DeltaRequest {
+        mailbox: inbox.clone(),
+        state: Default::default(),
+        lowest_uid: None,
+        token: None,
+        oldest_date: None,
+        oldest_remote_id: None,
+    };
+    let d1 = p.sync_deltas(&[req1], 100).await.unwrap().remove(0);
+    assert_eq!(folder_list_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(folder_get_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let delta_after_p1 = delta_hits.load(std::sync::atomic::Ordering::SeqCst);
+
+    // Pass 2: cached folders + token delta makes ONLY the delta GET (zero folder GETs).
+    let boxes2 = p.list_mailboxes().await.unwrap();
+    assert_eq!(boxes2.len(), boxes1.len());
+    let req2 = DeltaRequest {
+        mailbox: inbox,
+        state: Default::default(),
+        lowest_uid: None,
+        token: d1.token,
+        oldest_date: None,
+        oldest_remote_id: None,
+    };
+    let d2 = p.sync_deltas(&[req2], 100).await.unwrap().remove(0);
+    assert_eq!(d2.mode, SyncMode::Token);
+    assert_eq!(folder_list_hits.load(std::sync::atomic::Ordering::SeqCst), 1, "folder list should be cached");
+    assert_eq!(folder_get_hits.load(std::sync::atomic::Ordering::SeqCst), 0, "token pass must skip per-folder GET");
+    assert_eq!(delta_hits.load(std::sync::atomic::Ordering::SeqCst), delta_after_p1 + 1);
+}
+
+#[tokio::test]
+async fn one_token_for_parent_and_children() {
+    let server = MockServer::start().await;
+    let base = server.uri();
+    let token_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(CountingResponder {
+            count: token_hits.clone(),
+            template: ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_millis(40))
+                .set_body_json(fixture("shared/token.json", &base)),
+        })
+        .mount(&server)
+        .await;
+
+    let secrets: Shared = Arc::new(Memory::new());
+    let parent = pm_core::Account {
+        id: AccountId::new("parent-sf"),
+        provider: pm_core::ProviderKind::Graph,
+        email: "alex@xogent.example".into(),
+        display_name: None,
+        color: 0,
+        imap: None,
+        aliases: vec![],
+        parent: None,
+        send_mode: SendMode::Unknown,
+    };
+    secrets.set(&parent.credential_service(), &parent.email, b"rt-shared", Scope::Device).unwrap();
+
+    let token_url = format!("{base}/token");
+    let ts_p = crate::token_source_with_url(&parent, &secrets, &token_url, &oauth::scopes(true)).unwrap();
+    let ts_c1 = crate::token_source_with_url(&parent, &secrets, &token_url, &oauth::scopes(true)).unwrap();
+    let ts_c2 = crate::token_source_with_url(&parent, &secrets, &token_url, &oauth::scopes(true)).unwrap();
+    assert!(Arc::ptr_eq(&ts_p, &ts_c1) && Arc::ptr_eq(&ts_p, &ts_c2));
+
+    let http = reqwest::Client::new();
+    let p0 = GraphProvider::new(parent.id.clone(), ts_p, http.clone()).with_base(base.clone());
+    let p1 = GraphProvider::new(AccountId::new("c1"), ts_c1, http.clone())
+        .with_base(base.clone())
+        .for_mailbox("support@xogent.example")
+        .unwrap();
+    let p2 = GraphProvider::new(AccountId::new("c2"), ts_c2, http).with_base(base).for_mailbox("billing@xogent.example").unwrap();
+
+    let (t0, t1, t2) = tokio::join!(p0.tokens().access(false), p1.tokens().access(false), p2.tokens().access(false));
+    assert_eq!(t0.unwrap().as_str(), "eyJ0eXAi.fixture-access.sig");
+    assert_eq!(t1.unwrap().as_str(), "eyJ0eXAi.fixture-access.sig");
+    assert_eq!(t2.unwrap().as_str(), "eyJ0eXAi.fixture-access.sig");
+    assert_eq!(token_hits.load(std::sync::atomic::Ordering::SeqCst), 1, "concurrent parent + 2 children must make exactly one /token POST");
 }

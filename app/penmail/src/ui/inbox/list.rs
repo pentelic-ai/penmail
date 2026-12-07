@@ -1313,6 +1313,12 @@ pub(super) fn list(s: &AppState, i: &Ink) -> El {
     if let Some((acct, info)) = s.active_unreachable_banner() {
         pane = pane.child(crate::ui::banners::account_unreachable_banner(s, i, acct, info));
     }
+    if let Some(prompt) = s.sys.send_denied.as_ref() {
+        pane = pane.child(crate::ui::banners::send_denied_banner(i, prompt));
+    }
+    if let Some(sw) = s.sys.shared_warnings.iter().find(|w| !w.dismissed) {
+        pane = pane.child(crate::ui::banners::shared_warning_banner(s, i, sw));
+    }
     if let Some(disk) = s.sys.disk.as_ref().filter(|d| d.low && !s.sys.disk_dismissed) {
         pane = pane.child(crate::ui::banners::disk_full_card(i, disk, false, true));
     }

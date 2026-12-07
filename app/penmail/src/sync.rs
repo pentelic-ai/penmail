@@ -576,16 +576,30 @@ async fn round(
         pm_vault::sync(&Cloud(&c.cloud), local, &mut clock, key, user, wrap).await.map_err(|e| e.to_string())?;
     }
     let (c2, after, l3) = (c.clone(), local.doc.clone(), local.clone());
-    let applied = tokio::task::spawn_blocking(move || -> Option<crate::vault::Applied> {
+    let (applied, spawn_shared) = tokio::task::spawn_blocking(move || -> Option<(crate::vault::Applied, Vec<pm_core::Account>)> {
         let s = open_store(&c2)?;
         let a = crate::vault::apply_remote(&s, &before, &after, crate::compose::now()).ok()?;
         let _ = crate::vault::save_local(&s, &l3);
-        Some(a)
+        let mut to_spawn = Vec::new();
+        if !a.shared_added.is_empty() {
+            let all = s.accounts().unwrap_or_default();
+            for sid in &a.shared_added {
+                if let Some(child) = all.iter().find(|x| &x.id == sid)
+                    && crate::worker::has_credentials(&c2, child, &all)
+                {
+                    to_spawn.push(child.clone());
+                }
+            }
+        }
+        Some((a, to_spawn))
     })
     .await
     .ok()
     .flatten()
     .unwrap_or_default();
+    for child in spawn_shared {
+        crate::worker::spawn_account(c, child, crate::state::SyncReason::Initial);
+    }
     c.handle.update(move |s: &mut AppState, _| s.vault_synced(applied));
     Ok(())
 }

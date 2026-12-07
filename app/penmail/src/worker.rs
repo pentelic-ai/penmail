@@ -2,20 +2,21 @@
 //! Results come back as `AppHandle::update` closures, so the UI thread never blocks on the
 //! network or the Keychain.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use pm_cloud::{Client, DeviceInfo, Flavor, SignIn, TokenStore};
-use pm_core::{Account, AccountId, ImapSettings, Mailbox, MailboxId, MailboxRole, ProviderKind};
+use pm_core::{Account, AccountId, ImapSettings, Mailbox, MailboxId, MailboxRole, ProviderKind, SendMode};
 use pm_crypto::keychain::{self, Scope, SecretStore};
 use pm_store::{Store, StoreKey};
 use rune::AppHandle;
 
 use crate::activity::{Activity, ActivityTracker, PowerProbe, PowerStateObserver, SyncScope, SystemPowerProbe, interval, jittered};
 use crate::macos::reachability::PathEvent;
+use crate::shared::{SharedConsentState, SharedParentMeta, SharedSuggestion};
 use crate::state::{self, AppState, Phase};
 
 /// How many of the newest messages per mailbox a sync fetches.
@@ -394,6 +395,8 @@ impl SyncUiSink for ProdUiSink {
             kick_ops();
         }
         let notify_email = account.email.clone();
+        let acct_key = crate::rules::mailbox_key(account);
+        let is_shared = account.is_shared();
         let done_id = account.id.clone();
         let c_heal = self.ctx.clone();
         self.ctx.handle.update(move |s, tx| {
@@ -410,7 +413,8 @@ impl SyncUiSink for ProdUiSink {
                 tx.animated();
                 tx.scroll_to("list-scroll", 0.0, 0.0);
             }
-            if !fresh_inbox.is_empty() {
+            let notify_enabled = s.prefs.account_prefs.get(&acct_key).map(|p| p.notifications).unwrap_or(!is_shared);
+            if notify_enabled && !fresh_inbox.is_empty() {
                 let own: Vec<String> = s.accounts.iter().map(|a| a.email.clone()).collect();
                 let now_mins = crate::macos::notify::current_local_mins();
                 for msg in &fresh_inbox {
@@ -435,9 +439,6 @@ impl SyncUiSink for ProdUiSink {
 
     fn record_sync_error(&self, account: &Account, err: &pm_sync::Error, retry_secs: Option<u64>) {
         let acct = account.clone();
-        let err_clone = pm_sync::Error::Other(err.to_string());
-        // Preserve full structured error kind by cloning via Error classification when possible.
-        let _ = err_clone;
         let msg = err.classify();
         let err_for_ui = recreate_error_for_ui(err, msg);
         self.ctx.handle.update(move |s, _| s.record_sync_error_with_retry(&acct, &err_for_ui, retry_secs));
@@ -467,6 +468,10 @@ fn recreate_error_for_ui(orig: &pm_sync::Error, kind: pm_sync::ErrorKind) -> pm_
             pm_sync::Error::DiskFull { available_bytes, total_bytes, percent_used }
         }
         pm_sync::ErrorKind::SendFailed { response, .. } => pm_sync::Error::Smtp(response),
+        pm_sync::ErrorKind::NoAccess { mailbox, code } => pm_sync::Error::NoAccess { mailbox, code },
+        pm_sync::ErrorKind::NotFound { mailbox } => pm_sync::Error::NoMailbox { mailbox },
+        pm_sync::ErrorKind::SendDenied { mailbox } => pm_sync::Error::SendDenied { mailbox },
+        pm_sync::ErrorKind::Consent { admin } => pm_sync::Error::ConsentNeeded { admin },
         pm_sync::ErrorKind::Network | pm_sync::ErrorKind::Other(_) => pm_sync::Error::Other(orig.to_string()),
     }
 }
@@ -483,6 +488,15 @@ pub(crate) struct AccountLoopEnv {
     pub run_initial_pass: bool,
     pub spawn_backfill: bool,
     pub now_unix: Arc<dyn Fn() -> i64 + Send + Sync>,
+    /// Global concurrency cap (4) for Graph requests from shared mailboxes; `None` for non-shared.
+    pub shared_graph_sem: Option<Arc<tokio::sync::Semaphore>>,
+    /// At most 2 shared mailboxes running their initial first sync concurrently.
+    pub shared_first_sync_sem: Option<Arc<tokio::sync::Semaphore>>,
+    /// At most 1 shared mailbox running background backfill concurrently across the Mac.
+    pub shared_backfill_sem: Option<Arc<tokio::sync::Semaphore>>,
+    /// Deterministic startup stagger offset for shared mailboxes so many team mailboxes do not
+    /// poll in the same second.
+    pub initial_stagger: Duration,
 }
 
 /// Cancellation handle for one active browser sign-in task (loopback wait or token exchange).
@@ -576,6 +590,16 @@ pub struct Ctx {
     pub os_online: Arc<AtomicBool>,
     /// Consecutive transient send retry attempts per draft id (backoff: 15 s, 30 s, 60 s).
     send_retry_attempts: Mutex<HashMap<String, u32>>,
+    /// Global concurrency cap (4) for Graph requests from shared mailboxes; parents are exempt.
+    shared_graph_sem: Arc<tokio::sync::Semaphore>,
+    /// At most 2 shared mailboxes performing their initial first sync at once.
+    shared_first_sync_sem: Arc<tokio::sync::Semaphore>,
+    /// FIFO queue: at most 1 shared mailbox running background backfill across the Mac.
+    shared_backfill_sem: Arc<tokio::sync::Semaphore>,
+    /// Active step-up Microsoft OAuth attempt for shared-mailbox consent.
+    allow_shared_oauth: OAuthSlot,
+    /// Sequence counter for Add Shared Mailbox live address probing.
+    shared_probe_seq: AtomicU64,
 }
 
 impl Ctx {
@@ -595,6 +619,108 @@ impl Ctx {
         if let Ok(mut map) = self.send_retry_attempts.lock() {
             map.remove(draft_id);
         }
+    }
+}
+
+/// Resolves an account's parent and recorded OAuth scopes from the local store and constructs its
+/// [`pm_sync::Provider`]. Shared mailboxes authenticate through their parent's token source.
+pub fn provider(c: &Ctx, account: &Account) -> pm_sync::Result<Box<dyn pm_sync::Provider>> {
+    let (parent, scopes) = resolve_graph_auth(c, account);
+    pm_sync::provider_for_with_client(account, parent.as_ref(), &c.secrets, scopes.as_deref(), Some(c.http.clone()))
+}
+
+/// Resolves an account's parent and recorded OAuth scopes and constructs its [`pm_sync::graph::GraphProvider`].
+pub fn graph_provider(c: &Ctx, account: &Account) -> pm_sync::Result<pm_sync::graph::GraphProvider> {
+    let (parent, scopes) = resolve_graph_auth(c, account);
+    pm_sync::graph_for_with_client(account, parent.as_ref(), &c.secrets, scopes.as_deref(), Some(c.http.clone()))
+}
+
+fn resolve_graph_auth(c: &Ctx, account: &Account) -> (Option<Account>, Option<String>) {
+    if account.provider != ProviderKind::Graph {
+        return (None, None);
+    }
+    let Some(store) = open_store(c) else {
+        return (None, None);
+    };
+    let parent = account.parent.as_ref().and_then(|pid| store.account(pid).ok());
+    let auth_id = parent.as_ref().map(|p| &p.id).unwrap_or(&account.id);
+    let scopes = store.kv(&crate::shared::keys::graph_scopes(auth_id)).ok().flatten();
+    (parent, scopes)
+}
+
+/// Loads per-parent Graph shared-mailbox metadata (`graph.scopes.*`, `graph.tenant.*`,
+/// `shared.banner_dismissed.*`) and collapsed-group preferences from the local store.
+pub fn load_shared_meta(store: &Store, accounts: &[Account]) -> (BTreeMap<AccountId, SharedParentMeta>, BTreeMap<AccountId, bool>) {
+    let mut parents = BTreeMap::new();
+    for a in accounts.iter().filter(|a| a.provider == ProviderKind::Graph && !a.is_shared()) {
+        let tenant = store.kv(&crate::shared::keys::graph_tenant(&a.id)).ok().flatten();
+        let scopes = store.kv(&crate::shared::keys::graph_scopes(&a.id)).ok().flatten();
+        let banner_dismissed = store.kv(&crate::shared::keys::banner_dismissed(&a.id)).ok().flatten().as_deref() == Some("true");
+        let is_work = match tenant.as_deref() {
+            Some(tid) => pm_sync::graph::oauth::is_work_or_school(Some(tid)),
+            None => crate::provider::product_name(a, None) == "Microsoft 365",
+        };
+        let has_shared = scopes.as_deref().is_some_and(pm_sync::graph::oauth::has_shared_scopes);
+        let consent = if has_shared { SharedConsentState::Granted } else { SharedConsentState::NotConsented };
+        parents.insert(
+            a.id.clone(),
+            SharedParentMeta { is_work_or_school: is_work, tenant, has_shared_scopes: has_shared, consent, banner_dismissed },
+        );
+    }
+    let collapsed: BTreeMap<AccountId, bool> = store
+        .kv_json::<BTreeMap<String, bool>>(crate::shared::keys::COLLAPSED_GROUPS)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(k, v)| (AccountId::new(k), v))
+        .collect();
+    (parents, collapsed)
+}
+
+/// Persists sidebar shared-mailbox group collapse overrides to local `kv`.
+pub fn save_shared_collapsed(map: BTreeMap<AccountId, bool>) {
+    let Some(c) = ctx() else { return };
+    let c2 = c.clone();
+    let raw: BTreeMap<String, bool> = map.into_iter().map(|(k, v)| (k.as_str().to_owned(), v)).collect();
+    c.rt.spawn_blocking(move || {
+        if let Some(store) = open_store(&c2) {
+            let _ = store.set_kv_json(crate::shared::keys::COLLAPSED_GROUPS, &raw);
+        }
+    });
+}
+
+/// Dismisses the one-time "New: open your shared mailboxes in Penmail" banner for `parent`.
+pub fn dismiss_shared_banner(parent: AccountId) {
+    let Some(c) = ctx() else { return };
+    let c2 = c.clone();
+    c.rt.spawn_blocking(move || {
+        if let Some(store) = open_store(&c2) {
+            let _ = store.set_kv(&crate::shared::keys::banner_dismissed(&parent), "true");
+        }
+    });
+}
+
+/// Permanently hides one suggested shared-mailbox address for `parent` in local `kv`.
+pub fn dismiss_shared_suggestion(parent: AccountId, email: String) {
+    let Some(c) = ctx() else { return };
+    let c2 = c.clone();
+    let email_lc = email.trim().to_ascii_lowercase();
+    c.rt.spawn_blocking(move || {
+        let Some(store) = open_store(&c2) else { return };
+        let key = crate::shared::keys::dismissed_suggestions(&parent);
+        let mut list: Vec<String> = store.kv_json(&key).ok().flatten().unwrap_or_default();
+        if !list.iter().any(|e| e.eq_ignore_ascii_case(&email_lc)) {
+            list.push(email_lc);
+            let _ = store.set_kv_json(&key, &list);
+        }
+    });
+}
+
+/// Cancels any active shared-mailbox step-up consent OAuth attempt.
+pub fn cancel_allow_shared() {
+    if let Some(c) = ctx() {
+        c.allow_shared_oauth.cancel();
     }
 }
 
@@ -663,6 +789,11 @@ pub fn start(handle: AppHandle<AppState>) {
         sign_in_oauth: OAuthSlot::default(),
         os_online,
         send_retry_attempts: Mutex::new(HashMap::new()),
+        shared_graph_sem: Arc::new(tokio::sync::Semaphore::new(4)),
+        shared_first_sync_sem: Arc::new(tokio::sync::Semaphore::new(2)),
+        shared_backfill_sem: Arc::new(tokio::sync::Semaphore::new(1)),
+        allow_shared_oauth: OAuthSlot::default(),
+        shared_probe_seq: AtomicU64::new(0),
     });
     if CTX.set(ctx.clone()).is_err() {
         return;
@@ -808,7 +939,7 @@ async fn op_runner(ctx: Arc<Ctx>) {
             let mut results: Vec<Result<pm_sync::Applied, pm_sync::Error>> = Vec::with_capacity(mine.len());
             let mut synced_targets: Vec<Account> = Vec::new();
             let mut touched_folders: Vec<MailboxId> = Vec::new();
-            match pm_sync::provider_for_with_client(account, &ctx.secrets, Some(ctx.http.clone())) {
+            match provider(&ctx, account) {
                 Ok(p) => {
                     let has_cross = mine.iter().any(|o| matches!(o.action, pm_core::MailAction::CopyThenArchive { .. }));
                     if !has_cross {
@@ -835,8 +966,7 @@ async fn op_runner(ctx: Arc<Ctx>) {
                                     .await
                                     .ok()
                                     .flatten();
-                                    let target_provider = match pm_sync::provider_for_with_client(dst, &ctx.secrets, Some(ctx.http.clone()))
-                                    {
+                                    let target_provider = match provider(&ctx, dst) {
                                         Ok(tp) => tp,
                                         Err(e) => {
                                             let err = e.to_string();
@@ -1106,16 +1236,18 @@ async fn launch(ctx: Arc<Ctx>) {
     }
     // Local data first: the inbox shows from the store before any network.
     let store_ctx = ctx.clone();
-    let accounts = tokio::task::spawn_blocking(move || {
-        let Some(s) = open_store(&store_ctx) else { return Vec::new() };
-        s.accounts()
-            .unwrap_or_default()
+    let (accounts, shared_parents, shared_collapsed) = tokio::task::spawn_blocking(move || {
+        let Some(s) = open_store(&store_ctx) else { return (Vec::new(), BTreeMap::new(), BTreeMap::new()) };
+        let raw_accounts = s.accounts().unwrap_or_default();
+        let (parents, collapsed) = load_shared_meta(&s, &raw_accounts);
+        let accounts: Vec<(Account, state::SyncReason)> = raw_accounts
             .into_iter()
             .map(|a| {
                 let reason = if account_has_synced(&s, &a.id) { state::SyncReason::Background } else { state::SyncReason::Initial };
                 (a, reason)
             })
-            .collect::<Vec<_>>()
+            .collect();
+        (accounts, parents, collapsed)
     })
     .await
     .unwrap_or_default();
@@ -1145,6 +1277,8 @@ async fn launch(ctx: Arc<Ctx>) {
         };
         if signed_in {
             ctx.handle.update(move |s, _| {
+                s.shared.parents = shared_parents;
+                s.shared.sidebar_collapsed = shared_collapsed;
                 s.phase = Phase::Inbox;
                 s.reload_from_store();
                 crate::onboarding::resume(s);
@@ -1640,7 +1774,19 @@ pub fn settings_opened(section: crate::settings::Section) {
                         identities.insert(a.id.clone(), ids);
                     }
                 }
+                let (shared_parents, shared_collapsed) = load_shared_meta(&store, &accounts);
                 c.handle.update(move |s, _| {
+                    let prev_parents = std::mem::take(&mut s.shared.parents);
+                    for (pid, mut meta) in shared_parents {
+                        if let Some(prev) = prev_parents.get(&pid)
+                            && !meta.has_shared_scopes
+                            && matches!(prev.consent, SharedConsentState::Waiting { .. } | SharedConsentState::NeedsAdmin { .. })
+                        {
+                            meta.consent = prev.consent.clone();
+                        }
+                        s.shared.parents.insert(pid, meta);
+                    }
+                    s.shared.sidebar_collapsed = shared_collapsed;
                     if let Some(st) = &mut s.settings {
                         st.loaded.account_stats = stats;
                         st.loaded.identities = identities;
@@ -1769,13 +1915,18 @@ pub fn remove_device(device: pm_cloud::Device) {
 pub fn remove_account(id: AccountId, revoke_google: bool) {
     let Some(ctx) = ctx() else { return };
     ctx.activity.remove_loop(&id);
+    pm_sync::invalidate_token_source(&id);
+    pm_sync::invalidate_folder_cache(&id);
     let c = ctx.clone();
     ctx.rt.spawn(async move {
         let c_read = c.clone();
         let id_read = id.clone();
-        let (acct, google_refresh) = tokio::task::spawn_blocking(move || {
-            let Some(store) = open_store(&c_read) else { return (None, None) };
-            let acct = store.account(&id_read).ok();
+        let (acct, child_ids, google_refresh) = tokio::task::spawn_blocking(move || {
+            let Some(store) = open_store(&c_read) else { return (None, Vec::new(), None) };
+            let all_accounts = store.accounts().unwrap_or_default();
+            let acct = all_accounts.iter().find(|a| a.id == id_read).cloned();
+            let child_ids: Vec<AccountId> =
+                all_accounts.iter().filter(|a| a.parent.as_ref() == Some(&id_read)).map(|a| a.id.clone()).collect();
             let refresh = if revoke_google
                 && let Some(a) = &acct
                 && a.provider == ProviderKind::Gmail
@@ -1790,10 +1941,15 @@ pub fn remove_account(id: AccountId, revoke_google: bool) {
             } else {
                 None
             };
-            (acct, refresh)
+            (acct, child_ids, refresh)
         })
         .await
-        .unwrap_or((None, None));
+        .unwrap_or((None, Vec::new(), None));
+
+        for cid in &child_ids {
+            c.activity.remove_loop(cid);
+            pm_sync::invalidate_folder_cache(cid);
+        }
 
         let revoke_outcome = if let Some(rt) = google_refresh {
             match reqwest::Client::builder().timeout(Duration::from_secs(10)).build() {
@@ -1808,8 +1964,10 @@ pub fn remove_account(id: AccountId, revoke_google: bool) {
         let c_del = c.clone();
         let deleted = tokio::task::spawn_blocking(move || {
             let store = open_store(&c_del)?;
-            // Remove all possible Keychain credential entries for this mailbox.
-            if let Some(a) = &acct {
+            // Remove Keychain credentials only for top-level accounts (shared children have none).
+            if let Some(a) = &acct
+                && !a.is_shared()
+            {
                 let service = a.credential_service();
                 let _ = c_del.secrets.delete(&service, &a.email, Scope::Device);
                 if let Some(imap) = &a.imap
@@ -1821,6 +1979,13 @@ pub fn remove_account(id: AccountId, revoke_google: bool) {
             let res = store.delete_account(&id);
             let _ = store.delete_kv(&format!("rules.sieve.{id}"));
             let _ = store.delete_kv_prefix(&format!("acct.{id}."));
+            let _ = store.delete_kv(&crate::shared::keys::graph_scopes(&id));
+            let _ = store.delete_kv(&crate::shared::keys::graph_tenant(&id));
+            let _ = store.delete_kv(&crate::shared::keys::dismissed_suggestions(&id));
+            let _ = store.delete_kv(&crate::shared::keys::banner_dismissed(&id));
+            for cid in &child_ids {
+                let _ = store.delete_kv_prefix(&format!("acct.{cid}."));
+            }
             Some(res)
         })
         .await
@@ -2461,7 +2626,7 @@ pub fn add_imap_account(new: NewImap) {
     let Some(ctx) = ctx() else { return };
     let c = ctx.clone();
     ctx.rt.spawn(async move {
-        let existing = c.existing(ProviderKind::Imap, &new.email).await;
+        let existing = c.existing(ProviderKind::Imap, &new.email, None).await;
         let id = existing
             .as_ref()
             .map(|a| a.id.clone())
@@ -2493,6 +2658,8 @@ pub fn add_imap_account(new: NewImap) {
                 },
                 imap: Some(new.settings.clone()),
                 aliases: vec![],
+                parent: None,
+                send_mode: pm_core::SendMode::Unknown,
             };
             c2.secrets
                 .set(&account.credential_service(), &new.settings.username, new.password.as_bytes(), Scope::Device)
@@ -2549,7 +2716,7 @@ pub fn add_resend_account(new: NewResend) {
     let c = ctx.clone();
     ctx.rt.spawn(async move {
         let res: Result<Account, String> = async {
-            let existing = c.existing(ProviderKind::Resend, &new.email).await;
+            let existing = c.existing(ProviderKind::Resend, &new.email, None).await;
             let id = match &existing {
                 Some(a) => a.id.clone(),
                 None => AccountId::new(pm_crypto::random_token(9).map_err(|e| e.to_string())?),
@@ -2575,6 +2742,8 @@ pub fn add_resend_account(new: NewResend) {
                     },
                     imap: None,
                     aliases: new.aliases.clone(),
+                    parent: None,
+                    send_mode: pm_core::SendMode::Unknown,
                 };
                 c2.secrets
                     .set(&account.credential_service(), &account.email, new.key.as_bytes(), Scope::Device)
@@ -2628,7 +2797,7 @@ enum OAuthOutcome<T> {
     Failed(String),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum OAuthProvider {
     Microsoft,
     Google,
@@ -2659,21 +2828,21 @@ enum OAuthMode {
 }
 
 enum OAuthAttempt {
-    Microsoft(pm_sync::graph::oauth::Attempt),
+    Microsoft { attempt: pm_sync::graph::oauth::Attempt, scopes: String },
     Google { client: pm_sync::gmail::oauth::GoogleClient, attempt: pm_sync::gmail::oauth::Attempt },
 }
 
 impl OAuthAttempt {
     fn url(&self) -> &str {
         match self {
-            Self::Microsoft(a) => &a.url,
+            Self::Microsoft { attempt, .. } => &attempt.url,
             Self::Google { attempt, .. } => &attempt.url,
         }
     }
 
     fn accept_redirect(&self, query: &str) -> pm_sync::Result<pm_sync::oauth_loopback::RedirectOutcome> {
         match self {
-            Self::Microsoft(a) => a.accept_redirect(query),
+            Self::Microsoft { attempt, .. } => attempt.accept_redirect(query),
             Self::Google { attempt, .. } => attempt.accept_redirect(query),
         }
     }
@@ -2685,6 +2854,10 @@ struct ExchangedOAuth {
     id_token: Option<pm_sync::oauth_loopback::Zeroizing<String>>,
     /// For Google: whether `gmail.settings.basic` was granted (filters 24/7 vs device-only).
     gmail_settings_basic: bool,
+    /// For Microsoft: space-separated granted scopes (preserving `.Shared` scopes on reconnect).
+    graph_scopes: Option<String>,
+    /// For Microsoft: tenant id (`tid`) decoded from `id_token`.
+    graph_tenant: Option<String>,
 }
 
 struct IdentifiedOAuth {
@@ -2699,12 +2872,14 @@ async fn oauth_begin_attempt(
     provider: OAuthProvider,
     hint: Option<&str>,
     consent: bool,
+    graph_scopes: Option<String>,
 ) -> Result<(pm_sync::oauth_loopback::Loopback, OAuthAttempt), String> {
     match provider {
         OAuthProvider::Microsoft => {
             let lb = pm_sync::graph::oauth::Loopback::bind().await.map_err(|e| e.to_string())?;
-            let attempt = pm_sync::graph::oauth::Attempt::new(&lb.redirect_uri, hint).map_err(|e| e.to_string())?;
-            Ok((lb, OAuthAttempt::Microsoft(attempt)))
+            let scopes = graph_scopes.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| pm_sync::graph::oauth::SCOPES.to_owned());
+            let attempt = pm_sync::graph::oauth::Attempt::new(&lb.redirect_uri, hint, &scopes).map_err(|e| e.to_string())?;
+            Ok((lb, OAuthAttempt::Microsoft { attempt, scopes }))
         }
         OAuthProvider::Google => {
             let client =
@@ -2718,15 +2893,27 @@ async fn oauth_begin_attempt(
 
 async fn oauth_exchange(http: &reqwest::Client, attempt: &OAuthAttempt, code: &str) -> OAuthOutcome<ExchangedOAuth> {
     match attempt {
-        OAuthAttempt::Microsoft(a) => {
-            let tokens = match pm_sync::graph::oauth::exchange(http, &pm_sync::graph::oauth::token_url(), a, code).await {
+        OAuthAttempt::Microsoft { attempt, scopes } => {
+            let tokens = match pm_sync::graph::oauth::exchange(http, &pm_sync::graph::oauth::token_url(), attempt, code, scopes).await {
                 Ok(t) => t,
                 Err(e) => return OAuthOutcome::Failed(e.to_string()),
             };
+            let granted_scopes = {
+                let s = tokens.scope_string();
+                if s.is_empty() { scopes.clone() } else { s }
+            };
+            let tenant = tokens.tenant.clone();
             let Some(refresh) = tokens.refresh else {
                 return OAuthOutcome::Failed("Microsoft didn't return a refresh token".into());
             };
-            OAuthOutcome::Done(ExchangedOAuth { access: tokens.access, refresh, id_token: None, gmail_settings_basic: false })
+            OAuthOutcome::Done(ExchangedOAuth {
+                access: tokens.access,
+                refresh,
+                id_token: None,
+                gmail_settings_basic: false,
+                graph_scopes: Some(granted_scopes),
+                graph_tenant: tenant,
+            })
         }
         OAuthAttempt::Google { client, attempt } => {
             let tokens = match pm_sync::gmail::oauth::exchange(http, &pm_sync::gmail::oauth::token_url(), client, attempt, code).await {
@@ -2740,7 +2927,14 @@ async fn oauth_exchange(http: &reqwest::Client, attempt: &OAuthAttempt, code: &s
             let Some(refresh) = tokens.refresh else {
                 return OAuthOutcome::ConsentNeeded("Google needs you to approve Penmail again".into());
             };
-            OAuthOutcome::Done(ExchangedOAuth { access: tokens.access, refresh, id_token: tokens.id_token, gmail_settings_basic })
+            OAuthOutcome::Done(ExchangedOAuth {
+                access: tokens.access,
+                refresh,
+                id_token: tokens.id_token,
+                gmail_settings_basic,
+                graph_scopes: None,
+                graph_tenant: None,
+            })
         }
     }
 }
@@ -2796,12 +2990,25 @@ fn run_browser_oauth(provider: OAuthProvider, seq: u64, slot: OAuthSlotKind, mod
     let jh = ctx.rt.spawn(async move {
         use pm_sync::oauth_loopback::{OAUTH_TIMEOUT, RedirectOutcome, WaitOutcome};
 
-        let outcome: OAuthOutcome<Account> = async {
+        let outcome: OAuthOutcome<(Account, Option<SharedParentMeta>)> = async {
             let hint = match &mode {
                 OAuthMode::Add { login_hint } => login_hint.as_deref(),
                 OAuthMode::Reauth { account } => Some(account.email.as_str()),
             };
-            let (lb, attempt) = match oauth_begin_attempt(provider, hint, consent).await {
+            let graph_scopes = match (provider, &mode) {
+                (OAuthProvider::Microsoft, OAuthMode::Reauth { account }) => {
+                    let c_sc = c.clone();
+                    let aid_sc = account.id.clone();
+                    tokio::task::spawn_blocking(move || {
+                        open_store(&c_sc).and_then(|s| s.kv(&crate::shared::keys::graph_scopes(&aid_sc)).ok().flatten())
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                }
+                _ => None,
+            };
+            let (lb, attempt) = match oauth_begin_attempt(provider, hint, consent, graph_scopes).await {
                 Ok(pair) => pair,
                 Err(msg) => return OAuthOutcome::Failed(msg),
             };
@@ -2863,7 +3070,7 @@ fn run_browser_oauth(provider: OAuthProvider, seq: u64, slot: OAuthSlotKind, mod
 
             match mode {
                 OAuthMode::Add { .. } => {
-                    let existing = c.existing(provider_kind, &identified.email).await;
+                    let existing = c.existing(provider_kind, &identified.email, None).await;
                     if existing.is_none()
                         && let Err(msg) = c.mailbox_allowed(&identified.email).await
                     {
@@ -2875,7 +3082,9 @@ fn run_browser_oauth(provider: OAuthProvider, seq: u64, slot: OAuthSlotKind, mod
                     let c2 = c.clone();
                     let refresh = exchanged.refresh;
                     let gmail_settings_basic = exchanged.gmail_settings_basic;
-                    match tokio::task::spawn_blocking(move || -> Result<Account, String> {
+                    let graph_scopes = exchanged.graph_scopes;
+                    let graph_tenant = exchanged.graph_tenant;
+                    match tokio::task::spawn_blocking(move || -> Result<(Account, Option<SharedParentMeta>), String> {
                         let store = open_store(&c2).ok_or("couldn't open the local store")?;
                         if let (Some(ex), Some(sub)) = (&existing, &identified.google_sub) {
                             let stored_sub = store.kv(&pm_sync::gmail::oauth::sub_kv_key(&ex.id)).ok().flatten();
@@ -2901,11 +3110,35 @@ fn run_browser_oauth(provider: OAuthProvider, seq: u64, slot: OAuthSlotKind, mod
                             },
                             imap: None,
                             aliases: vec![],
+                            parent: None,
+                            send_mode: SendMode::Unknown,
                         };
                         c2.secrets
                             .set(&account.credential_service(), &account.email, refresh.as_bytes(), Scope::Device)
                             .map_err(|e| e.to_string())?;
                         store.upsert_account(&account).map_err(|e| e.to_string())?;
+                        let shared_meta = if provider == OAuthProvider::Microsoft {
+                            let granted = graph_scopes.unwrap_or_else(|| pm_sync::graph::oauth::SCOPES.to_owned());
+                            let _ = store.set_kv(&crate::shared::keys::graph_scopes(&account.id), &granted);
+                            if let Some(tid) = &graph_tenant {
+                                let _ = store.set_kv(&crate::shared::keys::graph_tenant(&account.id), tid);
+                            }
+                            pm_sync::invalidate_token_source(&account.id);
+                            let is_work = match graph_tenant.as_deref() {
+                                Some(tid) => pm_sync::graph::oauth::is_work_or_school(Some(tid)),
+                                None => crate::provider::product_name(&account, None) == "Microsoft 365",
+                            };
+                            let has_shared = pm_sync::graph::oauth::has_shared_scopes(&granted);
+                            Some(SharedParentMeta {
+                                is_work_or_school: is_work,
+                                tenant: graph_tenant,
+                                has_shared_scopes: has_shared,
+                                consent: if has_shared { SharedConsentState::Granted } else { SharedConsentState::NotConsented },
+                                banner_dismissed: false,
+                            })
+                        } else {
+                            None
+                        };
                         // Preserve any user-typed identity name/signature; for Gmail never write a
                         // Google-supplied name into the synced default identity row (rule 1).
                         let prev_default = existing
@@ -2939,11 +3172,11 @@ fn run_browser_oauth(provider: OAuthProvider, seq: u64, slot: OAuthSlotKind, mod
                             );
                         }
                         persist_provider_choice(&store, &account, provider_choice);
-                        Ok(account)
+                        Ok((account, shared_meta))
                     })
                     .await
                     {
-                        Ok(Ok(account)) => OAuthOutcome::Done(account),
+                        Ok(Ok(pair)) => OAuthOutcome::Done(pair),
                         Ok(Err(msg)) => OAuthOutcome::Failed(msg),
                         Err(e) => OAuthOutcome::Failed(e.to_string()),
                     }
@@ -2955,8 +3188,10 @@ fn run_browser_oauth(provider: OAuthProvider, seq: u64, slot: OAuthSlotKind, mod
                     let c2 = c.clone();
                     let refresh = exchanged.refresh;
                     let gmail_settings_basic = exchanged.gmail_settings_basic;
+                    let graph_scopes = exchanged.graph_scopes;
+                    let graph_tenant = exchanged.graph_tenant;
                     let now = crate::compose::now();
-                    match tokio::task::spawn_blocking(move || -> Result<Account, String> {
+                    match tokio::task::spawn_blocking(move || -> Result<(Account, Option<SharedParentMeta>), String> {
                         let store = open_store(&c2).ok_or("couldn't open the local store")?;
                         if let Some(sub) = &identified.google_sub {
                             let stored_sub = store.kv(&pm_sync::gmail::oauth::sub_kv_key(&account.id)).ok().flatten();
@@ -2971,6 +3206,32 @@ fn run_browser_oauth(provider: OAuthProvider, seq: u64, slot: OAuthSlotKind, mod
                         c2.secrets
                             .set(&account.credential_service(), &account.email, refresh.as_bytes(), Scope::Device)
                             .map_err(|e| e.to_string())?;
+                        let shared_meta = if provider == OAuthProvider::Microsoft {
+                            pm_sync::invalidate_token_source(&account.id);
+                            let granted = graph_scopes.unwrap_or_else(|| pm_sync::graph::oauth::SCOPES.to_owned());
+                            let _ = store.set_kv(&crate::shared::keys::graph_scopes(&account.id), &granted);
+                            if let Some(tid) = &graph_tenant {
+                                let _ = store.set_kv(&crate::shared::keys::graph_tenant(&account.id), tid);
+                            }
+                            let stored_tenant =
+                                graph_tenant.or_else(|| store.kv(&crate::shared::keys::graph_tenant(&account.id)).ok().flatten());
+                            let banner_dismissed =
+                                store.kv(&crate::shared::keys::banner_dismissed(&account.id)).ok().flatten().as_deref() == Some("true");
+                            let is_work = match stored_tenant.as_deref() {
+                                Some(tid) => pm_sync::graph::oauth::is_work_or_school(Some(tid)),
+                                None => crate::provider::product_name(&account, None) == "Microsoft 365",
+                            };
+                            let has_shared = pm_sync::graph::oauth::has_shared_scopes(&granted);
+                            Some(SharedParentMeta {
+                                is_work_or_school: is_work,
+                                tenant: stored_tenant,
+                                has_shared_scopes: has_shared,
+                                consent: if has_shared { SharedConsentState::Granted } else { SharedConsentState::NotConsented },
+                                banner_dismissed,
+                            })
+                        } else {
+                            None
+                        };
                         if let Some(sub) = &identified.google_sub {
                             let _ = store.set_kv(&pm_sync::gmail::oauth::sub_kv_key(&account.id), sub);
                             let _ = store.set_kv(
@@ -2979,11 +3240,18 @@ fn run_browser_oauth(provider: OAuthProvider, seq: u64, slot: OAuthSlotKind, mod
                             );
                         }
                         let _ = store.requeue_account_drafts(&account.id, now);
-                        Ok(account)
+                        if provider == OAuthProvider::Microsoft
+                            && let Ok(all) = store.accounts()
+                        {
+                            for child in all.iter().filter(|a| a.parent.as_ref() == Some(&account.id)) {
+                                let _ = store.requeue_account_drafts(&child.id, now);
+                            }
+                        }
+                        Ok((account, shared_meta))
                     })
                     .await
                     {
-                        Ok(Ok(account)) => OAuthOutcome::Done(account),
+                        Ok(Ok(pair)) => OAuthOutcome::Done(pair),
                         Ok(Err(msg)) => OAuthOutcome::Failed(msg),
                         Err(e) => OAuthOutcome::Failed(e.to_string()),
                     }
@@ -3002,20 +3270,43 @@ fn run_browser_oauth(provider: OAuthProvider, seq: u64, slot: OAuthSlotKind, mod
             OAuthProvider::Google => crate::state::ProviderChoice::Gmail,
         };
         match outcome {
-            OAuthOutcome::Done(account) => {
+            OAuthOutcome::Done((account, shared_meta)) => {
                 let id = account.id.clone();
                 if is_reauth {
                     c.handle.update(move |s, _| {
+                        if let Some(meta) = shared_meta {
+                            s.shared.parents.insert(id.clone(), meta);
+                        }
                         s.reauth_succeeded_for_seq(seq, &id);
                     });
                     c.outbox.notify_one();
+                    let children: Vec<Account> = if provider == OAuthProvider::Microsoft {
+                        let c2 = c.clone();
+                        let pid = account.id.clone();
+                        tokio::task::spawn_blocking(move || {
+                            open_store(&c2)
+                                .and_then(|s| s.accounts().ok())
+                                .map(|all| all.into_iter().filter(|a| a.parent.as_ref() == Some(&pid)).collect())
+                                .unwrap_or_default()
+                        })
+                        .await
+                        .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                     spawn_account_after_auth(&c, account).await;
+                    for child in children {
+                        spawn_account_after_auth(&c, child).await;
+                    }
                     crate::rules::refresh(false, false);
                 } else {
                     let key = crate::rules::mailbox_key(&account);
                     c.handle.update(move |s, tx| {
                         if !s.add.is_active_oauth(seq) {
                             return;
+                        }
+                        if let Some(meta) = shared_meta {
+                            s.shared.parents.insert(id.clone(), meta);
                         }
                         s.prefs.account_prefs_mut(&key).provider_choice = Some(provider_choice);
                         mailbox_added(s, tx, &id);
@@ -3121,12 +3412,42 @@ impl Ctx {
         Err(format!("Free includes {limit} mailboxes. Remove one, or move to Plus."))
     }
 
-    /// The account already in the store for this provider and address: a mailbox that arrived
-    /// with another Mac's setup, being reconnected on this one.
-    async fn existing(self: &Arc<Self>, provider: ProviderKind, email: &str) -> Option<Account> {
-        let (c, email) = (self.clone(), email.to_lowercase());
+    /// Plan-limit batch check for adding `count` shared mailboxes (option A: 1 : 1).
+    /// Returns `(fits, overflow, used, limit)`: Penmail adds `fits` mailboxes and opens the
+    /// plan-limit sheet for the remaining `overflow` mailboxes.
+    async fn mailbox_allowed_batch(self: &Arc<Self>, count: usize) -> Result<(usize, usize, u32, Option<u32>), String> {
+        if count == 0 || offline_dev() {
+            return Ok((count, 0, self.handle_count().await, None));
+        }
+        let used = self.handle_count().await;
+        let limit = match self.cloud.check_mailbox_limit(used + count as u32).await {
+            Ok(check) if check.allowed => return Ok((count, 0, used, check.limit)),
+            Ok(check) => check.limit.unwrap_or(used),
+            Err(pm_cloud::Error::Network(_)) => {
+                let now = crate::compose::now();
+                match cached_me(self).await {
+                    Some(c) if c.usable(now) => match c.me.plan_limits.mailboxes {
+                        Some(l) if used + count as u32 > l => l,
+                        l => return Ok((count, 0, used, l)),
+                    },
+                    _ => return Err("Penmail couldn't reach Pentelic to check your plan. Try again when you're online.".into()),
+                }
+            }
+            Err(_) => return Ok((count, 0, used, None)),
+        };
+        let batch = crate::shared::plan_batch(used, Some(limit), count);
+        Ok((batch.fits, batch.overflow, used, Some(limit)))
+    }
+
+    /// The account already in the store for this provider, address, and parent link.
+    async fn existing(self: &Arc<Self>, provider: ProviderKind, email: &str, parent: Option<&AccountId>) -> Option<Account> {
+        let (c, email, parent) = (self.clone(), email.to_lowercase(), parent.cloned());
         tokio::task::spawn_blocking(move || {
-            open_store(&c)?.accounts().ok()?.into_iter().find(|a| a.provider == provider && a.email.to_lowercase() == email)
+            open_store(&c)?
+                .accounts()
+                .ok()?
+                .into_iter()
+                .find(|a| a.provider == provider && a.email.to_lowercase() == email && a.parent == parent)
         })
         .await
         .ok()
@@ -3176,16 +3497,15 @@ async fn spawn_account_after_auth(c: &Arc<Ctx>, account: Account) {
     spawn_account(c, account, reason);
 }
 
-/// Whether this Mac has the mailbox's password or token (a mailbox from another Mac's setup
-/// arrives without one).
-pub fn has_credentials(c: &Ctx, a: &Account) -> bool {
-    let user = match (&a.provider, &a.imap) {
+/// Whether this Mac has the mailbox's password or token (for a shared mailbox, checks its parent).
+pub fn has_credentials(c: &Ctx, a: &Account, all: &[Account]) -> bool {
+    let Some(auth) = a.auth_account(all) else { return false };
+    let user = match (&auth.provider, &auth.imap) {
         (ProviderKind::Imap, Some(im)) => im.username.clone(),
-        _ => a.email.clone(),
+        _ => auth.email.clone(),
     };
-    c.secrets.get(&a.credential_service(), &user, Scope::Device).ok().flatten().is_some()
+    c.secrets.get(&auth.credential_service(), &user, Scope::Device).ok().flatten().is_some()
 }
-
 /// Provider-neutral fresh-mail rule (§6.4):
 /// a message in an Inbox delta is fresh iff:
 /// 1. The mailbox already completed its first sync (`sync_token.is_some()` or `uid_next.is_some()`,
@@ -3300,7 +3620,7 @@ fn build_account_provider(c: &Ctx, account: &Account) -> pm_sync::Result<Account
         let p = imap_provider(c, account).ok_or(pm_sync::Error::NoCredentials)?;
         Ok(AccountProvider::Imap(Arc::new(p)))
     } else {
-        let p = pm_sync::provider_for_with_client(account, &c.secrets, Some(c.http.clone()))?;
+        let p = provider(c, account)?;
         Ok(AccountProvider::Generic(Arc::from(p)))
     }
 }
@@ -3309,6 +3629,7 @@ fn prod_loop_env(c: &Arc<Ctx>, account: &Account) -> AccountLoopEnv {
     let c_store = c.clone();
     let c_prov = c.clone();
     let acct_prov = account.clone();
+    let is_shared = account.is_shared();
     AccountLoopEnv {
         open_store: Arc::new(move || open_store(&c_store)),
         provider_factory: Arc::new(move || build_account_provider(&c_prov, &acct_prov)),
@@ -3319,11 +3640,16 @@ fn prod_loop_env(c: &Arc<Ctx>, account: &Account) -> AccountLoopEnv {
         run_initial_pass: true,
         spawn_backfill: true,
         now_unix: Arc::new(crate::compose::now),
+        shared_graph_sem: is_shared.then(|| c.shared_graph_sem.clone()),
+        shared_first_sync_sem: is_shared.then(|| c.shared_first_sync_sem.clone()),
+        shared_backfill_sem: is_shared.then(|| c.shared_backfill_sem.clone()),
+        initial_stagger: if is_shared { crate::shared::stagger_offset(&account.id, Duration::from_secs(60)) } else { Duration::ZERO },
     }
 }
 
 /// Syncs an account now (with `first_reason`), then keeps one serial activity-tiered sync/IDLE
-/// loop running quietly in the background (`SyncReason::Background`).
+/// loop running quietly in the background (`SyncReason::Background`). Shared mailboxes run in the
+/// same loop with startup stagger, shared-Graph concurrency cap (4), and the parent's token source.
 pub fn spawn_account(ctx: &Arc<Ctx>, account: Account, first_reason: state::SyncReason) {
     let acct_id = account.id.clone();
     let ctrl = AccountControl::new();
@@ -3336,11 +3662,12 @@ pub fn spawn_account(ctx: &Arc<Ctx>, account: Account, first_reason: state::Sync
     ctx.activity.register_loop(acct_id, ctrl);
 }
 
-/// Serial per-account loop: one long-lived provider (rebuilt only after an `Auth` error),
+/// Serial per-account loop: one long-lived provider (rebuilt only after an `Auth` or `Consent` error),
 /// activity-tiered timers, focus/wake/path/⌘R kicks, IMAP IDLE with `stop_push` + `UIDNEXT` race
-/// check, and backfill that yields on `sync_gate`.
+/// check, shared-mailbox stagger and 4-concurrent Graph cap, and backfill that yields on `sync_gate`.
 pub(crate) async fn run_account_loop(account: Account, first_reason: state::SyncReason, env: AccountLoopEnv, ctrl: Arc<AccountControl>) {
     let mut backoff = Duration::from_secs(5);
+    let mut no_access_failures: u32 = 0;
     let mut backfilled = false;
     let mut loop_state = AccountLoopState::new();
     loop_state.prime_from_store(&account, &env).await;
@@ -3350,6 +3677,15 @@ pub(crate) async fn run_account_loop(account: Account, first_reason: state::Sync
     let mut activity_rx = env.hub.subscribe();
     let mut stop_rx = ctrl.subscribe_stop_push();
 
+    // Stagger already-synced shared mailboxes at startup so many team mailboxes do not poll in the
+    // same second; explicit initial/user passes start immediately.
+    if env.run_initial_pass && first_reason == state::SyncReason::Background && !env.initial_stagger.is_zero() {
+        tokio::select! {
+            () = tokio::time::sleep(env.initial_stagger) => {}
+            () = ctrl.kick.notified() => {}
+        }
+    }
+
     let now = tokio::time::Instant::now();
     let act = *activity_rx.borrow_and_update();
     let mut last_folders_at = now;
@@ -3357,7 +3693,7 @@ pub(crate) async fn run_account_loop(account: Account, first_reason: state::Sync
     let mut next_slow = next_deadline(account.provider, has_push, act, SyncScope::AllSynced, 1, now);
     let mut next_folders = next_deadline(account.provider, has_push, act, SyncScope::WithFolderList, 1, now);
 
-    if env.run_initial_pass {
+    if env.run_initial_pass && !ctrl.has_pending() {
         let initial_kind = if first_reason == state::SyncReason::Initial
             || first_reason == state::SyncReason::User
             || loop_state.cached_mailboxes.is_empty()
@@ -3395,6 +3731,7 @@ pub(crate) async fn run_account_loop(account: Account, first_reason: state::Sync
             match pass_res {
                 Ok(()) => {
                     backoff = Duration::from_secs(5);
+                    no_access_failures = 0;
                     let act = *activity_rx.borrow_and_update();
                     match pass_kind {
                         PassKind::WithFolderList => {
@@ -3449,18 +3786,73 @@ pub(crate) async fn run_account_loop(account: Account, first_reason: state::Sync
                     }
                     let kind = e.classify();
                     let is_auth = matches!(kind, pm_sync::ErrorKind::Auth { .. });
-                    let pause = is_auth || matches!(kind, pm_sync::ErrorKind::TlsCertChanged { .. });
-                    if is_auth {
-                        // Rebuild provider only after an auth error.
+                    let is_consent = matches!(kind, pm_sync::ErrorKind::Consent { .. });
+                    let is_no_access = matches!(kind, pm_sync::ErrorKind::NoAccess { .. } | pm_sync::ErrorKind::NotFound { .. });
+                    let pause = is_auth || is_consent || matches!(kind, pm_sync::ErrorKind::TlsCertChanged { .. });
+                    if is_auth || is_consent {
+                        // Rebuild provider only after an auth or consent error.
                         provider = None;
                     }
-                    let retry_wait = match kind {
-                        pm_sync::ErrorKind::RateLimited { retry_after_secs, .. } => Duration::from_secs(retry_after_secs.max(5)),
+                    // A 401/invalid_grant on a Graph parent (or child sharing its token) pauses
+                    // the parent AND its shared children. A 403 on a shared mailbox is NoAccess,
+                    // never Auth, so it never pauses the parent.
+                    if is_auth && account.provider == ProviderKind::Graph {
+                        let parent_id = account.parent.clone().unwrap_or_else(|| account.id.clone());
+                        let open = env.open_store.clone();
+                        let pid = parent_id.clone();
+                        let child_ids: Vec<AccountId> = tokio::task::spawn_blocking(move || {
+                            open()
+                                .and_then(|s| s.accounts().ok())
+                                .map(|all| all.into_iter().filter(|a| a.parent.as_ref() == Some(&pid)).map(|a| a.id).collect())
+                                .unwrap_or_default()
+                        })
+                        .await
+                        .unwrap_or_default();
+                        for cid in child_ids {
+                            if cid != account.id {
+                                env.hub.remove_loop(&cid);
+                            }
+                        }
+                        if account.is_shared() {
+                            env.hub.remove_loop(&parent_id);
+                        }
+                    }
+                    let retry_wait = match &kind {
+                        pm_sync::ErrorKind::RateLimited { retry_after_secs, .. } => Duration::from_secs((*retry_after_secs).max(5)),
+                        pm_sync::ErrorKind::NoAccess { .. } | pm_sync::ErrorKind::NotFound { .. } => {
+                            no_access_failures = no_access_failures.saturating_add(1);
+                            crate::shared::no_access_retry_delay(no_access_failures)
+                        }
                         _ => backoff,
                     };
                     env.ui.record_sync_error(&account, &e, Some(retry_wait.as_secs()));
                     if pause {
+                        // Stop hammering the server until the user reconnects, trusts the cert, or allows shared access.
                         return;
+                    }
+                    if is_no_access {
+                        // Shared mailbox 403/404: retry on the 6 h / 24 h schedule unless the user
+                        // explicitly requests a manual retry (ignore passive focus kicks).
+                        let deadline = tokio::time::Instant::now() + retry_wait;
+                        loop {
+                            tokio::select! {
+                                () = tokio::time::sleep_until(deadline) => {
+                                    if *activity_rx.borrow() != Activity::Asleep {
+                                        ctrl.request(pass_kind.clone(), state::SyncReason::Background, false);
+                                    }
+                                    break;
+                                }
+                                () = ctrl.kick.notified() => {
+                                    if let Some((k, r)) = ctrl.take_pending()
+                                        && matches!(r, state::SyncReason::User | state::SyncReason::Initial)
+                                    {
+                                        ctrl.request(k, r, false);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        continue;
                     }
                     tokio::select! {
                         () = tokio::time::sleep(retry_wait) => {}
@@ -3571,7 +3963,7 @@ pub(crate) async fn run_account_loop(account: Account, first_reason: state::Sync
             continue;
         }
 
-        // 4. Polling path (Graph without doorbell, Resend): select over tier timers, kick, activity.
+        // 4. Polling path (Graph without doorbell, shared Graph mailboxes, Resend): select over tier timers, kick, activity.
         tokio::select! {
             () = ctrl.kick.notified() => {}
             () = sleep_opt(next_inbox) => {
@@ -3758,11 +4150,27 @@ pub(crate) async fn run_sync_pass(
         env.ui.start_sync(&account.id, reason);
     }
 
+    let is_first_shared = account.is_shared()
+        && (reason == state::SyncReason::Initial
+            || loop_state.cached_mailboxes.is_empty()
+            || loop_state.persisted_tokens.values().all(Option::is_none));
+    let _first_permit = match (&env.shared_first_sync_sem, is_first_shared) {
+        (Some(sem), true) => sem.acquire().await.ok(),
+        _ => None,
+    };
+
     let (reqs, deltas, folders_changed) = {
         let _gate = sync_gate.lock().await;
+        let _graph_permit = match &env.shared_graph_sem {
+            Some(sem) => sem.acquire().await.ok(),
+            None => None,
+        };
         let mut listed = false;
         let mut folders_changed = false;
         if kind == PassKind::WithFolderList || loop_state.cached_mailboxes.is_empty() {
+            if reason == state::SyncReason::User {
+                pm_sync::invalidate_folder_cache(&account.id);
+            }
             folders_changed = refresh_folders(account, provider, loop_state, env).await?;
             listed = true;
         }
@@ -3781,6 +4189,7 @@ pub(crate) async fn run_sync_pass(
             Ok(deltas) => (reqs, deltas, folders_changed),
             Err(pm_sync::Error::Other(ref msg)) if !listed && msg.to_ascii_lowercase().contains("not found") => {
                 // Unknown folder on server (W2.2): refresh folder list once and retry.
+                pm_sync::invalidate_folder_cache(&account.id);
                 folders_changed = refresh_folders(account, provider, loop_state, env).await?;
                 let retry_targets = select_targets(account, &loop_state.cached_mailboxes, &kind);
                 let retry_reqs = build_delta_requests(account, &retry_targets, loop_state, env).await?;
@@ -3955,6 +4364,11 @@ pub(crate) async fn run_backfill(
     ctrl: Arc<AccountControl>,
     reason: state::SyncReason,
 ) {
+    // At most 1 shared mailbox backfills at a time across the Mac (FIFO queue).
+    let _bf_permit = match &env.shared_backfill_sem {
+        Some(sem) => sem.acquire().await.ok(),
+        None => None,
+    };
     let mut active = false;
     let mut activity_rx = env.hub.subscribe();
     loop {
@@ -3988,6 +4402,10 @@ pub(crate) async fn run_backfill(
         let mailbox = req.mailbox.clone();
         let d = {
             let _gate = ctrl.sync_gate.lock().await;
+            let _graph_permit = match &env.shared_graph_sem {
+                Some(sem) => sem.acquire().await.ok(),
+                None => None,
+            };
             match provider.backfill(&req, BACKFILL_BATCH).await {
                 Ok(d) => d,
                 Err(_) => break,
@@ -4015,7 +4433,7 @@ pub fn load_body(account: Account, msg: pm_core::MessageMeta) {
     let Some(ctx) = ctx() else { return };
     let c = ctx.clone();
     ctx.rt.spawn(async move {
-        let Ok(provider) = pm_sync::provider_for_with_client(&account, &c.secrets, Some(c.http.clone())) else { return };
+        let Ok(provider) = provider(&c, &account) else { return };
         let Ok(raw) = provider.fetch_raw(&msg).await else { return };
         let c2 = c.clone();
         let id = msg.id.clone();
@@ -4113,7 +4531,7 @@ pub fn schedule_send(d: pm_core::Draft, at: i64) {
             None => return,
         };
         c.outbox.notify_one();
-        let holds = pm_sync::provider_for_with_client(&account, &c.secrets, Some(c.http.clone())).is_ok_and(|p| p.schedules());
+        let holds = provider(&c, &account).is_ok_and(|p| p.schedules());
         if !holds || at - crate::compose::now() <= i64::from(undo_secs) {
             return;
         }
@@ -4139,7 +4557,7 @@ async fn hand_over(ctx: &Arc<Ctx>, d: pm_core::Draft, at: i64) {
         let account = account.ok_or_else(|| pm_sync::Error::Other("that mailbox was removed".into()))?;
         let mut out = pm_sync::Outgoing::from_draft(&d)?;
         out.send_at = Some(at);
-        pm_sync::provider_for_with_client(&account, &ctx.secrets, Some(ctx.http.clone()))?.send(&out).await
+        provider(ctx, &account)?.send(&out).await
     }
     .await;
     let c = ctx.clone();
@@ -4158,6 +4576,41 @@ async fn hand_over(ctx: &Arc<Ctx>, d: pm_core::Draft, at: i64) {
             .await;
         }
         Err(e) => {
+            if let pm_sync::ErrorKind::SendDenied { mailbox } = e.classify() {
+                let msg = format!("You can't send as {mailbox}");
+                let m2 = msg.clone();
+                let aid = d.account.clone();
+                let c2 = ctx.clone();
+                let pair = tokio::task::spawn_blocking(move || {
+                    let store = open_store(&c2)?;
+                    let _ = store.fail_draft(&id, &m2);
+                    let mut acct = store.account(&aid).ok()?;
+                    acct.send_mode = SendMode::None;
+                    let _ = store.upsert_account(&acct);
+                    let parent = acct.parent.as_ref().and_then(|pid| store.account(pid).ok())?;
+                    Some((acct, parent))
+                })
+                .await
+                .ok()
+                .flatten();
+                crate::sync::kick();
+                let from = d.from.email.clone();
+                let draft_id = d.id.clone();
+                ctx.handle.update(move |s, _| {
+                    if let Some((acct, parent)) = pair {
+                        s.sys.send_denied = Some(crate::shared::SendDeniedPrompt {
+                            draft_id: draft_id.clone(),
+                            shared_account: acct.id,
+                            shared_email: acct.email,
+                            parent_account: parent.id,
+                            parent_email: parent.email,
+                        });
+                    }
+                    s.send_finished(&draft_id, crate::compose::Outcome::Failed { from, error: msg });
+                    s.reload_from_store();
+                });
+                return;
+            }
             let msg = e.to_string();
             let m2 = msg.clone();
             let _ = tokio::task::spawn_blocking(move || open_store(&c).map(|s| s.fail_draft(&id, &m2))).await;
@@ -4222,7 +4675,7 @@ async fn send_now(ctx: &Arc<Ctx>, d: pm_core::Draft) {
     let result = async {
         let account = account.ok_or_else(|| pm_sync::Error::Other("that mailbox was removed".into()))?;
         let out = pm_sync::Outgoing::from_draft(&d)?;
-        let provider = pm_sync::provider_for_with_client(&account, &ctx.secrets, Some(ctx.http.clone()))?;
+        let provider = provider(ctx, &account)?;
         provider.send(&out).await?;
         Ok::<_, pm_sync::Error>(account)
     }
@@ -4254,6 +4707,30 @@ async fn send_now(ctx: &Arc<Ctx>, d: pm_core::Draft) {
                 }
                 s.send_finished(&d.id, crate::compose::Outcome::Sent { from });
             });
+            if account.is_shared() && account.send_mode == SendMode::Unknown {
+                let c_learn = ctx.clone();
+                let a_learn = account.clone();
+                ctx.rt.spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    if let Ok(gp) = graph_provider(&c_learn, &a_learn)
+                        && let Ok(mode) = gp.learn_send_mode().await
+                        && mode != SendMode::Unknown
+                    {
+                        let mut updated = a_learn.clone();
+                        updated.send_mode = mode;
+                        let c3 = c_learn.clone();
+                        let u2 = updated.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Some(store) = open_store(&c3) {
+                                let _ = store.upsert_account(&u2);
+                            }
+                        })
+                        .await;
+                        crate::sync::kick();
+                        c_learn.handle.update(move |s, _| s.reload_from_store());
+                    }
+                });
+            }
             // Pick up the Sent copy quietly 3 s after sending via the account's serial loop.
             schedule_sent_sync(ctx, account);
         }
@@ -4301,6 +4778,42 @@ async fn send_now(ctx: &Arc<Ctx>, d: pm_core::Draft) {
                         if let Some(a) = account.as_ref() {
                             s.record_sync_error(a, &e);
                         }
+                        s.reload_from_store();
+                    });
+                }
+                pm_sync::ErrorKind::SendDenied { mailbox } => {
+                    ctx.clear_send_retry(&d.id);
+                    let msg = format!("You can't send as {mailbox}");
+                    let m2 = msg.clone();
+                    let aid = d.account.clone();
+                    let c2 = ctx.clone();
+                    let pair = tokio::task::spawn_blocking(move || {
+                        let store = open_store(&c2)?;
+                        let _ = store.fail_draft(&id, &m2);
+                        let mut acct = store.account(&aid).ok()?;
+                        acct.send_mode = SendMode::None;
+                        let _ = store.upsert_account(&acct);
+                        let parent = acct.parent.as_ref().and_then(|pid| store.account(pid).ok())?;
+                        Some((acct, parent))
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    crate::sync::kick();
+                    let draft_id = d.id.clone();
+                    ctx.handle.update(move |s, _| {
+                        s.sys.clear_send_retry(&draft_id);
+                        s.clear_sending_progress(&draft_id);
+                        if let Some((acct, parent)) = pair {
+                            s.sys.send_denied = Some(crate::shared::SendDeniedPrompt {
+                                draft_id: draft_id.clone(),
+                                shared_account: acct.id,
+                                shared_email: acct.email,
+                                parent_account: parent.id,
+                                parent_email: parent.email,
+                            });
+                        }
+                        s.send_finished(&draft_id, crate::compose::Outcome::Failed { from, error: msg });
                         s.reload_from_store();
                     });
                 }
@@ -4580,7 +5093,7 @@ pub fn fetch_attachment(account: Account, msg: pm_core::MessageMeta, att: pm_cor
     let Some(ctx) = ctx() else { return };
     let c = ctx.clone();
     ctx.rt.spawn(async move {
-        let Ok(provider) = pm_sync::provider_for_with_client(&account, &c.secrets, Some(c.http.clone())) else { return };
+        let Ok(provider) = provider(&c, &account) else { return };
         let Ok(bytes) = provider.fetch_attachment(&msg, &att).await else { return };
         let c2 = c.clone();
         let msg_id = msg.id.clone();
@@ -4805,5 +5318,545 @@ pub fn run_bulk_snooze(target: BulkTarget, until: i64, now: i64, offset: time::U
                 Err(e) => s.notice = Some((format!("Batch snooze interrupted: {e}"), true)),
             }
         });
+    });
+}
+
+// ───────────────────────────── Microsoft 365 shared mailboxes ─────────────────────────────
+
+/// Step-up OAuth consent for Microsoft 365 shared mailboxes (`Mail.ReadWrite.Shared Mail.Send.Shared`).
+/// Reuses the shared PKCE loopback listener with `login_hint = parent.email` and N's cancel/restart/abandonment flow.
+pub fn allow_shared(seq: u64, parent: Account, open_sheet_on_grant: bool) {
+    let Some(ctx) = ctx() else { return };
+    ctx.allow_shared_oauth.cancel();
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    let c = ctx.clone();
+    let jh = ctx.rt.spawn(async move {
+        use pm_sync::graph::oauth::{self, RedirectOutcome, WaitOutcome};
+
+        enum Outcome {
+            Granted { scopes: String, tenant: Option<String> },
+            NeedsAdmin { tenant: Option<String> },
+            Cancelled,
+            Failed(String),
+        }
+
+        let scope_str = oauth::scopes(true);
+        let parent_id = parent.id.clone();
+        let outcome = async {
+            let lb = match oauth::Loopback::bind().await {
+                Ok(lb) => lb,
+                Err(e) => return Outcome::Failed(e.to_string()),
+            };
+            let attempt = match oauth::Attempt::new(&lb.redirect_uri, Some(&parent.email), &scope_str) {
+                Ok(a) => a,
+                Err(e) => return Outcome::Failed(e.to_string()),
+            };
+            let url = attempt.url.clone();
+            let pid = parent_id.clone();
+            c.handle.update(move |s, tx| {
+                let meta = s.shared.parents.entry(pid).or_default();
+                if let SharedConsentState::Waiting { seq: cur, url: slot_url, .. } = &mut meta.consent
+                    && *cur == seq
+                {
+                    *slot_url = Some(url.clone());
+                    crate::ui::parts::open(tx, &url);
+                }
+            });
+            let query = match lb
+                .wait_cancellable(oauth::OAUTH_TIMEOUT, async move {
+                    let _ = cancel_rx.await;
+                })
+                .await
+            {
+                Ok(WaitOutcome::Redirect(q)) => q,
+                Ok(WaitOutcome::Cancelled) => return Outcome::Cancelled,
+                Err(pm_sync::Error::Timeout(_)) => return Outcome::Failed("Microsoft sign-in timed out. Try again.".into()),
+                Err(e) => return Outcome::Failed(e.to_string()),
+            };
+            if !c.allow_shared_oauth.is_current(seq) {
+                return Outcome::Cancelled;
+            }
+            let pid = parent_id.clone();
+            c.handle.update(move |s, _| {
+                if let Some(meta) = s.shared.parents.get_mut(&pid)
+                    && let SharedConsentState::Waiting { seq: cur, received, focus_returned_at, abandoned, .. } = &mut meta.consent
+                    && *cur == seq
+                {
+                    *received = true;
+                    *focus_returned_at = None;
+                    *abandoned = false;
+                }
+            });
+            let code = match attempt.accept_redirect(&query) {
+                Ok(RedirectOutcome::Code(code)) => code,
+                Ok(RedirectOutcome::Cancelled(_)) => return Outcome::Cancelled,
+                Err(pm_sync::Error::ConsentNeeded { admin: true }) => {
+                    let c2 = c.clone();
+                    let pid = parent_id.clone();
+                    let tenant = tokio::task::spawn_blocking(move || {
+                        open_store(&c2).and_then(|s| s.kv(&crate::shared::keys::graph_tenant(&pid)).ok().flatten())
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    return Outcome::NeedsAdmin { tenant };
+                }
+                Err(e) => return Outcome::Failed(e.to_string()),
+            };
+            let http = reqwest::Client::new();
+            let tokens = match oauth::exchange(&http, &oauth::token_url(), &attempt, &code, &scope_str).await {
+                Ok(t) => t,
+                Err(pm_sync::Error::ConsentNeeded { admin }) => {
+                    let c2 = c.clone();
+                    let pid = parent_id.clone();
+                    let tenant = tokio::task::spawn_blocking(move || {
+                        open_store(&c2).and_then(|s| s.kv(&crate::shared::keys::graph_tenant(&pid)).ok().flatten())
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    return if admin { Outcome::NeedsAdmin { tenant } } else { Outcome::Cancelled };
+                }
+                Err(e) => return Outcome::Failed(e.to_string()),
+            };
+            let Some(refresh) = tokens.refresh.clone() else {
+                return Outcome::Failed("Microsoft didn't return a refresh token".into());
+            };
+            let granted = {
+                let s = tokens.scope_string();
+                if s.is_empty() { scope_str.clone() } else { s }
+            };
+            if let Err(e) = c.secrets.set(&parent.credential_service(), &parent.email, refresh.as_bytes(), Scope::Device) {
+                return Outcome::Failed(e.to_string());
+            }
+            pm_sync::invalidate_token_source(&parent.id);
+            let c2 = c.clone();
+            let pid = parent_id.clone();
+            let g2 = granted.clone();
+            let t2 = tokens.tenant.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(store) = open_store(&c2) {
+                    let _ = store.set_kv(&crate::shared::keys::graph_scopes(&pid), &g2);
+                    if let Some(tid) = &t2 {
+                        let _ = store.set_kv(&crate::shared::keys::graph_tenant(&pid), tid);
+                    }
+                }
+            })
+            .await;
+            Outcome::Granted { scopes: granted, tenant: tokens.tenant }
+        }
+        .await;
+
+        let current = c.allow_shared_oauth.is_current(seq);
+        c.allow_shared_oauth.clear_if(seq);
+        if !current {
+            return;
+        }
+        match outcome {
+            Outcome::Granted { scopes, tenant } => {
+                let pid = parent.id.clone();
+                let has_shared = pm_sync::graph::oauth::has_shared_scopes(&scopes);
+                c.handle.update(move |s, _| {
+                    let meta = s.shared.parents.entry(pid.clone()).or_default();
+                    meta.is_work_or_school = true;
+                    if let Some(tid) = tenant {
+                        meta.tenant = Some(tid);
+                    }
+                    meta.has_shared_scopes = has_shared;
+                    meta.consent = if has_shared { SharedConsentState::Granted } else { SharedConsentState::NotConsented };
+                    s.sys
+                        .shared_warnings
+                        .retain(|w| w.parent != pid || !matches!(w.kind, crate::shared::SharedWarningKind::Consent { .. }));
+                    if has_shared && open_sheet_on_grant {
+                        s.open_shared_sheet(&pid);
+                    }
+                });
+                if has_shared {
+                    // Respawn parent quietly so parent + children share the new TokenSource, then
+                    // resume any shared children that paused on Consent and load suggestions.
+                    spawn_account(&c, parent.clone(), state::SyncReason::Background);
+                    let c2 = c.clone();
+                    let pid2 = parent.id.clone();
+                    let children: Vec<Account> = tokio::task::spawn_blocking(move || {
+                        open_store(&c2)
+                            .and_then(|s| s.accounts().ok())
+                            .map(|all| all.into_iter().filter(|a| a.parent.as_ref() == Some(&pid2)).collect())
+                            .unwrap_or_default()
+                    })
+                    .await
+                    .unwrap_or_default();
+                    for child in children {
+                        spawn_account_after_auth(&c, child).await;
+                    }
+                    shared_suggestions(parent.id);
+                }
+            }
+            Outcome::NeedsAdmin { tenant } => {
+                let pid = parent.id.clone();
+                c.handle.update(move |s, _| {
+                    let meta = s.shared.parents.entry(pid).or_default();
+                    meta.consent = SharedConsentState::NeedsAdmin { tenant };
+                });
+            }
+            Outcome::Cancelled => {
+                let pid = parent.id.clone();
+                c.handle.update(move |s, _| {
+                    let meta = s.shared.parents.entry(pid).or_default();
+                    meta.consent = SharedConsentState::NotConsented;
+                });
+            }
+            Outcome::Failed(msg) => {
+                let pid = parent.id.clone();
+                c.handle.update(move |s, _| {
+                    let meta = s.shared.parents.entry(pid).or_default();
+                    meta.consent = SharedConsentState::Failed(msg);
+                });
+            }
+        }
+    });
+    ctx.allow_shared_oauth.replace(seq, Some(cancel_tx), jh.abort_handle());
+}
+
+/// Probes a list of pasted/typed addresses serially (300 ms apart) via the parent's token and
+/// streams each row's status back to the Add Shared Mailbox sheet.
+pub fn probe_shared_addresses(parent_id: AccountId, seq: u64, addresses: Vec<String>) {
+    let Some(ctx) = ctx() else { return };
+    ctx.shared_probe_seq.store(seq, Ordering::SeqCst);
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let c2 = c.clone();
+        let pid = parent_id.clone();
+        let setup = tokio::task::spawn_blocking(move || {
+            let store = open_store(&c2)?;
+            let all = store.accounts().ok()?;
+            let parent = all.iter().find(|a| a.id == pid)?.clone();
+            let gp = graph_provider(&c2, &parent).ok()?;
+            Some((parent, all, gp))
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some((parent, all, gp)) = setup else {
+            c.handle.update(move |s, _| {
+                if let Some(sh) = s.shared.sheet.as_mut()
+                    && sh.probe_seq == seq
+                {
+                    sh.busy = false;
+                    sh.error = Some("Couldn't open Microsoft 365 sign-in for this account.".into());
+                }
+            });
+            return;
+        };
+        let domain = parent.email.rsplit_once('@').map(|(_, d)| d.to_owned()).unwrap_or_default();
+        for (idx, addr) in addresses.iter().enumerate() {
+            if c.shared_probe_seq.load(Ordering::SeqCst) != seq {
+                return;
+            }
+            let status = if !pm_core::compose::valid_email(addr) {
+                crate::shared::ProbeStatus::Invalid
+            } else if let Some(existing) = all.iter().find(|a| a.is_shared() && a.email.eq_ignore_ascii_case(addr)) {
+                let via = existing.auth_account(&all).map(|p| p.email.clone()).unwrap_or_default();
+                crate::shared::ProbeStatus::AlreadyAdded { via }
+            } else {
+                if idx > 0 {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                if c.shared_probe_seq.load(Ordering::SeqCst) != seq {
+                    return;
+                }
+                match gp.probe(addr).await {
+                    pm_sync::graph::Probe::Opens { total, unread } => crate::shared::ProbeStatus::Opens { total, unread },
+                    pm_sync::graph::Probe::NoAccess => crate::shared::ProbeStatus::NoAccess,
+                    pm_sync::graph::Probe::NotFound => crate::shared::ProbeStatus::NotFound { domain: domain.clone() },
+                    pm_sync::graph::Probe::Failed(msg) => crate::shared::ProbeStatus::Failed(msg),
+                }
+            };
+            let email_update = addr.clone();
+            c.handle.update(move |s, _| {
+                if let Some(sh) = s.shared.sheet.as_mut()
+                    && sh.probe_seq == seq
+                    && let Some(row) = sh.rows.iter_mut().find(|r| r.email == email_update)
+                {
+                    row.status = status;
+                }
+            });
+        }
+        c.handle.update(move |s, _| {
+            if let Some(sh) = s.shared.sheet.as_mut()
+                && sh.probe_seq == seq
+            {
+                sh.busy = false;
+            }
+        });
+    });
+}
+
+/// Mines candidate shared mailboxes from local mail headers for `parent_id`, drops dismissed and
+/// already-added addresses, probes the top 25 serially (300 ms apart), and publishes the verified
+/// suggestions to `AppState::shared.suggestions`.
+pub fn shared_suggestions(parent_id: AccountId) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    let pid_busy = parent_id.clone();
+    c.handle.update(move |s, _| {
+        s.shared.suggestions_busy.insert(pid_busy);
+    });
+    ctx.rt.spawn(async move {
+        let c2 = c.clone();
+        let pid = parent_id.clone();
+        let mined = tokio::task::spawn_blocking(move || {
+            let store = open_store(&c2)?;
+            let all = store.accounts().ok()?;
+            let parent = all.iter().find(|a| a.id == pid)?.clone();
+            let gp = graph_provider(&c2, &parent).ok()?;
+            let own: Vec<String> = vec![parent.email.clone()];
+            let mut domains: Vec<String> = Vec::new();
+            if let Some((_, d)) = parent.email.rsplit_once('@') {
+                domains.push(d.to_ascii_lowercase());
+            }
+            let dismissed: Vec<String> =
+                store.kv_json(&crate::shared::keys::dismissed_suggestions(&pid)).ok().flatten().unwrap_or_default();
+            let candidates: Vec<pm_store::SharedCandidate> = store
+                .shared_candidates(&pid, &own, &domains)
+                .ok()?
+                .into_iter()
+                .filter(|cand| !dismissed.iter().any(|d| d.eq_ignore_ascii_case(&cand.email)))
+                .take(25)
+                .collect();
+            Some((gp, candidates))
+        })
+        .await
+        .ok()
+        .flatten();
+
+        let mut verified = Vec::new();
+        if let Some((gp, candidates)) = mined {
+            for (idx, cand) in candidates.into_iter().enumerate() {
+                if idx > 0 {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                if let pm_sync::graph::Probe::Opens { total, unread } = gp.probe(&cand.email).await {
+                    let reason = match cand.reason {
+                        pm_store::CandidateReason::SentAs => {
+                            let n = cand.sent_count.max(1);
+                            format!("you replied as this mailbox {n} time{}", if n == 1 { "" } else { "s" })
+                        }
+                        pm_store::CandidateReason::RoleAddress => "opens with your sign-in".into(),
+                    };
+                    verified.push(SharedSuggestion { email: cand.email, name: cand.name, reason, total, unread, selected: true });
+                }
+            }
+        }
+        let pid = parent_id;
+        c.handle.update(move |s, _| {
+            s.shared.suggestions_busy.remove(&pid);
+            s.shared.suggestions.insert(pid.clone(), verified);
+            if s.shared.onboarding_waiting_suggestions.as_ref() == Some(&pid) {
+                s.shared.onboarding_waiting_suggestions = None;
+            }
+        });
+    });
+}
+
+/// Probes, checks the plan limit as a batch, inserts, learns send mode, and starts syncing one or
+/// more shared mailboxes under `parent_id`.
+pub fn add_shared_mailboxes(parent_id: AccountId, items: Vec<(String, Option<String>)>) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let c2 = c.clone();
+        let pid = parent_id.clone();
+        let prep = tokio::task::spawn_blocking(move || {
+            let store = open_store(&c2)?;
+            let all = store.accounts().ok()?;
+            let parent = all.iter().find(|a| a.id == pid)?.clone();
+            let gp = graph_provider(&c2, &parent).ok()?;
+            Some((parent, all, gp))
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some((parent, all, gp)) = prep else {
+            c.handle.update(|s, _| {
+                if let Some(sh) = s.shared.sheet.as_mut() {
+                    sh.adding = false;
+                    sh.error = Some("Parent Microsoft 365 account not found.".into());
+                }
+            });
+            return;
+        };
+
+        // 1. Probe each candidate serially (300 ms apart), rejecting duplicates under any parent.
+        let mut verified: Vec<(String, Option<String>)> = Vec::new();
+        for (idx, (raw_addr, suggested_name)) in items.into_iter().enumerate() {
+            let addr = raw_addr.trim().to_ascii_lowercase();
+            if !pm_core::compose::valid_email(&addr) {
+                continue;
+            }
+            if all.iter().any(|a| a.is_shared() && a.email.eq_ignore_ascii_case(&addr)) {
+                continue;
+            }
+            if idx > 0 {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            if matches!(gp.probe(&addr).await, pm_sync::graph::Probe::Opens { .. }) {
+                verified.push((addr, suggested_name));
+            }
+        }
+        if verified.is_empty() {
+            c.handle.update(|s, _| {
+                if let Some(sh) = s.shared.sheet.as_mut() {
+                    sh.adding = false;
+                    sh.error = Some("None of those addresses could be opened with this sign-in.".into());
+                }
+            });
+            return;
+        }
+
+        // 2. Plan-limit batch check (option A: 1 : 1). Add as many as fit; open plan sheet for overflow.
+        let (fits, overflow, used, limit) = match c.mailbox_allowed_batch(verified.len()).await {
+            Ok(v) => v,
+            Err(msg) => {
+                c.handle.update(move |s, _| {
+                    if let Some(sh) = s.shared.sheet.as_mut() {
+                        sh.adding = false;
+                        sh.error = Some(msg);
+                    }
+                });
+                return;
+            }
+        };
+
+        let to_add: Vec<(String, Option<String>)> = verified.iter().take(fits).cloned().collect();
+        let overflow_first = verified.get(fits).map(|(e, _)| e.clone());
+
+        // 3. Insert accounts + default identities + AccountPrefs::for_account(true).
+        let mut added_accounts: Vec<Account> = Vec::new();
+        for (addr, suggested_name) in to_add {
+            let c2 = c.clone();
+            let pid = parent.id.clone();
+            let display = suggested_name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| crate::shared::default_display_name(&addr));
+            let created = tokio::task::spawn_blocking(move || -> Result<Account, String> {
+                let store = open_store(&c2).ok_or("couldn't open the local store")?;
+                let id = AccountId::new(pm_crypto::random_token(9).map_err(|e| e.to_string())?);
+                let color = store.next_account_color().map_err(|e| e.to_string())?;
+                let account = Account {
+                    id: id.clone(),
+                    provider: ProviderKind::Graph,
+                    email: addr.clone(),
+                    display_name: Some(display.clone()),
+                    color,
+                    imap: None,
+                    aliases: vec![],
+                    parent: Some(pid),
+                    send_mode: SendMode::Unknown,
+                };
+                store.upsert_account(&account).map_err(|e| e.to_string())?;
+                store
+                    .upsert_identity(&pm_core::Identity {
+                        id: 0,
+                        account: id,
+                        email: addr,
+                        name: Some(display),
+                        signature: None,
+                        is_default: true,
+                    })
+                    .map_err(|e| e.to_string())?;
+                persist_provider_choice(&store, &account, crate::state::ProviderChoice::Microsoft);
+                Ok(account)
+            })
+            .await
+            .ok()
+            .and_then(Result::ok);
+
+            if let Some(mut acct) = created {
+                // 4. Learn send mode from Sent Items (one GET).
+                if let Ok(child_gp) = graph_provider(&c, &acct)
+                    && let Ok(mode) = child_gp.learn_send_mode().await
+                    && mode != SendMode::Unknown
+                {
+                    acct.send_mode = mode;
+                    let c2 = c.clone();
+                    let a2 = acct.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Some(store) = open_store(&c2) {
+                            let _ = store.upsert_account(&a2);
+                        }
+                    })
+                    .await;
+                }
+                added_accounts.push(acct);
+            }
+        }
+
+        // 5. Spawn sync loops and kick vault sync.
+        let added_keys: Vec<(String, String)> = added_accounts.iter().map(|a| (crate::rules::mailbox_key(a), a.email.clone())).collect();
+        for acct in &added_accounts {
+            spawn_account(&c, acct.clone(), state::SyncReason::Initial);
+        }
+        if !added_accounts.is_empty() {
+            crate::sync::kick();
+        }
+        let added_count = added_accounts.len();
+        let pid_ui = parent.id.clone();
+        c.handle.update(move |s, _| {
+            for (key, email) in &added_keys {
+                let mut prefs = crate::settings::AccountPrefs::for_account(true);
+                prefs.provider_choice = Some(crate::state::ProviderChoice::Microsoft);
+                s.prefs.account_prefs.insert(key.clone(), prefs);
+                if let Some(list) = s.shared.suggestions.get_mut(&pid_ui) {
+                    list.retain(|sug| !sug.email.eq_ignore_ascii_case(email));
+                }
+            }
+            if !added_keys.is_empty() {
+                save_all_prefs(s.prefs.clone(), s.keymap.clone());
+            }
+            s.shared.sheet = None;
+            s.reload_from_store();
+            if overflow > 0
+                && let Some(lim) = limit
+            {
+                s.limit = Some(crate::account::Limit::Mailboxes { used: used + added_count as u32, limit: lim, adding: overflow_first });
+            }
+            if added_count > 0 {
+                s.notice = Some((format!("Added {added_count} shared mailbox{}", if added_count == 1 { "" } else { "es" }), false));
+            }
+        });
+        settings_opened(crate::settings::Section::Accounts);
+    });
+}
+
+/// Retries a `SendDenied` draft from the parent account's default identity (`/me/sendMail`),
+/// only after the user explicitly confirmed "Send from <parent> instead".
+pub fn retry_send_from_parent(draft_id: String, parent_id: AccountId) {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let c2 = c.clone();
+        let did = draft_id.clone();
+        let pid = parent_id.clone();
+        let ok = tokio::task::spawn_blocking(move || -> Option<()> {
+            let store = open_store(&c2)?;
+            let parent = store.account(&pid).ok()?;
+            let mut draft = store.draft(&did).ok()??;
+            let parent_id_entry = store.identities(&pid).ok().and_then(|v| v.into_iter().find(|i| i.is_default));
+            let from_name = parent_id_entry.as_ref().and_then(|i| i.name.clone()).or_else(|| parent.display_name.clone());
+            let from_email = parent_id_entry.map(|i| i.email).unwrap_or_else(|| parent.email.clone());
+            draft.account = parent.id.clone();
+            draft.from = pm_core::Address::new(from_name.as_deref(), from_email);
+            draft.error = None;
+            draft.state = pm_core::DraftState::Draft;
+            store.save_draft(&draft).ok()?;
+            store.queue_draft(&draft.id, crate::compose::now()).ok()?;
+            Some(())
+        })
+        .await
+        .ok()
+        .flatten()
+        .is_some();
+        if ok {
+            c.outbox.notify_one();
+            c.handle.update(|s, _| s.reload_from_store());
+        }
     });
 }

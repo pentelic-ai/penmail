@@ -27,13 +27,16 @@ pub mod parse;
 pub mod resend;
 pub mod tls;
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
 /// Whether this build can connect `kind` (Gmail requires the build-time Google OAuth client).
 pub const fn provider_available(kind: pm_core::ProviderKind) -> bool {
     kind.available(gmail::oauth::built_in())
 }
 
 use async_trait::async_trait;
-use pm_core::{Account, Mailbox, MessageMeta};
+use pm_core::{Account, AccountId, Mailbox, MessageMeta};
 
 /// Errors from a provider.
 #[derive(Debug, thiserror::Error)]
@@ -54,6 +57,14 @@ pub enum Error {
     DiskFull { available_bytes: u64, total_bytes: u64, percent_used: u8 },
     #[error("no password saved for this mailbox")]
     NoCredentials,
+    #[error("no access to {mailbox} ({code})")]
+    NoAccess { mailbox: String, code: String },
+    #[error("no mailbox found for {mailbox}")]
+    NoMailbox { mailbox: String },
+    #[error("you can't send as {mailbox}")]
+    SendDenied { mailbox: String },
+    #[error("Microsoft needs permission for shared mailboxes")]
+    ConsentNeeded { admin: bool },
     #[error("IMAP: {0}")]
     Imap(String),
     #[error("sending failed: {0}")]
@@ -475,6 +486,14 @@ pub enum ErrorKind {
     DiskSpace { available_bytes: u64, total_bytes: u64, percent_used: u8 },
     /// Non-auth SMTP/send failure with optional parsed status code and raw response.
     SendFailed { code: Option<String>, response: String },
+    /// No Full Access / folder permission on a shared mailbox (never treated as parent auth loss).
+    NoAccess { mailbox: String, code: String },
+    /// Shared mailbox address does not exist or is not Exchange Online enabled.
+    NotFound { mailbox: String },
+    /// Sending as a shared mailbox was refused (`ErrorSendAsDenied`).
+    SendDenied { mailbox: String },
+    /// Delegated consent for shared mailboxes is missing or revoked (`AADSTS65001` / `AADSTS90094`).
+    Consent { admin: bool },
     /// Unclassified error.
     Other(String),
 }
@@ -541,6 +560,10 @@ impl Error {
             Error::DiskFull { available_bytes, total_bytes, percent_used } => {
                 ErrorKind::DiskSpace { available_bytes: *available_bytes, total_bytes: *total_bytes, percent_used: *percent_used }
             }
+            Error::NoAccess { mailbox, code } => ErrorKind::NoAccess { mailbox: mailbox.clone(), code: code.clone() },
+            Error::NoMailbox { mailbox } => ErrorKind::NotFound { mailbox: mailbox.clone() },
+            Error::SendDenied { mailbox } => ErrorKind::SendDenied { mailbox: mailbox.clone() },
+            Error::ConsentNeeded { admin } => ErrorKind::Consent { admin: *admin },
             Error::Smtp(resp) => {
                 let lc = resp.to_ascii_lowercase();
                 if lc.contains("535") || lc.contains("5.7.8") || lc.contains("authentication") {
@@ -587,7 +610,13 @@ impl Error {
     pub fn is_transient(&self) -> bool {
         match self {
             Error::Connect { .. } | Error::Tls { .. } | Error::Timeout(_) | Error::RateLimited { .. } => true,
-            Error::TlsCertChanged { .. } | Error::SmtpAuth { .. } | Error::DiskFull { .. } => false,
+            Error::TlsCertChanged { .. }
+            | Error::SmtpAuth { .. }
+            | Error::DiskFull { .. }
+            | Error::NoAccess { .. }
+            | Error::NoMailbox { .. }
+            | Error::SendDenied { .. }
+            | Error::ConsentNeeded { .. } => false,
             Error::Imap(m) => {
                 let lc = m.to_ascii_lowercase();
                 looks_like_timeout(&lc)
@@ -664,29 +693,145 @@ fn shared_secrets(s: &pm_crypto::keychain::Shared) -> pm_crypto::keychain::Share
     s.clone()
 }
 
-/// Builds the provider for an account, reading its secret from `secrets`.
-/// The Graph client for a Microsoft account (inbox rules and anything else beyond `Provider`).
-pub fn graph_for(account: &Account, secrets: &pm_crypto::keychain::Shared) -> Result<graph::GraphProvider> {
-    let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).build().map_err(|e| Error::Other(e.to_string()))?;
-    let tokens = graph::oauth::TokenSource::new(
-        http.clone(),
-        graph::oauth::token_url(),
-        shared_secrets(secrets),
-        account.credential_service(),
-        account.email.clone(),
-    );
-    Ok(graph::GraphProvider::new(account.id.clone(), tokens, http))
+type TokenCacheKey = (AccountId, String);
+type FolderCacheEntry = Arc<Mutex<Option<(std::time::Instant, Vec<Mailbox>)>>>;
+
+fn token_cache() -> &'static Mutex<HashMap<TokenCacheKey, Arc<graph::oauth::TokenSource>>> {
+    static CACHE: OnceLock<Mutex<HashMap<TokenCacheKey, Arc<graph::oauth::TokenSource>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub fn provider_for(account: &Account, secrets: &pm_crypto::keychain::Shared) -> Result<Box<dyn Provider>> {
-    provider_for_with_client(account, secrets, None)
+fn folder_cache_map() -> &'static Mutex<HashMap<(AccountId, String), FolderCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<(AccountId, String), FolderCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn shared_folder_cache(account: &AccountId, base: &str) -> FolderCacheEntry {
+    let key = (account.clone(), base.to_owned());
+    let mut map = folder_cache_map().lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(key).or_insert_with(|| Arc::new(Mutex::new(None))).clone()
+}
+
+/// Clears any cached Graph folder list for `account` (call on demand or after account removal).
+pub fn invalidate_folder_cache(account: &AccountId) {
+    let mut map = folder_cache_map().lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|(id, _), _| id != account);
+}
+
+/// Returns the process-wide shared [`graph::oauth::TokenSource`] for `parent` (keyed by parent id
+/// and token endpoint URL) so the parent and all its shared children share one access token and
+/// single-flight refresh.
+pub fn token_source(parent: &Account, secrets: &pm_crypto::keychain::Shared, scopes: &str) -> Result<Arc<graph::oauth::TokenSource>> {
+    token_source_with_client(parent, secrets, scopes, None)
+}
+
+/// Like [`token_source`], optionally reusing a shared `reqwest::Client`.
+pub fn token_source_with_client(
+    parent: &Account,
+    secrets: &pm_crypto::keychain::Shared,
+    scopes: &str,
+    http: Option<reqwest::Client>,
+) -> Result<Arc<graph::oauth::TokenSource>> {
+    token_source_inner(parent, secrets, &graph::oauth::token_url(), scopes, http)
+}
+
+/// Like [`token_source`], pointing at a custom token URL (used by wiremock tests).
+pub fn token_source_with_url(
+    parent: &Account,
+    secrets: &pm_crypto::keychain::Shared,
+    token_url: &str,
+    scopes: &str,
+) -> Result<Arc<graph::oauth::TokenSource>> {
+    token_source_inner(parent, secrets, token_url, scopes, None)
+}
+
+fn token_source_inner(
+    parent: &Account,
+    secrets: &pm_crypto::keychain::Shared,
+    token_url: &str,
+    scopes: &str,
+    http: Option<reqwest::Client>,
+) -> Result<Arc<graph::oauth::TokenSource>> {
+    let key = (parent.id.clone(), token_url.to_owned());
+    let mut map = token_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = map.get(&key) {
+        return Ok(existing.clone());
+    }
+    let http = match http {
+        Some(c) => c,
+        None => reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).build().map_err(|e| Error::Other(e.to_string()))?,
+    };
+    let src = Arc::new(graph::oauth::TokenSource::new(
+        http,
+        token_url.to_owned(),
+        shared_secrets(secrets),
+        parent.credential_service(),
+        parent.email.clone(),
+        scopes.to_owned(),
+    ));
+    map.insert(key, src.clone());
+    Ok(src)
+}
+
+/// Evicts the cached [`graph::oauth::TokenSource`] for `parent` (call after re-auth, step-up
+/// consent, or removing the parent account).
+pub fn invalidate_token_source(parent: &AccountId) {
+    let mut map = token_cache().lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|(id, _), _| id != parent);
+}
+
+/// The Graph client for a Microsoft account (parent or shared child), sharing the parent's token
+/// source and per-account folder cache.
+pub fn graph_for(
+    account: &Account,
+    parent: Option<&Account>,
+    secrets: &pm_crypto::keychain::Shared,
+    scopes: Option<&str>,
+) -> Result<graph::GraphProvider> {
+    graph_for_with_client(account, parent, secrets, scopes, None)
+}
+
+/// Like [`graph_for`], optionally reusing a shared `reqwest::Client` for warm HTTP/2 pooling.
+pub fn graph_for_with_client(
+    account: &Account,
+    parent: Option<&Account>,
+    secrets: &pm_crypto::keychain::Shared,
+    scopes: Option<&str>,
+    http: Option<reqwest::Client>,
+) -> Result<graph::GraphProvider> {
+    let auth = if let Some(pid) = &account.parent { parent.filter(|p| &p.id == pid).ok_or(Error::NoCredentials)? } else { account };
+    let http = match http {
+        Some(c) => c,
+        None => reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).build().map_err(|e| Error::Other(e.to_string()))?,
+    };
+    let scope_str = scopes.filter(|s| !s.trim().is_empty()).unwrap_or(graph::oauth::SCOPES);
+    let tokens = token_source_with_client(auth, secrets, scope_str, Some(http.clone()))?;
+    let mut p =
+        graph::GraphProvider::new(account.id.clone(), tokens, http).with_folder_cache(shared_folder_cache(&account.id, graph::GRAPH));
+    if account.is_shared() {
+        p = p.for_mailbox(&account.email)?;
+    }
+    Ok(p)
+}
+
+/// Builds the provider for an account, reading its secret (or its parent's for a shared mailbox)
+/// from `secrets`.
+pub fn provider_for(
+    account: &Account,
+    parent: Option<&Account>,
+    secrets: &pm_crypto::keychain::Shared,
+    scopes: Option<&str>,
+) -> Result<Box<dyn Provider>> {
+    provider_for_with_client(account, parent, secrets, scopes, None)
 }
 
 /// Builds the provider for an account, optionally reusing a shared `reqwest::Client` for warm
 /// HTTP/2 connection pooling.
 pub fn provider_for_with_client(
     account: &Account,
+    parent: Option<&Account>,
     secrets: &pm_crypto::keychain::Shared,
+    scopes: Option<&str>,
     http: Option<reqwest::Client>,
 ) -> Result<Box<dyn Provider>> {
     use pm_core::ProviderKind as K;
@@ -706,17 +851,7 @@ pub fn provider_for_with_client(
             let pinned = tls::pinned_fingerprint(secrets.as_ref(), &settings.imap.host, settings.imap.port);
             Ok(Box::new(imap::ImapProvider::new(account.id.clone(), settings, password).with_pinned_sha256(pinned)))
         }
-        K::Graph => {
-            let http = client(http)?;
-            let tokens = graph::oauth::TokenSource::new(
-                http.clone(),
-                graph::oauth::token_url(),
-                shared_secrets(secrets),
-                account.credential_service(),
-                account.email.clone(),
-            );
-            Ok(Box::new(graph::GraphProvider::new(account.id.clone(), tokens, http)))
-        }
+        K::Graph => Ok(Box::new(graph_for_with_client(account, parent, secrets, scopes, http)?)),
         K::Resend => {
             let key = secrets
                 .get(&account.credential_service(), &account.email, pm_crypto::keychain::Scope::Device)?
@@ -1010,6 +1145,8 @@ mod op_tests {
                 username: email.into(),
             }),
             aliases: Vec::new(),
+            parent: None,
+            send_mode: pm_core::SendMode::Unknown,
         };
         let src = mk_acct("src-acct", "support@fernhill.example", "imap.fernhill.example");
         let dst = mk_acct("dst-acct", "billing@northwind.example", "imap.gmail.com");

@@ -126,6 +126,8 @@ fn accounts() -> Vec<Account> {
                 username: (*email).into(),
             }),
             aliases: vec![],
+            parent: None,
+            send_mode: pm_core::SendMode::Unknown,
         })
         .collect()
 }
@@ -386,6 +388,8 @@ fn rich_settings_accounts() -> Vec<Account> {
             color: 0,
             imap: imap("imap.gmail.com", "alex@northwind.example"),
             aliases: vec![],
+            parent: None,
+            send_mode: pm_core::SendMode::Unknown,
         },
         Account {
             id: AccountId::new("set-2"),
@@ -395,6 +399,8 @@ fn rich_settings_accounts() -> Vec<Account> {
             color: 1,
             imap: imap("imap.gmail.com", "billing@northwind.example"),
             aliases: vec!["invoices@northwind.example".into(), "receipts@northwind.example".into()],
+            parent: None,
+            send_mode: pm_core::SendMode::Unknown,
         },
         Account {
             id: AccountId::new("set-3"),
@@ -404,6 +410,8 @@ fn rich_settings_accounts() -> Vec<Account> {
             color: 2,
             imap: None,
             aliases: vec![],
+            parent: None,
+            send_mode: pm_core::SendMode::Unknown,
         },
         Account {
             id: AccountId::new("set-4"),
@@ -413,6 +421,8 @@ fn rich_settings_accounts() -> Vec<Account> {
             color: 3,
             imap: None,
             aliases: vec![],
+            parent: None,
+            send_mode: pm_core::SendMode::Unknown,
         },
         Account {
             id: AccountId::new("set-5"),
@@ -422,6 +432,8 @@ fn rich_settings_accounts() -> Vec<Account> {
             color: 4,
             imap: None,
             aliases: vec![],
+            parent: None,
+            send_mode: pm_core::SendMode::Unknown,
         },
         Account {
             id: AccountId::new("set-6"),
@@ -431,6 +443,8 @@ fn rich_settings_accounts() -> Vec<Account> {
             color: 5,
             imap: None,
             aliases: vec![],
+            parent: None,
+            send_mode: pm_core::SendMode::Unknown,
         },
         Account {
             id: AccountId::new("set-7"),
@@ -440,6 +454,8 @@ fn rich_settings_accounts() -> Vec<Account> {
             color: 6,
             imap: imap("imap.fastmail.com", "me@alexrivera.example"),
             aliases: vec![],
+            parent: None,
+            send_mode: pm_core::SendMode::Unknown,
         },
         Account {
             id: AccountId::new("set-8"),
@@ -449,6 +465,8 @@ fn rich_settings_accounts() -> Vec<Account> {
             color: 7,
             imap: imap("imap.mail.me.com", "alex@icloud.example"),
             aliases: vec![],
+            parent: None,
+            send_mode: pm_core::SendMode::Unknown,
         },
     ]
 }
@@ -548,6 +566,7 @@ pub fn settings(s: &mut AppState, section: crate::settings::Section) {
             default_signature: Some("Northwind billing".into()),
             reply_rule: ReplyRule::MatchReceiving,
             shared_mailbox: true,
+            in_all_inboxes: true,
             provider_choice: None,
         },
     );
@@ -1635,4 +1654,357 @@ pub fn reading_long_thread_real(s: &mut AppState) {
     open_real_thread_from_store(s, &store, &raw_bodies, 0);
     s.sample_items = s.items.clone();
     s.sample = true;
+}
+
+/// Shared base fixture for Package SM scenes: a Microsoft 365 work parent (`alex@fernhill.example`)
+/// with three real `parent: Some(...)` shared children (`support@`, `billing@`, `legal@`) covering
+/// `SendAs`, `OnBehalf`, and `None` (read-only), all `.example` domains only.
+fn seed_shared_work_accounts(s: &mut AppState, has_shared_scopes: bool) -> AccountId {
+    use crate::settings::{AccountPrefs, AccountStats, SyncWindow};
+    use crate::shared::{SharedConsentState, SharedParentMeta, SharedSuggestion};
+
+    let parent_id = AccountId::new("m365-parent");
+    let support_id = AccountId::new("m365-support");
+    let billing_id = AccountId::new("m365-billing");
+    let legal_id = AccountId::new("m365-legal");
+
+    if let Some(me) = s.me.as_mut() {
+        me.plan = "plus".into();
+        me.plan_limits.mailboxes = None;
+    }
+
+    s.accounts = vec![
+        Account {
+            id: parent_id.clone(),
+            provider: ProviderKind::Graph,
+            email: "alex@fernhill.example".into(),
+            display_name: Some("Alex Rivera".into()),
+            color: 0,
+            imap: None,
+            aliases: vec![],
+            parent: None,
+            send_mode: pm_core::SendMode::Unknown,
+        },
+        Account {
+            id: support_id.clone(),
+            provider: ProviderKind::Graph,
+            email: "support@fernhill.example".into(),
+            display_name: Some("Support".into()),
+            color: 3,
+            imap: None,
+            aliases: vec![],
+            parent: Some(parent_id.clone()),
+            send_mode: pm_core::SendMode::SendAs,
+        },
+        Account {
+            id: billing_id.clone(),
+            provider: ProviderKind::Graph,
+            email: "billing@fernhill.example".into(),
+            display_name: Some("Billing".into()),
+            color: 1,
+            imap: None,
+            aliases: vec![],
+            parent: Some(parent_id.clone()),
+            send_mode: pm_core::SendMode::OnBehalf,
+        },
+        Account {
+            id: legal_id.clone(),
+            provider: ProviderKind::Graph,
+            email: "legal@fernhill.example".into(),
+            display_name: Some("Legal".into()),
+            color: 5,
+            imap: None,
+            aliases: vec![],
+            parent: Some(parent_id.clone()),
+            send_mode: pm_core::SendMode::None,
+        },
+    ];
+    for a in &s.accounts {
+        let key = crate::rules::mailbox_key(a);
+        let mut prefs = AccountPrefs::for_account(a.is_shared());
+        prefs.provider_choice = Some(crate::state::ProviderChoice::Microsoft);
+        if !a.is_shared() {
+            prefs.sync_window = SyncWindow::Year1;
+        }
+        s.prefs.account_prefs.insert(key, prefs);
+    }
+    s.shared.parents.insert(
+        parent_id.clone(),
+        SharedParentMeta {
+            is_work_or_school: true,
+            tenant: Some("11111111-2222-3333-4444-555555555555".into()),
+            has_shared_scopes,
+            consent: if has_shared_scopes { SharedConsentState::Granted } else { SharedConsentState::NotConsented },
+            banner_dismissed: false,
+        },
+    );
+    s.shared.suggestions.insert(
+        parent_id.clone(),
+        vec![
+            SharedSuggestion {
+                email: "intake@fernhill.example".into(),
+                name: Some("Client Intake".into()),
+                reason: "you replied as this mailbox 3 times".into(),
+                total: 842,
+                unread: 4,
+                selected: true,
+            },
+            SharedSuggestion {
+                email: "accounts@fernhill.example".into(),
+                name: Some("Accounts".into()),
+                reason: "opens with your sign-in".into(),
+                total: 1_205,
+                unread: 1,
+                selected: true,
+            },
+        ],
+    );
+    if let Some(st) = s.settings.as_mut() {
+        for (id, msgs, bytes) in [
+            (&parent_id, 12_480u64, 620 * 1_048_576u64),
+            (&support_id, 4_210, 210 * 1_048_576),
+            (&billing_id, 1_842, 115 * 1_048_576),
+            (&legal_id, 610, 48 * 1_048_576),
+        ] {
+            st.loaded.account_stats.insert(id.clone(), AccountStats { messages: msgs, local_bytes: bytes, synced_at: Some(now() - 14) });
+        }
+    }
+    parent_id
+}
+
+/// `shared-settings-detail`: work Microsoft 365 parent Account Detail with consented shared
+/// mailboxes list (`Send As`, `On behalf of you`, `Read only`) and local-header suggestions.
+pub fn shared_settings_detail(s: &mut AppState) {
+    settings(s, crate::settings::Section::AccountDetail);
+    let pid = seed_shared_work_accounts(s, true);
+    s.sync_errors.clear();
+    if let Some(st) = s.settings.as_mut() {
+        st.detail_account = Some(pid);
+        st.detail_name = rune::TextEdit::new("Alex Rivera");
+    }
+}
+
+/// `shared-settings-consent`: work Microsoft 365 parent before step-up consent, showing the
+/// one-time banner and "Allow access to shared mailboxes" card.
+pub fn shared_settings_consent(s: &mut AppState) {
+    settings(s, crate::settings::Section::AccountDetail);
+    let pid = seed_shared_work_accounts(s, false);
+    s.accounts.retain(|a| !a.is_shared());
+    s.sync_errors.clear();
+    if let Some(st) = s.settings.as_mut() {
+        st.detail_account = Some(pid);
+        st.detail_name = rune::TextEdit::new("Alex Rivera");
+    }
+}
+
+/// `shared-settings-needs-admin`: tenant requires admin approval (`AADSTS90094`).
+pub fn shared_settings_needs_admin(s: &mut AppState) {
+    shared_settings_consent(s);
+    if let Some(meta) = s.shared.parents.get_mut(&AccountId::new("m365-parent")) {
+        meta.consent = crate::shared::SharedConsentState::NeedsAdmin { tenant: Some("11111111-2222-3333-4444-555555555555".into()) };
+    }
+}
+
+/// `shared-settings-child`: shared mailbox child detail page (`billing@fernhill.example`).
+pub fn shared_settings_child(s: &mut AppState) {
+    settings(s, crate::settings::Section::AccountDetail);
+    let _ = seed_shared_work_accounts(s, true);
+    s.sync_errors.clear();
+    if let Some(st) = s.settings.as_mut() {
+        st.detail_account = Some(AccountId::new("m365-billing"));
+        st.detail_name = rune::TextEdit::new("Billing");
+    }
+}
+
+/// `shared-add-sheet`: Add shared mailboxes modal with 3 probed addresses (200 Opens, 403 No access,
+/// 404 No mailbox) and Free-tier mailbox count.
+pub fn shared_add_sheet(s: &mut AppState) {
+    use crate::shared::{ProbeRow, ProbeStatus};
+    shared_settings_detail(s);
+    // Keep 2 mailboxes connected on Free (limit 3) to illustrate the Free-tier count line.
+    s.accounts.truncate(2);
+    if let Some(me) = s.me.as_mut() {
+        me.plan = "free".into();
+        me.plan_limits.mailboxes = Some(3);
+    }
+    let pid = AccountId::new("m365-parent");
+    s.open_shared_sheet(&pid);
+    if let Some(sh) = s.shared.sheet.as_mut() {
+        sh.input = rune::TextEdit::new("intake@fernhill.example\nexecutive@fernhill.example\nmissing@fernhill.example");
+        sh.rows = vec![
+            ProbeRow { email: "intake@fernhill.example".into(), status: ProbeStatus::Opens { total: 4_210, unread: 12 } },
+            ProbeRow { email: "executive@fernhill.example".into(), status: ProbeStatus::NoAccess },
+            ProbeRow { email: "missing@fernhill.example".into(), status: ProbeStatus::NotFound { domain: "fernhill.example".into() } },
+        ];
+    }
+}
+
+/// `shared-sidebar`: Inbox showing grouped indented shared children under a work parent,
+/// a second parent with > 3 children collapsed by default, and a non-auth NoAccess warning banner
+/// on one shared child while the parent stays healthy.
+pub fn shared_sidebar(s: &mut AppState) {
+    inbox(s);
+    let pid = seed_shared_work_accounts(s, true);
+    // Remap sample items across the work parent and its first two shared children so unread counts show.
+    let support_id = AccountId::new("m365-support");
+    let billing_id = AccountId::new("m365-billing");
+    let legal_id = AccountId::new("m365-legal");
+    for (idx, it) in s.sample_items.iter_mut().enumerate() {
+        let (acct, email, hue) = match idx % 4 {
+            0 => (&support_id, "support@fernhill.example", 3u8),
+            1 => (&pid, "alex@fernhill.example", 0u8),
+            2 => (&support_id, "support@fernhill.example", 3u8),
+            _ => (&billing_id, "billing@fernhill.example", 1u8),
+        };
+        it.meta.account = acct.clone();
+        it.account_email = email.into();
+        it.account_color = hue;
+        if let Some(to0) = it.meta.to.first_mut() {
+            to0.email = email.into();
+        }
+        if let Some(from) = it.meta.from.as_mut()
+            && from.name.as_deref() == Some("Stripe")
+        {
+            from.name = Some("Northstar Pay".into());
+            from.email = "receipts@northstar.example".into();
+        }
+    }
+    // Second work parent with 5 shared mailboxes (defaults collapsed because > 3).
+    let ops_parent = AccountId::new("m365-harbor");
+    s.accounts.push(Account {
+        id: ops_parent.clone(),
+        provider: ProviderKind::Graph,
+        email: "alex@harbor.example".into(),
+        display_name: Some("Harbor".into()),
+        color: 4,
+        imap: None,
+        aliases: vec![],
+        parent: None,
+        send_mode: pm_core::SendMode::Unknown,
+    });
+    for (k, local) in ["desk", "ops", "finance", "hr", "security"].into_iter().enumerate() {
+        s.accounts.push(Account {
+            id: AccountId::new(format!("harbor-shared-{k}")),
+            provider: ProviderKind::Graph,
+            email: format!("{local}@harbor.example"),
+            display_name: Some(crate::shared::default_display_name(local)),
+            color: ((k + 2) % 8) as u8,
+            imap: None,
+            aliases: vec![],
+            parent: Some(ops_parent.clone()),
+            send_mode: pm_core::SendMode::SendAs,
+        });
+    }
+    s.sys.shared_warnings.push(crate::shared::SharedWarning {
+        account: legal_id,
+        parent: pid,
+        email: "legal@fernhill.example".into(),
+        parent_email: "alex@fernhill.example".into(),
+        color: 5,
+        kind: crate::shared::SharedWarningKind::NoAccess,
+        dismissed: false,
+    });
+    s.set_folder(crate::state::Folder::AllInboxes);
+    s.inbox.account_unreads.clear();
+    for it in &s.items {
+        if it.meta.unread() {
+            *s.inbox.account_unreads.entry(it.meta.account.clone()).or_default() += 1;
+        }
+    }
+    if !s.items.is_empty() {
+        s.selected = Some(0);
+        s.body = body(&s.items[0]);
+        apply_reader(s, 0);
+    }
+}
+
+/// `shared-onboarding`: Onboarding Step 04 card ("We found 4 shared mailboxes you can open")
+/// showing Free-tier batch math (`Adds 4 · You have 1 of 3 on Free`).
+pub fn shared_onboarding(s: &mut AppState) {
+    crate::onboarding::samples::accounts(s);
+    let pid = seed_shared_work_accounts(s, true);
+    s.accounts.truncate(1);
+    if let Some(me) = s.me.as_mut() {
+        me.plan = "free".into();
+        me.plan_limits.mailboxes = Some(3);
+    }
+    s.shared.suggestions.insert(
+        pid,
+        vec![
+            crate::shared::SharedSuggestion {
+                email: "support@fernhill.example".into(),
+                name: Some("Support".into()),
+                reason: "you replied as this mailbox 6 times".into(),
+                total: 4_210,
+                unread: 14,
+                selected: true,
+            },
+            crate::shared::SharedSuggestion {
+                email: "billing@fernhill.example".into(),
+                name: Some("Billing".into()),
+                reason: "you replied as this mailbox 2 times".into(),
+                total: 1_842,
+                unread: 3,
+                selected: true,
+            },
+            crate::shared::SharedSuggestion {
+                email: "legal@fernhill.example".into(),
+                name: Some("Legal".into()),
+                reason: "opens with your sign-in".into(),
+                total: 610,
+                unread: 0,
+                selected: true,
+            },
+            crate::shared::SharedSuggestion {
+                email: "intake@fernhill.example".into(),
+                name: Some("Client Intake".into()),
+                reason: "opens with your sign-in".into(),
+                total: 320,
+                unread: 1,
+                selected: true,
+            },
+        ],
+    );
+}
+
+/// `shared-compose`: Compose window with a read-only shared mailbox selected (`legal@fernhill.example`)
+/// displaying the unobstructed pre-send warning banner and dimmed Send button.
+pub fn shared_compose(s: &mut AppState) {
+    shared_sidebar(s);
+    s.sys.shared_warnings.clear();
+    let choices = crate::compose::from_choices_with(&s.accounts[..4], |_| vec![], |a| s.account_provider_choice(a));
+    let mut c = crate::compose::Compose::new_message(choices, Some(&AccountId::new("m365-legal")));
+    c.to_chips.push(crate::compose::RecipientChip::new(
+        pm_core::Address::new(Some("Jordan Lee"), "jordan@lakeside.example"),
+        "legal@fernhill.example",
+    ));
+    c.subject = rune::TextEdit::new("Contract redline review");
+    c.body = rune::TextEdit::new("Hi Jordan,\n\nAttached are our notes on Section 4.\n");
+    c.from_open = false;
+    s.compose = Some(c);
+}
+
+/// `shared-compose-from`: Compose window with the From menu open showing shared-mailbox suffixes
+/// (`Send As`, `· on behalf of you`, `(read only)`).
+pub fn shared_compose_from(s: &mut AppState) {
+    shared_compose(s);
+    if let Some(c) = s.compose.as_mut() {
+        c.from_open = true;
+    }
+}
+
+/// `shared-compose-behalf`: Compose window with an `OnBehalf` shared mailbox selected
+/// (`billing@fernhill.example`), showing the slim "Alex Rivera on behalf of Billing" line.
+pub fn shared_compose_behalf(s: &mut AppState) {
+    shared_sidebar(s);
+    s.sys.shared_warnings.clear();
+    let choices = crate::compose::from_choices_with(&s.accounts[..4], |_| vec![], |a| s.account_provider_choice(a));
+    let mut c = crate::compose::Compose::new_message(choices, Some(&AccountId::new("m365-billing")));
+    c.to_chips.push(crate::compose::RecipientChip::new(
+        pm_core::Address::new(Some("Mira Santos"), "mira@lakeside.example"),
+        "billing@fernhill.example",
+    ));
+    c.subject = rune::TextEdit::new("March invoice #1042");
+    c.body = rune::TextEdit::new("Hi Mira,\n\nPlease find the updated invoice attached.\n");
+    s.compose = Some(c);
 }

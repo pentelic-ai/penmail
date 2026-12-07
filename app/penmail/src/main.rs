@@ -28,6 +28,7 @@ mod sample;
 mod sample_inbox;
 mod search;
 mod settings;
+mod shared;
 mod snooze;
 mod state;
 mod sync;
@@ -681,6 +682,16 @@ fn scenes() -> &'static [Scene] {
             sample_inbox::inbox_unified(s);
             s.inbox.forced_tooltip = Some("archive");
         }),
+        ("shared-settings-detail", sample::shared_settings_detail),
+        ("shared-settings-consent", sample::shared_settings_consent),
+        ("shared-settings-needs-admin", sample::shared_settings_needs_admin),
+        ("shared-settings-child", sample::shared_settings_child),
+        ("shared-add-sheet", sample::shared_add_sheet),
+        ("shared-sidebar", sample::shared_sidebar),
+        ("shared-onboarding", sample::shared_onboarding),
+        ("shared-compose", sample::shared_compose),
+        ("shared-compose-from", sample::shared_compose_from),
+        ("shared-compose-behalf", sample::shared_compose_behalf),
     ]
 }
 
@@ -739,6 +750,8 @@ fn sample_eight_accounts() -> Vec<pm_core::Account> {
                 username: (*email).into(),
             }),
             aliases: vec![],
+            parent: None,
+            send_mode: pm_core::SendMode::Unknown,
         })
         .collect()
 }

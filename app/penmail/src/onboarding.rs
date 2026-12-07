@@ -546,6 +546,8 @@ pub fn apply_imported_config(s: &mut AppState, cfg: crate::settings::PortableCon
             color,
             imap,
             aliases: mb.aliases,
+            parent: None,
+            send_mode: pm_core::SendMode::Unknown,
         });
         staged += 1;
     }
@@ -630,7 +632,7 @@ fn check_credentials(accounts: Vec<Account>) {
     let c = ctx.clone();
     ctx.rt.spawn_blocking(move || {
         let missing: HashSet<AccountId> =
-            accounts.iter().filter(|a| !crate::worker::has_credentials(&c, a)).map(|a| a.id.clone()).collect();
+            accounts.iter().filter(|a| !crate::worker::has_credentials(&c, a, &accounts)).map(|a| a.id.clone()).collect();
         c.handle.update(move |s: &mut AppState, _| s.onboarding.missing = missing);
     });
 }
@@ -1229,6 +1231,8 @@ pub mod samples {
                 username: email.into(),
             }),
             aliases: vec![],
+            parent: None,
+            send_mode: pm_core::SendMode::Unknown,
         }
     }
 
@@ -1278,6 +1282,8 @@ pub mod samples {
                 username: email.into(),
             }),
             aliases: vec![],
+            parent: None,
+            send_mode: pm_core::SendMode::Unknown,
         };
         s.accounts = vec![
             acct_named("a0", ProviderKind::Imap, "alex@northwind.example", "northwind.example", Some("imap.northwind.example"), 0),

@@ -11,6 +11,7 @@
 //! - The refresh token goes to the Keychain (device scope) under the account's credential
 //!   service; access tokens live in memory only and are refreshed a minute before expiry.
 
+use base64::Engine as _;
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
@@ -19,7 +20,56 @@ use crate::{Error, Result};
 
 pub const CLIENT_ID: &str = "9e2676ab-23b1-4a89-a324-cacd2295ec93";
 pub const AUTHORITY: &str = "https://login.microsoftonline.com/common";
-pub const SCOPES: &str = "offline_access User.Read Mail.ReadWrite Mail.Send MailboxSettings.ReadWrite";
+/// Base scopes requested on initial sign-in (`openid` supplies `id_token` with `tid`).
+pub const SCOPES: &str = "openid offline_access User.Read Mail.ReadWrite Mail.Send MailboxSettings.ReadWrite";
+/// Additional delegated scopes for Microsoft 365 shared mailboxes (work or school accounts only).
+pub const SHARED_SCOPES: &str = "Mail.ReadWrite.Shared Mail.Send.Shared";
+/// Microsoft's tenant ID for personal (consumer) Microsoft accounts (Outlook.com / Live / Hotmail).
+pub const CONSUMER_TENANT: &str = "9188040d-6c67-4c5b-b112-36a304b66dad";
+
+/// Scope string for Microsoft sign-in or step-up shared-mailbox consent.
+pub fn scopes(shared: bool) -> String {
+    if shared { format!("{SCOPES} {SHARED_SCOPES}") } else { SCOPES.to_owned() }
+}
+
+/// True when `granted` (a space-separated scope string) includes both shared-mailbox scopes.
+pub fn has_shared_scopes(granted: &str) -> bool {
+    let has = |want: &str| granted.split_whitespace().any(|s| s.eq_ignore_ascii_case(want));
+    has("Mail.ReadWrite.Shared") && has("Mail.Send.Shared")
+}
+
+/// True when `tid` belongs to a Microsoft 365 work or school tenant (not the personal consumer tenant).
+pub fn is_work_or_school(tid: Option<&str>) -> bool {
+    match tid.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(t) => !t.eq_ignore_ascii_case(CONSUMER_TENANT),
+        None => false,
+    }
+}
+
+/// Extracts the `tid` (tenant id) claim from an unverified OIDC `id_token` JWT payload.
+/// Used only to distinguish personal accounts from work/school accounts for UI and step-up consent.
+pub fn tid_from_id_token(id_token: &str) -> Option<String> {
+    let mut parts = id_token.split('.');
+    let _header = parts.next()?;
+    let payload = parts.next()?;
+    let _sig = parts.next()?;
+    if parts.next().is_some() || payload.is_empty() {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload))
+        .ok()?;
+    let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let tid = val.get("tid")?.as_str()?.trim();
+    if tid.is_empty() { None } else { Some(tid.to_owned()) }
+}
+
+/// The tenant admin-consent URL shown when an organization restricts user consent.
+pub fn admin_consent_url(tenant: Option<&str>) -> String {
+    let t = tenant.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("organizations");
+    format!("https://login.microsoftonline.com/{t}/adminconsent?client_id={CLIENT_ID}")
+}
 
 /// One sign-in attempt.
 pub struct Attempt {
@@ -36,10 +86,10 @@ impl std::fmt::Debug for Attempt {
 }
 
 impl Attempt {
-    /// A new attempt redirecting to `redirect_uri` (the loopback listener's). A valid `login_hint`
-    /// prefills the address and omits `prompt=select_account` so Microsoft goes straight to that
-    /// account; without a valid hint, `prompt=select_account` is sent.
-    pub fn new(redirect_uri: &str, login_hint: Option<&str>) -> Result<Self> {
+    /// A new attempt redirecting to `redirect_uri` (the loopback listener's) with `scopes`. A valid
+    /// `login_hint` prefills the address and omits `prompt=select_account` so Microsoft goes
+    /// straight to that account; without a valid hint, `prompt=select_account` is sent.
+    pub fn new(redirect_uri: &str, login_hint: Option<&str>, scopes: &str) -> Result<Self> {
         let verifier = Zeroizing::new(pm_crypto::random_token(32)?);
         let challenge = pm_crypto::b64url(&pm_crypto::sha256(verifier.as_bytes()));
         let state = pm_crypto::random_token(16)?;
@@ -51,7 +101,7 @@ impl Attempt {
                 .append_pair("response_type", "code")
                 .append_pair("redirect_uri", redirect_uri)
                 .append_pair("response_mode", "query")
-                .append_pair("scope", SCOPES)
+                .append_pair("scope", scopes)
                 .append_pair("state", &state)
                 .append_pair("code_challenge", &challenge)
                 .append_pair("code_challenge_method", "S256");
@@ -79,10 +129,13 @@ impl Attempt {
             return Err(Error::Login("Microsoft sign-in: the reply didn't match this attempt".into()));
         }
         if let Some(e) = get("error") {
+            let desc = get("error_description").unwrap_or_default();
+            if desc.contains("AADSTS90094") || desc.to_ascii_lowercase().contains("admin approval") {
+                return Err(Error::ConsentNeeded { admin: true });
+            }
             if matches!(e.as_str(), "access_denied" | "consent_required") {
                 return Ok(RedirectOutcome::Cancelled(e));
             }
-            let desc = get("error_description").unwrap_or_default();
             return Err(Error::Login(format!("Microsoft sign-in: {e} {}", desc.lines().next().unwrap_or(""))));
         }
         if get("state").as_deref() != Some(self.state.as_str()) {
@@ -117,6 +170,10 @@ struct TokenResponse {
     #[serde(default)]
     expires_in: i64,
     #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    id_token: Option<String>,
+    #[serde(default)]
     error: Option<String>,
     #[serde(default)]
     error_description: Option<String>,
@@ -128,16 +185,47 @@ pub struct Tokens {
     pub refresh: Option<Zeroizing<String>>,
     /// Unix seconds.
     pub expires_at: i64,
+    /// Granted scopes from the token response's `scope` field.
+    pub granted: Vec<String>,
+    /// Tenant id (`tid`) decoded from `id_token`, if present.
+    pub tenant: Option<String>,
+}
+
+impl Tokens {
+    /// Space-separated granted scopes as recorded by the token endpoint.
+    pub fn scope_string(&self) -> String {
+        self.granted.join(" ")
+    }
+
+    /// True when both `.Shared` delegated scopes are present in `granted`.
+    pub fn has_shared_scopes(&self) -> bool {
+        let has = |want: &str| self.granted.iter().any(|s| s.eq_ignore_ascii_case(want));
+        has("Mail.ReadWrite.Shared") && has("Mail.Send.Shared")
+    }
 }
 
 impl std::fmt::Debug for Tokens {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Tokens").field("expires_at", &self.expires_at).finish_non_exhaustive()
+        f.debug_struct("Tokens")
+            .field("expires_at", &self.expires_at)
+            .field("granted", &self.granted)
+            .field("tenant", &self.tenant)
+            .finish_non_exhaustive()
     }
 }
 
 fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+fn classify_consent_error(err: &str, desc: &str) -> Option<bool> {
+    let lc = desc.to_ascii_lowercase();
+    let is_consent = err == "consent_required" || desc.contains("AADSTS65001") || desc.contains("AADSTS90094");
+    if !is_consent {
+        return None;
+    }
+    let admin = desc.contains("AADSTS90094") || lc.contains("admin approval") || lc.contains("needs admin") || lc.contains("admin consent");
+    Some(admin)
 }
 
 async fn token_request(http: &reqwest::Client, token_url: &str, form: &[(&str, &str)]) -> Result<Tokens> {
@@ -146,19 +234,28 @@ async fn token_request(http: &reqwest::Client, token_url: &str, form: &[(&str, &
     let body: TokenResponse = res.json().await.map_err(|e| Error::Other(format!("Microsoft sign-in: {e}")))?;
     if let Some(err) = body.error.or_else(|| (!status.is_success()).then(|| format!("HTTP {status}"))) {
         let desc = body.error_description.unwrap_or_default();
+        if let Some(admin) = classify_consent_error(&err, &desc) {
+            return Err(Error::ConsentNeeded { admin });
+        }
         return Err(match err.as_str() {
-            "invalid_grant" | "interaction_required" | "consent_required" => {
-                Error::Login(format!("Microsoft needs you to sign in again ({err})"))
-            }
+            "invalid_grant" | "interaction_required" => Error::Login(format!("Microsoft needs you to sign in again ({err})")),
             _ => Error::Other(format!("Microsoft sign-in: {err} {}", desc.lines().next().unwrap_or(""))),
         });
     }
     let access = body.access_token.ok_or_else(|| Error::Other("Microsoft sign-in: no access token".into()))?;
-    Ok(Tokens { access: Zeroizing::new(access), refresh: body.refresh_token.map(Zeroizing::new), expires_at: now() + body.expires_in })
+    let granted = body.scope.as_deref().map(|s| s.split_whitespace().map(str::to_owned).collect()).unwrap_or_default();
+    let tenant = body.id_token.as_deref().and_then(tid_from_id_token);
+    Ok(Tokens {
+        access: Zeroizing::new(access),
+        refresh: body.refresh_token.map(Zeroizing::new),
+        expires_at: now() + body.expires_in,
+        granted,
+        tenant,
+    })
 }
 
 /// Trades an authorization code for tokens.
-pub async fn exchange(http: &reqwest::Client, token_url: &str, attempt: &Attempt, code: &str) -> Result<Tokens> {
+pub async fn exchange(http: &reqwest::Client, token_url: &str, attempt: &Attempt, code: &str, scopes: &str) -> Result<Tokens> {
     token_request(
         http,
         token_url,
@@ -168,17 +265,17 @@ pub async fn exchange(http: &reqwest::Client, token_url: &str, attempt: &Attempt
             ("code", code),
             ("redirect_uri", &attempt.redirect_uri),
             ("code_verifier", attempt.verifier()),
-            ("scope", SCOPES),
+            ("scope", scopes),
         ],
     )
     .await
 }
 
-pub async fn refresh(http: &reqwest::Client, token_url: &str, refresh_token: &str) -> Result<Tokens> {
+pub async fn refresh(http: &reqwest::Client, token_url: &str, refresh_token: &str, scopes: &str) -> Result<Tokens> {
     token_request(
         http,
         token_url,
-        &[("client_id", CLIENT_ID), ("grant_type", "refresh_token"), ("refresh_token", refresh_token), ("scope", SCOPES)],
+        &[("client_id", CLIENT_ID), ("grant_type", "refresh_token"), ("refresh_token", refresh_token), ("scope", scopes)],
     )
     .await
 }
@@ -198,7 +295,7 @@ mod tests {
 
     #[test]
     fn authorize_url_is_pkce_public_client() {
-        let a = Attempt::new("http://localhost:53682", Some("  mira@lakeside.example  ")).unwrap();
+        let a = Attempt::new("http://localhost:53682", Some("  mira@lakeside.example  "), SCOPES).unwrap();
         let u = url::Url::parse(&a.url).unwrap();
         assert_eq!(u.host_str(), Some("login.microsoftonline.com"));
         assert_eq!(u.path(), "/common/oauth2/v2.0/authorize");
@@ -207,7 +304,7 @@ mod tests {
         assert_eq!(q["code_challenge_method"], "S256");
         assert_eq!(q["code_challenge"], pm_crypto::b64url(&pm_crypto::sha256(a.verifier().as_bytes())));
         assert_eq!(q["redirect_uri"], "http://localhost:53682");
-        assert!(q["scope"].contains("Mail.ReadWrite") && q["scope"].contains("offline_access"));
+        assert!(q["scope"].contains("Mail.ReadWrite") && q["scope"].contains("offline_access") && q["scope"].contains("openid"));
         assert_eq!(q.get("login_hint").map(String::as_str), Some("mira@lakeside.example"));
         assert!(!q.contains_key("prompt"), "login_hint omits prompt=select_account");
         assert!(!a.url.contains("client_secret"));
@@ -217,7 +314,7 @@ mod tests {
     #[test]
     fn authorize_url_omits_invalid_hint_and_keeps_select_account() {
         for hint in [None, Some(""), Some("   "), Some("not-an-email"), Some("bad@localhost")] {
-            let a = Attempt::new("http://localhost:53682", hint).unwrap();
+            let a = Attempt::new("http://localhost:53682", hint, SCOPES).unwrap();
             let u = url::Url::parse(&a.url).unwrap();
             let q: std::collections::HashMap<_, _> = u.query_pairs().into_owned().collect();
             assert!(!q.contains_key("login_hint"), "hint {hint:?} should not be sent");
@@ -227,7 +324,7 @@ mod tests {
 
     #[test]
     fn accepts_only_matching_state() {
-        let a = Attempt::new("http://localhost:1", None).unwrap();
+        let a = Attempt::new("http://localhost:1", None, SCOPES).unwrap();
         let ok = a.accept(&format!("code=abc&state={}", a.state)).unwrap();
         assert_eq!(ok.as_str(), "abc");
         assert!(a.accept("code=abc&state=nope").is_err());
@@ -237,7 +334,7 @@ mod tests {
 
     #[test]
     fn accept_redirect_distinguishes_user_cancel_and_state_mismatch() {
-        let a = Attempt::new("http://localhost:1", None).unwrap();
+        let a = Attempt::new("http://localhost:1", None, SCOPES).unwrap();
         assert_eq!(
             a.accept_redirect(&format!("error=access_denied&state={}", a.state)).unwrap(),
             RedirectOutcome::Cancelled("access_denied".into())
@@ -332,12 +429,12 @@ mod tests {
             .await;
         let http = reqwest::Client::new();
         let url = format!("{}/token", server.uri());
-        let a = Attempt::new("http://localhost:1", None).unwrap();
-        let t = exchange(&http, &url, &a, "code-1").await.unwrap();
+        let a = Attempt::new("http://localhost:1", None, SCOPES).unwrap();
+        let t = exchange(&http, &url, &a, "code-1", SCOPES).await.unwrap();
         assert_eq!(t.access.as_str(), "at-1");
         let secrets: pm_crypto::keychain::Shared = std::sync::Arc::new(pm_crypto::keychain::Memory::new());
         secrets.set("svc", "mira@lakeside.example", b"rt-1", pm_crypto::keychain::Scope::Device).unwrap();
-        let src = TokenSource::new(http, url, secrets.clone(), "svc".into(), "mira@lakeside.example".into());
+        let src = TokenSource::new(http, url, secrets.clone(), "svc".into(), "mira@lakeside.example".into(), SCOPES.into());
         assert_eq!(src.access(false).await.unwrap().as_str(), "at-2");
         // Cached: no second refresh.
         assert_eq!(src.access(false).await.unwrap().as_str(), "at-2");
@@ -346,5 +443,164 @@ mod tests {
         // A revoked token asks for sign-in again.
         let e = src.access(true).await.unwrap_err();
         assert!(matches!(e, Error::Login(_)), "{e:?}");
+    }
+
+    #[test]
+    fn authorize_url_carries_requested_scopes() {
+        let base = Attempt::new("http://localhost:53682", Some("alex@xogent.example"), &scopes(false)).unwrap();
+        let base_q: std::collections::HashMap<_, _> = url::Url::parse(&base.url).unwrap().query_pairs().into_owned().collect();
+        assert!(base_q["scope"].contains("openid"));
+        assert!(base_q["scope"].contains("Mail.ReadWrite"));
+        assert!(!base_q["scope"].contains("Mail.ReadWrite.Shared"));
+        assert!(!base_q["scope"].contains("Mail.Send.Shared"));
+
+        let shared = Attempt::new("http://localhost:53682", Some("alex@xogent.example"), &scopes(true)).unwrap();
+        let shared_q: std::collections::HashMap<_, _> = url::Url::parse(&shared.url).unwrap().query_pairs().into_owned().collect();
+        assert!(shared_q["scope"].contains("Mail.ReadWrite.Shared"));
+        assert!(shared_q["scope"].contains("Mail.Send.Shared"));
+        assert_eq!(shared_q.get("login_hint").map(String::as_str), Some("alex@xogent.example"));
+    }
+
+    #[tokio::test]
+    async fn refresh_sends_recorded_scopes() {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        // First refresh expects ONLY base scopes (no .Shared).
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains("refresh_token=rt-base"))
+            .and(body_string_contains("Mail.ReadWrite"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "token_type": "Bearer", "expires_in": 3600, "access_token": "at-base", "scope": SCOPES
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // Second refresh expects .Shared scopes.
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains("refresh_token=rt-shared"))
+            .and(body_string_contains("Mail.ReadWrite.Shared"))
+            .and(body_string_contains("Mail.Send.Shared"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "token_type": "Bearer", "expires_in": 3600, "access_token": "at-shared", "scope": scopes(true)
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let http = reqwest::Client::new();
+        let url = format!("{}/token", server.uri());
+        let secrets: pm_crypto::keychain::Shared = std::sync::Arc::new(pm_crypto::keychain::Memory::new());
+        secrets.set("svc-b", "a@xogent.example", b"rt-base", pm_crypto::keychain::Scope::Device).unwrap();
+        let base_src =
+            TokenSource::new(http.clone(), url.clone(), secrets.clone(), "svc-b".into(), "a@xogent.example".into(), scopes(false));
+        assert_eq!(base_src.access(false).await.unwrap().as_str(), "at-base");
+
+        secrets.set("svc-s", "b@xogent.example", b"rt-shared", pm_crypto::keychain::Scope::Device).unwrap();
+        let shared_src = TokenSource::new(http, url, secrets, "svc-s".into(), "b@xogent.example".into(), scopes(true));
+        assert_eq!(shared_src.access(false).await.unwrap().as_str(), "at-shared");
+
+        // Confirm the first request did not include .Shared.
+        let reqs = server.received_requests().await.unwrap();
+        let base_body = String::from_utf8_lossy(&reqs[0].body);
+        assert!(!base_body.contains("Mail.ReadWrite.Shared"), "base refresh must not ask for .Shared: {base_body}");
+    }
+
+    #[tokio::test]
+    async fn consent_errors_map_to_consent_needed() {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains("refresh_token=rt-user"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "error": "invalid_grant",
+                "error_description": "AADSTS65001: The user or administrator has not consented to use the application."
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains("refresh_token=rt-admin"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "error": "invalid_grant",
+                "error_description": "AADSTS90094: This application requires admin approval."
+            })))
+            .mount(&server)
+            .await;
+
+        let http = reqwest::Client::new();
+        let url = format!("{}/token", server.uri());
+        let e1 = refresh(&http, &url, "rt-user", &scopes(true)).await.unwrap_err();
+        assert!(matches!(e1, Error::ConsentNeeded { admin: false }), "{e1:?}");
+        assert!(matches!(e1.classify(), crate::ErrorKind::Consent { admin: false }));
+
+        let e2 = refresh(&http, &url, "rt-admin", &scopes(true)).await.unwrap_err();
+        assert!(matches!(e2, Error::ConsentNeeded { admin: true }), "{e2:?}");
+        assert!(matches!(e2.classify(), crate::ErrorKind::Consent { admin: true }));
+    }
+
+    #[test]
+    fn tid_from_id_token() {
+        let mk_jwt = |payload: &serde_json::Value| {
+            let hdr = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256"}"#);
+            let body = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.to_string());
+            format!("{hdr}.{body}.sig")
+        };
+        let consumer = mk_jwt(&serde_json::json!({"tid": CONSUMER_TENANT}));
+        let tid_c = super::tid_from_id_token(&consumer);
+        assert_eq!(tid_c.as_deref(), Some(CONSUMER_TENANT));
+        assert!(!is_work_or_school(tid_c.as_deref()));
+
+        let work = mk_jwt(&serde_json::json!({"tid": "11111111-2222-3333-4444-555555555555"}));
+        let tid_w = super::tid_from_id_token(&work);
+        assert_eq!(tid_w.as_deref(), Some("11111111-2222-3333-4444-555555555555"));
+        assert!(is_work_or_school(tid_w.as_deref()));
+
+        assert_eq!(super::tid_from_id_token("not-a-jwt"), None);
+        assert_eq!(super::tid_from_id_token("a.!!!.c"), None);
+        assert_eq!(super::tid_from_id_token("a.e30.c"), None);
+        assert!(!is_work_or_school(None));
+    }
+
+    #[tokio::test]
+    async fn consent_loss_falls_back_to_base_scopes() {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        // Requesting .Shared fails with AADSTS65001 (revoked consent).
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains("Mail.ReadWrite.Shared"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "error": "invalid_grant",
+                "error_description": "AADSTS65001: The user or administrator has not consented."
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // Fallback request with base scopes succeeds.
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains("refresh_token=rt-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "token_type": "Bearer", "expires_in": 3600, "access_token": "at-fallback", "scope": SCOPES
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let http = reqwest::Client::new();
+        let url = format!("{}/token", server.uri());
+        let secrets: pm_crypto::keychain::Shared = std::sync::Arc::new(pm_crypto::keychain::Memory::new());
+        secrets.set("svc", "alex@xogent.example", b"rt-1", pm_crypto::keychain::Scope::Device).unwrap();
+        let src = TokenSource::new(http, url, secrets, "svc".into(), "alex@xogent.example".into(), scopes(true));
+        let tok = src.access(false).await.unwrap();
+        assert_eq!(tok.as_str(), "at-fallback");
+        assert!(src.shared_lost(), "shared_lost must be set after fallback");
+        assert!(!has_shared_scopes(&src.current_scopes()));
     }
 }

@@ -14,8 +14,8 @@ use crate::ui::parts::{self, Size, Tone, account_dot, kbd};
 use crate::ui::tooltip;
 
 use super::parts::{
-    MINUS, TYPE_ICO, acct_rule_color, attachment_chip, format_bar, from_pill, open_attach_dialog, recipient_row, signature_preview_lines,
-    status_chip,
+    MINUS, TYPE_ICO, acct_rule_color, attachment_chip, format_bar, from_pill, open_attach_dialog, recipient_row, shared_from_strip,
+    signature_preview_lines, status_chip,
 };
 use super::popovers::schedule_popover;
 
@@ -181,6 +181,9 @@ fn expanded_inline(s: &AppState, i: &Ink, c: &Compose) -> El {
         })
         .enter(rune::Transition::opacity(), motion::FAST)
         .child(hdr.key("inline-hdr"));
+    if let Some(strip) = shared_from_strip(i, c, 12.0) {
+        card = card.child(strip);
+    }
 
     // Editable To row in Forward mode (and Cc/Bcc rows when revealed, `cmp-extra`).
     if is_forward {

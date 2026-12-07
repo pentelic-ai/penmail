@@ -345,6 +345,12 @@ CREATE TABLE IF NOT EXISTS store_counts (
 ) WITHOUT ROWID;
 INSERT OR IGNORE INTO store_counts (id, needs_reply) VALUES (1, 0);
 "#,
+    // 11: shared mailboxes (Microsoft 365): a child account opened with its parent's sign-in.
+    r#"
+ALTER TABLE accounts ADD COLUMN parent_id TEXT REFERENCES accounts(id) ON DELETE CASCADE;
+ALTER TABLE accounts ADD COLUMN send_mode TEXT NOT NULL DEFAULT 'unknown';
+CREATE INDEX accounts_by_parent ON accounts (parent_id);
+"#,
 ];
 
 /// Triggers installed at the end of migration v10 (after resumable chunked backfill) so

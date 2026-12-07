@@ -1,0 +1,8 @@
+{
+  "value": [
+    {
+      "from": {"emailAddress": {"name": "XOGENT Support", "address": "support@xogent.example"}},
+      "sender": {"emailAddress": {"name": "XOGENT Support", "address": "support@xogent.example"}}
+    }
+  ]
+}

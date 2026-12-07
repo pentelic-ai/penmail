@@ -89,10 +89,11 @@ pub(super) fn accounts(s: &AppState, i: &Ink) -> El {
 
     for a in &s.accounts {
         let id = a.id.clone();
-        let warning = s.sync_errors.iter().any(|(eid, _)| eid == &a.id);
+        let is_shared = a.is_shared();
+        let shared_warn = s.sys.shared_warnings.iter().find(|w| w.account == a.id && !w.dismissed);
+        let warning = s.sync_errors.iter().any(|(eid, _)| eid == &a.id) || shared_warn.is_some();
         let syncing = s.sync_visible_for(&a.id);
         let msgs = st.loaded.account_stats.get(&a.id).map(|x| x.messages).unwrap_or(0);
-        let ap = s.prefs.account_prefs(&crate::rules::mailbox_key(a));
         let dragging = st.dragging_account.as_ref().is_some_and(|(did, _)| did == &a.id);
         let picker_open = st.hue_picker_for.as_ref() == Some(&a.id);
 
@@ -113,44 +114,48 @@ pub(super) fn accounts(s: &AppState, i: &Ink) -> El {
         };
 
         let drag_id = id.clone();
-        let grip = row()
-            .key(format!("acct-grip-{}", a.id))
-            .role("button")
-            .label(format!("Reorder {}", a.email))
-            .help("Drag to reorder mailbox")
-            .w(16.0)
-            .h(32.0)
-            .center()
-            .on_drag(move |s: &mut AppState, drag: &mut Drag, _: &mut Tx| match drag.phase {
-                DragPhase::Down => {
-                    drag.data = 0.0;
-                    if let Some(st) = &mut s.settings {
-                        st.dragging_account = Some((drag_id.clone(), 0.0));
-                    }
-                }
-                DragPhase::Move => {
-                    let delta = drag.dy - drag.data;
-                    let step = (delta / ROW_H).trunc() as isize;
-                    if step != 0
-                        && let Some(cur) = s.accounts.iter().position(|x| x.id == drag_id)
-                    {
-                        let target = (cur as isize + step).clamp(0, s.accounts.len().saturating_sub(1) as isize) as usize;
-                        if target != cur {
-                            s.reorder_account(cur, target);
-                            drag.data += step as f32 * ROW_H;
+        let grip = if is_shared {
+            row().w(16.0).h(32.0).center().child(el().w(1.0).h(20.0).fill(i.border_strong))
+        } else {
+            row()
+                .key(format!("acct-grip-{}", a.id))
+                .role("button")
+                .label(format!("Reorder {}", a.email))
+                .help("Drag to reorder mailbox")
+                .w(16.0)
+                .h(32.0)
+                .center()
+                .on_drag(move |s: &mut AppState, drag: &mut Drag, _: &mut Tx| match drag.phase {
+                    DragPhase::Down => {
+                        drag.data = 0.0;
+                        if let Some(st) = &mut s.settings {
+                            st.dragging_account = Some((drag_id.clone(), 0.0));
                         }
                     }
-                    if let Some(st) = &mut s.settings {
-                        st.dragging_account = Some((drag_id.clone(), drag.dy - drag.data));
+                    DragPhase::Move => {
+                        let delta = drag.dy - drag.data;
+                        let step = (delta / ROW_H).trunc() as isize;
+                        if step != 0
+                            && let Some(cur) = s.accounts.iter().position(|x| x.id == drag_id)
+                        {
+                            let target = (cur as isize + step).clamp(0, s.accounts.len().saturating_sub(1) as isize) as usize;
+                            if target != cur {
+                                s.reorder_account(cur, target);
+                                drag.data += step as f32 * ROW_H;
+                            }
+                        }
+                        if let Some(st) = &mut s.settings {
+                            st.dragging_account = Some((drag_id.clone(), drag.dy - drag.data));
+                        }
                     }
-                }
-                DragPhase::Up => {
-                    if let Some(st) = &mut s.settings {
-                        st.dragging_account = None;
+                    DragPhase::Up => {
+                        if let Some(st) = &mut s.settings {
+                            st.dragging_account = None;
+                        }
                     }
-                }
-            })
-            .child(icon(&icons::GRIP_VERTICAL, 14.0).color(if dragging { i.accent } else { i.icon }));
+                })
+                .child(icon(&icons::GRIP_VERTICAL, 14.0).color(if dragging { i.accent } else { i.icon }))
+        };
 
         let swatch_id = id.clone();
         let swatch = row()
@@ -182,15 +187,27 @@ pub(super) fn accounts(s: &AppState, i: &Ink) -> El {
             top_id = top_id.child(text(display_name).font(sans(size::SM, 400.0)).color(i.muted).truncate());
         }
 
-        let ident_col = col().grow(1.0).min_w(0.0).gap(2.0).child(top_id).child(
-            text(crate::provider::protocol_label(a, s.account_provider_choice(a), ap.shared_mailbox))
-                .font(mono(size::XS))
-                .color(i.muted)
-                .truncate(),
-        );
+        let subtitle = if is_shared {
+            if let Some(parent) = a.auth_account(&s.accounts) {
+                format!("Microsoft 365 · Shared via {}", parent.email)
+            } else {
+                crate::provider::protocol_label(a, s.account_provider_choice(a), true)
+            }
+        } else {
+            crate::provider::protocol_label(a, s.account_provider_choice(a), false)
+        };
+        let ident_col =
+            col().grow(1.0).min_w(0.0).gap(2.0).child(top_id).child(text(subtitle).font(mono(size::XS)).color(i.muted).truncate());
 
         let unreachable = s.sys.unreachable_for(&a.id);
-        let (sdot, stext, scolor) = if warning {
+        let (sdot, stext, scolor) = if let Some(w) = shared_warn {
+            match w.kind {
+                crate::shared::SharedWarningKind::NoAccess => (i.warning, "No access (ask admin)".to_owned(), i.warning),
+                crate::shared::SharedWarningKind::NotFound => (i.danger, "Mailbox not found".to_owned(), i.danger),
+                crate::shared::SharedWarningKind::Consent { admin: true } => (i.warning, "Needs admin consent".to_owned(), i.warning),
+                crate::shared::SharedWarningKind::Consent { admin: false } => (i.warning, "Allow shared access".to_owned(), i.warning),
+            }
+        } else if warning {
             (i.warning, "Re-authentication required".to_owned(), i.warning)
         } else if let Some(u) = unreachable {
             (i.warning, format!("Can't reach {}", u.host), i.warning)
@@ -211,7 +228,7 @@ pub(super) fn accounts(s: &AppState, i: &Ink) -> El {
 
         let detail_id = id.clone();
         let reconn_id = id.clone();
-        let action_col = row().w(96.0).justify_end().center_y().child(if warning {
+        let action_col = row().w(96.0).justify_end().center_y().child(if warning && !is_shared {
             button(i, &format!("acct-reconnect-{}", a.id), "Reconnect", None, Tone::Ink, Size::Sm)
                 .on_press(move |s: &mut AppState| reconnect_account(s, &reconn_id))
         } else {
@@ -233,7 +250,7 @@ pub(super) fn accounts(s: &AppState, i: &Ink) -> El {
             .frame_motion(rune::Anim::INSTANT)
             .w_full()
             .h(ROW_H)
-            .pl(8.0)
+            .pl(if is_shared { 28.0 } else { 8.0 })
             .pr(12.0)
             .gap(12.0)
             .center_y()

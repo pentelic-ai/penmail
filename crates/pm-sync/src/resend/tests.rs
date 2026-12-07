@@ -41,6 +41,8 @@ fn account() -> Account {
         color: 4,
         imap: None,
         aliases: vec!["alerts@harbor.example".into()],
+        parent: None,
+        send_mode: pm_core::SendMode::Unknown,
     }
 }
 

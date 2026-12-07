@@ -193,8 +193,31 @@ fn account_sync_row(s: &AppState, i: &Ink, a: &Account) -> Option<El> {
     }
 }
 
+fn parent_short(a: &Account, accounts: &[Account]) -> Option<String> {
+    if !a.is_shared() {
+        return None;
+    }
+    a.auth_account(accounts).map(|p| {
+        let local = p.email.split('@').next().unwrap_or(&p.email);
+        format!("{local}@")
+    })
+}
+
+fn shared_child_display(a: &Account) -> String {
+    let default_name = crate::shared::default_display_name(&a.email);
+    if let Some(dn) = a.display_name.as_deref().map(str::trim).filter(|n| !n.is_empty())
+        && !dn.eq_ignore_ascii_case(&default_name)
+        && !dn.eq_ignore_ascii_case(&a.email)
+    {
+        return dn.to_owned();
+    }
+    let local = a.email.split('@').next().unwrap_or(&a.email);
+    format!("{local}@")
+}
+
 fn account_row(s: &AppState, i: &Ink, a: &Account, tree_mode: bool) -> El {
     let f = Folder::Account(a.id.clone());
+    let is_shared = a.is_shared();
     // A search scoped to this mailbox (D) keeps its row highlighted.
     let active = s.folder == f || (s.searching() && s.search_ui.scope_account.as_ref() == Some(&a.id));
     let expanded = s.inbox.expanded_accounts.contains(&a.id);
@@ -202,8 +225,17 @@ fn account_row(s: &AppState, i: &Ink, a: &Account, tree_mode: bool) -> El {
     let count = if unread > 0 { Some(unread) } else { None };
     let failing = s.sync_errors.iter().any(|(id, _)| id == &a.id);
     let unreachable = s.sys.unreachable_for(&a.id);
-    let help_text = unreachable.map(|u| u.tooltip(s.now_secs())).unwrap_or_else(|| format!("{} · {}", a.email, s.provider_name(a)));
-    let row_label = if unreachable.is_some() { format!("{}, can't connect", a.label()) } else { a.label().to_owned() };
+    let help_text = if let Some(u) = unreachable {
+        u.tooltip(s.now_secs())
+    } else if is_shared {
+        let via = parent_short(a, &s.accounts).unwrap_or_else(|| "parent".into());
+        let ro = if a.send_mode == pm_core::SendMode::None { " · Read only" } else { "" };
+        format!("{} · shared via {via}{ro}", a.email)
+    } else {
+        format!("{} · {}", a.email, s.provider_name(a))
+    };
+    let display_name = if is_shared { shared_child_display(a) } else { a.label().to_owned() };
+    let row_label = if unreachable.is_some() { format!("{display_name}, can't connect") } else { display_name.clone() };
     let lead_el = match &s.fx.connected {
         // `prov-*` (motion-06): the mailbox that just connected draws its ring and pops a tick
         // over its dot, then settles back to the dot.
@@ -249,7 +281,7 @@ fn account_row(s: &AppState, i: &Ink, a: &Account, tree_mode: bool) -> El {
             .focusable(true)
             .h(30.0)
             .mx(8.0)
-            .pl(8.0)
+            .pl(if is_shared { 20.0 } else { 8.0 })
             .pr(12.0)
             .gap(8.0)
             .center_y()
@@ -272,7 +304,7 @@ fn account_row(s: &AppState, i: &Ink, a: &Account, tree_mode: bool) -> El {
             .child(chev)
             .child(lead_el)
             .child(
-                text(a.label())
+                text(display_name)
                     .font(sans(size::SM, if expanded || in_filter { 500.0 } else { 400.0 }))
                     .color(if active || expanded || in_filter { i.ink } else { i.text })
                     .grow(1.0)
@@ -283,6 +315,8 @@ fn account_row(s: &AppState, i: &Ink, a: &Account, tree_mode: bool) -> El {
         }
         if let Some(n) = count {
             r = r.child(text(n.to_string()).font(mono(size::XS)).color(if active { i.accent } else { i.muted }));
+        } else if is_shared {
+            r = r.child(text("-").font(mono(size::XS)).color(i.icon));
         }
         let r = account_drop_and_menu(r, s, i, a);
         return if dimmed { r.opacity(0.5) } else { r };
@@ -299,7 +333,8 @@ fn account_row(s: &AppState, i: &Ink, a: &Account, tree_mode: bool) -> El {
         .focus_selected(active)
         .h(30.0)
         .mx(8.0)
-        .px(12.0)
+        .pl(if is_shared { 24.0 } else { 12.0 })
+        .pr(12.0)
         .gap(10.0)
         .center_y()
         .fill(if active {
@@ -321,7 +356,7 @@ fn account_row(s: &AppState, i: &Ink, a: &Account, tree_mode: bool) -> El {
         })
         .child(row().w(16.0).center().child(lead_el))
         .child(
-            text(a.label())
+            text(display_name)
                 .font(sans(size::SM, if in_filter { 500.0 } else { 400.0 }))
                 .color(if active || in_filter { i.ink } else { i.text })
                 .grow(1.0)
@@ -332,6 +367,8 @@ fn account_row(s: &AppState, i: &Ink, a: &Account, tree_mode: bool) -> El {
     }
     if let Some(n) = count {
         r = r.child(text(n.to_string()).font(mono(size::XS)).color(if active { i.accent } else { i.muted }));
+    } else if is_shared {
+        r = r.child(text("-").font(mono(size::XS)).color(i.icon));
     }
     let r = account_drop_and_menu(r, s, i, a);
     if dimmed { r.opacity(0.5) } else { r }
@@ -348,36 +385,48 @@ fn account_drop_and_menu(r: El, s: &AppState, i: &Ink, a: &Account) -> El {
     if drop { r.fill(i.accent_soft).border(1.0, i.accent).child(text("Move").font(mono(size::XS)).color(i.accent)) } else { r }
 }
 
-/// F (`states-04`): a mailbox that needs sign-in, has a changed certificate, is rate-limited or
-/// paused shows a 42 pt row with the reason under its name; clicking it opens the reconnect sheet.
+/// F (`states-04`): a mailbox that needs sign-in, has a changed certificate, is rate-limited,
+/// paused, or has a shared-mailbox access warning shows a 42 pt row with the reason under its name.
+/// Shared-mailbox warnings never open the parent reconnect sheet.
 fn account_warning_row(s: &AppState, i: &Ink, a: &Account) -> Option<El> {
+    let shared_warn = s.sys.shared_warnings.iter().find(|w| w.account == a.id && !w.dismissed);
     let auth_issue = s.sys.auth_issue_for(&a.id);
     let tls_issue = s.sys.tls_issue_for(&a.id);
     let rate_issue = s.sys.rate_limits.iter().find(|r| r.account == a.id);
     let is_paused = s.sys.paused_accounts.contains(&a.id);
-    if auth_issue.is_none() && tls_issue.is_none() && rate_issue.is_none() && !is_paused {
+    if shared_warn.is_none() && auth_issue.is_none() && tls_issue.is_none() && rate_issue.is_none() && !is_paused {
         return None;
     }
-    let (sub, tone, ic) = if auth_issue.is_some() {
-        ("sign in required", i.warning, &icons::ALERT_TRIANGLE)
+    let is_shared = a.is_shared();
+    let display = if is_shared { shared_child_display(a) } else { a.label().to_owned() };
+    let (sub, tone, ic, open_parent_settings) = if let Some(w) = shared_warn {
+        match w.kind {
+            crate::shared::SharedWarningKind::NoAccess => ("no access", i.warning, &icons::ALERT_TRIANGLE, false),
+            crate::shared::SharedWarningKind::NotFound => ("not found", i.danger, &icons::ALERT, false),
+            crate::shared::SharedWarningKind::Consent { admin: true } => ("needs admin", i.warning, &icons::ALERT_TRIANGLE, true),
+            crate::shared::SharedWarningKind::Consent { admin: false } => ("allow access", i.warning, &icons::ALERT_TRIANGLE, true),
+        }
+    } else if auth_issue.is_some() {
+        ("sign in required", i.warning, &icons::ALERT_TRIANGLE, false)
     } else if tls_issue.is_some() {
-        ("certificate changed", i.danger, &icons::SHIELD_ALERT)
+        ("certificate changed", i.danger, &icons::SHIELD_ALERT, false)
     } else if rate_issue.is_some() {
-        ("rate-limited", i.warning, &icons::CLOCK)
+        ("rate-limited", i.warning, &icons::CLOCK, false)
     } else {
-        ("sync paused", i.warning, &icons::ALERT_TRIANGLE)
+        ("sync paused", i.warning, &icons::ALERT_TRIANGLE, false)
     };
     let aid = a.id.clone();
-    let is_auth = auth_issue.is_some();
+    let parent_id = a.parent.clone();
+    let is_auth = auth_issue.is_some() && !is_shared;
     Some(
         row()
             .key(format!("f-acct-{}", a.id))
             .role("listitem")
-            .label(format!("{}, {sub}", a.label()))
+            .label(format!("{display}, {sub}"))
             .focusable(true)
             .h(42.0)
             .mx(8.0)
-            .pl(10.0)
+            .pl(if is_shared { 24.0 } else { 10.0 })
             .pr(12.0)
             .gap(10.0)
             .center_y()
@@ -385,7 +434,12 @@ fn account_warning_row(s: &AppState, i: &Ink, a: &Account) -> Option<El> {
             .hover_fill(crate::theme::srgb_mix(i.bg, tone, 0.14))
             .border_sides([0.0, 0.0, 0.0, 2.0], tone)
             .on_press(move |s: &mut AppState| {
-                if is_auth {
+                if open_parent_settings && let Some(pid) = &parent_id {
+                    s.open_settings(crate::settings::Section::AccountDetail);
+                    if let Some(st) = &mut s.settings {
+                        st.detail_account = Some(pid.clone());
+                    }
+                } else if is_auth {
                     s.open_reauth(&aid);
                 } else {
                     s.set_folder(Folder::Account(aid.clone()));
@@ -397,7 +451,7 @@ fn account_warning_row(s: &AppState, i: &Ink, a: &Account) -> Option<El> {
                     .grow(1.0)
                     .min_w(0.0)
                     .gap(1.0)
-                    .child(text(a.label().to_owned()).font(sans(size::SM, 400.0)).color(i.ink).truncate())
+                    .child(text(display).font(sans(size::SM, 400.0)).color(i.ink).truncate())
                     .child(text(sub).font(mono(size::XS)).color(tone).truncate()),
             )
             .child(icon(ic, 15.0).color(tone)),
@@ -779,7 +833,14 @@ fn collapsed_rail(s: &AppState, i: &Ink) -> El {
         let key = format!("f-acct-{}", a.id);
         let shortcut = (idx < 8).then(|| key_opt(Command::JumpAccount((idx + 1) as u8))).flatten();
         let unreachable = s.sys.unreachable_for(&a.id);
-        let provider = unreachable.map(|u| u.tooltip(s.now_secs())).unwrap_or_else(|| s.provider_name(a).to_owned());
+        let provider = if let Some(u) = unreachable {
+            u.tooltip(s.now_secs())
+        } else if let Some(via) = parent_short(a, &s.accounts) {
+            format!("shared via {via}")
+        } else {
+            s.provider_name(a).to_owned()
+        };
+        let label = if a.is_shared() { shared_child_display(a) } else { a.label().to_owned() };
         let mut item = rail_item(
             key.clone(),
             28.0,
@@ -788,7 +849,7 @@ fn collapsed_rail(s: &AppState, i: &Ink) -> El {
             false,
             RailHover {
                 key,
-                label: a.label().to_owned(),
+                label,
                 provider: Some(provider),
                 unread: (unread > 0).then_some(unread),
                 dot_hue: Some(a.color),
@@ -1026,16 +1087,15 @@ pub(super) fn sidebar(s: &AppState, i: &Ink) -> El {
 
     let tree_mode = !s.inbox.expanded_accounts.is_empty();
 
-    for a in &s.accounts {
+    let render_acct_and_tree = |items: El, a: &Account| -> El {
+        let mut out = items;
         if let Some(warn) = account_warning_row(s, i, a) {
-            items = items.child(warn);
-            continue;
+            return out.child(warn);
         }
         if let Some(sync_el) = account_sync_row(s, i, a) {
-            items = items.child(sync_el);
-            continue;
+            return out.child(sync_el);
         }
-        items = items.child(account_row(s, i, a, tree_mode));
+        out = out.child(account_row(s, i, a, tree_mode));
         if s.inbox.expanded_accounts.contains(&a.id) {
             let ord = s.inbox.folder_orders.get(&a.id).map(Vec::as_slice).unwrap_or(&[]);
             let nodes = build_account_tree(a, &s.inbox.mailboxes, ord);
@@ -1049,8 +1109,54 @@ pub(super) fn sidebar(s: &AppState, i: &Ink) -> El {
             if s.inbox.drop_before_folder.as_ref() == Some(&(a.id.clone(), nodes.len())) {
                 tree = tree.child(drop_line(i));
             }
-            items = items.child(tree);
+            out = out.child(tree);
         }
+        out
+    };
+
+    let mut rendered_children = std::collections::HashSet::new();
+    for a in s.accounts.iter().filter(|a| !a.is_shared()) {
+        items = render_acct_and_tree(items, a);
+        let children = s.shared_children_of(&a.id);
+        if children.is_empty() {
+            continue;
+        }
+        for ch in &children {
+            rendered_children.insert(ch.id.clone());
+        }
+        let collapsed = s.shared.is_group_collapsed(&a.id, children.len());
+        if children.len() > 3 {
+            let pid = a.id.clone();
+            let summed_unread: u32 = children.iter().map(|ch| account_unread(s, ch)).sum();
+            let group_label = format!("{} shared mailboxes", children.len());
+            let mut group_row = row()
+                .key(format!("shared-group-{}", a.id))
+                .role("button")
+                .label(group_label.clone())
+                .focusable(true)
+                .h(28.0)
+                .mx(8.0)
+                .pl(24.0)
+                .pr(12.0)
+                .gap(6.0)
+                .center_y()
+                .hover_fill(i.hover)
+                .on_press(move |s: &mut AppState| s.toggle_shared_group(&pid))
+                .child(icon(if collapsed { &icons::CHEVRON_RIGHT } else { &icons::CHEVRON_DOWN }, 12.0).color(i.muted))
+                .child(text(group_label).font(mono(size::XS)).color(i.muted).grow(1.0).truncate());
+            if summed_unread > 0 {
+                group_row = group_row.child(text(summed_unread.to_string()).font(mono(size::XS)).color(i.muted));
+            }
+            items = items.child(group_row);
+        }
+        if !collapsed {
+            for ch in children {
+                items = render_acct_and_tree(items, ch);
+            }
+        }
+    }
+    for orphan in s.accounts.iter().filter(|a| a.is_shared() && !rendered_children.contains(&a.id)) {
+        items = render_acct_and_tree(items, orphan);
     }
 
     let smarts = smart_views_list(s);

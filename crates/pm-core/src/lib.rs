@@ -142,6 +142,37 @@ impl ImapSettings {
     }
 }
 
+/// What Exchange lets the parent do when sending from a shared mailbox.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SendMode {
+    #[default]
+    Unknown,
+    SendAs,
+    OnBehalf,
+    None,
+}
+
+impl SendMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::SendAs => "send_as",
+            Self::OnBehalf => "on_behalf",
+            Self::None => "none",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "send_as" => Self::SendAs,
+            "on_behalf" => Self::OnBehalf,
+            "none" => Self::None,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 /// One connected mailbox account (in product copy, a "mailbox").
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
@@ -158,6 +189,13 @@ pub struct Account {
     /// it reads). The primary `email` is not repeated here.
     #[serde(default)]
     pub aliases: Vec<String>,
+    /// A shared mailbox opened with another account's sign-in (Microsoft 365): that account's id.
+    /// `email` is then the shared mailbox's address; there's no Keychain item of its own.
+    #[serde(default)]
+    pub parent: Option<AccountId>,
+    /// What Exchange lets the parent do when sending from this mailbox (shared mailboxes only).
+    #[serde(default)]
+    pub send_mode: SendMode,
 }
 
 impl Account {
@@ -169,6 +207,19 @@ impl Account {
     /// The Keychain service name its secret is stored under.
     pub fn credential_service(&self) -> String {
         credential_service(&self.id)
+    }
+
+    /// Whether this account is a shared mailbox opened through a parent account's sign-in.
+    pub fn is_shared(&self) -> bool {
+        self.parent.is_some()
+    }
+
+    /// The account whose secret signs this one in (itself, or its parent).
+    pub fn auth_account<'a>(&'a self, all: &'a [Account]) -> Option<&'a Account> {
+        match &self.parent {
+            None => Some(self),
+            Some(pid) => all.iter().find(|a| &a.id == pid),
+        }
     }
 }
 

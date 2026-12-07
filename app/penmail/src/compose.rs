@@ -47,6 +47,14 @@ pub struct FromChoice {
     pub sig_label: String,
     /// Custom signature body from Identity (populated by Settings -> Signatures), if set.
     pub signature: Option<String>,
+    /// True when this choice belongs to a Microsoft 365 shared mailbox child.
+    pub is_shared: bool,
+    /// Sending right for shared mailboxes (`Unknown`, `SendAs`, `OnBehalf`, `None`).
+    pub send_mode: pm_core::SendMode,
+    /// Owning parent account for a shared mailbox, when applicable.
+    pub parent_account: Option<AccountId>,
+    pub parent_email: Option<String>,
+    pub parent_name: Option<String>,
 }
 
 /// A committed recipient chip in To / Cc / Bcc.
@@ -1299,6 +1307,11 @@ pub fn from_choices_with(
             (ProviderKind::Imap, Some(s)) if prov == "IMAP" => format!("IMAP · {}", s.smtp.host),
             _ => prov.clone(),
         };
+        let is_shared = a.is_shared();
+        let parent_acct = if is_shared { a.auth_account(accounts) } else { None };
+        let parent_account = parent_acct.map(|p| p.id.clone());
+        let parent_email = parent_acct.map(|p| p.email.clone());
+        let parent_name = parent_acct.map(|p| p.label().to_owned());
         let ids = identities(&a.id);
         if ids.is_empty() {
             out.push(FromChoice {
@@ -1310,6 +1323,11 @@ pub fn from_choices_with(
                 provider_kind: a.provider,
                 sig_label: short_sig_label(a.display_name.as_deref(), &a.email),
                 signature: None,
+                is_shared,
+                send_mode: a.send_mode,
+                parent_account: parent_account.clone(),
+                parent_email: parent_email.clone(),
+                parent_name: parent_name.clone(),
             });
         }
         for i in ids {
@@ -1323,6 +1341,11 @@ pub fn from_choices_with(
                 provider_kind: a.provider,
                 sig_label: short_sig_label(name, &i.email),
                 signature: i.signature,
+                is_shared,
+                send_mode: a.send_mode,
+                parent_account: parent_account.clone(),
+                parent_email: parent_email.clone(),
+                parent_name: parent_name.clone(),
             });
         }
     }
@@ -1394,6 +1417,11 @@ mod tests {
             provider_kind: ProviderKind::Imap,
             sig_label: name.into(),
             signature: None,
+            is_shared: false,
+            send_mode: pm_core::SendMode::Unknown,
+            parent_account: None,
+            parent_email: None,
+            parent_name: None,
         };
         vec![
             mk("north", "Alex Rivera", "alex@northwind.example", 0),

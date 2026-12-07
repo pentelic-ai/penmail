@@ -2438,6 +2438,8 @@ fn live_cross_account_copy_fake_imap_drives_progress_panel_to_undo_toast() {
                 username: "support@fernhill.example".into(),
             }),
             aliases: Vec::new(),
+            parent: None,
+            send_mode: pm_core::SendMode::Unknown,
         };
         let dst = Account {
             id: AccountId::new("live-dst"),
@@ -2451,6 +2453,8 @@ fn live_cross_account_copy_fake_imap_drives_progress_panel_to_undo_toast() {
                 username: "billing@northwind.example".into(),
             }),
             aliases: Vec::new(),
+            parent: None,
+            send_mode: pm_core::SendMode::Unknown,
         };
         store.upsert_account(&src).unwrap();
         store.upsert_account(&dst).unwrap();
@@ -2995,7 +2999,8 @@ fn microsoft_access_denied_and_timeout_reset_to_friendly_idle_via_loopback() {
     let rt_io = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let (query, http_resp, attempt) = rt_io.block_on(async {
         let lb = pm_sync::graph::oauth::Loopback::bind().await.unwrap();
-        let attempt = pm_sync::graph::oauth::Attempt::new(&lb.redirect_uri, Some("alex@contoso.example")).unwrap();
+        let attempt =
+            pm_sync::graph::oauth::Attempt::new(&lb.redirect_uri, Some("alex@contoso.example"), pm_sync::graph::oauth::SCOPES).unwrap();
         let port: u16 = lb.redirect_uri.rsplit(':').next().unwrap().parse().unwrap();
         let waiter = tokio::spawn(lb.wait_cancellable(std::time::Duration::from_secs(5), std::future::pending()));
         let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -6557,6 +6562,8 @@ fn gmail_remove_account_sheet_has_revoke_checkbox_off_by_default_and_permissions
                 color: 0,
                 imap: None,
                 aliases: vec![],
+                parent: None,
+                send_mode: pm_core::SendMode::Unknown,
             },
         );
         if let Some(st) = &mut s.settings {
@@ -6603,6 +6610,8 @@ fn gmail_rules_missing_filter_scope_banner_reauthorises_with_consent() {
                 color: 0,
                 imap: None,
                 aliases: vec![],
+                parent: None,
+                send_mode: pm_core::SendMode::Unknown,
             },
         );
         if let Some(st) = &mut s.settings {
@@ -6799,4 +6808,62 @@ fn idle_loops_rest_when_window_is_not_key_and_nib_plays_once() {
         }
     }
     assert_eq!(after_4s, 0, "inbox-zero nib must play once and rest even while key");
+}
+
+#[test]
+fn shared_consent_card_keeps_n_cancel_restart_and_abandonment_behaviour() {
+    let pid = pm_core::AccountId::new("m365-parent");
+    let mut ui = rt(|s| {
+        crate::sample::shared_settings_consent(s);
+        s.sample = false;
+    });
+    settle(&mut ui);
+
+    // Clicking "Allow in browser" starts Waiting state with cancel + open again.
+    click(&mut ui, "shared-allow-browser");
+    let first_seq = match &ui.state.shared.parent_meta(&pid).consent {
+        crate::shared::SharedConsentState::Waiting { seq, abandoned, .. } => {
+            assert!(!abandoned);
+            *seq
+        }
+        other => panic!("expected Waiting consent state, got {other:?}"),
+    };
+    assert!(ui.find("shared-consent-cancel").is_some());
+    assert!(ui.find("shared-consent-open-again").is_some());
+
+    // Cancel resets back to NotConsented cleanly.
+    click(&mut ui, "shared-consent-cancel");
+    assert_eq!(ui.state.shared.parent_meta(&pid).consent, crate::shared::SharedConsentState::NotConsented);
+
+    // Start again, simulate browser focus loss + return, wait 2 s grace -> abandoned callout appears.
+    click(&mut ui, "shared-allow-browser");
+    let second_seq = match &ui.state.shared.parent_meta(&pid).consent {
+        crate::shared::SharedConsentState::Waiting { seq, .. } => *seq,
+        other => panic!("expected Waiting consent state, got {other:?}"),
+    };
+    assert!(second_seq > first_seq);
+    ui.window_focus(false);
+    ui.frame(0.1);
+    ui.window_focus(true);
+    ui.frame(0.1);
+    assert!(
+        matches!(ui.state.shared.parent_meta(&pid).consent, crate::shared::SharedConsentState::Waiting { abandoned: false, .. }),
+        "grace period has not elapsed yet"
+    );
+    ui.frame(2.1);
+    assert!(
+        matches!(ui.state.shared.parent_meta(&pid).consent, crate::shared::SharedConsentState::Waiting { abandoned: true, .. }),
+        "focus return after 2 s grace should mark shared consent abandoned"
+    );
+    assert!(ui.find("shared-consent-abandoned").is_some());
+
+    // Clicking "Open again" restarts with a fresh seq and clears abandonment.
+    click(&mut ui, "shared-abandoned-open-again");
+    match &ui.state.shared.parent_meta(&pid).consent {
+        crate::shared::SharedConsentState::Waiting { seq, abandoned, .. } => {
+            assert!(*seq > second_seq, "restart must advance seq");
+            assert!(!abandoned, "restart must clear abandoned flag");
+        }
+        other => panic!("expected fresh Waiting consent state after restart, got {other:?}"),
+    }
 }

@@ -1,0 +1,22 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#Collection(message)",
+  "@odata.deltaLink": "{BASE}/users/support%40xogent.example/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-1",
+  "value": [
+    {
+      "@odata.type": "#microsoft.graph.message",
+      "id": "AAMkAGm3",
+      "conversationId": "AAQkAGconv1",
+      "internetMessageId": "<q3-4@lakeside.example>",
+      "subject": "Re: Can't export report to PDF",
+      "bodyPreview": "It worked, thank you!",
+      "from": {"emailAddress": {"name": "Mira Santos", "address": "mira@lakeside.example"}},
+      "toRecipients": [{"emailAddress": {"name": "XOGENT Support", "address": "support@xogent.example"}}],
+      "ccRecipients": [],
+      "receivedDateTime": "2026-12-04T15:02:00Z",
+      "isRead": false,
+      "isDraft": false,
+      "hasAttachments": false,
+      "flag": {"flagStatus": "notFlagged"}
+    }
+  ]
+}

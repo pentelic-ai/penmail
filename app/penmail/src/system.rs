@@ -301,6 +301,11 @@ pub struct SystemState {
     pub account_unreachable: HashMap<AccountId, UnreachableInfo>,
     /// Consecutive transient send retry counts keyed by draft id (backoff: 15 s, 30 s, 60 s).
     pub send_retry_attempts: HashMap<String, u32>,
+    /// Per-account warning rows for shared mailboxes (NoAccess, NotFound, Consent). Never opens
+    /// the parent's reconnect sheet.
+    pub shared_warnings: Vec<crate::shared::SharedWarning>,
+    /// Pre-confirmation banner after `ErrorSendAsDenied` on a shared mailbox.
+    pub send_denied: Option<crate::shared::SendDeniedPrompt>,
     /// Headless spec-board view (`None` in normal app usage).
     pub board: Option<BoardView>,
 }
@@ -334,6 +339,8 @@ impl Default for SystemState {
             list_compact: false,
             account_unreachable: HashMap::new(),
             send_retry_attempts: HashMap::new(),
+            shared_warnings: Vec::new(),
+            send_denied: None,
             board: None,
         }
     }
@@ -553,28 +560,100 @@ impl AppState {
                 }
             }
             ErrorKind::Auth { .. } => {
-                self.sys.account_unreachable.remove(&account.id);
-                let provider_name = provider_short_name(account);
-                let friendly = match account.provider {
+                // Auth errors always belong to the signing-in account (never a shared child alone).
+                // If a child hit 401/invalid_grant, surface the reconnect banner on its parent and
+                // pause both the parent and its children.
+                let target = account.auth_account(&self.accounts).cloned().unwrap_or_else(|| account.clone());
+                self.sys.account_unreachable.remove(&target.id);
+                let provider_name = provider_short_name(&target);
+                let friendly = match target.provider {
                     ProviderKind::Graph => "Microsoft needs you to sign in again.".into(),
                     ProviderKind::Resend => "Resend rejected your API key. Enter a new key to resume syncing.".into(),
                     ProviderKind::Imap => format!("{provider_name} rejected your app password. Update it to resume syncing."),
                     ProviderKind::Gmail => "Google needs you to sign in again.".into(),
                 };
-                self.sys.auth_expired.retain(|a| a.account != account.id);
+                self.sys.auth_expired.retain(|a| a.account != target.id);
                 self.sys.auth_expired.push(AuthIssue {
-                    account: account.id.clone(),
+                    account: target.id.clone(),
                     provider_name,
-                    email: account.email.clone(),
-                    provider: account.provider,
-                    color: account.color,
+                    email: target.email.clone(),
+                    provider: target.provider,
+                    color: target.color,
                     since: now,
                     detail: friendly,
                     dismissed: false,
                 });
+                let child_ids: Vec<AccountId> =
+                    self.accounts.iter().filter(|a| a.parent.as_ref() == Some(&target.id)).map(|a| a.id.clone()).collect();
+                for cid in child_ids {
+                    self.sys.paused_accounts.insert(cid);
+                }
                 self.fx.haptics.push(crate::motion::haptic::ERROR);
                 self.fx.knock = true;
-                self.sync_error(&account.id, "sign in required".into());
+                self.sync_error(&target.id, "sign in required".into());
+            }
+            ErrorKind::NoAccess { .. } => {
+                // Shared mailbox access error: never pause the parent or open the reconnect sheet.
+                self.sys.account_unreachable.remove(&account.id);
+                if let Some(pid) = account.parent.clone() {
+                    let parent_email = self.account(&pid).map(|p| p.email.clone()).unwrap_or_default();
+                    self.sys.shared_warnings.retain(|w| w.account != account.id);
+                    self.sys.shared_warnings.push(crate::shared::SharedWarning {
+                        account: account.id.clone(),
+                        parent: pid,
+                        email: account.email.clone(),
+                        parent_email,
+                        color: account.color,
+                        kind: crate::shared::SharedWarningKind::NoAccess,
+                        dismissed: false,
+                    });
+                }
+                self.sync_error(&account.id, "no access".into());
+            }
+            ErrorKind::NotFound { .. } => {
+                self.sys.account_unreachable.remove(&account.id);
+                if let Some(pid) = account.parent.clone() {
+                    let parent_email = self.account(&pid).map(|p| p.email.clone()).unwrap_or_default();
+                    self.sys.shared_warnings.retain(|w| w.account != account.id);
+                    self.sys.shared_warnings.push(crate::shared::SharedWarning {
+                        account: account.id.clone(),
+                        parent: pid,
+                        email: account.email.clone(),
+                        parent_email,
+                        color: account.color,
+                        kind: crate::shared::SharedWarningKind::NotFound,
+                        dismissed: false,
+                    });
+                }
+                self.sync_error(&account.id, "mailbox not found".into());
+            }
+            ErrorKind::Consent { admin } => {
+                self.sys.account_unreachable.remove(&account.id);
+                if let Some(pid) = account.parent.clone() {
+                    let parent_email = self.account(&pid).map(|p| p.email.clone()).unwrap_or_default();
+                    self.sys.shared_warnings.retain(|w| w.account != account.id);
+                    self.sys.shared_warnings.push(crate::shared::SharedWarning {
+                        account: account.id.clone(),
+                        parent: pid.clone(),
+                        email: account.email.clone(),
+                        parent_email,
+                        color: account.color,
+                        kind: crate::shared::SharedWarningKind::Consent { admin },
+                        dismissed: false,
+                    });
+                    if let Some(meta) = self.shared.parents.get_mut(&pid) {
+                        meta.has_shared_scopes = false;
+                        meta.consent = if admin {
+                            crate::shared::SharedConsentState::NeedsAdmin { tenant: meta.tenant.clone() }
+                        } else {
+                            crate::shared::SharedConsentState::NotConsented
+                        };
+                    }
+                }
+                self.sync_error(&account.id, "allow shared access".into());
+            }
+            ErrorKind::SendDenied { .. } => {
+                self.sync_error(&account.id, "read only".into());
             }
             ErrorKind::RateLimited { provider, host, retry_after_secs, detail } => {
                 self.sys.account_unreachable.remove(&account.id);
@@ -713,13 +792,14 @@ impl AppState {
         self.send_finished(draft_id, Outcome::Failed { from: account.email.clone(), error: response });
     }
 
-    /// Clears sync/auth/TLS/rate-limit/unreachable errors for `id` after a successful sync or reconnect.
+    /// Clears sync/auth/TLS/rate-limit/unreachable/shared-warning errors for `id` after a successful sync or reconnect.
     pub fn clear_account_errors(&mut self, id: &AccountId) {
         self.sync_errors.retain(|(a, _)| a != id);
         self.sys.account_unreachable.remove(id);
         self.sys.auth_expired.retain(|a| &a.account != id);
         self.sys.tls_issues.retain(|t| &t.account != id);
         self.sys.rate_limits.retain(|r| &r.account != id);
+        self.sys.shared_warnings.retain(|w| &w.account != id);
         self.sys.paused_accounts.remove(id);
         if self.sys.send_failure.as_ref().is_some_and(|f| &f.account == id) {
             self.sys.send_failure = None;
@@ -863,7 +943,8 @@ impl AppState {
             ProviderKind::Graph => {
                 if crate::worker::ctx().is_some() {
                     crate::worker::reauth_microsoft(seq, account);
-                } else if let Ok(attempt) = pm_sync::graph::oauth::Attempt::new("http://localhost:53682", Some(&account.email))
+                } else if let Ok(attempt) =
+                    pm_sync::graph::oauth::Attempt::new("http://localhost:53682", Some(&account.email), pm_sync::graph::oauth::SCOPES)
                     && let Some(r) = self.sys.reauth.as_mut()
                 {
                     r.oauth_url = Some(attempt.url);
@@ -1026,6 +1107,12 @@ impl AppState {
         let label = self.account(id).map(|a| a.label().to_owned()).unwrap_or_else(|| "Account".into());
         self.sys.reauth = None;
         self.clear_account_errors(id);
+        // Reconnecting a parent resumes its shared children too.
+        let child_ids: Vec<AccountId> = self.accounts.iter().filter(|a| a.parent.as_ref() == Some(id)).map(|a| a.id.clone()).collect();
+        for cid in child_ids {
+            self.sys.paused_accounts.remove(&cid);
+            self.sys.shared_warnings.retain(|w| w.account != cid || !matches!(w.kind, crate::shared::SharedWarningKind::Consent { .. }));
+        }
         if let Some(c) = self.compose.as_mut()
             && matches!(c.send_state, SendState::Failed { .. })
             && c.choice().is_some_and(|ch| &ch.account == id)
@@ -1381,6 +1468,36 @@ impl AppState {
             }
         }
 
+        // Shared-mailbox step-up consent abandonment check (2 s focus-return grace, 45 s fallback).
+        for meta in self.shared.parents.values_mut() {
+            if let crate::shared::SharedConsentState::Waiting { received: false, started_at, focus_returned_at, abandoned, .. } =
+                &mut meta.consent
+                && !*abandoned
+            {
+                if let Some(ret) = *focus_returned_at {
+                    let elapsed = now_clock - ret;
+                    if elapsed >= crate::state::OAUTH_FOCUS_GRACE_SECS {
+                        *abandoned = true;
+                        *focus_returned_at = None;
+                        changed = true;
+                    } else {
+                        let rem = (crate::state::OAUTH_FOCUS_GRACE_SECS - elapsed).max(0.05);
+                        tx.wake_after_key(rune::WakeKey::new(50), std::time::Duration::from_secs_f64(rem));
+                    }
+                } else if !self.sample {
+                    let started = *started_at.get_or_insert(now_clock);
+                    let elapsed = now_clock - started;
+                    if elapsed >= crate::state::OAUTH_ABANDON_FALLBACK_SECS {
+                        *abandoned = true;
+                        changed = true;
+                    } else {
+                        let rem = (crate::state::OAUTH_ABANDON_FALLBACK_SECS - elapsed).max(0.1);
+                        tx.wake_after_key(rune::WakeKey::new(50), std::time::Duration::from_secs_f64(rem));
+                    }
+                }
+            }
+        }
+
         changed
     }
 
@@ -1450,6 +1567,8 @@ fn eight_sample_accounts() -> Vec<Account> {
             color: 0,
             imap: imap("imap.northwind.example", "alex@northwind.example"),
             aliases: vec![],
+            parent: None,
+            send_mode: pm_core::SendMode::Unknown,
         },
         Account {
             id: AccountId::new("s-1"),
@@ -1459,6 +1578,8 @@ fn eight_sample_accounts() -> Vec<Account> {
             color: 1,
             imap: imap("imap.northwind.example", "billing@northwind.example"),
             aliases: vec![],
+            parent: None,
+            send_mode: pm_core::SendMode::Unknown,
         },
         Account {
             id: AccountId::new("s-2"),
@@ -1468,6 +1589,8 @@ fn eight_sample_accounts() -> Vec<Account> {
             color: 2,
             imap: None,
             aliases: vec![],
+            parent: None,
+            send_mode: pm_core::SendMode::Unknown,
         },
         Account {
             id: AccountId::new("s-3"),
@@ -1477,6 +1600,8 @@ fn eight_sample_accounts() -> Vec<Account> {
             color: 3,
             imap: None,
             aliases: vec![],
+            parent: None,
+            send_mode: pm_core::SendMode::Unknown,
         },
         Account {
             id: AccountId::new("s-4"),
@@ -1486,6 +1611,8 @@ fn eight_sample_accounts() -> Vec<Account> {
             color: 4,
             imap: None,
             aliases: vec![],
+            parent: None,
+            send_mode: pm_core::SendMode::Unknown,
         },
         Account {
             id: AccountId::new("s-5"),
@@ -1495,6 +1622,8 @@ fn eight_sample_accounts() -> Vec<Account> {
             color: 5,
             imap: None,
             aliases: vec![],
+            parent: None,
+            send_mode: pm_core::SendMode::Unknown,
         },
         Account {
             id: AccountId::new("s-6"),
@@ -1504,6 +1633,8 @@ fn eight_sample_accounts() -> Vec<Account> {
             color: 6,
             imap: imap("imap.fastmail.com", "me@alexrivera.example"),
             aliases: vec![],
+            parent: None,
+            send_mode: pm_core::SendMode::Unknown,
         },
         Account {
             id: AccountId::new("s-7"),
@@ -1513,6 +1644,8 @@ fn eight_sample_accounts() -> Vec<Account> {
             color: 7,
             imap: imap("imap.mail.me.com", "alex@icloud.example"),
             aliases: vec![],
+            parent: None,
+            send_mode: pm_core::SendMode::Unknown,
         },
     ]
 }
@@ -1722,6 +1855,8 @@ pub fn scene_reauth_gmail(s: &mut AppState) {
         color: 0,
         imap: None,
         aliases: vec![],
+        parent: None,
+        send_mode: pm_core::SendMode::Unknown,
     };
     s.accounts.insert(0, gmail);
     s.open_reauth(&gmail_id);

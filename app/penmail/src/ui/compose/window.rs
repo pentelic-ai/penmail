@@ -18,7 +18,7 @@ use crate::ui::tooltip;
 
 use super::parts::{
     MAXIMIZE_2, MINIMIZE_2, MINUS, attachments_strip, bottom_bar, format_bar, from_pill, markdown_preview, recipient_row,
-    signature_preview_lines, traffic_lights,
+    shared_from_strip, signature_preview_lines, traffic_lights,
 };
 use super::popovers::{autocomplete_popover, follow_up_menu, from_menu, schedule_popover, signature_menu, templates_popover};
 
@@ -137,11 +137,11 @@ fn compose_body_shell(s: &AppState, i: &Ink, c: &Compose, native_chrome: bool) -
         .child(el().grow(1.0))
         .child(from_right);
 
-    let mut headers = col()
-        .w_full()
-        .fill(i.surface)
-        .child(from_row.key("compose-from-row"))
-        .child(recipient_row(i, c, RecipientField::To, "To", 56.0, 20.0, true).key("compose-to-row"));
+    let mut headers = col().w_full().fill(i.surface).child(from_row.key("compose-from-row"));
+    if let Some(strip) = shared_from_strip(i, c, 20.0) {
+        headers = headers.child(strip);
+    }
+    headers = headers.child(recipient_row(i, c, RecipientField::To, "To", 56.0, 20.0, true).key("compose-to-row"));
     if c.show_cc {
         headers = headers.child(
             recipient_row(i, c, RecipientField::Cc, "Cc", 56.0, 20.0, false).key("compose-cc-row").enter(motion::rise(4.0), motion::ROW),

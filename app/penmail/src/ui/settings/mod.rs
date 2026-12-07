@@ -566,6 +566,10 @@ fn confirm_remove_account_sheet(s: &AppState, i: &Ink, id: &pm_core::AccountId) 
     let Some(a) = s.account(id) else { return [el(), el()] };
     let email = a.email.clone();
     let provider = s.provider_name(a);
+    let is_shared = a.is_shared();
+    let children = s.shared_children_of(id);
+    let child_count = children.len();
+    let child_list = children.iter().take(3).map(|c| c.email.as_str()).collect::<Vec<_>>().join(", ");
     let cache = s
         .settings
         .as_ref()
@@ -581,19 +585,36 @@ fn confirm_remove_account_sheet(s: &AppState, i: &Ink, id: &pm_core::AccountId) 
             st.confirm_remove_revoke_google = false;
         }
     };
+    let (eyebrow, body_text, confirm_label) = if is_shared {
+        (
+            "Remove shared mailbox",
+            "Removes it from Penmail on this Mac and your other Macs. Nothing changes in Microsoft 365.".to_owned(),
+            "Remove shared mailbox".to_owned(),
+        )
+    } else if child_count > 0 {
+        let extra = if child_count > 3 { format!("{child_list}, and {} more", child_count - 3) } else { child_list };
+        (
+            "Remove mailbox",
+            format!(
+                "Penmail will stop syncing {email}, clear its {cache} local cache, and remove its credentials from this Mac's Keychain. Also removes {child_count} shared mailbox{} ({extra}) and their cached local mail. Your mail on {provider} is never touched.",
+                if child_count == 1 { "" } else { "es" }
+            ),
+            format!("Remove account & {child_count} shared"),
+        )
+    } else {
+        (
+            "Remove mailbox",
+            format!(
+                "Penmail will stop syncing {email}, clear its {cache} local cache, and remove its credentials from this Mac's Keychain. Your mail on {provider} is never touched."
+            ),
+            "Remove account".to_owned(),
+        )
+    };
     let mut body = col()
         .padding(28.0)
-        .child(label("Remove mailbox", i.danger))
+        .child(label(eyebrow, i.danger))
         .child(text(format!("Remove {email}?")).font(mono(size::XL).tracking(-0.4)).color(i.ink).wrap().mt(12.0))
-        .child(
-            text(format!(
-                "Penmail will stop syncing {email}, clear its {cache} local cache, and remove its credentials from this Mac's Keychain. Your mail on {provider} is never touched."
-            ))
-            .font(sans(size::SM, 400.0).lh(20.0))
-            .color(i.muted)
-            .wrap()
-            .mt(8.0),
-        );
+        .child(text(body_text).font(sans(size::SM, 400.0).lh(20.0)).color(i.muted).wrap().mt(8.0));
     if is_gmail {
         let revoke_box = row()
             .key("remove-acct-revoke-box")
@@ -677,11 +698,9 @@ fn confirm_remove_account_sheet(s: &AppState, i: &Ink, id: &pm_core::AccountId) 
                 .fill(i.bg)
                 .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
                 .child(button(i, "remove-acct-cancel", "Cancel", Some("esc"), Tone::Ghost, Size::Md).on_press(close))
-                .child(button(i, "remove-acct-confirm", "Remove account", None, Tone::Danger, Size::Md).on_press(
-                    move |s: &mut AppState| {
-                        s.remove_account(&remove_id);
-                    },
-                )),
+                .child(button(i, "remove-acct-confirm", &confirm_label, None, Tone::Danger, Size::Md).on_press(move |s: &mut AppState| {
+                    s.remove_account(&remove_id);
+                })),
         );
     crate::motion::overlay(
         "remove-acct-layer",

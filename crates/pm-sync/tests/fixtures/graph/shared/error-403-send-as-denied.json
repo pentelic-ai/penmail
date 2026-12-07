@@ -1,0 +1,1 @@
+{"error": {"code": "ErrorSendAsDenied", "message": "The user account which was used to submit this request does not have the right to send mail on behalf of the specified sending account. Cannot submit message."}}

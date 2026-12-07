@@ -48,6 +48,9 @@ pub fn save(store: &Store, rules: &[Rule], now: i64) -> pm_store::Result<()> {
 
 /// What a mailbox's provider can run, as far as this Mac knows.
 pub fn host(store: &Store, a: &Account) -> Host {
+    if a.is_shared() {
+        return Host::None;
+    }
     match a.provider {
         ProviderKind::Graph => Host::Graph,
         ProviderKind::Imap if store.kv(&sieve_key(a)).ok().flatten().as_deref() == Some("yes") => Host::Sieve,
@@ -223,7 +226,10 @@ async fn check_sieve(c: &Arc<Ctx>, a: &Account, mine: &[Rule], repair: bool) -> 
 }
 
 async fn check_graph(c: &Arc<Ctx>, a: &Account, mine: &[Rule], repair: bool) -> Result<pm_rules::Reconcile, String> {
-    let g = pm_sync::graph_for(a, &c.secrets).map_err(|e| e.to_string())?;
+    if a.is_shared() {
+        return Ok(pm_rules::reconcile(&[], &[]));
+    }
+    let g = crate::worker::graph_provider(c, a).map_err(|e| e.to_string())?;
     if repair {
         g.install_rules(mine).await.map_err(|e| e.to_string())?;
     }
@@ -559,6 +565,8 @@ mod tests {
                 username: "alex@icloud.example".into(),
             }),
             aliases: vec![],
+            parent: None,
+            send_mode: pm_core::SendMode::Unknown,
         }
     }
 
@@ -687,6 +695,8 @@ mod tests {
             color: 0,
             imap: None,
             aliases: vec![],
+            parent: None,
+            send_mode: pm_core::SendMode::Unknown,
         };
         s.upsert_account(&g).unwrap();
         s.set_kv(&pm_sync::gmail::oauth::rules_scope_kv_key(&g.id), "no").unwrap();
@@ -695,5 +705,69 @@ mod tests {
 
         s.set_kv(&pm_sync::gmail::oauth::rules_scope_kv_key(&g.id), "yes").unwrap();
         assert!(gmail_needs_filter_scope(&s).is_empty());
+    }
+
+    #[test]
+    fn shared_graph_account_runs_rules_locally_never_at_provider() {
+        let mut s = Store::open_in_memory().unwrap();
+        let parent = Account {
+            id: AccountId::new("g-parent"),
+            provider: ProviderKind::Graph,
+            email: "alex@xogent.example".into(),
+            display_name: Some("Alex".into()),
+            color: 0,
+            imap: None,
+            aliases: vec![],
+            parent: None,
+            send_mode: pm_core::SendMode::Unknown,
+        };
+        let child = Account {
+            id: AccountId::new("g-child"),
+            provider: ProviderKind::Graph,
+            email: "support@xogent.example".into(),
+            display_name: Some("Support".into()),
+            color: 2,
+            imap: None,
+            aliases: vec![],
+            parent: Some(parent.id.clone()),
+            send_mode: pm_core::SendMode::SendAs,
+        };
+        s.upsert_account(&parent).unwrap();
+        s.upsert_account(&child).unwrap();
+        assert_eq!(host(&s, &parent), Host::Graph);
+        assert_eq!(host(&s, &child), Host::None, "shared Graph mailboxes never install provider rules");
+
+        for (name, role) in [("INBOX", MailboxRole::Inbox), ("VIP", MailboxRole::Other)] {
+            s.upsert_mailbox(&Mailbox {
+                id: MailboxId::for_remote(&child.id, name),
+                account: child.id.clone(),
+                remote_name: name.into(),
+                name: name.into(),
+                role,
+                uid_validity: None,
+                unread: 0,
+                total: 0,
+            })
+            .unwrap();
+        }
+        let mut msgs = vec![msg(&child, 0, "vip@client.example", "Urgent")];
+        msgs[0].id = MessageId::new("graph:g-child:m1");
+        msgs[0].remote_id = Some("m1".into());
+        s.upsert_messages(&mut msgs).unwrap();
+
+        let rule = Rule {
+            id: "vip-shared".into(),
+            name: "VIP support".into(),
+            enabled: true,
+            mailbox: mailbox_key(&child),
+            conditions: vec![pm_rules::Condition::From("@client.example".into())],
+            actions: vec![pm_rules::Action::Move("VIP".into())],
+        };
+        save(&s, &[rule], 1).unwrap();
+        let list = rows(&s, &[]);
+        assert_eq!(list[0].placement, Placement::Device);
+        assert_eq!(provider_count(&s), 0);
+        let n = run_local(&mut s, &child, &msgs, 200);
+        assert_eq!(n, 1, "local rule runs on new shared-mailbox mail");
     }
 }
