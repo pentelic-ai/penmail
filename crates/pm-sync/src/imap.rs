@@ -23,10 +23,17 @@ use crate::{Change, Error, FetchBatch, Outgoing, Provider, Result, parse};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
-/// RFC 2177 asks clients to re-issue IDLE at least every 29 minutes.
-const IDLE_KEEPALIVE: Duration = Duration::from_secs(25 * 60);
+/// Re-issue IDLE every 10 minutes (well inside RFC 2177's 29 min and typical NAT timeouts).
+pub const IDLE_KEEPALIVE: Duration = Duration::from_secs(10 * 60);
 /// Messages up to this size are fetched whole during sync.
 const PREFETCH_MAX: u32 = 64 * 1024;
+
+/// Enables TCP keepalive (60 s idle, 15 s interval, 3 probes) so silently dead sockets are
+/// detected within ~2 minutes instead of waiting for IDLE keepalive timeout.
+pub(crate) fn apply_tcp_keepalive(tcp: &TcpStream) {
+    let keepalive = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60)).with_interval(Duration::from_secs(15)).with_retries(3);
+    let _ = socket2::SockRef::from(tcp).set_tcp_keepalive(&keepalive);
+}
 
 /// Either side of the TLS choice, plus an in-memory duplex stream for offline fake-IMAP tests.
 #[derive(Debug)]
@@ -177,6 +184,7 @@ impl ImapProvider {
             .await
             .map_err(|_| Error::Timeout(host.clone()))?
             .map_err(|source| Error::Connect { host: host.clone(), source })?;
+        apply_tcp_keepalive(&tcp);
         match ep.security {
             Security::Plain => Ok(Stream::Plain(tcp)),
             Security::Tls => Ok(Stream::Tls(Box::new(tls_wrap(&host, ep.port, tcp, self.pinned_sha256.as_deref(), false).await?))),
@@ -213,10 +221,17 @@ impl ImapProvider {
     }
 
     /// Waits on INBOX with IDLE until the server reports a change, the keep-alive passes, or
-    /// `stop` resolves. Re-call it in a loop (after syncing on `MailboxChanged`).
-    pub async fn idle(&self, stop: impl std::future::Future<Output = ()> + Send) -> Result<Change> {
+    /// `stop` resolves. If `known_uid_next` is provided and SELECT reports a higher `UIDNEXT`,
+    /// returns [`Change::MailboxChanged`] at once to close the sync-to-IDLE race window.
+    pub async fn idle(&self, stop: impl std::future::Future<Output = ()> + Send, known_uid_next: Option<u32>) -> Result<Change> {
         let mut session = self.session().await?;
-        timed("SELECT INBOX", async { session.select("INBOX").await.map_err(imap_err) }).await?;
+        let info = timed("SELECT INBOX", async { session.select("INBOX").await.map_err(imap_err) }).await?;
+        if let (Some(known), Some(server_next)) = (known_uid_next, info.uid_next)
+            && server_next > known
+        {
+            let _ = tokio::time::timeout(Duration::from_secs(2), session.logout()).await;
+            return Ok(Change::MailboxChanged);
+        }
         let mut handle = session.idle();
         if let Err(e) = handle.init().await {
             if is_idle_timeout_or_drop(&e) {
@@ -264,8 +279,9 @@ impl ImapProvider {
                 }
             }
         };
-        if !dropped && let Ok(Ok(mut s)) = tokio::time::timeout(Duration::from_secs(5), handle.done()).await {
-            let _ = tokio::time::timeout(Duration::from_secs(5), s.logout()).await;
+        let cleanup_timeout = if stopped { Duration::from_millis(500) } else { Duration::from_secs(5) };
+        if !dropped && let Ok(Ok(mut s)) = tokio::time::timeout(cleanup_timeout, handle.done()).await {
+            let _ = tokio::time::timeout(cleanup_timeout, s.logout()).await;
         }
         Ok(change)
     }
@@ -1387,7 +1403,7 @@ mod tests {
             Ok(Stream::Duplex(client))
         });
 
-        let change = provider.idle(std::future::pending()).await.unwrap();
+        let change = provider.idle(std::future::pending(), None).await.unwrap();
         assert_eq!(change, Change::Timeout);
     }
 
@@ -1433,7 +1449,27 @@ mod tests {
             Ok(Stream::Duplex(client))
         });
 
-        let change = provider.idle(std::future::pending()).await.unwrap();
+        let change = provider.idle(std::future::pending(), None).await.unwrap();
         assert_eq!(change, Change::Timeout);
+    }
+
+    #[test]
+    fn idle_keepalive_is_ten_minutes() {
+        assert_eq!(IDLE_KEEPALIVE, Duration::from_secs(10 * 60));
+    }
+
+    #[tokio::test]
+    async fn idle_returns_mailbox_changed_immediately_when_uidnext_advanced() {
+        let fake = crate::fake_imap::FakeImap::new();
+        fake.insert_message(
+            "INBOX",
+            100,
+            b"From: Mira <mira@lakeside.example>\r\nSubject: Hi\r\nMessage-ID: <m1@lakeside.example>\r\n\r\nBody\r\n".to_vec(),
+        );
+        let provider = fake.provider(AccountId::new("acc-race"), "alex@northwind.example");
+        // Stored uid_next was 100, server now has uid 100 (so SELECT reports UIDNEXT 101 > 100).
+        let change = provider.idle(std::future::pending(), Some(100)).await.unwrap();
+        assert_eq!(change, Change::MailboxChanged);
+        assert_eq!(fake.idle_count(), 0);
     }
 }

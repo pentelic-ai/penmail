@@ -105,9 +105,12 @@ async fn connect_list_fetch_store_idle_send() {
     let waiter = {
         let p = ImapProvider::new(AccountId::new("acc"), settings(&user), "app-password-1".into());
         tokio::spawn(async move {
-            p.idle(async move {
-                let _ = rx.await;
-            })
+            p.idle(
+                async move {
+                    let _ = rx.await;
+                },
+                None,
+            )
             .await
         })
     };

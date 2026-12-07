@@ -439,3 +439,48 @@ async fn discovers_receiving_addresses_from_received_emails() {
     assert!(!addrs.is_empty());
     assert!(addrs.contains(&"hello@harbor.example".to_owned()));
 }
+
+#[tokio::test]
+async fn peek_inbox_short_circuits_and_parses_ratelimit_backpressure() {
+    let (server, p) = setup().await;
+    Mock::given(method("GET"))
+        .and(path("/emails/receiving"))
+        .and(query_param("limit", "1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("ratelimit-limit", "10")
+                .insert_header("ratelimit-remaining", "1")
+                .insert_header("ratelimit-reset", "2")
+                .set_body_json(json!({
+                    "has_more": false,
+                    "data": [{ "id": "known-newest", "subject": "Hi", "to": ["hello@harbor.example"] }]
+                })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/emails/receiving"))
+        .and(query_param("limit", "100"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "has_more": false, "data": [] })))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let inbox = p.list_mailboxes().await.unwrap().remove(0);
+    let req = DeltaRequest {
+        mailbox: inbox,
+        state: Default::default(),
+        lowest_uid: None,
+        token: Some("known-newest".into()),
+        oldest_date: None,
+        oldest_remote_id: None,
+    };
+    let d = p.sync_inbox(&req, 200).await.unwrap();
+    assert!(d.is_empty());
+    let bp = d.backpressure.expect("backpressure parsed from ratelimit headers");
+    assert_eq!(bp.remaining, 1);
+    assert_eq!(bp.limit, 10);
+    assert_eq!(bp.reset_secs, Some(2));
+    assert!(bp.should_slow_down());
+}

@@ -2,6 +2,7 @@
 //! unlocking a new Mac (recovery key or approval from another Mac), "Start fresh", and the sync
 //! loop (on launch, a couple of seconds after each change, and every few minutes).
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -19,7 +20,8 @@ use crate::worker::{Ctx, ctx, open_store};
 const DEBOUNCE: Duration = Duration::from_secs(2);
 /// Pull other Macs' changes at least this often while open.
 const PERIODIC: Duration = Duration::from_secs(120);
-/// How often an unlocked Mac looks for new Macs asking to be approved.
+/// How often an unlocked Mac checks for pairing requests while Settings -> Devices is open or a
+/// pairing is in progress (otherwise pairing checks piggyback on the 120 s vault loop).
 const PAIRING_POLL: Duration = Duration::from_secs(10);
 /// Tombstones older than this are dropped from the vault.
 const TOMBSTONE_MS: u64 = 90 * 86_400 * 1000;
@@ -357,26 +359,42 @@ pub fn start_fresh() {
 
 // ───────────────────────────── approving a new Mac ─────────────────────────────
 
-/// While unlocked, looks for a new Mac of this account asking to be approved.
+/// Runs one pairing check against the cloud (approves waiting Macs if enabled).
+pub(crate) async fn check_pairings_once(c: &Arc<Ctx>) {
+    if !c.is_os_online() || c.activity.current() == crate::activity::Activity::Asleep {
+        return;
+    }
+    let unlocked = c.live.lock().unwrap_or_else(|e| e.into_inner()).key.is_some();
+    let busy = c.live.lock().unwrap_or_else(|e| e.into_inner()).approving.is_some();
+    if !unlocked || busy || !approvals_on(c).await {
+        return;
+    }
+    let Ok(slots) = c.cloud.pairings().await else { return };
+    let Some(slot) = slots.into_iter().find(|p| p.state == PairingState::Waiting) else { return };
+    let Ok(eph) = Ephemeral::generate() else { return };
+    if c.cloud.pairing_respond(&slot.id, &eph.public()).await.is_err() {
+        return;
+    }
+    let commitment = slot.commitment.clone().unwrap_or_default();
+    c.live.lock().unwrap_or_else(|e| e.into_inner()).approving = Some((slot.id.clone(), eph, commitment));
+    let (id, device) = (slot.id.clone(), slot.device_name.clone());
+    c.handle.update(move |s: &mut AppState, _| s.approval = Some(Approval { id, device, code: None, busy: false }));
+    follow_approval(c, &slot.id).await;
+}
+
+/// Fast 10 s pairing watcher: active ONLY while Settings -> Devices is open or a pairing/approval
+/// is in progress (WP-2.4). Outside that window, pairing checks piggyback on the 120 s vault loop.
 pub async fn watch_pairings(c: Arc<Ctx>) {
     loop {
-        tokio::time::sleep(PAIRING_POLL).await;
-        let unlocked = c.live.lock().unwrap_or_else(|e| e.into_inner()).key.is_some();
-        let busy = c.live.lock().unwrap_or_else(|e| e.into_inner()).approving.is_some();
-        if !unlocked || busy || !approvals_on(&c).await {
+        if !c.pairing_watch_active.load(Ordering::Acquire) {
+            c.pairing_watch_notify.notified().await;
             continue;
         }
-        let Ok(slots) = c.cloud.pairings().await else { continue };
-        let Some(slot) = slots.into_iter().find(|p| p.state == PairingState::Waiting) else { continue };
-        let Ok(eph) = Ephemeral::generate() else { continue };
-        if c.cloud.pairing_respond(&slot.id, &eph.public()).await.is_err() {
+        check_pairings_once(&c).await;
+        if !c.pairing_watch_active.load(Ordering::Acquire) {
             continue;
         }
-        let commitment = slot.commitment.clone().unwrap_or_default();
-        c.live.lock().unwrap_or_else(|e| e.into_inner()).approving = Some((slot.id.clone(), eph, commitment));
-        let (id, device) = (slot.id.clone(), slot.device_name.clone());
-        c.handle.update(move |s: &mut AppState, _| s.approval = Some(Approval { id, device, code: None, busy: false }));
-        follow_approval(&c, &slot.id).await;
+        let _ = tokio::time::timeout(PAIRING_POLL, c.pairing_watch_notify.notified()).await;
     }
 }
 
@@ -471,15 +489,21 @@ pub fn kick() {
     }
 }
 
-/// Syncs on launch, `DEBOUNCE` after each change, and every `PERIODIC`.
+/// Syncs on launch, `DEBOUNCE` after each change, and every `PERIODIC` (also piggybacking the
+/// background pairing check when Settings -> Devices is closed).
 pub async fn sync_loop(c: Arc<Ctx>) {
     loop {
-        let _ = tokio::time::timeout(PERIODIC, c.vault_kick.notified()).await;
-        // Let a burst of changes settle.
-        loop {
-            if tokio::time::timeout(DEBOUNCE, c.vault_kick.notified()).await.is_err() {
-                break;
+        let periodic = tokio::time::timeout(PERIODIC, c.vault_kick.notified()).await.is_err();
+        if !periodic {
+            // Let a burst of changes settle.
+            loop {
+                if tokio::time::timeout(DEBOUNCE, c.vault_kick.notified()).await.is_err() {
+                    break;
+                }
             }
+        }
+        if c.activity.current() == crate::activity::Activity::Asleep {
+            continue;
         }
         let (key, user) = {
             let live = c.live.lock().unwrap_or_else(|e| e.into_inner());
@@ -499,6 +523,9 @@ pub async fn sync_loop(c: Arc<Ctx>) {
                 begin_unlock(&c, true);
             }
             Err(_) => {}
+        }
+        if periodic && !c.pairing_watch_active.load(Ordering::Acquire) {
+            check_pairings_once(&c).await;
         }
     }
 }

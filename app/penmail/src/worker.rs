@@ -2,22 +2,488 @@
 //! Results come back as `AppHandle::update` closures, so the UI thread never blocks on the
 //! network or the Keychain.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use pm_cloud::{Client, DeviceInfo, Flavor, SignIn, TokenStore};
-use pm_core::{Account, AccountId, ImapSettings, MailboxRole, ProviderKind};
+use pm_core::{Account, AccountId, ImapSettings, Mailbox, MailboxId, MailboxRole, ProviderKind};
 use pm_crypto::keychain::{self, Scope, SecretStore};
 use pm_store::{Store, StoreKey};
 use rune::AppHandle;
 
+use crate::activity::{Activity, ActivityTracker, PowerProbe, PowerStateObserver, SyncScope, SystemPowerProbe, interval, jittered};
+use crate::macos::reachability::PathEvent;
 use crate::state::{self, AppState, Phase};
 
 /// How many of the newest messages per mailbox a sync fetches.
 pub const SYNC_LIMIT: u32 = 200;
+/// Debounce window for main-window focus kicks.
+const FOCUS_KICK_DEBOUNCE: Duration = Duration::from_secs(5);
+/// Maximum time between persisting rotating Graph deltaLinks on empty deltas.
+const LAZY_TOKEN_PERSIST_INTERVAL: Duration = Duration::from_secs(300);
+/// Maximum time to wait for a satisfied network path after wake before kicking push channels.
+const WAKE_ONLINE_WAIT: Duration = Duration::from_secs(10);
+/// Delay before running a Sent-folder delta after sending a message.
+const POST_SEND_SENT_DELAY: Duration = Duration::from_secs(3);
+/// Maximum Resend backpressure interval cap (5 min).
+const MAX_BACKPRESSURE_INTERVAL: Duration = Duration::from_secs(300);
+/// How often to re-poll IOKit battery state when idle.
+const POWER_POLL_INTERVAL: Duration = Duration::from_secs(300);
+
+/// Scope of one account sync pass inside the serial account loop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PassKind {
+    /// Inbox delta only (fast tier, focus kick, IDLE/doorbell wake).
+    InboxOnly,
+    /// Slow tier: non-inbox synced folders for Graph ($batch) and Resend (Sent); all synced
+    /// folders for IMAP (non-inbox + safety net for lazy IDLE).
+    SlowTier,
+    /// Single folder delta (Sent after a send, or folder touched by a local op).
+    Folder(MailboxId),
+    /// All synced folders without re-listing folders.
+    AllSynced,
+    /// Folder discovery (`list_mailboxes`) plus all synced folders (initial, hourly, ⌘R, 404).
+    WithFolderList,
+}
+
+impl PassKind {
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::WithFolderList, _) | (_, Self::WithFolderList) => Self::WithFolderList,
+            (Self::AllSynced, _) | (_, Self::AllSynced) => Self::AllSynced,
+            (Self::InboxOnly, Self::InboxOnly) => Self::InboxOnly,
+            (Self::SlowTier, Self::SlowTier) => Self::SlowTier,
+            (Self::Folder(a), Self::Folder(b)) if a == b => Self::Folder(a),
+            _ => Self::AllSynced,
+        }
+    }
+}
+
+fn merge_sync_reason(a: state::SyncReason, b: state::SyncReason) -> state::SyncReason {
+    use state::SyncReason as R;
+    match (a, b) {
+        (R::Initial, _) | (_, R::Initial) => R::Initial,
+        (R::User, _) | (_, R::User) => R::User,
+        (R::Backfill, _) | (_, R::Backfill) => R::Backfill,
+        (R::Background, R::Background) => R::Background,
+    }
+}
+
+/// Per-account coordination handle owned by [`ActivityHub`].
+pub(crate) struct AccountControl {
+    pub kick: tokio::sync::Notify,
+    pending: Mutex<Option<(PassKind, state::SyncReason)>>,
+    stop_push_tx: tokio::sync::watch::Sender<u64>,
+    /// Held while a sync pass or backfill network call runs for this account (serialises Graph
+    /// sync + backfill to stay well inside Graph's 4-concurrent cap).
+    pub sync_gate: Arc<tokio::sync::Mutex<()>>,
+    tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+}
+
+impl AccountControl {
+    pub(crate) fn new() -> Arc<Self> {
+        let (stop_push_tx, _) = tokio::sync::watch::channel(0u64);
+        Arc::new(Self {
+            kick: tokio::sync::Notify::new(),
+            pending: Mutex::new(None),
+            stop_push_tx,
+            sync_gate: Arc::new(tokio::sync::Mutex::new(())),
+            tasks: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub(crate) fn request(&self, kind: PassKind, reason: state::SyncReason, stop_push: bool) {
+        {
+            let mut g = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            *g = Some(match g.take() {
+                Some((prev_k, prev_r)) => (prev_k.merge(kind), merge_sync_reason(prev_r, reason)),
+                None => (kind, reason),
+            });
+        }
+        if stop_push {
+            self.stop_push();
+        }
+        self.kick.notify_one();
+    }
+
+    pub(crate) fn stop_push(&self) {
+        self.stop_push_tx.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    pub(crate) fn take_pending(&self) -> Option<(PassKind, state::SyncReason)> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    pub(crate) fn subscribe_stop_push(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.stop_push_tx.subscribe()
+    }
+
+    pub(crate) fn add_task(&self, handle: tokio::task::AbortHandle) {
+        if let Ok(mut g) = self.tasks.lock() {
+            g.push(handle);
+        }
+    }
+
+    pub(crate) fn abort_all(&self) {
+        self.stop_push();
+        if let Ok(mut g) = self.tasks.lock() {
+            for h in g.drain(..) {
+                h.abort();
+            }
+        }
+    }
+}
+
+/// Shared activity, focus, power, reachability, and per-account kick coordinator.
+pub(crate) struct ActivityHub {
+    tracker: Mutex<ActivityTracker>,
+    probe: Arc<dyn PowerProbe>,
+    tx: tokio::sync::watch::Sender<Activity>,
+    focus_kick_at: Mutex<Option<tokio::time::Instant>>,
+    loops: Mutex<HashMap<AccountId, Arc<AccountControl>>>,
+    os_online: Arc<AtomicBool>,
+    online_tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl ActivityHub {
+    pub(crate) fn new(probe: Arc<dyn PowerProbe>, os_online: Arc<AtomicBool>, initial_focused: bool) -> Arc<Self> {
+        let initial_power = probe.snapshot();
+        let tracker = ActivityTracker::new(initial_focused, initial_power);
+        let initial_activity = tracker.current();
+        let (tx, _) = tokio::sync::watch::channel(initial_activity);
+        let (online_tx, _) = tokio::sync::watch::channel(os_online.load(Ordering::Acquire));
+        Arc::new(Self {
+            tracker: Mutex::new(tracker),
+            probe,
+            tx,
+            focus_kick_at: Mutex::new(None),
+            loops: Mutex::new(HashMap::new()),
+            os_online,
+            online_tx,
+        })
+    }
+
+    pub(crate) fn current(&self) -> Activity {
+        *self.tx.borrow()
+    }
+
+    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<Activity> {
+        self.tx.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_activity_for_test(&self, act: Activity) {
+        self.tx.send_if_modified(|cur| {
+            if *cur != act {
+                *cur = act;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    pub(crate) fn register_loop(&self, id: AccountId, ctrl: Arc<AccountControl>) {
+        let old = self.loops.lock().ok().and_then(|mut m| m.insert(id, ctrl));
+        if let Some(prev) = old {
+            prev.abort_all();
+        }
+    }
+
+    pub(crate) fn remove_loop(&self, id: &AccountId) {
+        let old = self.loops.lock().ok().and_then(|mut m| m.remove(id));
+        if let Some(prev) = old {
+            prev.abort_all();
+        }
+    }
+
+    pub(crate) fn get_loop(&self, id: &AccountId) -> Option<Arc<AccountControl>> {
+        self.loops.lock().ok().and_then(|m| m.get(id).cloned())
+    }
+
+    fn all_loops(&self) -> Vec<Arc<AccountControl>> {
+        self.loops.lock().map(|m| m.values().cloned().collect()).unwrap_or_default()
+    }
+
+    pub(crate) fn is_os_online(&self) -> bool {
+        self.os_online.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_os_online(&self, online: bool) {
+        self.os_online.store(online, Ordering::Release);
+        self.online_tx.send_if_modified(|cur| {
+            if *cur != online {
+                *cur = online;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    pub(crate) fn refresh_power(&self) {
+        let snap = self.probe.snapshot();
+        let next = self.tracker.lock().unwrap_or_else(|e| e.into_inner()).set_power_snapshot(snap);
+        self.tx.send_if_modified(|cur| {
+            if *cur != next {
+                *cur = next;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    pub(crate) fn set_focus(&self, focused: bool) {
+        let snap = self.probe.snapshot();
+        let next = self.tracker.lock().unwrap_or_else(|e| e.into_inner()).set_focus(focused, snap);
+        self.tx.send_if_modified(|cur| {
+            if *cur != next {
+                *cur = next;
+                true
+            } else {
+                false
+            }
+        });
+        if focused && next != Activity::Asleep {
+            let now = tokio::time::Instant::now();
+            let should_kick = {
+                let mut last = self.focus_kick_at.lock().unwrap_or_else(|e| e.into_inner());
+                if last.is_none_or(|t| now.saturating_duration_since(t) >= FOCUS_KICK_DEBOUNCE) {
+                    *last = Some(now);
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_kick {
+                self.kick_all(PassKind::InboxOnly, state::SyncReason::Background, false);
+            }
+        }
+    }
+
+    pub(crate) fn power(self: &Arc<Self>, ev: rune::PowerEvent, spawner: &tokio::runtime::Handle) {
+        let snap = self.probe.snapshot();
+        let (next, wake_kick) = self.tracker.lock().unwrap_or_else(|e| e.into_inner()).apply_power_event(ev, snap);
+        self.tx.send_if_modified(|cur| {
+            if *cur != next {
+                *cur = next;
+                true
+            } else {
+                false
+            }
+        });
+        if matches!(ev, rune::PowerEvent::WillSleep) {
+            self.stop_all_push();
+        } else if wake_kick {
+            // Mark every pre-sleep push channel stale immediately.
+            self.stop_all_push();
+            if self.is_os_online() {
+                self.kick_all_push();
+            } else {
+                let hub = self.clone();
+                let mut online_rx = self.online_tx.subscribe();
+                spawner.spawn(async move {
+                    let _ = tokio::time::timeout(WAKE_ONLINE_WAIT, online_rx.wait_for(|&on| on)).await;
+                    hub.kick_all_push();
+                });
+            }
+        }
+    }
+
+    /// Processes a reachability [`PathEvent`]. Returns `true` if `PathChanged` triggered a push
+    /// reconnect kick.
+    pub(crate) fn handle_path_event(&self, ev: PathEvent) -> bool {
+        match ev {
+            PathEvent::PathChanged => {
+                self.set_os_online(true);
+                self.kick_all_push();
+                true
+            }
+            PathEvent::Status(status) => {
+                self.set_os_online(status.is_online());
+                false
+            }
+        }
+    }
+
+    pub(crate) fn stop_all_push(&self) {
+        for ctrl in self.all_loops() {
+            ctrl.stop_push();
+        }
+    }
+
+    pub(crate) fn kick_all_push(&self) {
+        self.kick_all(PassKind::InboxOnly, state::SyncReason::Background, true);
+    }
+
+    pub(crate) fn kick_all(&self, kind: PassKind, reason: state::SyncReason, stop_push: bool) {
+        for ctrl in self.all_loops() {
+            ctrl.request(kind.clone(), reason, stop_push);
+        }
+    }
+}
+
+/// Long-lived provider held by one account loop.
+pub(crate) enum AccountProvider {
+    Generic(Arc<dyn pm_sync::Provider>),
+    Imap(Arc<pm_sync::imap::ImapProvider>),
+}
+
+impl AccountProvider {
+    pub(crate) fn as_provider(&self) -> Arc<dyn pm_sync::Provider> {
+        match self {
+            Self::Generic(p) => p.clone(),
+            Self::Imap(p) => p.clone(),
+        }
+    }
+
+    pub(crate) fn as_imap(&self) -> Option<&Arc<pm_sync::imap::ImapProvider>> {
+        match self {
+            Self::Imap(p) => Some(p),
+            Self::Generic(_) => None,
+        }
+    }
+}
+
+/// Abstracts UI updates from the account loop so production calls `AppHandle::update` and tests
+/// can count empty-delta updates and inspect fresh notifications without a Rune window.
+pub(crate) trait SyncUiSink: Send + Sync {
+    fn start_sync(&self, id: &AccountId, reason: state::SyncReason);
+    fn finish_sync(
+        &self,
+        account: &Account,
+        reason: state::SyncReason,
+        changed: bool,
+        fresh_inbox: Vec<pm_core::MessageMeta>,
+        ruled: usize,
+    );
+    fn record_sync_error(&self, account: &Account, err: &pm_sync::Error, retry_secs: Option<u64>);
+    fn backfill_reloaded(&self);
+    fn backfill_finished(&self, id: &AccountId, reason: state::SyncReason);
+}
+
+struct ProdUiSink {
+    ctx: Arc<Ctx>,
+}
+
+impl SyncUiSink for ProdUiSink {
+    fn start_sync(&self, id: &AccountId, reason: state::SyncReason) {
+        if reason != state::SyncReason::Background {
+            let id = id.clone();
+            self.ctx.handle.update(move |s, _| s.start_sync(&id, reason));
+        }
+    }
+
+    fn finish_sync(
+        &self,
+        account: &Account,
+        reason: state::SyncReason,
+        changed: bool,
+        fresh_inbox: Vec<pm_core::MessageMeta>,
+        ruled: usize,
+    ) {
+        if ruled > 0 {
+            kick_ops();
+        }
+        let notify_email = account.email.clone();
+        let done_id = account.id.clone();
+        let c_heal = self.ctx.clone();
+        self.ctx.handle.update(move |s, tx| {
+            s.finish_sync(&done_id, reason);
+            if reason == state::SyncReason::User {
+                s.finish_check_all_account(&done_id);
+            }
+            if s.record_sync_success(&done_id) {
+                c_heal.activity.set_os_online(true);
+                let c_spawn = c_heal.clone();
+                c_heal.rt.spawn(async move { flush_on_reconnect(&c_spawn).await });
+            }
+            if changed && s.reload_arrivals() {
+                tx.animated();
+                tx.scroll_to("list-scroll", 0.0, 0.0);
+            }
+            if !fresh_inbox.is_empty() {
+                let own: Vec<String> = s.accounts.iter().map(|a| a.email.clone()).collect();
+                let now_mins = crate::macos::notify::current_local_mins();
+                for msg in &fresh_inbox {
+                    if let Some(decision) = crate::macos::notify::should_notify(
+                        &s.macos.notify,
+                        msg,
+                        &notify_email,
+                        &own,
+                        &s.macos.muted_threads,
+                        &s.macos.blocked_senders,
+                        now_mins,
+                    ) {
+                        crate::macos::notify::post_mail(&s.macos.notify, msg, &notify_email, decision.play_sound);
+                    }
+                }
+            }
+        });
+        if reason == state::SyncReason::User {
+            settings_opened(crate::settings::Section::Accounts);
+        }
+    }
+
+    fn record_sync_error(&self, account: &Account, err: &pm_sync::Error, retry_secs: Option<u64>) {
+        let acct = account.clone();
+        let err_clone = pm_sync::Error::Other(err.to_string());
+        // Preserve full structured error kind by cloning via Error classification when possible.
+        let _ = err_clone;
+        let msg = err.classify();
+        let err_for_ui = recreate_error_for_ui(err, msg);
+        self.ctx.handle.update(move |s, _| s.record_sync_error_with_retry(&acct, &err_for_ui, retry_secs));
+    }
+
+    fn backfill_reloaded(&self) {
+        self.ctx.handle.update(|s, _| s.reload_from_store());
+    }
+
+    fn backfill_finished(&self, id: &AccountId, reason: state::SyncReason) {
+        let id = id.clone();
+        self.ctx.handle.update(move |s, _| s.finish_sync(&id, reason));
+    }
+}
+
+fn recreate_error_for_ui(orig: &pm_sync::Error, kind: pm_sync::ErrorKind) -> pm_sync::Error {
+    match kind {
+        pm_sync::ErrorKind::Timeout(what) => pm_sync::Error::Timeout(what),
+        pm_sync::ErrorKind::Auth { detail, .. } => pm_sync::Error::Login(detail),
+        pm_sync::ErrorKind::RateLimited { provider, host, retry_after_secs, detail } => {
+            pm_sync::Error::RateLimited { provider, host, retry_after_secs, detail }
+        }
+        pm_sync::ErrorKind::TlsCertChanged { host, port, presented_sha256, pinned_sha256, self_signed, detail } => {
+            pm_sync::Error::TlsCertChanged { host, port, presented_sha256, pinned_sha256, self_signed, detail }
+        }
+        pm_sync::ErrorKind::DiskSpace { available_bytes, total_bytes, percent_used } => {
+            pm_sync::Error::DiskFull { available_bytes, total_bytes, percent_used }
+        }
+        pm_sync::ErrorKind::SendFailed { response, .. } => pm_sync::Error::Smtp(response),
+        pm_sync::ErrorKind::Network | pm_sync::ErrorKind::Other(_) => pm_sync::Error::Other(orig.to_string()),
+    }
+}
+
+/// Dependencies for [`run_account_loop`], injectable in mocked tests.
+#[derive(Clone)]
+pub(crate) struct AccountLoopEnv {
+    pub open_store: Arc<dyn Fn() -> Option<Store> + Send + Sync>,
+    pub provider_factory: Arc<dyn Fn() -> pm_sync::Result<AccountProvider> + Send + Sync>,
+    pub hub: Arc<ActivityHub>,
+    pub ui: Arc<dyn SyncUiSink>,
+    pub backfill_paused: Arc<AtomicBool>,
+    pub backfill_resume: Arc<tokio::sync::Notify>,
+    pub run_initial_pass: bool,
+    pub spawn_backfill: bool,
+    pub now_unix: Arc<dyn Fn() -> i64 + Send + Sync>,
+}
 
 /// Cancellation handle for one active browser sign-in task (loopback wait or token exchange).
 struct OAuthTask {
@@ -72,6 +538,8 @@ pub struct Ctx {
     pub handle: AppHandle<AppState>,
     pub cloud: Client,
     pub secrets: Arc<dyn SecretStore>,
+    /// Shared HTTP/2 client reused across providers for warm connection pooling.
+    pub http: reqwest::Client,
     pub data_dir: PathBuf,
     pub store_key: Mutex<Option<StoreKey>>,
     /// Wakes the outbox when a draft is queued.
@@ -82,14 +550,18 @@ pub struct Ctx {
     pub snoozes: tokio::sync::Notify,
     /// Asks the vault sync loop for a (debounced) sync.
     pub vault_kick: tokio::sync::Notify,
+    /// True while Settings -> Devices is open or a device approval/unlock is active (W2.4).
+    pub pairing_watch_active: AtomicBool,
+    /// Wakes the pairing watcher when `pairing_watch_active` changes.
+    pub pairing_watch_notify: tokio::sync::Notify,
     /// The vault key and pairing state, once known.
     pub live: crate::sync::Shared,
-    /// Abort handles for each account's sync/IDLE and backfill tasks (cancelled on remove).
-    pub account_tasks: Mutex<HashMap<AccountId, Vec<tokio::task::AbortHandle>>>,
+    /// Shared activity state, power/focus/wake coordination, and per-account loop controls.
+    pub(crate) activity: Arc<ActivityHub>,
     /// When true, background backfill workers pause between batches until resumed.
-    pub backfill_paused: AtomicBool,
+    pub backfill_paused: Arc<AtomicBool>,
     /// Wakes paused backfill workers when resumed.
-    pub backfill_resume: tokio::sync::Notify,
+    pub backfill_resume: Arc<tokio::sync::Notify>,
     /// Active Microsoft add-account browser OAuth attempt.
     add_microsoft_oauth: OAuthSlot,
     /// Active Microsoft re-authentication browser OAuth attempt.
@@ -163,27 +635,33 @@ pub fn start(handle: AppHandle<AppState>) {
     let Ok(rt) = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().thread_name("penmail-worker").build() else {
         return;
     };
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(60)).build().unwrap_or_else(|_| reqwest::Client::new());
+    let os_online = Arc::new(AtomicBool::new(true));
+    let activity = ActivityHub::new(Arc::new(SystemPowerProbe), os_online.clone(), true);
     let ctx = Arc::new(Ctx {
         rt,
         handle,
         cloud,
         secrets,
+        http,
         data_dir: data_dir(flavor),
         store_key: Mutex::new(None),
         outbox: tokio::sync::Notify::new(),
         ops: tokio::sync::Notify::new(),
         snoozes: tokio::sync::Notify::new(),
         vault_kick: tokio::sync::Notify::new(),
+        pairing_watch_active: AtomicBool::new(false),
+        pairing_watch_notify: tokio::sync::Notify::new(),
         live: Default::default(),
-        account_tasks: Mutex::new(HashMap::new()),
-        backfill_paused: AtomicBool::new(false),
-        backfill_resume: tokio::sync::Notify::new(),
+        activity,
+        backfill_paused: Arc::new(AtomicBool::new(false)),
+        backfill_resume: Arc::new(tokio::sync::Notify::new()),
         add_microsoft_oauth: OAuthSlot::default(),
         reauth_microsoft_oauth: OAuthSlot::default(),
         add_google_oauth: OAuthSlot::default(),
         reauth_google_oauth: OAuthSlot::default(),
         sign_in_oauth: OAuthSlot::default(),
-        os_online: Arc::new(AtomicBool::new(true)),
+        os_online,
         send_retry_attempts: Mutex::new(HashMap::new()),
     });
     if CTX.set(ctx.clone()).is_err() {
@@ -213,7 +691,45 @@ pub fn start(handle: AppHandle<AppState>) {
     let c = ctx.clone();
     ctx.rt.spawn(async move { reachability_monitor(c).await });
     let c = ctx.clone();
+    ctx.rt.spawn(async move { power_monitor(c).await });
+    let c = ctx.clone();
     ctx.rt.spawn(async move { disk_monitor(c).await });
+}
+
+/// Pushes main-window focus changes into the worker's [`Activity`] state. Focus gain kicks all
+/// accounts (inbox only), debounced to once per 5 s.
+pub fn set_focus(focused: bool) {
+    if let Some(c) = ctx() {
+        c.activity.set_focus(focused);
+    }
+}
+
+/// Pushes OS sleep/wake/lock/session transitions from Rune's `App::on_power` into the worker.
+pub fn power(ev: rune::PowerEvent) {
+    if let Some(c) = ctx() {
+        c.activity.power(ev, c.rt.handle());
+    }
+}
+
+/// Controls whether the fast 10 s device-pairing watcher is active (Settings -> Devices open or
+/// an approval/unlock in progress).
+pub fn set_pairing_watch_active(active: bool) {
+    let Some(c) = ctx() else { return };
+    if c.pairing_watch_active.swap(active, Ordering::AcqRel) != active {
+        c.pairing_watch_notify.notify_one();
+    }
+}
+
+/// Re-reads battery and Low Power Mode state on OS notifications and every 5 minutes.
+async fn power_monitor(ctx: Arc<Ctx>) {
+    let hub = ctx.activity.clone();
+    let _observer = PowerStateObserver::start(move || hub.refresh_power());
+    let mut tick = tokio::time::interval(POWER_POLL_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        ctx.activity.refresh_power();
+    }
 }
 
 pub fn kick_snoozes() {
@@ -291,7 +807,8 @@ async fn op_runner(ctx: Arc<Ctx>) {
             }
             let mut results: Vec<Result<pm_sync::Applied, pm_sync::Error>> = Vec::with_capacity(mine.len());
             let mut synced_targets: Vec<Account> = Vec::new();
-            match pm_sync::provider_for(account, &ctx.secrets) {
+            let mut touched_folders: Vec<MailboxId> = Vec::new();
+            match pm_sync::provider_for_with_client(account, &ctx.secrets, Some(ctx.http.clone())) {
                 Ok(p) => {
                     let has_cross = mine.iter().any(|o| matches!(o.action, pm_core::MailAction::CopyThenArchive { .. }));
                     if !has_cross {
@@ -318,7 +835,8 @@ async fn op_runner(ctx: Arc<Ctx>) {
                                     .await
                                     .ok()
                                     .flatten();
-                                    let target_provider = match pm_sync::provider_for(dst, &ctx.secrets) {
+                                    let target_provider = match pm_sync::provider_for_with_client(dst, &ctx.secrets, Some(ctx.http.clone()))
+                                    {
                                         Ok(tp) => tp,
                                         Err(e) => {
                                             let err = e.to_string();
@@ -355,11 +873,29 @@ async fn op_runner(ctx: Arc<Ctx>) {
                             }
                         }
                     }
+                    for (op, res) in mine.iter().zip(results.iter()) {
+                        if let Ok(pm_sync::Applied::Done(Some(remote))) = res {
+                            let dest = MailboxId::for_remote(&account.id, remote);
+                            if !touched_folders.contains(&dest) {
+                                touched_folders.push(dest);
+                            }
+                        } else if matches!(
+                            op.action,
+                            pm_core::MailAction::MoveTo { .. }
+                                | pm_core::MailAction::MoveToRole { .. }
+                                | pm_core::MailAction::Expunge
+                                | pm_core::MailAction::Restore { .. }
+                        ) && res.is_ok()
+                            && !touched_folders.contains(&op.mailbox)
+                        {
+                            touched_folders.push(op.mailbox.clone());
+                        }
+                    }
                 }
                 Err(e) => results = mine.iter().map(|_| Err(pm_sync::Error::Other(e.to_string()))).collect(),
             }
             for dst in synced_targets {
-                spawn_sync_once(&ctx, dst, state::SyncReason::Background);
+                kick_or_sync_once(&ctx, dst, PassKind::AllSynced, state::SyncReason::Background, false);
             }
             let c = ctx.clone();
             let recorded =
@@ -370,7 +906,14 @@ async fn op_runner(ctx: Arc<Ctx>) {
                     .unwrap_or_default();
             if recorded.iter().any(|o| o.result.is_err() && !o.retrying || o.result == Ok(pm_sync::Applied::Gone)) {
                 // The server disagreed: show what it has.
-                spawn_sync_once(&ctx, account.clone(), state::SyncReason::Background);
+                kick_or_sync_once(&ctx, account.clone(), PassKind::AllSynced, state::SyncReason::Background, false);
+            } else {
+                // Local move/archive/delete: delta only the affected folder(s), not the inbox.
+                for folder_id in touched_folders {
+                    if let Some(ctrl) = ctx.activity.get_loop(&account.id) {
+                        ctrl.request(PassKind::Folder(folder_id), state::SyncReason::Background, false);
+                    }
+                }
             }
             outcomes.extend(recorded);
         }
@@ -1120,6 +1663,7 @@ pub fn settings_opened(section: crate::settings::Section) {
         S::Rules => crate::rules::refresh(true, false),
         S::Account => crate::rules::refresh(false, false),
         S::Devices => {
+            set_pairing_watch_active(true);
             let c = ctx.clone();
             ctx.rt.spawn(async move {
                 let res = c.cloud.devices().await;
@@ -1224,13 +1768,7 @@ pub fn remove_device(device: pm_cloud::Device) {
 /// kicks vault sync so other Macs learn of the removal.
 pub fn remove_account(id: AccountId, revoke_google: bool) {
     let Some(ctx) = ctx() else { return };
-    if let Ok(mut map) = ctx.account_tasks.lock()
-        && let Some(handles) = map.remove(&id)
-    {
-        for h in handles {
-            h.abort();
-        }
-    }
+    ctx.activity.remove_loop(&id);
     let c = ctx.clone();
     ctx.rt.spawn(async move {
         let c_read = c.clone();
@@ -1376,18 +1914,17 @@ pub fn delete_identity(account: AccountId, email: String) {
 /// Triggers a one-shot user-initiated sync for one account (Settings -> Account detail "Sync now").
 pub fn sync_account_now(id: AccountId) {
     let Some(ctx) = ctx() else { return };
+    if let Some(ctrl) = ctx.activity.get_loop(&id) {
+        ctrl.request(PassKind::WithFolderList, state::SyncReason::User, true);
+        return;
+    }
     let c = ctx.clone();
     ctx.rt.spawn(async move {
         let c2 = c.clone();
         let id2 = id.clone();
         let acct = tokio::task::spawn_blocking(move || open_store(&c2).and_then(|s| s.account(&id2).ok())).await.ok().flatten();
         if let Some(account) = acct {
-            if let Err(e) = sync_once(&c, &account, state::SyncReason::User).await {
-                let acct = account.clone();
-                c.handle.update(move |s, _| s.record_sync_error(&acct, &e));
-            } else {
-                settings_opened(crate::settings::Section::Accounts);
-            }
+            run_one_shot_sync(&c, &account, PassKind::WithFolderList, state::SyncReason::User).await;
         } else {
             c.handle.update(move |s, _| s.finish_sync(&id, state::SyncReason::User));
         }
@@ -1397,25 +1934,7 @@ pub fn sync_account_now(id: AccountId) {
 /// Triggers a one-shot user-initiated sync across every connected mailbox (Settings -> Accounts "Sync all").
 #[allow(dead_code)]
 pub fn sync_all_accounts() {
-    let Some(ctx) = ctx() else { return };
-    let c = ctx.clone();
-    ctx.rt.spawn(async move {
-        let c2 = c.clone();
-        let accounts = tokio::task::spawn_blocking(move || open_store(&c2).and_then(|s| s.accounts().ok()).unwrap_or_default())
-            .await
-            .unwrap_or_default();
-        for account in accounts {
-            let c3 = c.clone();
-            c.rt.spawn(async move {
-                if let Err(e) = sync_once(&c3, &account, state::SyncReason::User).await {
-                    let acct = account.clone();
-                    c3.handle.update(move |s, _| s.record_sync_error(&acct, &e));
-                } else {
-                    settings_opened(crate::settings::Section::Accounts);
-                }
-            });
-        }
-    });
+    check_all_accounts();
 }
 
 /// Compacts the local SQLite database (`WAL checkpoint + VACUUM`) and refreshes storage stats.
@@ -1524,38 +2043,12 @@ pub fn save_ai_summary_prefs(prefs: std::collections::HashMap<String, crate::ai:
 /// Triggers an immediate user-initiated sync pass for all stored accounts.
 #[allow(dead_code)]
 pub fn sync_all() {
-    let Some(ctx) = ctx() else { return };
-    let c = ctx.clone();
-    ctx.rt.spawn(async move {
-        let c2 = c.clone();
-        let accounts = tokio::task::spawn_blocking(move || open_store(&c2).and_then(|s| s.accounts().ok()).unwrap_or_default())
-            .await
-            .unwrap_or_default();
-        for a in accounts {
-            spawn_sync_once(&c, a, state::SyncReason::User);
-        }
-    });
+    check_all_accounts();
 }
 
 /// Triggers an immediate user-initiated sync pass for one account by id.
 pub fn sync_account_id(id: AccountId) {
-    let Some(ctx) = ctx() else { return };
-    let c = ctx.clone();
-    ctx.rt.spawn(async move {
-        let c2 = c.clone();
-        let id2 = id.clone();
-        let acct = tokio::task::spawn_blocking(move || {
-            open_store(&c2).and_then(|s| s.accounts().ok()).and_then(|list| list.into_iter().find(|a| a.id == id2))
-        })
-        .await
-        .ok()
-        .flatten();
-        if let Some(a) = acct {
-            spawn_sync_once(&c, a, state::SyncReason::User);
-        } else {
-            c.handle.update(move |s, _| s.finish_sync(&id, state::SyncReason::User));
-        }
-    });
+    sync_account_now(id);
 }
 
 /// Applies an app-wide native light/dark appearance override (menus, panels, windows).
@@ -2693,81 +3186,418 @@ pub fn has_credentials(c: &Ctx, a: &Account) -> bool {
     c.secrets.get(&a.credential_service(), &user, Scope::Device).ok().flatten().is_some()
 }
 
-/// Syncs an account now (with `first_reason`), then keeps an IDLE or periodic poll loop running
-/// quietly in the background (`SyncReason::Background`).
+/// Provider-neutral fresh-mail rule (§6.4):
+/// a message in an Inbox delta is fresh iff:
+/// 1. The mailbox already completed its first sync (`sync_token.is_some()` or `uid_next.is_some()`,
+///    read BEFORE `store_delta` runs);
+/// 2. Its `MessageId` (or UID for IMAP) was not already stored before this delta;
+/// 3. `date >= now - 24 h` (prevents 410/404 resyncs or old moved-in mail from flooding banners).
+pub(crate) fn detect_fresh_inbox_messages(
+    store: &Store,
+    mailbox: &Mailbox,
+    delta: &pm_sync::Delta,
+    now_unix: i64,
+) -> pm_sync::Result<Vec<pm_core::MessageMeta>> {
+    if mailbox.role != MailboxRole::Inbox || delta.messages.is_empty() {
+        return Ok(Vec::new());
+    }
+    let first_sync_done = store.sync_token(&mailbox.id)?.is_some() || store.sync_state(&mailbox.id)?.uid_next.is_some();
+    if !first_sync_done {
+        return Ok(Vec::new());
+    }
+    let cutoff = now_unix - 86_400;
+    let has_imap_uids = delta.messages.iter().any(|m| m.uid > 0);
+    let known_uids: HashSet<u32> = if has_imap_uids { store.uids(&mailbox.id)?.into_iter().collect() } else { HashSet::new() };
+    let ids: Vec<pm_core::MessageId> = delta.messages.iter().map(|m| m.id.clone()).collect();
+    let existing = store.existing_ids(&ids)?;
+    Ok(delta
+        .messages
+        .iter()
+        .filter(|m| {
+            let is_new = if m.uid > 0 { !known_uids.contains(&m.uid) } else { !existing.contains(&m.id) };
+            is_new && m.date >= cutoff
+        })
+        .cloned()
+        .collect())
+}
+
+#[derive(Default)]
+pub(crate) struct AccountLoopState {
+    pub cached_mailboxes: Vec<Mailbox>,
+    pub mem_tokens: HashMap<MailboxId, String>,
+    pub persisted_tokens: HashMap<MailboxId, Option<String>>,
+    pub last_token_persist: HashMap<MailboxId, tokio::time::Instant>,
+    pub known_inbox_uid_next: Option<u32>,
+    pub had_error: bool,
+    pub backpressure_mult: u32,
+}
+
+impl AccountLoopState {
+    fn new() -> Self {
+        Self { backpressure_mult: 1, ..Self::default() }
+    }
+
+    async fn prime_from_store(&mut self, account: &Account, env: &AccountLoopEnv) {
+        let open = env.open_store.clone();
+        let aid = account.id.clone();
+        let loaded = tokio::task::spawn_blocking(move || {
+            let store = open()?;
+            let boxes = store.mailboxes(&aid).ok()?;
+            let synced: Vec<Mailbox> = boxes.into_iter().filter(|m| synced_role(m.role)).collect();
+            let mut tokens = HashMap::new();
+            let mut inbox_uid_next = None;
+            for m in &synced {
+                let tok = store.sync_token(&m.id).ok().flatten();
+                tokens.insert(m.id.clone(), tok);
+                if m.role == MailboxRole::Inbox {
+                    inbox_uid_next = store.sync_state(&m.id).ok().and_then(|st| st.uid_next);
+                }
+            }
+            Some((synced, tokens, inbox_uid_next))
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some((synced, tokens, inbox_uid_next)) = loaded {
+            let now = tokio::time::Instant::now();
+            self.cached_mailboxes = synced;
+            for (id, tok) in tokens {
+                if let Some(ref t) = tok {
+                    self.mem_tokens.insert(id.clone(), t.clone());
+                    self.last_token_persist.insert(id.clone(), now);
+                }
+                self.persisted_tokens.insert(id, tok);
+            }
+            self.known_inbox_uid_next = inbox_uid_next;
+        }
+    }
+}
+
+async fn sleep_opt(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(t) => tokio::time::sleep_until(t).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+fn next_deadline(
+    provider: ProviderKind,
+    has_push: bool,
+    act: Activity,
+    scope: SyncScope,
+    backpressure_mult: u32,
+    base_from: tokio::time::Instant,
+) -> Option<tokio::time::Instant> {
+    let mut d = interval(provider, has_push, act, scope)?;
+    if scope == SyncScope::InboxOnly && backpressure_mult > 1 {
+        d = d.saturating_mul(backpressure_mult).min(MAX_BACKPRESSURE_INTERVAL);
+    }
+    Some(base_from + jittered(d))
+}
+
+fn build_account_provider(c: &Ctx, account: &Account) -> pm_sync::Result<AccountProvider> {
+    if account.provider == ProviderKind::Imap {
+        let p = imap_provider(c, account).ok_or(pm_sync::Error::NoCredentials)?;
+        Ok(AccountProvider::Imap(Arc::new(p)))
+    } else {
+        let p = pm_sync::provider_for_with_client(account, &c.secrets, Some(c.http.clone()))?;
+        Ok(AccountProvider::Generic(Arc::from(p)))
+    }
+}
+
+fn prod_loop_env(c: &Arc<Ctx>, account: &Account) -> AccountLoopEnv {
+    let c_store = c.clone();
+    let c_prov = c.clone();
+    let acct_prov = account.clone();
+    AccountLoopEnv {
+        open_store: Arc::new(move || open_store(&c_store)),
+        provider_factory: Arc::new(move || build_account_provider(&c_prov, &acct_prov)),
+        hub: c.activity.clone(),
+        ui: Arc::new(ProdUiSink { ctx: c.clone() }),
+        backfill_paused: c.backfill_paused.clone(),
+        backfill_resume: c.backfill_resume.clone(),
+        run_initial_pass: true,
+        spawn_backfill: true,
+        now_unix: Arc::new(crate::compose::now),
+    }
+}
+
+/// Syncs an account now (with `first_reason`), then keeps one serial activity-tiered sync/IDLE
+/// loop running quietly in the background (`SyncReason::Background`).
 pub fn spawn_account(ctx: &Arc<Ctx>, account: Account, first_reason: state::SyncReason) {
     let acct_id = account.id.clone();
-    let c = ctx.clone();
+    let ctrl = AccountControl::new();
+    let env = prod_loop_env(ctx, &account);
+    let ctrl_loop = ctrl.clone();
     let jh = ctx.rt.spawn(async move {
-        let mut backoff = Duration::from_secs(5);
-        let mut backfilled = false;
-        let mut pass_reason = first_reason;
-        loop {
-            match sync_once(&c, &account, pass_reason).await {
+        run_account_loop(account, first_reason, env, ctrl_loop).await;
+    });
+    ctrl.add_task(jh.abort_handle());
+    ctx.activity.register_loop(acct_id, ctrl);
+}
+
+/// Serial per-account loop: one long-lived provider (rebuilt only after an `Auth` error),
+/// activity-tiered timers, focus/wake/path/⌘R kicks, IMAP IDLE with `stop_push` + `UIDNEXT` race
+/// check, and backfill that yields on `sync_gate`.
+pub(crate) async fn run_account_loop(account: Account, first_reason: state::SyncReason, env: AccountLoopEnv, ctrl: Arc<AccountControl>) {
+    let mut backoff = Duration::from_secs(5);
+    let mut backfilled = false;
+    let mut loop_state = AccountLoopState::new();
+    loop_state.prime_from_store(&account, &env).await;
+
+    let mut provider: Option<AccountProvider> = None;
+    let has_push = account.provider == ProviderKind::Imap;
+    let mut activity_rx = env.hub.subscribe();
+    let mut stop_rx = ctrl.subscribe_stop_push();
+
+    let now = tokio::time::Instant::now();
+    let act = *activity_rx.borrow_and_update();
+    let mut last_folders_at = now;
+    let mut next_inbox = next_deadline(account.provider, has_push, act, SyncScope::InboxOnly, loop_state.backpressure_mult, now);
+    let mut next_slow = next_deadline(account.provider, has_push, act, SyncScope::AllSynced, 1, now);
+    let mut next_folders = next_deadline(account.provider, has_push, act, SyncScope::WithFolderList, 1, now);
+
+    if env.run_initial_pass {
+        let initial_kind = if first_reason == state::SyncReason::Initial
+            || first_reason == state::SyncReason::User
+            || loop_state.cached_mailboxes.is_empty()
+        {
+            PassKind::WithFolderList
+        } else {
+            PassKind::InboxOnly
+        };
+        ctrl.request(initial_kind, first_reason, false);
+    }
+
+    loop {
+        // 1. Drain any pending pass request (initial, timer tick, kick, IDLE change, ⌘R).
+        if let Some((pass_kind, pass_reason)) = ctrl.take_pending() {
+            let built = match provider.as_ref() {
+                Some(_) => Ok(()),
+                None => match (env.provider_factory)() {
+                    Ok(p) => {
+                        provider = Some(p);
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                },
+            };
+            let pass_res = match built {
                 Ok(()) => {
-                    let was_initial = pass_reason == state::SyncReason::Initial;
-                    pass_reason = state::SyncReason::Background;
+                    let Some(p) = provider.as_ref() else { return };
+                    let p_dyn = p.as_provider();
+                    run_sync_pass(&account, p_dyn.as_ref(), pass_kind.clone(), pass_reason, &mut loop_state, &env, &ctrl.sync_gate).await
+                }
+                Err(e) => Err(e),
+            };
+
+            let now = tokio::time::Instant::now();
+            match pass_res {
+                Ok(()) => {
                     backoff = Duration::from_secs(5);
-                    if !backfilled {
+                    let act = *activity_rx.borrow_and_update();
+                    match pass_kind {
+                        PassKind::WithFolderList => {
+                            last_folders_at = now;
+                            next_folders = next_deadline(account.provider, has_push, act, SyncScope::WithFolderList, 1, now);
+                            next_slow = next_deadline(account.provider, has_push, act, SyncScope::AllSynced, 1, now);
+                            next_inbox =
+                                next_deadline(account.provider, has_push, act, SyncScope::InboxOnly, loop_state.backpressure_mult, now);
+                        }
+                        PassKind::AllSynced => {
+                            next_slow = next_deadline(account.provider, has_push, act, SyncScope::AllSynced, 1, now);
+                            next_inbox =
+                                next_deadline(account.provider, has_push, act, SyncScope::InboxOnly, loop_state.backpressure_mult, now);
+                        }
+                        PassKind::SlowTier => {
+                            next_slow = next_deadline(account.provider, has_push, act, SyncScope::AllSynced, 1, now);
+                        }
+                        PassKind::InboxOnly => {
+                            next_inbox =
+                                next_deadline(account.provider, has_push, act, SyncScope::InboxOnly, loop_state.backpressure_mult, now);
+                        }
+                        PassKind::Folder(_) => {}
+                    }
+                    if env.spawn_backfill && !backfilled {
                         backfilled = true;
-                        let (c2, a2) = (c.clone(), account.clone());
-                        let bf_id = account.id.clone();
-                        let bf_reason = if was_initial { state::SyncReason::Backfill } else { state::SyncReason::Background };
-                        let bf = c.rt.spawn(async move { backfill(&c2, &a2, bf_reason).await });
-                        if let Ok(mut map) = c.account_tasks.lock() {
-                            map.entry(bf_id).or_default().push(bf.abort_handle());
+                        if let Some(p) = provider.as_ref() {
+                            let bf_provider = p.as_provider();
+                            let bf_account = account.clone();
+                            let bf_env = env.clone();
+                            let bf_ctrl = ctrl.clone();
+                            let bf_reason = if pass_reason == state::SyncReason::Initial {
+                                state::SyncReason::Backfill
+                            } else {
+                                state::SyncReason::Background
+                            };
+                            let bf = tokio::spawn(async move {
+                                run_backfill(bf_account, bf_provider, bf_env, bf_ctrl, bf_reason).await;
+                            });
+                            ctrl.add_task(bf.abort_handle());
                         }
                     }
                 }
                 Err(e) => {
-                    if pass_reason == state::SyncReason::User {
-                        pass_reason = state::SyncReason::Background;
-                    }
+                    loop_state.had_error = true;
                     // If this mailbox was removed while syncing, exit quietly.
-                    let c2 = c.clone();
+                    let open = env.open_store.clone();
                     let check_id = account.id.clone();
-                    let exists = tokio::task::spawn_blocking(move || open_store(&c2).is_some_and(|s| s.account(&check_id).is_ok()))
-                        .await
-                        .unwrap_or(false);
+                    let exists =
+                        tokio::task::spawn_blocking(move || open().is_some_and(|s| s.account(&check_id).is_ok())).await.unwrap_or(false);
                     if !exists {
                         return;
                     }
-                    let pause = matches!(e.classify(), pm_sync::ErrorKind::Auth { .. } | pm_sync::ErrorKind::TlsCertChanged { .. });
-                    let retry_wait = match e.classify() {
+                    let kind = e.classify();
+                    let is_auth = matches!(kind, pm_sync::ErrorKind::Auth { .. });
+                    let pause = is_auth || matches!(kind, pm_sync::ErrorKind::TlsCertChanged { .. });
+                    if is_auth {
+                        // Rebuild provider only after an auth error.
+                        provider = None;
+                    }
+                    let retry_wait = match kind {
                         pm_sync::ErrorKind::RateLimited { retry_after_secs, .. } => Duration::from_secs(retry_after_secs.max(5)),
                         _ => backoff,
                     };
-                    let acct = account.clone();
-                    let wait_secs = retry_wait.as_secs();
-                    c.handle.update(move |s, _| s.record_sync_error_with_retry(&acct, &e, Some(wait_secs)));
+                    env.ui.record_sync_error(&account, &e, Some(retry_wait.as_secs()));
                     if pause {
-                        // Stop hammering the server until the user reconnects or trusts the cert.
                         return;
                     }
-                    tokio::time::sleep(retry_wait).await;
+                    tokio::select! {
+                        () = tokio::time::sleep(retry_wait) => {}
+                        () = ctrl.kick.notified() => {}
+                        _ = activity_rx.changed() => {}
+                    }
                     backoff = (backoff * 2).min(Duration::from_secs(300));
+                    if !ctrl.has_pending() && *activity_rx.borrow() != Activity::Asleep {
+                        ctrl.request(pass_kind, state::SyncReason::Background, false);
+                    }
                     continue;
                 }
             }
-            if account.provider != ProviderKind::Imap {
-                // Graph and Resend have no push without a server: poll while open.
-                tokio::time::sleep(Duration::from_secs(pm_sync::graph::POLL_SECS)).await;
+            continue;
+        }
+
+        // 2. While asleep: no timers and no push sockets; wait until awake.
+        if *activity_rx.borrow() == Activity::Asleep {
+            if activity_rx.changed().await.is_err() {
+                return;
+            }
+            let act = *activity_rx.borrow_and_update();
+            let now = tokio::time::Instant::now();
+            next_inbox = next_deadline(account.provider, has_push, act, SyncScope::InboxOnly, loop_state.backpressure_mult, now);
+            next_slow = next_deadline(account.provider, has_push, act, SyncScope::AllSynced, 1, now);
+            next_folders = if act == Activity::Asleep {
+                None
+            } else {
+                next_deadline(account.provider, has_push, act, SyncScope::WithFolderList, 1, last_folders_at)
+                    .map(|t| t.max(now + Duration::from_secs(60)))
+            };
+            continue;
+        }
+
+        // 3. IMAP push path: hold IDLE on INBOX while slow/folder timers and stop_push are wired.
+        if account.provider == ProviderKind::Imap {
+            if provider.is_none() {
+                match (env.provider_factory)() {
+                    Ok(p) => provider = Some(p),
+                    Err(e) => {
+                        env.ui.record_sync_error(&account, &e, None);
+                        return;
+                    }
+                }
+            }
+            let Some(imap) = provider.as_ref().and_then(AccountProvider::as_imap).cloned() else { return };
+            // Snapshot stop_push generation before checking pending/asleep so no wake or path
+            // change can slip in between the check and entering IDLE.
+            let _ = stop_rx.borrow_and_update();
+            if *activity_rx.borrow() == Activity::Asleep || ctrl.has_pending() {
                 continue;
             }
-            let Some(provider) = imap_provider(&c, &account) else { return };
-            match provider.idle(std::future::pending()).await {
-                // IDLE ending with a timeout is normal; reconnect without recording an error.
-                Ok(pm_sync::Change::MailboxChanged | pm_sync::Change::Timeout) | Err(pm_sync::Error::Timeout(_)) => {}
-                Ok(pm_sync::Change::Stopped) => return,
-                Err(_) => tokio::time::sleep(backoff).await,
+            let known_uid_next = loop_state.known_inbox_uid_next;
+            let mut stop_watch = stop_rx.clone();
+            let mut act_watch = activity_rx.clone();
+            let stop_fut = async move {
+                tokio::select! {
+                    _ = stop_watch.changed() => {}
+                    () = sleep_opt(next_slow) => {}
+                    () = sleep_opt(next_folders) => {}
+                    _ = async {
+                        while act_watch.changed().await.is_ok() {
+                            if *act_watch.borrow() == Activity::Asleep {
+                                return;
+                            }
+                        }
+                    } => {}
+                }
+            };
+            match imap.idle(stop_fut, known_uid_next).await {
+                Ok(pm_sync::Change::MailboxChanged | pm_sync::Change::Ring) => {
+                    ctrl.request(PassKind::InboxOnly, state::SyncReason::Background, false);
+                }
+                Ok(pm_sync::Change::Timeout) | Err(pm_sync::Error::Timeout(_)) => {}
+                Ok(pm_sync::Change::Stopped) => {
+                    let now = tokio::time::Instant::now();
+                    if next_folders.is_some_and(|t| now >= t) {
+                        ctrl.request(PassKind::WithFolderList, state::SyncReason::Background, false);
+                    } else if next_slow.is_some_and(|t| now >= t) {
+                        ctrl.request(PassKind::SlowTier, state::SyncReason::Background, false);
+                    }
+                }
+                Err(e) => {
+                    let kind = e.classify();
+                    if matches!(kind, pm_sync::ErrorKind::Auth { .. } | pm_sync::ErrorKind::TlsCertChanged { .. }) {
+                        env.ui.record_sync_error(&account, &e, None);
+                        return;
+                    }
+                    tokio::select! {
+                        () = tokio::time::sleep(backoff) => {}
+                        () = ctrl.kick.notified() => {}
+                        _ = activity_rx.changed() => {}
+                    }
+                    backoff = (backoff * 2).min(Duration::from_secs(300));
+                }
             }
+            if activity_rx.has_changed().unwrap_or(false) {
+                let act = *activity_rx.borrow_and_update();
+                let now = tokio::time::Instant::now();
+                next_slow = next_deadline(account.provider, has_push, act, SyncScope::AllSynced, 1, now);
+                next_folders = if act == Activity::Asleep {
+                    None
+                } else {
+                    next_deadline(account.provider, has_push, act, SyncScope::WithFolderList, 1, last_folders_at)
+                        .map(|t| t.max(now + Duration::from_secs(60)))
+                };
+            }
+            continue;
         }
-    });
-    if let Ok(mut map) = ctx.account_tasks.lock()
-        && let Some(old) = map.insert(acct_id, vec![jh.abort_handle()])
-    {
-        for h in old {
-            h.abort();
+
+        // 4. Polling path (Graph without doorbell, Resend): select over tier timers, kick, activity.
+        tokio::select! {
+            () = ctrl.kick.notified() => {}
+            () = sleep_opt(next_inbox) => {
+                ctrl.request(PassKind::InboxOnly, state::SyncReason::Background, false);
+            }
+            () = sleep_opt(next_slow) => {
+                ctrl.request(PassKind::SlowTier, state::SyncReason::Background, false);
+            }
+            () = sleep_opt(next_folders) => {
+                ctrl.request(PassKind::WithFolderList, state::SyncReason::Background, false);
+            }
+            res = activity_rx.changed() => {
+                if res.is_err() {
+                    return;
+                }
+                let act = *activity_rx.borrow_and_update();
+                let now = tokio::time::Instant::now();
+                next_inbox = next_deadline(account.provider, has_push, act, SyncScope::InboxOnly, loop_state.backpressure_mult, now);
+                next_slow = next_deadline(account.provider, has_push, act, SyncScope::AllSynced, 1, now);
+                next_folders = if act == Activity::Asleep {
+                    None
+                } else {
+                    next_deadline(account.provider, has_push, act, SyncScope::WithFolderList, 1, last_folders_at)
+                        .map(|t| t.max(now + Duration::from_secs(60)))
+                };
+            }
         }
     }
 }
@@ -2785,94 +3615,323 @@ fn synced_role(r: MailboxRole) -> bool {
     matches!(r, MailboxRole::Inbox | MailboxRole::Sent | MailboxRole::Drafts | MailboxRole::Archive | MailboxRole::Trash)
 }
 
-/// One incremental pass: the folder list, then every synced folder's delta in one connection
-/// (CONDSTORE/QRESYNC where the server has them, else UIDs).
-async fn sync_once(c: &Arc<Ctx>, account: &Account, reason: state::SyncReason) -> Result<(), pm_sync::Error> {
-    let id = account.id.clone();
-    c.handle.update(move |s, _| s.start_sync(&id, reason));
-    let provider = pm_sync::provider_for(account, &c.secrets)?;
-    // Network first (async), then write in a blocking section with this thread's connection.
+async fn refresh_folders(
+    account: &Account,
+    provider: &dyn pm_sync::Provider,
+    loop_state: &mut AccountLoopState,
+    env: &AccountLoopEnv,
+) -> pm_sync::Result<bool> {
     let boxes = provider.list_mailboxes().await?;
-    let wanted: Vec<_> = boxes.iter().filter(|m| synced_role(m.role)).cloned().collect();
-    let (c2, b2, a2) = (c.clone(), boxes.clone(), account.clone());
-    let reqs = tokio::task::spawn_blocking(move || -> Result<Vec<pm_sync::DeltaRequest>, pm_sync::Error> {
-        let store = open_store(&c2).ok_or_else(|| pm_sync::Error::Other("couldn't open the local store".into()))?;
+    let wanted: Vec<Mailbox> = boxes.iter().filter(|m| synced_role(m.role)).cloned().collect();
+    let prev_ids: HashSet<&MailboxId> = loop_state.cached_mailboxes.iter().map(|m| &m.id).collect();
+    let next_ids: HashSet<&MailboxId> = wanted.iter().map(|m| &m.id).collect();
+    let folders_changed = prev_ids != next_ids;
+
+    let open = env.open_store.clone();
+    let b2 = boxes.clone();
+    let aid = account.id.clone();
+    let persisted = tokio::task::spawn_blocking(move || -> pm_sync::Result<HashMap<MailboxId, Option<String>>> {
+        let store = open().ok_or_else(|| pm_sync::Error::Other("couldn't open the local store".into()))?;
         for m in &b2 {
             store.upsert_mailbox(m)?;
         }
         let ids: Vec<_> = b2.iter().map(|m| m.id.clone()).collect();
-        store.retain_mailboxes(&a2.id, &ids)?;
-        b2.iter().filter(|m| synced_role(m.role)).map(|m| pm_sync::delta_request(&store, m)).collect()
+        store.retain_mailboxes(&aid, &ids)?;
+        let mut map = HashMap::new();
+        for m in b2.iter().filter(|m| synced_role(m.role)) {
+            map.insert(m.id.clone(), store.sync_token(&m.id)?);
+        }
+        Ok(map)
     })
     .await
     .map_err(|e| pm_sync::Error::Other(e.to_string()))??;
-    let deltas = provider.sync_deltas(&reqs, SYNC_LIMIT).await?;
-    let c2 = c.clone();
-    let a2 = account.clone();
-    let (ruled, fresh_inbox) = tokio::task::spawn_blocking(move || -> Result<(usize, Vec<pm_core::MessageMeta>), pm_sync::Error> {
-        let mut store = open_store(&c2).ok_or_else(|| pm_sync::Error::Other("couldn't open the local store".into()))?;
-        let mut ruled = 0;
-        let mut all_fresh = Vec::new();
-        for (m, d) in wanted.iter().zip(deltas) {
-            // New inbox mail goes through the rules that run on this Mac (iCloud, Resend, IMAP
-            // without Sieve). Only mail that arrived since the last pass, never the first sync.
-            let fresh: Vec<pm_core::MessageMeta> = if m.role == MailboxRole::Inbox && store.sync_state(&m.id)?.uid_next.is_some() {
-                let known = store.uids(&m.id)?;
-                d.messages.iter().filter(|x| x.uid == 0 || !known.contains(&x.uid)).cloned().collect()
-            } else {
-                Vec::new()
-            };
-            pm_sync::store_delta(&mut store, m, d)?;
-            if !fresh.is_empty() {
-                ruled += crate::rules::run_local(&mut store, &a2, &fresh, crate::compose::now());
-                all_fresh.extend(fresh);
+
+    loop_state.cached_mailboxes = wanted;
+    for (id, tok) in persisted {
+        if let Some(ref t) = tok {
+            loop_state.mem_tokens.entry(id.clone()).or_insert_with(|| t.clone());
+        }
+        loop_state.persisted_tokens.insert(id, tok);
+    }
+    Ok(folders_changed)
+}
+
+async fn build_delta_requests(
+    account: &Account,
+    targets: &[Mailbox],
+    loop_state: &AccountLoopState,
+    env: &AccountLoopEnv,
+) -> pm_sync::Result<Vec<pm_sync::DeltaRequest>> {
+    // Fast path for token providers (Graph, Resend): when every target already has an in-memory
+    // delta token, build requests without opening SQLCipher on disk.
+    let token_provider = matches!(account.provider, ProviderKind::Graph | ProviderKind::Resend);
+    if token_provider && targets.iter().all(|m| loop_state.mem_tokens.contains_key(&m.id)) {
+        return Ok(targets
+            .iter()
+            .map(|m| pm_sync::DeltaRequest {
+                mailbox: m.clone(),
+                state: pm_store::SyncState::default(),
+                lowest_uid: None,
+                token: loop_state.mem_tokens.get(&m.id).cloned(),
+                oldest_date: None,
+                oldest_remote_id: None,
+            })
+            .collect());
+    }
+    let open = env.open_store.clone();
+    let t2 = targets.to_vec();
+    let mut reqs = tokio::task::spawn_blocking(move || -> pm_sync::Result<Vec<pm_sync::DeltaRequest>> {
+        let store = open().ok_or_else(|| pm_sync::Error::Other("couldn't open the local store".into()))?;
+        t2.iter().map(|m| pm_sync::delta_request(&store, m)).collect()
+    })
+    .await
+    .map_err(|e| pm_sync::Error::Other(e.to_string()))??;
+    for r in &mut reqs {
+        if let Some(mem) = loop_state.mem_tokens.get(&r.mailbox.id)
+            && r.token.is_some()
+        {
+            r.token = Some(mem.clone());
+        }
+    }
+    Ok(reqs)
+}
+
+async fn fetch_deltas_for(
+    account: &Account,
+    provider: &dyn pm_sync::Provider,
+    reqs: &[pm_sync::DeltaRequest],
+) -> pm_sync::Result<Vec<pm_sync::Delta>> {
+    if reqs.is_empty() {
+        return Ok(Vec::new());
+    }
+    if reqs.len() == 1 {
+        return Ok(vec![provider.sync_inbox(&reqs[0], SYNC_LIMIT).await?]);
+    }
+    // For Graph with Inbox + non-inbox folders, run Inbox first and fold non-inbox into $batch.
+    if account.provider == ProviderKind::Graph
+        && let Some(inbox_idx) = reqs.iter().position(|r| r.mailbox.role == MailboxRole::Inbox)
+    {
+        let inbox_delta = provider.sync_inbox(&reqs[inbox_idx], SYNC_LIMIT).await?;
+        let others: Vec<pm_sync::DeltaRequest> = reqs.iter().enumerate().filter(|&(i, _)| i != inbox_idx).map(|(_, r)| r.clone()).collect();
+        let other_deltas = if others.is_empty() { Vec::new() } else { provider.sync_deltas(&others, SYNC_LIMIT).await? };
+        let mut out = Vec::with_capacity(reqs.len());
+        let mut o_iter = other_deltas.into_iter();
+        let mut inbox_opt = Some(inbox_delta);
+        for i in 0..reqs.len() {
+            if i == inbox_idx {
+                if let Some(d) = inbox_opt.take() {
+                    out.push(d);
+                }
+            } else if let Some(d) = o_iter.next() {
+                out.push(d);
             }
         }
-        Ok((ruled, all_fresh))
-    })
-    .await
-    .map_err(|e| pm_sync::Error::Other(e.to_string()))??;
-    if ruled > 0 {
-        kick_ops();
+        return Ok(out);
     }
-    let notify_email = account.email.clone();
-    let done_id = account.id.clone();
-    let c_heal = c.clone();
-    c.handle.update(move |s, tx| {
-        s.finish_sync(&done_id, reason);
-        if reason == state::SyncReason::User {
-            s.finish_check_all_account(&done_id);
+    provider.sync_deltas(reqs, SYNC_LIMIT).await
+}
+
+fn select_targets(account: &Account, cached: &[Mailbox], kind: &PassKind) -> Vec<Mailbox> {
+    match kind {
+        PassKind::InboxOnly => cached.iter().filter(|m| m.role == MailboxRole::Inbox).cloned().collect(),
+        PassKind::SlowTier => match account.provider {
+            ProviderKind::Graph | ProviderKind::Resend => cached.iter().filter(|m| m.role != MailboxRole::Inbox).cloned().collect(),
+            ProviderKind::Imap | ProviderKind::Gmail => cached.to_vec(),
+        },
+        PassKind::Folder(id) => cached.iter().filter(|m| &m.id == id).cloned().collect(),
+        PassKind::AllSynced | PassKind::WithFolderList => cached.to_vec(),
+    }
+}
+
+/// Executes one scoped sync pass with lazy deltaLink persistence, fresh-mail detection, and
+/// empty-delta UI skip (W2.2, W2.3, I1 §6.3-6.4).
+pub(crate) async fn run_sync_pass(
+    account: &Account,
+    provider: &dyn pm_sync::Provider,
+    kind: PassKind,
+    reason: state::SyncReason,
+    loop_state: &mut AccountLoopState,
+    env: &AccountLoopEnv,
+    sync_gate: &tokio::sync::Mutex<()>,
+) -> pm_sync::Result<()> {
+    if reason != state::SyncReason::Background {
+        env.ui.start_sync(&account.id, reason);
+    }
+
+    let (reqs, deltas, folders_changed) = {
+        let _gate = sync_gate.lock().await;
+        let mut listed = false;
+        let mut folders_changed = false;
+        if kind == PassKind::WithFolderList || loop_state.cached_mailboxes.is_empty() {
+            folders_changed = refresh_folders(account, provider, loop_state, env).await?;
+            listed = true;
         }
-        if s.record_sync_success(&done_id) {
-            c_heal.os_online.store(true, Ordering::Release);
-            let c_spawn = c_heal.clone();
-            c_heal.rt.spawn(async move { flush_on_reconnect(&c_spawn).await });
+
+        let targets = select_targets(account, &loop_state.cached_mailboxes, &kind);
+        if targets.is_empty() {
+            if reason != state::SyncReason::Background || loop_state.had_error || folders_changed {
+                loop_state.had_error = false;
+                env.ui.finish_sync(account, reason, folders_changed, Vec::new(), 0);
+            }
+            return Ok(());
         }
-        // New mail glides in (`arrive-row`): a sync commit has no input behind it, so Rune would
-        // land it at once; ask for the motion when the list gained rows at the top.
-        if s.reload_arrivals() {
-            tx.animated();
-            tx.scroll_to("list-scroll", 0.0, 0.0);
+
+        let reqs = build_delta_requests(account, &targets, loop_state, env).await?;
+        match fetch_deltas_for(account, provider, &reqs).await {
+            Ok(deltas) => (reqs, deltas, folders_changed),
+            Err(pm_sync::Error::Other(ref msg)) if !listed && msg.to_ascii_lowercase().contains("not found") => {
+                // Unknown folder on server (W2.2): refresh folder list once and retry.
+                folders_changed = refresh_folders(account, provider, loop_state, env).await?;
+                let retry_targets = select_targets(account, &loop_state.cached_mailboxes, &kind);
+                let retry_reqs = build_delta_requests(account, &retry_targets, loop_state, env).await?;
+                let retry_deltas = fetch_deltas_for(account, provider, &retry_reqs).await?;
+                (retry_reqs, retry_deltas, folders_changed)
+            }
+            Err(e) => return Err(e),
         }
-        if !fresh_inbox.is_empty() {
-            let own: Vec<String> = s.accounts.iter().map(|a| a.email.clone()).collect();
-            let now_mins = crate::macos::notify::current_local_mins();
-            for msg in &fresh_inbox {
-                if let Some(decision) = crate::macos::notify::should_notify(
-                    &s.macos.notify,
-                    msg,
-                    &notify_email,
-                    &own,
-                    &s.macos.muted_threads,
-                    &s.macos.blocked_senders,
-                    now_mins,
-                ) {
-                    crate::macos::notify::post_mail(&s.macos.notify, msg, &notify_email, decision.play_sound);
+    };
+
+    // Update Resend rate-limit backpressure state from response headers.
+    let mut saw_bp = false;
+    let mut slow_down = false;
+    for d in &deltas {
+        if let Some(bp) = d.backpressure {
+            saw_bp = true;
+            if bp.should_slow_down() {
+                slow_down = true;
+            }
+        }
+    }
+    if slow_down {
+        loop_state.backpressure_mult = (loop_state.backpressure_mult.max(1) * 2).min(32);
+    } else if saw_bp {
+        loop_state.backpressure_mult = 1;
+    }
+
+    let now_inst = tokio::time::Instant::now();
+    let mut writable: Vec<(Mailbox, pm_sync::Delta)> = Vec::new();
+    let mut lazy_tokens: Vec<(MailboxId, String)> = Vec::new();
+    let mut written_tokens: Vec<(MailboxId, String)> = Vec::new();
+
+    for (req, d) in reqs.into_iter().zip(deltas) {
+        if req.mailbox.role == MailboxRole::Inbox
+            && let Some(uid_next) = d.uid_next
+        {
+            loop_state.known_inbox_uid_next = Some(uid_next);
+        }
+        let already_synced = loop_state.persisted_tokens.get(&req.mailbox.id).is_some_and(Option::is_some) || req.state.uid_next.is_some();
+        let imap_state_changed = d.uid_validity.is_some_and(|v| Some(v) != req.state.uid_validity)
+            || d.uid_next.is_some_and(|n| Some(n) != req.state.uid_next)
+            || d.highest_modseq.is_some_and(|m| Some(m) != req.state.highest_modseq);
+
+        if d.is_empty() && already_synced && !imap_state_changed && d.mode != pm_sync::SyncMode::Full {
+            if let Some(tok) = d.token {
+                loop_state.mem_tokens.insert(req.mailbox.id.clone(), tok.clone());
+                let differs = loop_state.persisted_tokens.get(&req.mailbox.id).and_then(Option::as_deref) != Some(tok.as_str());
+                let due = loop_state
+                    .last_token_persist
+                    .get(&req.mailbox.id)
+                    .is_none_or(|t| now_inst.saturating_duration_since(*t) >= LAZY_TOKEN_PERSIST_INTERVAL);
+                if differs && due {
+                    lazy_tokens.push((req.mailbox.id.clone(), tok.clone()));
+                    loop_state.persisted_tokens.insert(req.mailbox.id.clone(), Some(tok));
+                    loop_state.last_token_persist.insert(req.mailbox.id.clone(), now_inst);
                 }
             }
+        } else {
+            if let Some(ref tok) = d.token {
+                written_tokens.push((req.mailbox.id.clone(), tok.clone()));
+            }
+            writable.push((req.mailbox, d));
         }
-    });
+    }
+
+    let any_changed = !writable.is_empty() || folders_changed;
+    let (ruled, fresh_inbox) = if !writable.is_empty() || !lazy_tokens.is_empty() {
+        let open = env.open_store.clone();
+        let a2 = account.clone();
+        let now_unix = (env.now_unix)();
+        tokio::task::spawn_blocking(move || -> pm_sync::Result<(usize, Vec<pm_core::MessageMeta>)> {
+            let mut store = open().ok_or_else(|| pm_sync::Error::Other("couldn't open the local store".into()))?;
+            for (mb_id, tok) in lazy_tokens {
+                store.set_sync_token(&mb_id, Some(&tok))?;
+            }
+            let mut ruled = 0;
+            let mut all_fresh = Vec::new();
+            for (m, d) in writable {
+                let fresh = detect_fresh_inbox_messages(&store, &m, &d, now_unix)?;
+                pm_sync::store_delta(&mut store, &m, d)?;
+                if !fresh.is_empty() {
+                    ruled += crate::rules::run_local(&mut store, &a2, &fresh, now_unix);
+                    all_fresh.extend(fresh);
+                }
+            }
+            Ok((ruled, all_fresh))
+        })
+        .await
+        .map_err(|e| pm_sync::Error::Other(e.to_string()))??
+    } else {
+        (0, Vec::new())
+    };
+
+    for (mb_id, tok) in written_tokens {
+        loop_state.mem_tokens.insert(mb_id.clone(), tok.clone());
+        loop_state.persisted_tokens.insert(mb_id.clone(), Some(tok));
+        loop_state.last_token_persist.insert(mb_id, now_inst);
+    }
+
+    if any_changed || reason != state::SyncReason::Background || loop_state.had_error {
+        loop_state.had_error = false;
+        env.ui.finish_sync(account, reason, any_changed, fresh_inbox, ruled);
+    }
     Ok(())
+}
+
+/// Runs a one-shot sync pass outside an account loop (fallback when an account has no active loop).
+async fn run_one_shot_sync(c: &Arc<Ctx>, account: &Account, kind: PassKind, reason: state::SyncReason) {
+    let env = prod_loop_env(c, account);
+    let gate = tokio::sync::Mutex::new(());
+    let mut loop_state = AccountLoopState::new();
+    loop_state.prime_from_store(account, &env).await;
+    let res = match (env.provider_factory)() {
+        Ok(p) => run_sync_pass(account, p.as_provider().as_ref(), kind, reason, &mut loop_state, &env, &gate).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = res {
+        env.ui.record_sync_error(account, &e, None);
+    }
+}
+
+fn kick_or_sync_once(c: &Arc<Ctx>, account: Account, kind: PassKind, reason: state::SyncReason, stop_push: bool) {
+    if let Some(ctrl) = c.activity.get_loop(&account.id) {
+        ctrl.request(kind, reason, stop_push);
+        return;
+    }
+    let c2 = c.clone();
+    c.rt.spawn(async move {
+        run_one_shot_sync(&c2, &account, kind, reason).await;
+    });
+}
+
+/// Schedules a Sent-folder delta 3 s after sending a message (§6.2).
+fn schedule_sent_sync(c: &Arc<Ctx>, account: Account) {
+    let c2 = c.clone();
+    c.rt.spawn(async move {
+        tokio::time::sleep(POST_SEND_SENT_DELAY).await;
+        let c3 = c2.clone();
+        let aid = account.id.clone();
+        let sent_id = tokio::task::spawn_blocking(move || {
+            open_store(&c3).and_then(|s| s.mailbox_by_role(&aid, MailboxRole::Sent).ok().flatten()).map(|m| m.id)
+        })
+        .await
+        .ok()
+        .flatten();
+        let kind = match sent_id {
+            Some(id) => PassKind::Folder(id),
+            None => PassKind::AllSynced,
+        };
+        kick_or_sync_once(&c2, account, kind, state::SyncReason::Background, false);
+    });
 }
 
 /// Messages fetched per backfill step.
@@ -2887,19 +3946,31 @@ pub fn set_backfill_paused(paused: bool) {
     }
 }
 
-/// Fetches older mail in the background, a batch at a time with a pause between, until every
-/// synced folder reaches its oldest message. Stops at the first error (the next launch resumes).
-async fn backfill(c: &Arc<Ctx>, account: &Account, reason: state::SyncReason) {
-    let Ok(provider) = pm_sync::provider_for(account, &c.secrets) else { return };
+/// Fetches older mail in the background using the account loop's long-lived provider, yielding on
+/// `ctrl.sync_gate` while a sync pass runs so Graph stays well below its 4-concurrent cap.
+pub(crate) async fn run_backfill(
+    account: Account,
+    provider: Arc<dyn pm_sync::Provider>,
+    env: AccountLoopEnv,
+    ctrl: Arc<AccountControl>,
+    reason: state::SyncReason,
+) {
     let mut active = false;
+    let mut activity_rx = env.hub.subscribe();
     loop {
-        while c.backfill_paused.load(Ordering::Relaxed) {
-            c.backfill_resume.notified().await;
+        while env.backfill_paused.load(Ordering::Relaxed) {
+            env.backfill_resume.notified().await;
         }
-        let (c2, a2) = (c.clone(), account.clone());
+        while *activity_rx.borrow() == Activity::Asleep {
+            if activity_rx.changed().await.is_err() {
+                break;
+            }
+        }
+        let open = env.open_store.clone();
+        let aid = account.id.clone();
         let next = tokio::task::spawn_blocking(move || {
-            let store = open_store(&c2)?;
-            let boxes = store.mailboxes(&a2.id).ok()?;
+            let store = open()?;
+            let boxes = store.mailboxes(&aid).ok()?;
             boxes
                 .into_iter()
                 .filter(|m| synced_role(m.role))
@@ -2912,13 +3983,18 @@ async fn backfill(c: &Arc<Ctx>, account: &Account, reason: state::SyncReason) {
         let Some(req) = next else { break };
         if !active {
             active = true;
-            let id = account.id.clone();
-            c.handle.update(move |s, _| s.start_sync(&id, reason));
+            env.ui.start_sync(&account.id, reason);
         }
         let mailbox = req.mailbox.clone();
-        let Ok(d) = provider.backfill(&req, BACKFILL_BATCH).await else { break };
-        let c2 = c.clone();
-        let ok = tokio::task::spawn_blocking(move || open_store(&c2).and_then(|mut s| pm_sync::store_delta(&mut s, &mailbox, d).ok()))
+        let d = {
+            let _gate = ctrl.sync_gate.lock().await;
+            match provider.backfill(&req, BACKFILL_BATCH).await {
+                Ok(d) => d,
+                Err(_) => break,
+            }
+        };
+        let open = env.open_store.clone();
+        let ok = tokio::task::spawn_blocking(move || open().and_then(|mut s| pm_sync::store_delta(&mut s, &mailbox, d).ok()))
             .await
             .ok()
             .flatten()
@@ -2926,12 +4002,11 @@ async fn backfill(c: &Arc<Ctx>, account: &Account, reason: state::SyncReason) {
         if !ok {
             break;
         }
-        c.handle.update(|s, _| s.reload_from_store());
+        env.ui.backfill_reloaded();
         tokio::time::sleep(Duration::from_millis(400)).await;
     }
     if active {
-        let id = account.id.clone();
-        c.handle.update(move |s, _| s.finish_sync(&id, reason));
+        env.ui.backfill_finished(&account.id, reason);
     }
 }
 
@@ -2940,7 +4015,7 @@ pub fn load_body(account: Account, msg: pm_core::MessageMeta) {
     let Some(ctx) = ctx() else { return };
     let c = ctx.clone();
     ctx.rt.spawn(async move {
-        let Ok(provider) = pm_sync::provider_for(&account, &c.secrets) else { return };
+        let Ok(provider) = pm_sync::provider_for_with_client(&account, &c.secrets, Some(c.http.clone())) else { return };
         let Ok(raw) = provider.fetch_raw(&msg).await else { return };
         let c2 = c.clone();
         let id = msg.id.clone();
@@ -3038,7 +4113,7 @@ pub fn schedule_send(d: pm_core::Draft, at: i64) {
             None => return,
         };
         c.outbox.notify_one();
-        let holds = pm_sync::provider_for(&account, &c.secrets).is_ok_and(|p| p.schedules());
+        let holds = pm_sync::provider_for_with_client(&account, &c.secrets, Some(c.http.clone())).is_ok_and(|p| p.schedules());
         if !holds || at - crate::compose::now() <= i64::from(undo_secs) {
             return;
         }
@@ -3064,7 +4139,7 @@ async fn hand_over(ctx: &Arc<Ctx>, d: pm_core::Draft, at: i64) {
         let account = account.ok_or_else(|| pm_sync::Error::Other("that mailbox was removed".into()))?;
         let mut out = pm_sync::Outgoing::from_draft(&d)?;
         out.send_at = Some(at);
-        pm_sync::provider_for(&account, &ctx.secrets)?.send(&out).await
+        pm_sync::provider_for_with_client(&account, &ctx.secrets, Some(ctx.http.clone()))?.send(&out).await
     }
     .await;
     let c = ctx.clone();
@@ -3147,7 +4222,7 @@ async fn send_now(ctx: &Arc<Ctx>, d: pm_core::Draft) {
     let result = async {
         let account = account.ok_or_else(|| pm_sync::Error::Other("that mailbox was removed".into()))?;
         let out = pm_sync::Outgoing::from_draft(&d)?;
-        let provider = pm_sync::provider_for(&account, &ctx.secrets)?;
+        let provider = pm_sync::provider_for_with_client(&account, &ctx.secrets, Some(ctx.http.clone()))?;
         provider.send(&out).await?;
         Ok::<_, pm_sync::Error>(account)
     }
@@ -3173,14 +4248,14 @@ async fn send_now(ctx: &Arc<Ctx>, d: pm_core::Draft) {
             ctx.handle.update(move |s, _| {
                 s.sys.clear_send_retry(&d.id);
                 if s.record_sync_success(&acct_done) {
-                    c_heal.os_online.store(true, Ordering::Release);
+                    c_heal.activity.set_os_online(true);
                     let c_spawn = c_heal.clone();
                     c_heal.rt.spawn(async move { flush_on_reconnect(&c_spawn).await });
                 }
                 s.send_finished(&d.id, crate::compose::Outcome::Sent { from });
             });
-            // Pick up the Sent copy quietly in the background.
-            spawn_sync_once(ctx, account, state::SyncReason::Background);
+            // Pick up the Sent copy quietly 3 s after sending via the account's serial loop.
+            schedule_sent_sync(ctx, account);
         }
         Err(e) => {
             let id = d.id.clone();
@@ -3263,18 +4338,6 @@ fn draft_recipients(d: &pm_core::Draft) -> Vec<pm_core::Address> {
     out
 }
 
-fn spawn_sync_once(ctx: &Arc<Ctx>, account: Account, reason: state::SyncReason) {
-    let c = ctx.clone();
-    ctx.rt.spawn(async move {
-        if let Err(e) = sync_once(&c, &account, reason).await {
-            let acct = account.clone();
-            c.handle.update(move |s, _| s.record_sync_error(&acct, &e));
-        } else if reason == state::SyncReason::User {
-            settings_opened(crate::settings::Section::Accounts);
-        }
-    });
-}
-
 // ───────────────────────────── system states (Package F) ─────────────────────────────
 
 /// Flushes deferred Outbox drafts, backed-off ops, and background account syncs immediately when
@@ -3291,7 +4354,7 @@ async fn flush_on_reconnect(ctx: &Arc<Ctx>) {
     .await;
     ctx.outbox.notify_one();
     ctx.ops.notify_one();
-    sync_all_background();
+    ctx.activity.kick_all_push();
     // Back online: re-check the plan quietly (package V).
     if ctx.cloud.has_session() {
         let c = ctx.clone();
@@ -3304,21 +4367,28 @@ async fn flush_on_reconnect(ctx: &Arc<Ctx>) {
     }
 }
 
-/// Observes macOS reachability via `NWPathMonitor` and reconciles `sys.network_online` on every
-/// path snapshot and periodic check (not just edges) so a stale offline state cannot persist.
+/// Observes macOS reachability via `NWPathMonitor`, reconciles `sys.network_online` on every path
+/// snapshot and periodic check, and kicks all push channels on interface switches (`PathChanged`).
 async fn reachability_monitor(ctx: Arc<Ctx>) {
     let (monitor, mut rx) = crate::macos::reachability::PathMonitor::start(ctx.os_online.clone());
     let mut reconcile = tokio::time::interval(Duration::from_secs(15));
     reconcile.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        let online = tokio::select! {
+        let ev = tokio::select! {
             ev = rx.recv() => match ev {
-                Some(status) => status.is_online(),
+                Some(e) => e,
                 None => return,
             },
-            _ = reconcile.tick() => monitor.is_online(),
+            _ = reconcile.tick() => {
+                if monitor.is_online() {
+                    PathEvent::Status(crate::macos::reachability::PathStatus::Satisfied)
+                } else {
+                    PathEvent::Status(crate::macos::reachability::PathStatus::Unsatisfied)
+                }
+            }
         };
-        ctx.os_online.store(online, Ordering::Release);
+        let online = ev.is_online();
+        ctx.activity.handle_path_event(ev);
         let c_flush = ctx.clone();
         ctx.handle.update(move |s, _| {
             if s.apply_reachability(online) {
@@ -3343,22 +4413,8 @@ async fn disk_monitor(ctx: Arc<Ctx>) {
     }
 }
 
-/// Runs a silent background sync pass across every stored mailbox (e.g. after network reconnect).
-fn sync_all_background() {
-    let Some(ctx) = ctx() else { return };
-    let c = ctx.clone();
-    ctx.rt.spawn(async move {
-        let c2 = c.clone();
-        let accounts = tokio::task::spawn_blocking(move || open_store(&c2).and_then(|s| s.accounts().ok()).unwrap_or_default())
-            .await
-            .unwrap_or_default();
-        for account in accounts {
-            spawn_sync_once(&c, account, state::SyncReason::Background);
-        }
-    });
-}
-
-/// ⌘R / "Sync all": runs a concurrent user-initiated sync pass across every stored mailbox.
+/// ⌘R / "Sync all": kicks every account's serial loop with folder discovery + all synced folders
+/// (and stops push/IDLE cleanly), falling back to a one-shot pass for paused accounts.
 pub fn check_all_accounts() {
     let Some(ctx) = ctx() else { return };
     let c = ctx.clone();
@@ -3368,7 +4424,7 @@ pub fn check_all_accounts() {
             .await
             .unwrap_or_default();
         for account in accounts {
-            spawn_sync_once(&c, account, state::SyncReason::User);
+            kick_or_sync_once(&c, account, PassKind::WithFolderList, state::SyncReason::User, true);
         }
     });
 }
@@ -3524,7 +4580,7 @@ pub fn fetch_attachment(account: Account, msg: pm_core::MessageMeta, att: pm_cor
     let Some(ctx) = ctx() else { return };
     let c = ctx.clone();
     ctx.rt.spawn(async move {
-        let Ok(provider) = pm_sync::provider_for(&account, &c.secrets) else { return };
+        let Ok(provider) = pm_sync::provider_for_with_client(&account, &c.secrets, Some(c.http.clone())) else { return };
         let Ok(bytes) = provider.fetch_attachment(&msg, &att).await else { return };
         let c2 = c.clone();
         let msg_id = msg.id.clone();

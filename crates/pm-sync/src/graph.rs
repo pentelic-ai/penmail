@@ -12,9 +12,13 @@
 //! - **Actions:** `PATCH isRead`/`flag`, `POST …/move` to well-known folders, `DELETE` from
 //!   Deleted Items. **Send:** `POST /me/sendMail` (Graph saves it to Sent Items itself).
 //! - **Change notifications** need a public HTTPS endpoint to receive webhooks, which would mean a
-//!   server; Penmail has none for mail, so Graph accounts are polled every 60 s while open.
+//!   server; Penmail has none for mail, so Graph accounts run on the shared activity-tiered delta
+//!   cadence (10 s while key, 60 s background AC, 120 s battery, 300 s Low Power Mode) with
+//!   non-inbox folders folded into JSON `$batch` requests.
 
 pub mod oauth;
+
+use std::sync::Mutex;
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -22,13 +26,11 @@ use pm_core::{AccountId, Address, Attachment, Flags, Mailbox, MailboxId, Mailbox
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Applied, Delta, DeltaRequest, Error, FetchBatch, Outgoing, Provider, Result, SyncMode};
+use crate::{Applied, Delta, DeltaRequest, Error, ErrorKind, FetchBatch, Outgoing, Provider, Result, SyncMode};
 
 pub const GRAPH: &str = "https://graph.microsoft.com/v1.0";
 /// The first sync of a folder covers this many days; older mail comes by backfill.
 pub const WINDOW_DAYS: i64 = 30;
-/// How often a Graph account is polled while Penmail is open.
-pub const POLL_SECS: u64 = 60;
 const SELECT: &str = "id,conversationId,internetMessageId,subject,bodyPreview,from,toRecipients,ccRecipients,receivedDateTime,isRead,flag,hasAttachments,isDraft,internetMessageHeaders";
 // `internetMessageHeaders` isn't allowed in delta; In-Reply-To/References come with the MIME
 // source when the body is fetched.
@@ -40,6 +42,8 @@ pub struct GraphProvider {
     base: String,
     http: reqwest::Client,
     tokens: oauth::TokenSource,
+    /// Memoised well-known folder ids (Inbox, Sent, Drafts, Archive, Trash, Junk).
+    well_known_cache: Mutex<Option<Vec<(String, MailboxRole)>>>,
 }
 
 impl std::fmt::Debug for GraphProvider {
@@ -205,9 +209,22 @@ fn well_known_name(role: MailboxRole) -> Option<&'static str> {
     WELL_KNOWN.iter().find(|(_, r)| *r == role).map(|(n, _)| *n)
 }
 
+#[derive(Debug, Deserialize)]
+struct BatchResponse {
+    responses: Vec<BatchSubResponse>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchSubResponse {
+    id: String,
+    status: u16,
+    #[serde(default)]
+    body: Value,
+}
+
 impl GraphProvider {
     pub fn new(account: AccountId, tokens: oauth::TokenSource, http: reqwest::Client) -> Self {
-        Self { account, base: GRAPH.into(), http, tokens }
+        Self { account, base: GRAPH.into(), http, tokens, well_known_cache: Mutex::new(None) }
     }
 
     /// Points at another Graph origin (tests: a mock server).
@@ -270,8 +287,13 @@ impl GraphProvider {
         Ok(out)
     }
 
-    /// Graph ids of the well-known folders.
+    /// Graph ids of the well-known folders (memoised on this provider instance).
     async fn well_known(&self) -> Vec<(String, MailboxRole)> {
+        if let Ok(cache) = self.well_known_cache.lock()
+            && let Some(cached) = cache.as_ref()
+        {
+            return cached.clone();
+        }
         let mut out = Vec::new();
         for (name, role) in WELL_KNOWN {
             if let Ok(v) = self.get_json::<Value>(&format!("/me/mailFolders/{name}?$select=id")).await
@@ -280,7 +302,34 @@ impl GraphProvider {
                 out.push((id.to_owned(), role));
             }
         }
+        if !out.is_empty()
+            && let Ok(mut cache) = self.well_known_cache.lock()
+        {
+            *cache = Some(out.clone());
+        }
         out
+    }
+
+    fn apply_page(&self, mailbox: &Mailbox, p: &Page<GMessage>, d: &mut Delta) {
+        for m in &p.value {
+            if m.removed.is_some() {
+                d.removed_ids.push(message_id(&self.account, &m.id));
+            } else {
+                let mm = meta(&self.account, &mailbox.id, m);
+                if let Some(auth) = m
+                    .internet_message_headers
+                    .iter()
+                    .find(|h| {
+                        h.name.eq_ignore_ascii_case("Authentication-Results")
+                            || h.name.eq_ignore_ascii_case("X-MS-Exchange-Authentication-Results")
+                    })
+                    .map(|h| h.value.clone())
+                {
+                    d.auth_results.push((mm.id.clone(), auth));
+                }
+                d.messages.push(mm);
+            }
+        }
     }
 
     /// Follows pages of a messages query into a delta.
@@ -295,25 +344,7 @@ impl GraphProvider {
                 return Err(Error::Other("Graph: sync token expired".into()));
             }
             let p: Page<GMessage> = check(res).await?.json().await.map_err(|e| Error::Other(format!("Graph: {e}")))?;
-            for m in &p.value {
-                if m.removed.is_some() {
-                    d.removed_ids.push(message_id(&self.account, &m.id));
-                } else {
-                    let mm = meta(&self.account, &mailbox.id, m);
-                    if let Some(auth) = m
-                        .internet_message_headers
-                        .iter()
-                        .find(|h| {
-                            h.name.eq_ignore_ascii_case("Authentication-Results")
-                                || h.name.eq_ignore_ascii_case("X-MS-Exchange-Authentication-Results")
-                        })
-                        .map(|h| h.value.clone())
-                    {
-                        d.auth_results.push((mm.id.clone(), auth));
-                    }
-                    d.messages.push(mm);
-                }
-            }
+            self.apply_page(mailbox, &p, &mut d);
             delta_link = p.delta.or(delta_link);
             if max.is_some_and(|n| d.messages.len() >= n) {
                 more = p.next;
@@ -324,11 +355,8 @@ impl GraphProvider {
         Ok((Delta { token: delta_link, ..d }, more))
     }
 
-    async fn delta_one(&self, r: &DeltaRequest) -> Result<Delta> {
-        let f: Folder = self
-            .get_json(&format!("/me/mailFolders/{}?$select=id,displayName,totalItemCount,unreadItemCount", r.mailbox.remote_name))
-            .await?;
-        let start = match &r.token {
+    fn delta_start_url(&self, r: &DeltaRequest) -> String {
+        match &r.token {
             Some(t) => t.clone(),
             None => {
                 let since = iso(now() - WINDOW_DAYS * 86_400);
@@ -337,8 +365,47 @@ impl GraphProvider {
                     r.mailbox.remote_name
                 )
             }
-        };
+        }
+    }
+
+    fn relative_batch_url(&self, raw: &str) -> String {
+        if let Some(rest) = raw.strip_prefix(&self.base) {
+            return if rest.starts_with('/') { rest.to_owned() } else { format!("/{rest}") };
+        }
+        if let Ok(u) = url::Url::parse(raw) {
+            let mut p = u.path().to_owned();
+            for prefix in ["/v1.0", "/beta"] {
+                if let Some(stripped) = p.strip_prefix(prefix) {
+                    p = stripped.to_owned();
+                    break;
+                }
+            }
+            if !p.starts_with('/') {
+                p.insert(0, '/');
+            }
+            if let Some(q) = u.query() {
+                p.push('?');
+                p.push_str(q);
+            }
+            return p;
+        }
+        if raw.starts_with('/') { raw.to_owned() } else { format!("/{raw}") }
+    }
+
+    fn finalize_delta(&self, r: &DeltaRequest, d: &mut Delta) {
         let full = r.token.is_none();
+        d.mode = if full { SyncMode::Full } else { SyncMode::Token };
+        if full {
+            if r.mailbox.total > 0 {
+                d.server_total = Some(r.mailbox.total);
+            }
+            // The window is complete when the folder holds no more than it.
+            d.backfill_done = Some(d.messages.len() as u32 >= r.mailbox.total);
+        }
+    }
+
+    async fn delta_one(&self, r: &DeltaRequest) -> Result<Delta> {
+        let start = self.delta_start_url(r);
         let res = self.pages(&r.mailbox, start, None).await;
         let (mut d, _) = match res {
             Err(Error::Other(m)) if m.contains("expired") => {
@@ -348,14 +415,80 @@ impl GraphProvider {
             }
             other => other?,
         };
-        d.server_total = Some(f.total_item_count);
-        d.mode = if full { SyncMode::Full } else { SyncMode::Token };
-        if full {
-            // The window is complete when the folder holds no more than it.
-            d.backfill_done = Some(d.messages.len() as u32 >= f.total_item_count);
-            // Messages outside the window that were stored before are left alone.
-        }
+        self.finalize_delta(r, &mut d);
         Ok(d)
+    }
+
+    /// Executes up to 4 folder deltas in one Graph `POST /$batch` request, falling back to
+    /// sequential `delta_one` calls if the batch endpoint or any sub-request fails.
+    async fn delta_batch(&self, chunk: &[DeltaRequest]) -> Result<Vec<Delta>> {
+        let requests: Vec<Value> = chunk
+            .iter()
+            .enumerate()
+            .map(|(idx, r)| {
+                json!({
+                    "id": idx.to_string(),
+                    "method": "GET",
+                    "url": self.relative_batch_url(&self.delta_start_url(r)),
+                    "headers": {
+                        "Prefer": "IdType=\"ImmutableId\""
+                    }
+                })
+            })
+            .collect();
+        let body = json!({ "requests": requests });
+        let res = match self.call(reqwest::Method::POST, "/$batch", Some(&body)).await {
+            Ok(res) => res,
+            Err(e) if matches!(e.classify(), ErrorKind::Auth { .. } | ErrorKind::RateLimited { .. }) => return Err(e),
+            Err(_) => return self.delta_sequential(chunk).await,
+        };
+        if matches!(res.status().as_u16(), 401 | 403 | 429) {
+            return check(res).await.map(|_| Vec::new());
+        }
+        if !res.status().is_success() {
+            return self.delta_sequential(chunk).await;
+        }
+        let Ok(batch) = res.json::<BatchResponse>().await else {
+            return self.delta_sequential(chunk).await;
+        };
+        let mut out = Vec::with_capacity(chunk.len());
+        for (idx, r) in chunk.iter().enumerate() {
+            let id = idx.to_string();
+            let sub = batch.responses.iter().find(|s| s.id == id);
+            match sub {
+                Some(s) if s.status == 200 => match serde_json::from_value::<Page<GMessage>>(s.body.clone()) {
+                    Ok(page) => {
+                        let mut d = Delta::default();
+                        self.apply_page(&r.mailbox, &page, &mut d);
+                        d.token = page.delta;
+                        if let Some(next_url) = page.next {
+                            let (more, _) = self.pages(&r.mailbox, next_url, None).await?;
+                            d.messages.extend(more.messages);
+                            d.removed_ids.extend(more.removed_ids);
+                            d.auth_results.extend(more.auth_results);
+                            d.token = more.token.or(d.token);
+                        }
+                        self.finalize_delta(r, &mut d);
+                        out.push(d);
+                    }
+                    Err(_) => out.push(self.delta_one(r).await?),
+                },
+                Some(s) if s.status == 410 => {
+                    let r2 = DeltaRequest { token: None, ..r.clone() };
+                    out.push(self.delta_one(&r2).await?);
+                }
+                _ => out.push(self.delta_one(r).await?),
+            }
+        }
+        Ok(out)
+    }
+
+    async fn delta_sequential(&self, reqs: &[DeltaRequest]) -> Result<Vec<Delta>> {
+        let mut out = Vec::with_capacity(reqs.len());
+        for r in reqs {
+            out.push(self.delta_one(r).await?);
+        }
+        Ok(out)
     }
 }
 
@@ -483,9 +616,16 @@ impl Provider for GraphProvider {
     }
 
     async fn sync_deltas(&self, reqs: &[DeltaRequest], _window: u32) -> Result<Vec<Delta>> {
+        if reqs.len() <= 1 {
+            return self.delta_sequential(reqs).await;
+        }
         let mut out = Vec::with_capacity(reqs.len());
-        for r in reqs {
-            out.push(self.delta_one(r).await?);
+        for chunk in reqs.chunks(4) {
+            if chunk.len() == 1 {
+                out.push(self.delta_one(&chunk[0]).await?);
+            } else {
+                out.extend(self.delta_batch(chunk).await?);
+            }
         }
         Ok(out)
     }

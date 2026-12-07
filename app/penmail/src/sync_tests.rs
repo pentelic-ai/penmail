@@ -1,0 +1,1668 @@
+//! Mocked sync cadence, trigger, fresh-mail notification, IMAP hardening, Resend peek,
+//! concurrency, token reuse, and pairing-watch tests (all under `tokio::time::pause()`, zero network).
+#![allow(clippy::unwrap_used)]
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use pm_core::{Account, AccountId, Address, Mailbox, MailboxId, MailboxRole, MessageMeta, ProviderKind};
+use pm_crypto::Error as KeychainError;
+use pm_crypto::keychain::{Memory, Scope, SecretStore};
+use pm_store::{Store, StoreKey};
+use pm_sync::fake_imap::FakeImap;
+use pm_sync::graph::GraphProvider;
+use pm_sync::graph::oauth::TokenSource;
+use pm_sync::resend::ResendProvider;
+use serde_json::json;
+use wiremock::matchers::{method, path, query_param};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+use crate::activity::{Activity, PowerProbe, PowerSnapshot};
+use crate::macos::notify::NotifyPrefs;
+use crate::macos::reachability::PathEvent;
+use crate::state::SyncReason;
+use crate::worker::{
+    AccountControl, AccountLoopEnv, AccountLoopState, AccountProvider, ActivityHub, PassKind, SyncUiSink, run_account_loop, run_sync_pass,
+};
+
+#[derive(Debug)]
+struct FixedPowerProbe(Mutex<PowerSnapshot>);
+
+impl FixedPowerProbe {
+    fn new(snap: PowerSnapshot) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(snap)))
+    }
+}
+
+impl PowerProbe for FixedPowerProbe {
+    fn snapshot(&self) -> PowerSnapshot {
+        *self.0.lock().unwrap()
+    }
+}
+
+#[derive(Default)]
+struct TestUiSink {
+    updates: AtomicUsize,
+    should_notify_calls: AtomicUsize,
+    ruled_total: AtomicUsize,
+    notified: Mutex<Vec<MessageMeta>>,
+    fresh_seen: Mutex<Vec<MessageMeta>>,
+    errors: Mutex<Vec<String>>,
+    backfill_reloads: AtomicUsize,
+}
+
+impl TestUiSink {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn update_count(&self) -> usize {
+        self.updates.load(Ordering::SeqCst)
+    }
+
+    fn reset_counts(&self) {
+        self.updates.store(0, Ordering::SeqCst);
+        self.should_notify_calls.store(0, Ordering::SeqCst);
+        self.ruled_total.store(0, Ordering::SeqCst);
+        self.notified.lock().unwrap().clear();
+        self.fresh_seen.lock().unwrap().clear();
+    }
+}
+
+impl SyncUiSink for TestUiSink {
+    fn start_sync(&self, _id: &AccountId, reason: SyncReason) {
+        if reason != SyncReason::Background {
+            self.updates.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn finish_sync(&self, account: &Account, _reason: SyncReason, _changed: bool, fresh_inbox: Vec<MessageMeta>, ruled: usize) {
+        self.updates.fetch_add(1, Ordering::SeqCst);
+        self.ruled_total.fetch_add(ruled, Ordering::SeqCst);
+        let prefs = NotifyPrefs::default();
+        let own = vec![account.email.clone()];
+        let muted = std::collections::HashSet::new();
+        let blocked = std::collections::HashSet::new();
+        for msg in &fresh_inbox {
+            self.should_notify_calls.fetch_add(1, Ordering::SeqCst);
+            if crate::macos::notify::should_notify(&prefs, msg, &account.email, &own, &muted, &blocked, 12 * 60).is_some() {
+                self.notified.lock().unwrap().push(msg.clone());
+            }
+        }
+        self.fresh_seen.lock().unwrap().extend(fresh_inbox);
+    }
+
+    fn record_sync_error(&self, _account: &Account, err: &pm_sync::Error, _retry_secs: Option<u64>) {
+        self.updates.fetch_add(1, Ordering::SeqCst);
+        self.errors.lock().unwrap().push(err.to_string());
+    }
+
+    fn backfill_reloaded(&self) {
+        self.backfill_reloads.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn backfill_finished(&self, _id: &AccountId, _reason: SyncReason) {}
+}
+
+struct CountingSecrets {
+    inner: Memory,
+    writes: Arc<AtomicUsize>,
+}
+
+impl std::fmt::Debug for CountingSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CountingSecrets").field("writes", &self.writes.load(Ordering::SeqCst)).finish()
+    }
+}
+
+impl SecretStore for CountingSecrets {
+    fn get(&self, service: &str, account: &str, scope: Scope) -> std::result::Result<Option<zeroize::Zeroizing<Vec<u8>>>, KeychainError> {
+        self.inner.get(service, account, scope)
+    }
+
+    fn set(&self, service: &str, account: &str, secret: &[u8], scope: Scope) -> std::result::Result<(), KeychainError> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        self.inner.set(service, account, secret, scope)
+    }
+
+    fn delete(&self, service: &str, account: &str, scope: Scope) -> std::result::Result<(), KeychainError> {
+        self.inner.delete(service, account, scope)
+    }
+}
+
+fn temp_store_opener() -> (tempfile::TempDir, Arc<dyn Fn() -> Option<Store> + Send + Sync>) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let key = StoreKey::from_bytes([42u8; 32]);
+    let opener = Arc::new(move || Store::open(&path, key.clone()).ok());
+    (dir, opener)
+}
+
+fn graph_account() -> Account {
+    Account {
+        id: AccountId::new("g1"),
+        provider: ProviderKind::Graph,
+        email: "support@fernhill.example".into(),
+        display_name: Some("Fernhill Support".into()),
+        color: 1,
+        imap: None,
+        aliases: vec![],
+    }
+}
+
+fn resend_account() -> Account {
+    Account {
+        id: AccountId::new("r1"),
+        provider: ProviderKind::Resend,
+        email: "hello@harbor.example".into(),
+        display_name: Some("Harbor".into()),
+        color: 2,
+        imap: None,
+        aliases: vec![],
+    }
+}
+
+fn imap_account() -> Account {
+    Account {
+        id: AccountId::new("i1"),
+        provider: ProviderKind::Imap,
+        email: "alex@northwind.example".into(),
+        display_name: Some("Northwind".into()),
+        color: 3,
+        imap: Some(pm_core::ImapSettings {
+            imap: pm_core::Endpoint::new("fake.imap.example", 993, pm_core::Security::Plain),
+            smtp: pm_core::Endpoint::new("fake.smtp.example", 465, pm_core::Security::Plain),
+            username: "alex@northwind.example".into(),
+        }),
+        aliases: vec![],
+    }
+}
+
+fn seed_graph_folders(store: &Store, account: &Account, base: &str, include_non_inbox: bool) {
+    store.upsert_account(account).unwrap();
+    let folders: Vec<(&str, &str, MailboxRole)> = if include_non_inbox {
+        vec![
+            ("AQMkAInbox", "Inbox", MailboxRole::Inbox),
+            ("AQMkASent", "Sent Items", MailboxRole::Sent),
+            ("AQMkADrafts", "Drafts", MailboxRole::Drafts),
+            ("AQMkAArchive", "Archive", MailboxRole::Archive),
+            ("AQMkADeleted", "Deleted Items", MailboxRole::Trash),
+        ]
+    } else {
+        vec![("AQMkAInbox", "Inbox", MailboxRole::Inbox)]
+    };
+    for (remote, name, role) in folders {
+        let mb = Mailbox {
+            id: MailboxId::for_remote(&account.id, remote),
+            account: account.id.clone(),
+            remote_name: remote.into(),
+            name: name.into(),
+            role,
+            uid_validity: None,
+            unread: 0,
+            total: 10,
+        };
+        store.upsert_mailbox(&mb).unwrap();
+        let tok = format!("{base}/me/mailFolders/{remote}/messages/delta?$deltatoken=dt-{remote}-0");
+        store.set_sync_token(&mb.id, Some(&tok)).unwrap();
+        store.set_backfill_done(&mb.id, true).unwrap();
+    }
+}
+
+async fn mount_token_endpoint(server: &MockServer, hits: Arc<AtomicUsize>) {
+    struct TokenResponder(Arc<AtomicUsize>);
+    impl Respond for TokenResponder {
+        fn respond(&self, _: &Request) -> ResponseTemplate {
+            let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+            ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": format!("at-{n}"),
+                "refresh_token": format!("rt-{n}"),
+                "expires_in": 3600
+            }))
+        }
+    }
+    Mock::given(method("POST")).and(path("/token")).respond_with(TokenResponder(hits)).mount(server).await;
+}
+
+fn build_graph_provider(account: &Account, base: &str, secrets: pm_crypto::keychain::Shared, http: reqwest::Client) -> GraphProvider {
+    let tokens = TokenSource::new(http.clone(), format!("{base}/token"), secrets, account.credential_service(), account.email.clone());
+    GraphProvider::new(account.id.clone(), tokens, http).with_base(base)
+}
+
+fn iso(unix: i64) -> String {
+    time::OffsetDateTime::from_unix_timestamp(unix).unwrap().format(&time::format_description::well_known::Rfc3339).unwrap()
+}
+
+/// Advances virtual time in `step` increments while draining real loopback I/O and waiting for
+/// any triggered sync pass (holding `sync_gate`) to complete before the next tick.
+async fn advance_and_settle(total: Duration, step: Duration, sync_gate: &tokio::sync::Mutex<()>) {
+    let mut remaining = total;
+    while !remaining.is_zero() {
+        let chunk = remaining.min(step);
+        tokio::time::advance(chunk).await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        let _ = sync_gate.lock().await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        remaining -= chunk;
+    }
+}
+
+/// Waits briefly in real wall-clock yields for a loopback HTTP or duplex IMAP task without
+/// advancing the paused virtual clock.
+async fn settle_io_until<F: Fn() -> bool>(cond: F) {
+    for _ in 0..500 {
+        if cond() {
+            return;
+        }
+        tokio::task::yield_now().await;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[tokio::test]
+async fn fresh_mail_graph() {
+    tokio::time::pause();
+    let server = MockServer::start().await;
+    let base = server.uri();
+    let now_unix: i64 = 1_796_500_000;
+    mount_token_endpoint(&server, Arc::new(AtomicUsize::new(0))).await;
+
+    // First sync: 1 existing message (must yield 0 fresh).
+    Mock::given(method("GET"))
+        .and(path("/me/mailFolders/AQMkAInbox/messages/delta"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [{
+                "id": "AAMkKnown1",
+                "conversationId": "conv-k1",
+                "internetMessageId": "<known1@lakeside.example>",
+                "subject": "Weekly status",
+                "bodyPreview": "All green.",
+                "from": {"emailAddress": {"name": "Mira Santos", "address": "mira@lakeside.example"}},
+                "toRecipients": [{"emailAddress": {"address": "support@fernhill.example"}}],
+                "receivedDateTime": iso(now_unix - 120),
+                "isRead": false,
+                "flag": {"flagStatus": "notFlagged"},
+                "hasAttachments": false,
+                "isDraft": false
+            }],
+            "@odata.deltaLink": format!("{base}/me/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-1")
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+
+    // Second sync: 1 new recent message + 1 flag change on known id + 1 new message dated 3 days ago.
+    Mock::given(method("GET"))
+        .and(path("/me/mailFolders/AQMkAInbox/messages/delta"))
+        .and(query_param("$deltatoken", "dt-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [
+                {
+                    "id": "AAMkNewFresh1",
+                    "conversationId": "conv-new1",
+                    "internetMessageId": "<new1@lakeside.example>",
+                    "subject": "Can you approve Q4 budget?",
+                    "bodyPreview": "Need your sign-off today.",
+                    "from": {"emailAddress": {"name": "Mira Santos", "address": "mira@lakeside.example"}},
+                    "toRecipients": [{"emailAddress": {"address": "support@fernhill.example"}}],
+                    "receivedDateTime": iso(now_unix - 60),
+                    "isRead": false,
+                    "flag": {"flagStatus": "notFlagged"},
+                    "hasAttachments": false,
+                    "isDraft": false
+                },
+                {
+                    "id": "AAMkKnown1",
+                    "conversationId": "conv-k1",
+                    "internetMessageId": "<known1@lakeside.example>",
+                    "subject": "Weekly status",
+                    "bodyPreview": "All green.",
+                    "from": {"emailAddress": {"name": "Mira Santos", "address": "mira@lakeside.example"}},
+                    "toRecipients": [{"emailAddress": {"address": "support@fernhill.example"}}],
+                    "receivedDateTime": iso(now_unix - 120),
+                    "isRead": false,
+                    "flag": {"flagStatus": "flagged"},
+                    "hasAttachments": false,
+                    "isDraft": false
+                },
+                {
+                    "id": "AAMkOldMoved1",
+                    "conversationId": "conv-old1",
+                    "internetMessageId": "<old1@lakeside.example>",
+                    "subject": "Old thread moved into inbox",
+                    "bodyPreview": "Three days old.",
+                    "from": {"emailAddress": {"name": "Jordan Lee", "address": "jordan@brightwater.example"}},
+                    "toRecipients": [{"emailAddress": {"address": "support@fernhill.example"}}],
+                    "receivedDateTime": iso(now_unix - 3 * 86_400),
+                    "isRead": false,
+                    "flag": {"flagStatus": "notFlagged"},
+                    "hasAttachments": false,
+                    "isDraft": false
+                }
+            ],
+            "@odata.deltaLink": format!("{base}/me/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-2")
+        })))
+        .mount(&server)
+        .await;
+
+    let (_dir, open_store) = temp_store_opener();
+    let account = graph_account();
+    {
+        let store = open_store().unwrap();
+        store.upsert_account(&account).unwrap();
+        store
+            .upsert_mailbox(&Mailbox {
+                id: MailboxId::for_remote(&account.id, "AQMkAInbox"),
+                account: account.id.clone(),
+                remote_name: "AQMkAInbox".into(),
+                name: "Inbox".into(),
+                role: MailboxRole::Inbox,
+                uid_validity: None,
+                unread: 0,
+                total: 1,
+            })
+            .unwrap();
+    }
+
+    let secrets: pm_crypto::keychain::Shared = Arc::new(Memory::new());
+    secrets.set(&account.credential_service(), &account.email, b"rt-0", Scope::Device).unwrap();
+    let provider = build_graph_provider(&account, &base, secrets, reqwest::Client::new());
+    let ui = TestUiSink::new();
+    let hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), true);
+    let env = AccountLoopEnv {
+        open_store: open_store.clone(),
+        provider_factory: Arc::new(|| Err(pm_sync::Error::Other("unused".into()))),
+        hub,
+        ui: ui.clone(),
+        backfill_paused: Arc::new(AtomicBool::new(false)),
+        backfill_resume: Arc::new(tokio::sync::Notify::new()),
+        run_initial_pass: false,
+        spawn_backfill: false,
+        now_unix: Arc::new(move || now_unix),
+    };
+    let gate = tokio::sync::Mutex::new(());
+    let mut state = AccountLoopState { cached_mailboxes: open_store().unwrap().mailboxes(&account.id).unwrap(), ..Default::default() };
+
+    // First-sync delta -> 0 fresh, 0 should_notify calls.
+    run_sync_pass(&account, &provider, PassKind::InboxOnly, SyncReason::Initial, &mut state, &env, &gate).await.unwrap();
+    assert_eq!(ui.fresh_seen.lock().unwrap().len(), 0, "first sync must produce 0 fresh messages");
+    assert_eq!(ui.should_notify_calls.load(Ordering::SeqCst), 0);
+
+    // Incremental delta -> exactly 1 fresh (AAMkNewFresh1); should_notify called once.
+    ui.reset_counts();
+    run_sync_pass(&account, &provider, PassKind::InboxOnly, SyncReason::Background, &mut state, &env, &gate).await.unwrap();
+    let fresh = ui.fresh_seen.lock().unwrap().clone();
+    assert_eq!(fresh.len(), 1, "expected exactly 1 fresh message, got {fresh:?}");
+    assert_eq!(fresh[0].remote_id.as_deref(), Some("AAMkNewFresh1"));
+    assert_eq!(ui.should_notify_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(ui.notified.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn fresh_mail_resend() {
+    tokio::time::pause();
+    let server = MockServer::start().await;
+    let base = server.uri();
+    let now_unix: i64 = 1_796_500_000;
+
+    // First sync returns rs-known-1.
+    Mock::given(method("GET"))
+        .and(path("/emails/receiving"))
+        .and(query_param("limit", "100"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "has_more": false,
+            "data": [{
+                "id": "rs-known-1",
+                "from": "Mira Santos <mira@lakeside.example>",
+                "to": ["hello@harbor.example"],
+                "subject": "Initial mail",
+                "created_at": iso(now_unix - 300),
+                "message_id": "<rs-k1@lakeside.example>"
+            }]
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+
+    // Peek on second sync sees rs-new-1 != rs-known-1, triggering limit=100 collect.
+    Mock::given(method("GET"))
+        .and(path("/emails/receiving"))
+        .and(query_param("limit", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "has_more": true,
+            "data": [{
+                "id": "rs-new-1",
+                "from": "Mira Santos <mira@lakeside.example>",
+                "to": ["hello@harbor.example"],
+                "subject": "Can we meet tomorrow?",
+                "created_at": iso(now_unix - 60),
+                "message_id": "<rs-n1@lakeside.example>"
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    // Second sync collect returns: 1 new recent + 1 pre-existing known id + 1 new id dated 3 days ago.
+    Mock::given(method("GET"))
+        .and(path("/emails/receiving"))
+        .and(query_param("limit", "100"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "has_more": false,
+            "data": [
+                {
+                    "id": "rs-new-1",
+                    "from": "Mira Santos <mira@lakeside.example>",
+                    "to": ["hello@harbor.example"],
+                    "subject": "Can we meet tomorrow?",
+                    "created_at": iso(now_unix - 60),
+                    "message_id": "<rs-n1@lakeside.example>"
+                },
+                {
+                    "id": "rs-already-stored",
+                    "from": "Sam Okafor <sam@northwind.example>",
+                    "to": ["hello@harbor.example"],
+                    "subject": "Already stored",
+                    "created_at": iso(now_unix - 120),
+                    "message_id": "<rs-stored@northwind.example>"
+                },
+                {
+                    "id": "rs-old-3d",
+                    "from": "Theo Marsh <theo@oakline.example>",
+                    "to": ["hello@harbor.example"],
+                    "subject": "Three days old",
+                    "created_at": iso(now_unix - 3 * 86_400),
+                    "message_id": "<rs-old@oakline.example>"
+                },
+                {
+                    "id": "rs-known-1",
+                    "from": "Mira Santos <mira@lakeside.example>",
+                    "to": ["hello@harbor.example"],
+                    "subject": "Initial mail",
+                    "created_at": iso(now_unix - 300),
+                    "message_id": "<rs-k1@lakeside.example>"
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let (_dir, open_store) = temp_store_opener();
+    let account = resend_account();
+    let inbox = Mailbox {
+        id: MailboxId::for_remote(&account.id, "inbox"),
+        account: account.id.clone(),
+        remote_name: "inbox".into(),
+        name: "Inbox".into(),
+        role: MailboxRole::Inbox,
+        uid_validity: None,
+        unread: 0,
+        total: 0,
+    };
+    {
+        let mut store = open_store().unwrap();
+        store.upsert_account(&account).unwrap();
+        store.upsert_mailbox(&inbox).unwrap();
+        // Pre-seed rs-already-stored so the incremental delta encounters a known MessageId.
+        let mut pre = [MessageMeta {
+            id: pm_sync::resend::message_id(&account.id, "rs-already-stored"),
+            account: account.id.clone(),
+            mailbox: inbox.id.clone(),
+            uid: 0,
+            remote_id: Some("rs-already-stored".into()),
+            message_id: Some("rs-stored@northwind.example".into()),
+            in_reply_to: None,
+            references: vec![],
+            thread: pm_core::ThreadId::new("rs-stored"),
+            from: Some(Address::new(Some("Sam Okafor"), "sam@northwind.example")),
+            to: vec![Address::new(None, "hello@harbor.example")],
+            cc: vec![],
+            subject: "Already stored".into(),
+            snippet: String::new(),
+            date: now_unix - 120,
+            flags: pm_core::Flags::default(),
+            size: 0,
+            has_attachments: false,
+        }];
+        store.upsert_messages(&mut pre).unwrap();
+        // Add an on-device rule (Star mail with "tomorrow" in subject) to verify run_local fires
+        // on fresh Resend mail (never on first sync or known/old mail).
+        let rule = pm_rules::Rule {
+            id: "r-star-tomorrow".into(),
+            name: "Star tomorrow".into(),
+            mailbox: format!("resend:{}", account.email),
+            enabled: true,
+            conditions: vec![pm_rules::Condition::SubjectContains("tomorrow".into())],
+            actions: vec![pm_rules::Action::Star],
+        };
+        store.put_rule(&rule.id, &serde_json::to_string(&rule).unwrap(), 0, now_unix).unwrap();
+    }
+
+    let provider =
+        ResendProvider::new(account.id.clone(), "re_test_key".into(), vec![account.email.clone()], reqwest::Client::new()).with_base(base);
+    let ui = TestUiSink::new();
+    let hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), true);
+    let env = AccountLoopEnv {
+        open_store: open_store.clone(),
+        provider_factory: Arc::new(|| Err(pm_sync::Error::Other("unused".into()))),
+        hub,
+        ui: ui.clone(),
+        backfill_paused: Arc::new(AtomicBool::new(false)),
+        backfill_resume: Arc::new(tokio::sync::Notify::new()),
+        run_initial_pass: false,
+        spawn_backfill: false,
+        now_unix: Arc::new(move || now_unix),
+    };
+    let gate = tokio::sync::Mutex::new(());
+    let mut state = AccountLoopState { cached_mailboxes: vec![inbox], ..Default::default() };
+
+    // First sync -> 0 fresh, 0 local rules applied.
+    run_sync_pass(&account, &provider, PassKind::InboxOnly, SyncReason::Initial, &mut state, &env, &gate).await.unwrap();
+    assert_eq!(ui.fresh_seen.lock().unwrap().len(), 0);
+    assert_eq!(ui.should_notify_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(ui.ruled_total.load(Ordering::SeqCst), 0);
+
+    // Incremental sync -> exactly 1 fresh (rs-new-1); should_notify called once; local rule fires once.
+    ui.reset_counts();
+    run_sync_pass(&account, &provider, PassKind::InboxOnly, SyncReason::Background, &mut state, &env, &gate).await.unwrap();
+    let fresh = ui.fresh_seen.lock().unwrap().clone();
+    assert_eq!(fresh.len(), 1, "expected 1 fresh Resend message, got {fresh:?}");
+    assert_eq!(fresh[0].remote_id.as_deref(), Some("rs-new-1"));
+    assert_eq!(ui.should_notify_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(ui.notified.lock().unwrap().len(), 1);
+    assert_eq!(ui.ruled_total.load(Ordering::SeqCst), 1, "on-device rule must run on fresh Resend mail");
+}
+
+#[tokio::test]
+async fn key_cadence_graph() {
+    tokio::time::pause();
+    let server = MockServer::start().await;
+    let base = server.uri();
+    mount_token_endpoint(&server, Arc::new(AtomicUsize::new(0))).await;
+
+    let inbox_hits = Arc::new(AtomicUsize::new(0));
+    let folder_list_hits = Arc::new(AtomicUsize::new(0));
+    let batch_hits = Arc::new(AtomicUsize::new(0));
+    let batch_sizes = Arc::new(Mutex::new(Vec::<usize>::new()));
+
+    {
+        struct InboxDeltaResponder {
+            base: String,
+            hits: Arc<AtomicUsize>,
+        }
+        impl Respond for InboxDeltaResponder {
+            fn respond(&self, _: &Request) -> ResponseTemplate {
+                let n = self.hits.fetch_add(1, Ordering::SeqCst) + 1;
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "value": [],
+                    "@odata.deltaLink": format!("{}/me/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-{n}", self.base)
+                }))
+            }
+        }
+        Mock::given(method("GET"))
+            .and(path("/me/mailFolders/AQMkAInbox/messages/delta"))
+            .respond_with(InboxDeltaResponder { base: base.clone(), hits: inbox_hits.clone() })
+            .mount(&server)
+            .await;
+    }
+    {
+        struct FolderListCounter(Arc<AtomicUsize>);
+        impl Respond for FolderListCounter {
+            fn respond(&self, _: &Request) -> ResponseTemplate {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(json!({ "value": [] }))
+            }
+        }
+        Mock::given(method("GET"))
+            .and(path("/me/mailFolders"))
+            .respond_with(FolderListCounter(folder_list_hits.clone()))
+            .mount(&server)
+            .await;
+    }
+    {
+        struct BatchResponder {
+            base: String,
+            hits: Arc<AtomicUsize>,
+            sizes: Arc<Mutex<Vec<usize>>>,
+        }
+        impl Respond for BatchResponder {
+            fn respond(&self, req: &Request) -> ResponseTemplate {
+                let n = self.hits.fetch_add(1, Ordering::SeqCst) + 1;
+                let body: serde_json::Value = req.body_json().unwrap();
+                let reqs = body["requests"].as_array().unwrap();
+                self.sizes.lock().unwrap().push(reqs.len());
+                let responses: Vec<serde_json::Value> = reqs
+                    .iter()
+                    .map(|r| {
+                        let id = r["id"].as_str().unwrap();
+                        let url = r["url"].as_str().unwrap();
+                        assert!(url.starts_with('/'), "batch url must be relative: {url}");
+                        json!({
+                            "id": id,
+                            "status": 200,
+                            "body": {
+                                "value": [],
+                                "@odata.deltaLink": format!("{}{url}&n={n}", self.base)
+                            }
+                        })
+                    })
+                    .collect();
+                ResponseTemplate::new(200).set_body_json(json!({ "responses": responses }))
+            }
+        }
+        Mock::given(method("POST"))
+            .and(path("/$batch"))
+            .respond_with(BatchResponder { base: base.clone(), hits: batch_hits.clone(), sizes: batch_sizes.clone() })
+            .mount(&server)
+            .await;
+    }
+
+    let (_dir, open_store) = temp_store_opener();
+    let account = graph_account();
+    seed_graph_folders(&open_store().unwrap(), &account, &base, true);
+
+    let secrets: pm_crypto::keychain::Shared = Arc::new(Memory::new());
+    secrets.set(&account.credential_service(), &account.email, b"rt-0", Scope::Device).unwrap();
+    let ui = TestUiSink::new();
+    let hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), true);
+    let ctrl = AccountControl::new();
+    let acct_for_fac = account.clone();
+    let base_for_fac = base.clone();
+    let env = AccountLoopEnv {
+        open_store: open_store.clone(),
+        provider_factory: Arc::new(move || {
+            Ok(AccountProvider::Generic(Arc::new(build_graph_provider(
+                &acct_for_fac,
+                &base_for_fac,
+                secrets.clone(),
+                reqwest::Client::new(),
+            ))))
+        }),
+        hub: hub.clone(),
+        ui: ui.clone(),
+        backfill_paused: Arc::new(AtomicBool::new(false)),
+        backfill_resume: Arc::new(tokio::sync::Notify::new()),
+        run_initial_pass: false,
+        spawn_backfill: false,
+        now_unix: Arc::new(|| 1_796_500_000),
+    };
+
+    let task = tokio::spawn(run_account_loop(account, SyncReason::Background, env, ctrl.clone()));
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    // Advance 60 s at Activity::Key -> 6 +/- 1 inbox delta calls, 0 folder list calls, 0 UI updates.
+    advance_and_settle(Duration::from_secs(60), Duration::from_millis(250), &ctrl.sync_gate).await;
+    let hits_60 = inbox_hits.load(Ordering::SeqCst);
+    assert!((5..=7).contains(&hits_60), "expected 6 +/- 1 inbox calls in 60 s, got {hits_60}");
+    assert_eq!(folder_list_hits.load(Ordering::SeqCst), 0, "expected 0 mailFolders list calls");
+    assert_eq!(ui.update_count(), 0, "expected 0 handle.update calls for empty deltas");
+    assert_eq!(batch_hits.load(Ordering::SeqCst), 0, "slow tier should not fire in first 60 s");
+
+    // Advance another 5 min (360 s total, comfortably past 300 s + 10% = 330 s and below 540 s)
+    // -> exactly 1 $batch carrying 4 non-inbox folder deltas.
+    advance_and_settle(Duration::from_secs(300), Duration::from_millis(500), &ctrl.sync_gate).await;
+    assert_eq!(batch_hits.load(Ordering::SeqCst), 1, "expected exactly 1 $batch after 5 min");
+    assert_eq!(*batch_sizes.lock().unwrap(), vec![4], "expected $batch carrying 4 folder deltas");
+    assert_eq!(folder_list_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(ui.update_count(), 0, "empty deltas + lazy token persist must still produce 0 UI updates");
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn background_cadence_graph() {
+    tokio::time::pause();
+    let server = MockServer::start().await;
+    let base = server.uri();
+    mount_token_endpoint(&server, Arc::new(AtomicUsize::new(0))).await;
+
+    let inbox_hits = Arc::new(AtomicUsize::new(0));
+    {
+        struct Counter {
+            base: String,
+            hits: Arc<AtomicUsize>,
+        }
+        impl Respond for Counter {
+            fn respond(&self, _: &Request) -> ResponseTemplate {
+                let n = self.hits.fetch_add(1, Ordering::SeqCst) + 1;
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "value": [],
+                    "@odata.deltaLink": format!("{}/me/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-{n}", self.base)
+                }))
+            }
+        }
+        Mock::given(method("GET"))
+            .and(path("/me/mailFolders/AQMkAInbox/messages/delta"))
+            .respond_with(Counter { base: base.clone(), hits: inbox_hits.clone() })
+            .mount(&server)
+            .await;
+    }
+
+    let (_dir, open_store) = temp_store_opener();
+    let account = graph_account();
+    seed_graph_folders(&open_store().unwrap(), &account, &base, false);
+
+    let secrets: pm_crypto::keychain::Shared = Arc::new(Memory::new());
+    secrets.set(&account.credential_service(), &account.email, b"rt-0", Scope::Device).unwrap();
+    let ui = TestUiSink::new();
+    let hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), false);
+    let ctrl = AccountControl::new();
+    let acct_for_fac = account.clone();
+    let base_for_fac = base.clone();
+    let env = AccountLoopEnv {
+        open_store,
+        provider_factory: Arc::new(move || {
+            Ok(AccountProvider::Generic(Arc::new(build_graph_provider(
+                &acct_for_fac,
+                &base_for_fac,
+                secrets.clone(),
+                reqwest::Client::new(),
+            ))))
+        }),
+        hub: hub.clone(),
+        ui,
+        backfill_paused: Arc::new(AtomicBool::new(false)),
+        backfill_resume: Arc::new(tokio::sync::Notify::new()),
+        run_initial_pass: false,
+        spawn_backfill: false,
+        now_unix: Arc::new(|| 1_796_500_000),
+    };
+
+    let task = tokio::spawn(run_account_loop(account, SyncReason::Background, env, ctrl.clone()));
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    // Background { battery: false } (60 s) for 10 min -> 10 +/- 1 delta calls.
+    hub.set_activity_for_test(Activity::Background { battery: false });
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    inbox_hits.store(0, Ordering::SeqCst);
+    advance_and_settle(Duration::from_secs(600), Duration::from_millis(500), &ctrl.sync_gate).await;
+    let bg_ac = inbox_hits.load(Ordering::SeqCst);
+    assert!((9..=11).contains(&bg_ac), "Background AC 10 min: expected 10 +/- 1, got {bg_ac}");
+
+    // Background { battery: true } (120 s) for 10 min -> 5 +/- 1 delta calls.
+    hub.set_activity_for_test(Activity::Background { battery: true });
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    inbox_hits.store(0, Ordering::SeqCst);
+    advance_and_settle(Duration::from_secs(600), Duration::from_millis(500), &ctrl.sync_gate).await;
+    let bg_bat = inbox_hits.load(Ordering::SeqCst);
+    assert!((4..=6).contains(&bg_bat), "Background battery 10 min: expected 5 +/- 1, got {bg_bat}");
+
+    // LowPower (300 s) for 10 min -> 2 +/- 1 delta calls.
+    hub.set_activity_for_test(Activity::LowPower);
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    inbox_hits.store(0, Ordering::SeqCst);
+    advance_and_settle(Duration::from_secs(600), Duration::from_millis(500), &ctrl.sync_gate).await;
+    let lpm = inbox_hits.load(Ordering::SeqCst);
+    assert!((1..=3).contains(&lpm), "LowPower 10 min: expected 2 +/- 1, got {lpm}");
+
+    // Asleep -> 0 delta calls.
+    hub.set_activity_for_test(Activity::Asleep);
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    inbox_hits.store(0, Ordering::SeqCst);
+    advance_and_settle(Duration::from_secs(600), Duration::from_secs(10), &ctrl.sync_gate).await;
+    assert_eq!(inbox_hits.load(Ordering::SeqCst), 0, "Asleep must make 0 calls");
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn focus_kick() {
+    tokio::time::pause();
+    let server = MockServer::start().await;
+    let base = server.uri();
+    mount_token_endpoint(&server, Arc::new(AtomicUsize::new(0))).await;
+
+    let inbox_hits = Arc::new(AtomicUsize::new(0));
+    {
+        struct Counter {
+            base: String,
+            hits: Arc<AtomicUsize>,
+        }
+        impl Respond for Counter {
+            fn respond(&self, _: &Request) -> ResponseTemplate {
+                let n = self.hits.fetch_add(1, Ordering::SeqCst) + 1;
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "value": [],
+                    "@odata.deltaLink": format!("{}/me/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-{n}", self.base)
+                }))
+            }
+        }
+        Mock::given(method("GET"))
+            .and(path("/me/mailFolders/AQMkAInbox/messages/delta"))
+            .respond_with(Counter { base: base.clone(), hits: inbox_hits.clone() })
+            .mount(&server)
+            .await;
+    }
+
+    let (_dir, open_store) = temp_store_opener();
+    let account = graph_account();
+    seed_graph_folders(&open_store().unwrap(), &account, &base, false);
+
+    let secrets: pm_crypto::keychain::Shared = Arc::new(Memory::new());
+    secrets.set(&account.credential_service(), &account.email, b"rt-0", Scope::Device).unwrap();
+    let hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), false);
+    let ctrl = AccountControl::new();
+    hub.register_loop(account.id.clone(), ctrl.clone());
+
+    let acct_for_fac = account.clone();
+    let base_for_fac = base.clone();
+    let env = AccountLoopEnv {
+        open_store,
+        provider_factory: Arc::new(move || {
+            Ok(AccountProvider::Generic(Arc::new(build_graph_provider(
+                &acct_for_fac,
+                &base_for_fac,
+                secrets.clone(),
+                reqwest::Client::new(),
+            ))))
+        }),
+        hub: hub.clone(),
+        ui: TestUiSink::new(),
+        backfill_paused: Arc::new(AtomicBool::new(false)),
+        backfill_resume: Arc::new(tokio::sync::Notify::new()),
+        run_initial_pass: false,
+        spawn_backfill: false,
+        now_unix: Arc::new(|| 1_796_500_000),
+    };
+
+    let task = tokio::spawn(run_account_loop(account, SyncReason::Background, env, ctrl.clone()));
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(inbox_hits.load(Ordering::SeqCst), 0);
+
+    // Gain focus from Background -> 1 delta within 100 ms virtual time.
+    let t0 = tokio::time::Instant::now();
+    hub.set_focus(true);
+    settle_io_until(|| inbox_hits.load(Ordering::SeqCst) >= 1).await;
+    assert_eq!(inbox_hits.load(Ordering::SeqCst), 1);
+    assert!(t0.elapsed() <= Duration::from_millis(100), "focus kick took {:?}", t0.elapsed());
+
+    // Second focus within 5 s -> debounced, no extra delta call.
+    hub.set_focus(false);
+    advance_and_settle(Duration::from_secs(1), Duration::from_millis(500), &ctrl.sync_gate).await;
+    hub.set_focus(true);
+    advance_and_settle(Duration::from_millis(100), Duration::from_millis(20), &ctrl.sync_gate).await;
+    assert_eq!(inbox_hits.load(Ordering::SeqCst), 1, "second focus within 5 s must be debounced");
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn wake_kick_imap() {
+    tokio::time::pause();
+    let fake = FakeImap::new();
+    fake.insert_message(
+        "INBOX",
+        100,
+        b"From: Mira Santos <mira@lakeside.example>\r\nTo: alex@northwind.example\r\nSubject: Hello\r\nMessage-ID: <m100@lakeside.example>\r\nDate: Sun, 06 Dec 2026 10:00:00 +0000\r\n\r\nInitial body.\r\n".to_vec(),
+    );
+
+    let (_dir, open_store) = temp_store_opener();
+    let account = imap_account();
+    open_store().unwrap().upsert_account(&account).unwrap();
+
+    let hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), true);
+    let ctrl = AccountControl::new();
+    hub.register_loop(account.id.clone(), ctrl.clone());
+
+    let fake_fac = fake.clone();
+    let aid = account.id.clone();
+    let email = account.email.clone();
+    let env = AccountLoopEnv {
+        open_store,
+        provider_factory: Arc::new(move || Ok(AccountProvider::Imap(Arc::new(fake_fac.provider(aid.clone(), &email))))),
+        hub: hub.clone(),
+        ui: TestUiSink::new(),
+        backfill_paused: Arc::new(AtomicBool::new(false)),
+        backfill_resume: Arc::new(tokio::sync::Notify::new()),
+        run_initial_pass: true,
+        spawn_backfill: false,
+        now_unix: Arc::new(|| 1_796_500_000),
+    };
+
+    let task = tokio::spawn(run_account_loop(account, SyncReason::Initial, env, ctrl.clone()));
+    tokio::time::timeout(Duration::from_secs(5), fake.wait_for_idle(1)).await.expect("IDLE should be held");
+    let logins_before = fake.login_count();
+    let t0 = tokio::time::Instant::now();
+
+    // User wake fires stop_push, logs in a fresh session, runs sync, and re-enters IDLE within 1 s virtual.
+    hub.power(rune::PowerEvent::DidWake { user: true }, &tokio::runtime::Handle::current());
+    tokio::time::timeout(Duration::from_secs(5), fake.wait_for_idle(2)).await.expect("IDLE should restart after wake");
+    assert!(fake.login_count() >= logins_before + 2, "expected new sync + IDLE logins after wake");
+    assert!(t0.elapsed() < Duration::from_secs(1), "wake recovery took {:?}", t0.elapsed());
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn path_change_kick() {
+    tokio::time::pause();
+    let fake = FakeImap::new();
+    fake.insert_message(
+        "INBOX",
+        100,
+        b"From: Mira Santos <mira@lakeside.example>\r\nTo: alex@northwind.example\r\nSubject: Hello\r\nMessage-ID: <m100@lakeside.example>\r\nDate: Sun, 06 Dec 2026 10:00:00 +0000\r\n\r\nInitial body.\r\n".to_vec(),
+    );
+
+    let (_dir, open_store) = temp_store_opener();
+    let account = imap_account();
+    open_store().unwrap().upsert_account(&account).unwrap();
+
+    let hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), true);
+    let ctrl = AccountControl::new();
+    hub.register_loop(account.id.clone(), ctrl.clone());
+
+    let fake_fac = fake.clone();
+    let aid = account.id.clone();
+    let email = account.email.clone();
+    let env = AccountLoopEnv {
+        open_store,
+        provider_factory: Arc::new(move || Ok(AccountProvider::Imap(Arc::new(fake_fac.provider(aid.clone(), &email))))),
+        hub: hub.clone(),
+        ui: TestUiSink::new(),
+        backfill_paused: Arc::new(AtomicBool::new(false)),
+        backfill_resume: Arc::new(tokio::sync::Notify::new()),
+        run_initial_pass: true,
+        spawn_backfill: false,
+        now_unix: Arc::new(|| 1_796_500_000),
+    };
+
+    let task = tokio::spawn(run_account_loop(account, SyncReason::Initial, env, ctrl.clone()));
+    tokio::time::timeout(Duration::from_secs(5), fake.wait_for_idle(1)).await.expect("IDLE should be held");
+    let logins_before = fake.login_count();
+    let t0 = tokio::time::Instant::now();
+
+    // Inject PathChanged (interface switch while still online) -> stop IDLE, new login, sync within 1 s virtual.
+    assert!(hub.handle_path_event(PathEvent::PathChanged));
+    tokio::time::timeout(Duration::from_secs(5), fake.wait_for_idle(2)).await.expect("IDLE should restart after PathChanged");
+    assert!(fake.login_count() >= logins_before + 2, "expected new sync + IDLE logins after PathChanged");
+    assert!(t0.elapsed() < Duration::from_secs(1), "PathChanged recovery took {:?}", t0.elapsed());
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn idle_race() {
+    tokio::time::pause();
+    let fake = FakeImap::new();
+    fake.insert_message(
+        "INBOX",
+        100,
+        b"From: Mira Santos <mira@lakeside.example>\r\nTo: alex@northwind.example\r\nSubject: First\r\nMessage-ID: <m100@lakeside.example>\r\n\r\nBody.\r\n".to_vec(),
+    );
+    let provider = fake.provider(AccountId::new("i1"), "alex@northwind.example");
+
+    // Initial sync records UIDNEXT = 101.
+    let inbox = Mailbox {
+        id: MailboxId::for_remote(&AccountId::new("i1"), "INBOX"),
+        account: AccountId::new("i1"),
+        remote_name: "INBOX".into(),
+        name: "Inbox".into(),
+        role: MailboxRole::Inbox,
+        uid_validity: None,
+        unread: 0,
+        total: 0,
+    };
+    let req = pm_sync::DeltaRequest {
+        mailbox: inbox,
+        state: pm_store::SyncState::default(),
+        lowest_uid: None,
+        token: None,
+        oldest_date: None,
+        oldest_remote_id: None,
+    };
+    let delta = pm_sync::Provider::sync_inbox(&provider, &req, 200).await.unwrap();
+    assert_eq!(delta.uid_next, Some(101));
+
+    // A new message arrives on the server AFTER sync completed and BEFORE IDLE starts.
+    fake.insert_message(
+        "INBOX",
+        101,
+        b"From: Jordan Lee <jordan@brightwater.example>\r\nTo: alex@northwind.example\r\nSubject: Race\r\nMessage-ID: <m101@brightwater.example>\r\n\r\nArrived in gap.\r\n".to_vec(),
+    );
+
+    // SELECT UIDNEXT (102) > stored (101) -> idle() returns MailboxChanged immediately.
+    let t0 = tokio::time::Instant::now();
+    let change = provider.idle(std::future::pending(), delta.uid_next).await.unwrap();
+    assert_eq!(change, pm_sync::Change::MailboxChanged);
+    assert!(t0.elapsed() < Duration::from_millis(100));
+    assert_eq!(fake.idle_count(), 0, "should return MailboxChanged before entering IDLE");
+}
+
+#[tokio::test]
+async fn resend_peek() {
+    tokio::time::pause();
+    let server = MockServer::start().await;
+    let base = server.uri();
+
+    let limit1_hits = Arc::new(AtomicUsize::new(0));
+    let limit100_hits = Arc::new(AtomicUsize::new(0));
+
+    {
+        struct PeekResponder(Arc<AtomicUsize>);
+        impl Respond for PeekResponder {
+            fn respond(&self, _: &Request) -> ResponseTemplate {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).insert_header("ratelimit-remaining", "1").set_body_json(json!({
+                    "has_more": false,
+                    "data": [{
+                        "id": "rs-latest-1",
+                        "from": "Mira Santos <mira@lakeside.example>",
+                        "to": ["hello@harbor.example"],
+                        "subject": "Known latest",
+                        "created_at": "2026-12-06T12:00:00Z"
+                    }]
+                }))
+            }
+        }
+        Mock::given(method("GET"))
+            .and(path("/emails/receiving"))
+            .and(query_param("limit", "1"))
+            .respond_with(PeekResponder(limit1_hits.clone()))
+            .mount(&server)
+            .await;
+    }
+    {
+        struct FullCounter(Arc<AtomicUsize>);
+        impl Respond for FullCounter {
+            fn respond(&self, _: &Request) -> ResponseTemplate {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(json!({ "has_more": false, "data": [] }))
+            }
+        }
+        Mock::given(method("GET"))
+            .and(path("/emails/receiving"))
+            .and(query_param("limit", "100"))
+            .respond_with(FullCounter(limit100_hits.clone()))
+            .mount(&server)
+            .await;
+    }
+
+    let (_dir, open_store) = temp_store_opener();
+    let account = resend_account();
+    {
+        let store = open_store().unwrap();
+        store.upsert_account(&account).unwrap();
+        let inbox = Mailbox {
+            id: MailboxId::for_remote(&account.id, "inbox"),
+            account: account.id.clone(),
+            remote_name: "inbox".into(),
+            name: "Inbox".into(),
+            role: MailboxRole::Inbox,
+            uid_validity: None,
+            unread: 0,
+            total: 1,
+        };
+        store.upsert_mailbox(&inbox).unwrap();
+        store.set_sync_token(&inbox.id, Some("rs-latest-1")).unwrap();
+        store.set_backfill_done(&inbox.id, true).unwrap();
+    }
+
+    let hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), true);
+    let ctrl = AccountControl::new();
+    let aid = account.id.clone();
+    let email = account.email.clone();
+    let base_fac = base.clone();
+    let env = AccountLoopEnv {
+        open_store,
+        provider_factory: Arc::new(move || {
+            Ok(AccountProvider::Generic(Arc::new(
+                ResendProvider::new(aid.clone(), "re_test_key".into(), vec![email.clone()], reqwest::Client::new()).with_base(&base_fac),
+            )))
+        }),
+        hub,
+        ui: TestUiSink::new(),
+        backfill_paused: Arc::new(AtomicBool::new(false)),
+        backfill_resume: Arc::new(tokio::sync::Notify::new()),
+        run_initial_pass: true,
+        spawn_backfill: false,
+        now_unix: Arc::new(|| 1_796_500_000),
+    };
+
+    let task = tokio::spawn(run_account_loop(account, SyncReason::Background, env, ctrl.clone()));
+    // Wait for initial peek pass -> exactly 1 limit=1 request, 0 limit=100 requests.
+    settle_io_until(|| limit1_hits.load(Ordering::SeqCst) >= 1).await;
+    let _ = ctrl.sync_gate.lock().await;
+    assert_eq!(limit1_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(limit100_hits.load(Ordering::SeqCst), 0, "peek short-circuit must avoid limit=100");
+
+    // Response returned `ratelimit-remaining: 1` (< 20% of default limit 10), so the 10 s Key
+    // interval doubles to 20 s (+/- 10% = 18..22 s). Advancing 15 s must NOT trigger pass #2.
+    advance_and_settle(Duration::from_secs(15), Duration::from_secs(1), &ctrl.sync_gate).await;
+    assert_eq!(limit1_hits.load(Ordering::SeqCst), 1, "interval must double to ~20 s under ratelimit backpressure");
+    assert_eq!(limit100_hits.load(Ordering::SeqCst), 0);
+
+    // Advancing another 9 s (24 s total > 22 s max jittered 20 s) triggers pass #2.
+    advance_and_settle(Duration::from_secs(9), Duration::from_secs(1), &ctrl.sync_gate).await;
+    assert_eq!(limit1_hits.load(Ordering::SeqCst), 2, "second peek should fire after doubled ~20 s interval");
+    assert_eq!(limit100_hits.load(Ordering::SeqCst), 0);
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn graph_concurrency() {
+    tokio::time::pause();
+    let server = MockServer::start().await;
+    let base = server.uri();
+    mount_token_endpoint(&server, Arc::new(AtomicUsize::new(0))).await;
+
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let backfill_hits = Arc::new(AtomicUsize::new(0));
+    let delta_hits = Arc::new(AtomicUsize::new(0));
+
+    struct TrackedResponder {
+        in_flight: Arc<AtomicUsize>,
+        max_in_flight: Arc<AtomicUsize>,
+        hits: Arc<AtomicUsize>,
+        body: serde_json::Value,
+    }
+
+    impl Respond for TrackedResponder {
+        fn respond(&self, _: &Request) -> ResponseTemplate {
+            let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(cur, Ordering::SeqCst);
+            self.hits.fetch_add(1, Ordering::SeqCst);
+            // Release in-flight after response is constructed (delay holds connection open in wiremock).
+            // Note: wiremock executes `respond` synchronously then applies `set_delay`, so we also
+            // track true concurrency at the provider boundary below.
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(self.body.clone())
+        }
+    }
+
+    Mock::given(method("GET"))
+        .and(path("/me/mailFolders/AQMkAInbox/messages"))
+        .respond_with(TrackedResponder {
+            in_flight: in_flight.clone(),
+            max_in_flight: max_in_flight.clone(),
+            hits: backfill_hits.clone(),
+            body: json!({ "value": [] }),
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/me/mailFolders/AQMkAInbox/messages/delta"))
+        .respond_with(TrackedResponder {
+            in_flight: in_flight.clone(),
+            max_in_flight: max_in_flight.clone(),
+            hits: delta_hits.clone(),
+            body: json!({
+                "value": [],
+                "@odata.deltaLink": format!("{base}/me/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-2")
+            }),
+        })
+        .mount(&server)
+        .await;
+
+    // Wrap GraphProvider to accurately count overlapping async HTTP calls while delayed in wiremock.
+    struct ConcurrencyGuardProvider {
+        inner: GraphProvider,
+        active: Arc<AtomicUsize>,
+        peak: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl pm_sync::Provider for ConcurrencyGuardProvider {
+        async fn verify(&self) -> pm_sync::Result<()> {
+            self.inner.verify().await
+        }
+        async fn list_mailboxes(&self) -> pm_sync::Result<Vec<Mailbox>> {
+            self.inner.list_mailboxes().await
+        }
+        async fn fetch_recent(&self, mailbox: &Mailbox, limit: u32) -> pm_sync::Result<pm_sync::FetchBatch> {
+            self.inner.fetch_recent(mailbox, limit).await
+        }
+        async fn fetch_raw(&self, msg: &MessageMeta) -> pm_sync::Result<Vec<u8>> {
+            self.inner.fetch_raw(msg).await
+        }
+        async fn send(&self, msg: &pm_sync::Outgoing) -> pm_sync::Result<String> {
+            self.inner.send(msg).await
+        }
+        async fn sync_deltas(&self, reqs: &[pm_sync::DeltaRequest], window: u32) -> pm_sync::Result<Vec<pm_sync::Delta>> {
+            let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(cur, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let res = self.inner.sync_deltas(reqs, window).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            res
+        }
+        async fn backfill(&self, req: &pm_sync::DeltaRequest, batch: u32) -> pm_sync::Result<pm_sync::Delta> {
+            let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(cur, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let res = self.inner.backfill(req, batch).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            res
+        }
+        async fn apply(&self, ops: &[pm_store::Op]) -> Vec<pm_sync::Result<pm_sync::Applied>> {
+            self.inner.apply(ops).await
+        }
+    }
+
+    let (_dir, open_store) = temp_store_opener();
+    let account = graph_account();
+    {
+        let store = open_store().unwrap();
+        seed_graph_folders(&store, &account, &base, false);
+        // Mark backfill incomplete so backfill runs alongside sync kicks!
+        let inbox_id = MailboxId::for_remote(&account.id, "AQMkAInbox");
+        store.set_backfill_done(&inbox_id, false).unwrap();
+    }
+
+    let secrets: pm_crypto::keychain::Shared = Arc::new(Memory::new());
+    secrets.set(&account.credential_service(), &account.email, b"rt-0", Scope::Device).unwrap();
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let active_fac = active.clone();
+    let peak_fac = peak.clone();
+
+    let hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), true);
+    let ctrl = AccountControl::new();
+    hub.register_loop(account.id.clone(), ctrl.clone());
+
+    let acct_for_fac = account.clone();
+    let base_for_fac = base.clone();
+    let env = AccountLoopEnv {
+        open_store,
+        provider_factory: Arc::new(move || {
+            let inner = build_graph_provider(&acct_for_fac, &base_for_fac, secrets.clone(), reqwest::Client::new());
+            Ok(AccountProvider::Generic(Arc::new(ConcurrencyGuardProvider { inner, active: active_fac.clone(), peak: peak_fac.clone() })))
+        }),
+        hub,
+        ui: TestUiSink::new(),
+        backfill_paused: Arc::new(AtomicBool::new(false)),
+        backfill_resume: Arc::new(tokio::sync::Notify::new()),
+        run_initial_pass: true,
+        spawn_backfill: true,
+        now_unix: Arc::new(|| 1_796_500_000),
+    };
+
+    let task = tokio::spawn(run_account_loop(account, SyncReason::Background, env, ctrl.clone()));
+
+    // Wait for initial delta (200 ms virtual) to finish and spawn backfill, then fire kicks while
+    // backfill is mid-batch (200 ms virtual) and assert peak in-flight stays <= 2 (exact 1).
+    let mut kicked = false;
+    for _ in 0..80 {
+        tokio::time::advance(Duration::from_millis(50)).await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+        if !kicked && delta_hits.load(Ordering::SeqCst) >= 1 && active.load(Ordering::SeqCst) >= 1 {
+            kicked = true;
+            ctrl.request(PassKind::InboxOnly, SyncReason::Background, false);
+            ctrl.request(PassKind::InboxOnly, SyncReason::Background, false);
+        }
+        if kicked && backfill_hits.load(Ordering::SeqCst) >= 1 && delta_hits.load(Ordering::SeqCst) >= 2 {
+            break;
+        }
+    }
+
+    assert!(backfill_hits.load(Ordering::SeqCst) >= 1, "backfill should have run");
+    assert!(delta_hits.load(Ordering::SeqCst) >= 2, "initial delta + kicks should have run");
+    assert!(peak.load(Ordering::SeqCst) <= 2, "peak concurrent Graph requests exceeded 2: {}", peak.load(Ordering::SeqCst));
+    assert_eq!(peak.load(Ordering::SeqCst), 1, "sync_gate serialises backfill and sync to 1 in-flight request");
+    assert!(max_in_flight.load(Ordering::SeqCst) <= 2);
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn token_reuse() {
+    tokio::time::pause();
+    let server = MockServer::start().await;
+    let base = server.uri();
+    let token_hits = Arc::new(AtomicUsize::new(0));
+    mount_token_endpoint(&server, token_hits.clone()).await;
+
+    let delta_hits = Arc::new(AtomicUsize::new(0));
+    {
+        struct Counter {
+            base: String,
+            hits: Arc<AtomicUsize>,
+        }
+        impl Respond for Counter {
+            fn respond(&self, _: &Request) -> ResponseTemplate {
+                let n = self.hits.fetch_add(1, Ordering::SeqCst) + 1;
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "value": [],
+                    "@odata.deltaLink": format!("{}/me/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-{n}", self.base)
+                }))
+            }
+        }
+        Mock::given(method("GET"))
+            .and(path("/me/mailFolders/AQMkAInbox/messages/delta"))
+            .respond_with(Counter { base: base.clone(), hits: delta_hits.clone() })
+            .mount(&server)
+            .await;
+    }
+
+    let (_dir, open_store) = temp_store_opener();
+    let account = graph_account();
+    seed_graph_folders(&open_store().unwrap(), &account, &base, false);
+
+    let keychain_writes = Arc::new(AtomicUsize::new(0));
+    let mem = Memory::new();
+    mem.set(&account.credential_service(), &account.email, b"rt-initial", Scope::Device).unwrap();
+    let secrets: pm_crypto::keychain::Shared = Arc::new(CountingSecrets { inner: mem, writes: keychain_writes.clone() });
+
+    let hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), true);
+    let ctrl = AccountControl::new();
+    let acct_for_fac = account.clone();
+    let base_for_fac = base.clone();
+    let env = AccountLoopEnv {
+        open_store,
+        provider_factory: Arc::new(move || {
+            Ok(AccountProvider::Generic(Arc::new(build_graph_provider(
+                &acct_for_fac,
+                &base_for_fac,
+                secrets.clone(),
+                reqwest::Client::new(),
+            ))))
+        }),
+        hub,
+        ui: TestUiSink::new(),
+        backfill_paused: Arc::new(AtomicBool::new(false)),
+        backfill_resume: Arc::new(tokio::sync::Notify::new()),
+        run_initial_pass: false,
+        spawn_backfill: false,
+        now_unix: Arc::new(|| 1_796_500_000),
+    };
+
+    let task = tokio::spawn(run_account_loop(account, SyncReason::Background, env, ctrl.clone()));
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    // Run 10 passes through the long-lived provider.
+    for expected in 1..=10 {
+        ctrl.request(PassKind::InboxOnly, SyncReason::Background, false);
+        settle_io_until(|| delta_hits.load(Ordering::SeqCst) >= expected).await;
+        let _ = ctrl.sync_gate.lock().await;
+    }
+
+    assert_eq!(delta_hits.load(Ordering::SeqCst), 10);
+    assert_eq!(token_hits.load(Ordering::SeqCst), 1, "10 passes must reuse the cached access token (1 token call)");
+    assert_eq!(keychain_writes.load(Ordering::SeqCst), 1, "0 Keychain writes after the first token rotation");
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn pairing_watch_only_polls_when_active() {
+    tokio::time::pause();
+    let active = Arc::new(AtomicBool::new(false));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let polls = Arc::new(AtomicUsize::new(0));
+
+    let active_t = active.clone();
+    let notify_t = notify.clone();
+    let polls_t = polls.clone();
+    let watcher = tokio::spawn(async move {
+        loop {
+            if !active_t.load(Ordering::Acquire) {
+                notify_t.notified().await;
+                continue;
+            }
+            polls_t.fetch_add(1, Ordering::SeqCst);
+            if !active_t.load(Ordering::Acquire) {
+                continue;
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(10), notify_t.notified()).await;
+        }
+    });
+
+    // While inactive (Settings -> Devices closed): 0 polls over 10 minutes.
+    for _ in 0..60 {
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
+
+    // Open Settings -> Devices: immediate poll + 10 s cadence.
+    active.store(true, Ordering::Release);
+    notify.notify_one();
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(polls.load(Ordering::SeqCst), 1);
+
+    for _ in 0..3 {
+        tokio::time::advance(Duration::from_secs(10) + Duration::from_millis(5)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    }
+    assert_eq!(polls.load(Ordering::SeqCst), 4);
+
+    // Close Settings -> Devices: stops immediately (0 more polls over next 10 minutes).
+    active.store(false, Ordering::Release);
+    notify.notify_one();
+    for _ in 0..60 {
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(polls.load(Ordering::SeqCst), 4);
+
+    watcher.abort();
+}
+
+#[tokio::test]
+async fn idle_hour_https_budget_graph() {
+    tokio::time::pause();
+    let server = MockServer::start().await;
+    let base = server.uri();
+
+    let total_https = Arc::new(AtomicUsize::new(0));
+    let token_hits = Arc::new(AtomicUsize::new(0));
+    let inbox_hits = Arc::new(AtomicUsize::new(0));
+    let batch_hits = Arc::new(AtomicUsize::new(0));
+    let folder_hits = Arc::new(AtomicUsize::new(0));
+
+    {
+        struct TokenCounter(Arc<AtomicUsize>, Arc<AtomicUsize>);
+        impl Respond for TokenCounter {
+            fn respond(&self, _: &Request) -> ResponseTemplate {
+                let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+                self.1.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "access_token": format!("at-{n}"),
+                    "refresh_token": format!("rt-{n}"),
+                    "expires_in": 3600
+                }))
+            }
+        }
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(TokenCounter(token_hits.clone(), total_https.clone()))
+            .mount(&server)
+            .await;
+    }
+    {
+        struct InboxResponder(String, Arc<AtomicUsize>, Arc<AtomicUsize>);
+        impl Respond for InboxResponder {
+            fn respond(&self, _: &Request) -> ResponseTemplate {
+                let n = self.1.fetch_add(1, Ordering::SeqCst) + 1;
+                self.2.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "value": [],
+                    "@odata.deltaLink": format!("{}/me/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-{n}", self.0)
+                }))
+            }
+        }
+        Mock::given(method("GET"))
+            .and(path("/me/mailFolders/AQMkAInbox/messages/delta"))
+            .respond_with(InboxResponder(base.clone(), inbox_hits.clone(), total_https.clone()))
+            .mount(&server)
+            .await;
+    }
+    {
+        struct BatchResponder(String, Arc<AtomicUsize>, Arc<AtomicUsize>);
+        impl Respond for BatchResponder {
+            fn respond(&self, req: &Request) -> ResponseTemplate {
+                let n = self.1.fetch_add(1, Ordering::SeqCst) + 1;
+                self.2.fetch_add(1, Ordering::SeqCst);
+                let body: serde_json::Value = req.body_json().unwrap();
+                let responses: Vec<serde_json::Value> = body["requests"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| {
+                        let id = r["id"].as_str().unwrap();
+                        let url = r["url"].as_str().unwrap();
+                        json!({
+                            "id": id,
+                            "status": 200,
+                            "body": { "value": [], "@odata.deltaLink": format!("{}{url}&b={n}", self.0) }
+                        })
+                    })
+                    .collect();
+                ResponseTemplate::new(200).set_body_json(json!({ "responses": responses }))
+            }
+        }
+        Mock::given(method("POST"))
+            .and(path("/$batch"))
+            .respond_with(BatchResponder(base.clone(), batch_hits.clone(), total_https.clone()))
+            .mount(&server)
+            .await;
+    }
+    {
+        struct FolderResponder(Arc<AtomicUsize>, Arc<AtomicUsize>);
+        impl Respond for FolderResponder {
+            fn respond(&self, _: &Request) -> ResponseTemplate {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                self.1.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "value": [
+                        {"id": "AQMkAInbox", "displayName": "Inbox", "totalItemCount": 10, "unreadItemCount": 0, "childFolderCount": 0},
+                        {"id": "AQMkASent", "displayName": "Sent Items", "totalItemCount": 10, "unreadItemCount": 0, "childFolderCount": 0},
+                        {"id": "AQMkADrafts", "displayName": "Drafts", "totalItemCount": 10, "unreadItemCount": 0, "childFolderCount": 0},
+                        {"id": "AQMkAArchive", "displayName": "Archive", "totalItemCount": 10, "unreadItemCount": 0, "childFolderCount": 0},
+                        {"id": "AQMkADeleted", "displayName": "Deleted Items", "totalItemCount": 10, "unreadItemCount": 0, "childFolderCount": 0}
+                    ]
+                }))
+            }
+        }
+        Mock::given(method("GET"))
+            .and(path("/me/mailFolders"))
+            .respond_with(FolderResponder(folder_hits.clone(), total_https.clone()))
+            .mount(&server)
+            .await;
+    }
+    for (name, id) in [
+        ("inbox", "AQMkAInbox"),
+        ("sentitems", "AQMkASent"),
+        ("drafts", "AQMkADrafts"),
+        ("archive", "AQMkAArchive"),
+        ("deleteditems", "AQMkADeleted"),
+    ] {
+        struct WkResponder(&'static str, Arc<AtomicUsize>);
+        impl Respond for WkResponder {
+            fn respond(&self, _: &Request) -> ResponseTemplate {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(json!({ "id": self.0 }))
+            }
+        }
+        Mock::given(method("GET"))
+            .and(path(format!("/me/mailFolders/{name}")))
+            .respond_with(WkResponder(id, total_https.clone()))
+            .mount(&server)
+            .await;
+    }
+
+    let (_dir, open_store) = temp_store_opener();
+    let account = graph_account();
+    seed_graph_folders(&open_store().unwrap(), &account, &base, true);
+    let secrets: pm_crypto::keychain::Shared = Arc::new(Memory::new());
+    secrets.set(&account.credential_service(), &account.email, b"rt-0", Scope::Device).unwrap();
+    let ui = TestUiSink::new();
+    let hub = ActivityHub::new(FixedPowerProbe::new(PowerSnapshot::default()), Arc::new(AtomicBool::new(true)), true);
+    let ctrl = AccountControl::new();
+    let acct_for_fac = account.clone();
+    let base_for_fac = base.clone();
+    let env = AccountLoopEnv {
+        open_store,
+        provider_factory: Arc::new(move || {
+            Ok(AccountProvider::Generic(Arc::new(build_graph_provider(
+                &acct_for_fac,
+                &base_for_fac,
+                secrets.clone(),
+                reqwest::Client::new(),
+            ))))
+        }),
+        hub: hub.clone(),
+        ui: ui.clone(),
+        backfill_paused: Arc::new(AtomicBool::new(false)),
+        backfill_resume: Arc::new(tokio::sync::Notify::new()),
+        run_initial_pass: false,
+        spawn_backfill: false,
+        now_unix: Arc::new(|| 1_796_500_000),
+    };
+
+    let task = tokio::spawn(run_account_loop(account, SyncReason::Background, env, ctrl.clone()));
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    // 1. Key idle hour (<= 400 HTTPS requests, 0 UI updates).
+    advance_and_settle(Duration::from_secs(3600), Duration::from_millis(500), &ctrl.sync_gate).await;
+    let key_total = total_https.load(Ordering::SeqCst);
+    let key_inbox = inbox_hits.load(Ordering::SeqCst);
+    let key_batch = batch_hits.load(Ordering::SeqCst);
+    let key_folders = folder_hits.load(Ordering::SeqCst);
+    assert!(
+        key_total <= 400,
+        "Key idle hour exceeded 400 HTTPS: total={key_total} (inbox={key_inbox}, batch={key_batch}, folders={key_folders})"
+    );
+    assert_eq!(ui.update_count(), 0);
+    assert_eq!(token_hits.load(Ordering::SeqCst), 1);
+
+    // 2. Background AC idle hour (<= 75 HTTPS requests, 0 UI updates).
+    hub.set_activity_for_test(Activity::Background { battery: false });
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    total_https.store(0, Ordering::SeqCst);
+    inbox_hits.store(0, Ordering::SeqCst);
+    batch_hits.store(0, Ordering::SeqCst);
+    folder_hits.store(0, Ordering::SeqCst);
+    advance_and_settle(Duration::from_secs(3600), Duration::from_secs(2), &ctrl.sync_gate).await;
+    let bg_ac_total = total_https.load(Ordering::SeqCst);
+    assert!(bg_ac_total <= 75, "Background AC idle hour exceeded 75 HTTPS: total={bg_ac_total}");
+    assert_eq!(ui.update_count(), 0);
+
+    // 3. Background battery idle hour (<= 40 HTTPS requests, 0 UI updates).
+    hub.set_activity_for_test(Activity::Background { battery: true });
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    total_https.store(0, Ordering::SeqCst);
+    advance_and_settle(Duration::from_secs(3600), Duration::from_secs(2), &ctrl.sync_gate).await;
+    let bg_bat_total = total_https.load(Ordering::SeqCst);
+    assert!(bg_bat_total <= 40, "Background battery idle hour exceeded 40 HTTPS: total={bg_bat_total}");
+    assert_eq!(ui.update_count(), 0);
+
+    eprintln!(
+        "idle_hour_https_budget_graph: key={key_total} (inbox={key_inbox}, batch={key_batch}, folders={key_folders}), bg_ac={bg_ac_total}, bg_battery={bg_bat_total}"
+    );
+    task.abort();
+}

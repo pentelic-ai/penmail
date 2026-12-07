@@ -13,20 +13,21 @@
 //!   `GET /emails/receiving/{id}` (the original RFC 5322 source), else rebuilt from its text/HTML.
 //! - **Read, star, archive, delete:** Resend keeps no such state; they stay on this Mac (and in the
 //!   vault later).
-//! - **Rate limit:** Resend allows a few requests a second; 429 waits out `retry-after`.
+//! - **Rate limit:** Resend defaults to 10 req/s per team; Penmail peeks inbox with `limit=1`
+//!   before paging, backs off when `ratelimit-remaining` drops below 20 %, and honours `retry-after`
+//!   on 429.
 
 use async_trait::async_trait;
 use pm_core::{AccountId, Address, Attachment, Flags, Mailbox, MailboxId, MailboxRole, MessageId, MessageMeta, ThreadId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Applied, Delta, DeltaRequest, Error, FetchBatch, Outgoing, Provider, Result, SyncMode};
+use crate::{Applied, Backpressure, Delta, DeltaRequest, Error, FetchBatch, Outgoing, Provider, Result, SyncMode};
 
 pub const API: &str = "https://api.resend.com";
-/// Polled like Graph: no push without a server.
-pub const POLL_SECS: u64 = 60;
 const INBOX: &str = "inbox";
 const SENT: &str = "sent";
+const DEFAULT_RATE_LIMIT: u32 = 10;
 
 pub struct ResendProvider {
     account: AccountId,
@@ -402,33 +403,45 @@ impl ResendProvider {
             || e.from.as_deref().and_then(address).is_some_and(|a| self.addresses.iter().any(|x| x.eq_ignore_ascii_case(&a.email)))
     }
 
+    /// Cheap peek (`limit=1`) for Inbox incremental checks: if the newest id matches `token`
+    /// (or the inbox is empty), short-circuits without fetching a 100-item page.
+    pub async fn peek_inbox(&self, mailbox: &Mailbox, token: &str) -> Result<Option<Delta>> {
+        let res = self.get(&format!("{}limit=1", self.list_path(&mailbox.remote_name))).await?;
+        let backpressure = parse_backpressure(res.headers());
+        let l: List = res.json().await.map_err(|e| Error::Other(format!("Resend: {e}")))?;
+        let unchanged = l.data.first().is_none_or(|e| e.id == token);
+        if unchanged {
+            Ok(Some(Delta { mode: SyncMode::Token, token: Some(token.to_owned()), backpressure, ..Delta::default() }))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Walks a list newest-first, starting after `after` (older than it) or from the top, and
     /// stops at `stop` (a stored id: everything below is known), after `max` messages, or at the
-    /// end. Returns (messages, attachments, reached the oldest, the newest id seen).
+    /// end. Returns (messages, attachments, reached the oldest, the newest id seen, backpressure).
     async fn collect(
         &self,
         mailbox: &Mailbox,
         after: Option<&str>,
         stop: Option<&str>,
         max: usize,
-    ) -> Result<(Vec<MessageMeta>, Vec<(MessageId, Vec<Attachment>)>, bool, Option<String>)> {
+    ) -> Result<(Vec<MessageMeta>, Vec<(MessageId, Vec<Attachment>)>, bool, Option<String>, Option<Backpressure>)> {
         let mut out = Vec::new();
         let mut atts = Vec::new();
         let mut cursor = after.map(|a| format!("&after={a}")).unwrap_or_default();
         let mut newest = None;
+        let mut backpressure = None;
         loop {
-            let l: List = self
-                .get(&format!("{}limit=100{cursor}", self.list_path(&mailbox.remote_name)))
-                .await?
-                .json()
-                .await
-                .map_err(|e| Error::Other(format!("Resend: {e}")))?;
+            let res = self.get(&format!("{}limit=100{cursor}", self.list_path(&mailbox.remote_name))).await?;
+            backpressure = parse_backpressure(res.headers()).or(backpressure);
+            let l: List = res.json().await.map_err(|e| Error::Other(format!("Resend: {e}")))?;
             if newest.is_none() {
                 newest = l.data.first().map(|e| e.id.clone());
             }
             for e in &l.data {
                 if stop == Some(e.id.as_str()) {
-                    return Ok((out, atts, false, newest));
+                    return Ok((out, atts, false, newest, backpressure));
                 }
                 if self.mine(&mailbox.remote_name, e) {
                     let mm = self.meta(&mailbox.id, e);
@@ -443,10 +456,21 @@ impl ResendProvider {
             }
             match l.data.last() {
                 Some(last) if l.has_more && out.len() < max => cursor = format!("&after={}", last.id),
-                _ => return Ok((out, atts, !l.has_more, newest)),
+                _ => return Ok((out, atts, !l.has_more, newest, backpressure)),
             }
         }
     }
+}
+
+fn parse_backpressure(headers: &reqwest::header::HeaderMap) -> Option<Backpressure> {
+    let remaining = headers.get("ratelimit-remaining").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u32>().ok())?;
+    let limit = headers
+        .get("ratelimit-limit")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(DEFAULT_RATE_LIMIT);
+    let reset_secs = headers.get("ratelimit-reset").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok());
+    Some(Backpressure { remaining, limit, reset_secs })
 }
 
 async fn check(res: reqwest::Response) -> Result<reqwest::Response> {
@@ -592,18 +616,27 @@ impl Provider for ResendProvider {
     }
 
     async fn fetch_recent(&self, mailbox: &Mailbox, limit: u32) -> Result<FetchBatch> {
-        let (messages, attachments, _, _) = self.collect(mailbox, None, None, limit as usize).await?;
+        let (messages, attachments, _, _, _) = self.collect(mailbox, None, None, limit as usize).await?;
         Ok(FetchBatch { messages, attachments, ..FetchBatch::default() })
     }
 
     async fn sync_deltas(&self, reqs: &[DeltaRequest], window: u32) -> Result<Vec<Delta>> {
         let mut out = Vec::new();
         for r in reqs {
+            // Incremental Inbox checks peek with limit=1 first so empty passes stay tiny.
+            if r.mailbox.remote_name == INBOX
+                && let Some(tok) = r.token.as_deref()
+                && let Some(empty) = self.peek_inbox(&r.mailbox, tok).await?
+            {
+                out.push(empty);
+                continue;
+            }
             // New mail is everything above the newest id seen last time.
             let mode = if r.token.is_some() { SyncMode::Token } else { SyncMode::Full };
             let max = if r.token.is_some() { usize::MAX } else { window as usize };
-            let (messages, attachments, reached_end, newest) = self.collect(&r.mailbox, None, r.token.as_deref(), max).await?;
-            let mut d = Delta { mode, token: newest.or_else(|| r.token.clone()), ..Delta::default() };
+            let (messages, attachments, reached_end, newest, backpressure) =
+                self.collect(&r.mailbox, None, r.token.as_deref(), max).await?;
+            let mut d = Delta { mode, token: newest.or_else(|| r.token.clone()), backpressure, ..Delta::default() };
             if mode == SyncMode::Full {
                 d.backfill_done = Some(reached_end);
             }
@@ -618,8 +651,8 @@ impl Provider for ResendProvider {
         let Some(oldest) = req.oldest_remote_id.clone() else {
             return Ok(Delta { backfill_done: Some(true), ..Delta::default() });
         };
-        let (messages, attachments, reached_end, _) = self.collect(&req.mailbox, Some(&oldest), None, batch as usize).await?;
-        Ok(Delta { messages, attachments, backfill_done: Some(reached_end), ..Delta::default() })
+        let (messages, attachments, reached_end, _, backpressure) = self.collect(&req.mailbox, Some(&oldest), None, batch as usize).await?;
+        Ok(Delta { messages, attachments, backfill_done: Some(reached_end), backpressure, ..Delta::default() })
     }
 
     async fn fetch_raw(&self, msg: &MessageMeta) -> Result<Vec<u8>> {

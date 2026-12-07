@@ -44,5 +44,7 @@ The first public beta: a keyboard-first Mac mail client for people with too many
 
 ### Changed
 
+- Microsoft 365 and Resend mailboxes now post new-mail notifications and run on-device rules.
+- Sync cadence respects window focus, battery, Low Power Mode, and sleep (10 s while key, 60 s background AC, 120 s battery/locked, 300 s Low Power Mode, paused while asleep), folds Microsoft Graph non-inbox deltas into JSON `$batch` requests, reuses long-lived HTTP/2 providers and tokens, skips UI reloads on empty deltas, hardens IMAP IDLE (10 min keepalive, TCP keepalive, `UIDNEXT` race check, immediate wake/network-change reconnect), and limits fast pairing polling to when Settings -> Devices is open.
 - Sample data uses neutral, made-up names and addresses (#3, #12).
 - The welcome screen no longer mentions passkeys (#15).
