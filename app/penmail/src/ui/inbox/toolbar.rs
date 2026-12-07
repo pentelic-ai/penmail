@@ -124,6 +124,7 @@ pub(super) fn toolbar(s: &AppState, i: &Ink) -> El {
         .on_edit(|s: &mut AppState| &mut s.search)
         .on_input_key(search_input_key);
     let mut search = row()
+        .key("search-box")
         .grow(1.0)
         .h(26.0)
         .px(8.0)

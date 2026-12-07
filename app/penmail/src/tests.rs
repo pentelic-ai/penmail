@@ -61,9 +61,19 @@ fn add_mailbox_sheet_offers_imap_and_gmail_is_coming_soon() {
     assert_eq!(rt.state.sheet, Some(Sheet::AddAccount));
     // Microsoft is first and preselected (account-11 order).
     assert_eq!(rt.state.add.choice, ProviderChoice::Microsoft);
-    // Gmail can't be chosen.
-    click(&mut rt, "provider-5");
+    // Gmail (index 8) can't be chosen.
+    click(&mut rt, "provider-8");
     assert_ne!(rt.state.add.choice, ProviderChoice::Gmail);
+    // Proton (index 4) prefills localhost Bridge STARTTLS ports.
+    click(&mut rt, "provider-4");
+    assert_eq!(rt.state.add.choice, ProviderChoice::Proton);
+    click(&mut rt, "continue");
+    assert_eq!(rt.state.add.imap_host.text, "127.0.0.1");
+    assert_eq!(rt.state.add.imap_port.text, "1143");
+    assert_eq!(rt.state.add.smtp_port.text, "1025");
+    assert_eq!(rt.state.add.imap_security, Some(pm_core::Security::StartTls));
+    assert_eq!(rt.state.add.smtp_security, Some(pm_core::Security::StartTls));
+    click(&mut rt, "back");
     // iCloud is second (index 1).
     click(&mut rt, "provider-1");
     assert_eq!(rt.state.add.choice, ProviderChoice::ICloud);
@@ -2344,7 +2354,16 @@ fn reading_02_from_dropdown_anchors_above_pill_and_shows_product_names() {
     let labels: Vec<&str> = c.choices.iter().map(|ch| ch.provider_label.as_str()).collect();
     assert_eq!(
         labels,
-        vec!["Google Workspace", "Google Workspace", "Microsoft 365", "Microsoft 365", "Resend", "Resend", "Fastmail", "iCloud",]
+        vec![
+            "Google Workspace",
+            "Google Workspace",
+            "Microsoft Outlook",
+            "Microsoft 365",
+            "Resend Inboxes",
+            "Resend Inboxes",
+            "Fastmail · IMAP",
+            "iCloud Mail",
+        ]
     );
 }
 
@@ -2359,15 +2378,15 @@ fn saved_setup_provider_choice_drives_identities_hud_and_sidebar() {
         let key = crate::rules::mailbox_key(&s.accounts[0]);
         s.prefs.account_prefs_mut(&key).provider_choice = Some(ProviderChoice::Fastmail);
     });
-    assert_eq!(rt.state.provider_name(&rt.state.accounts[0]), "Fastmail");
+    assert_eq!(rt.state.provider_name(&rt.state.accounts[0]), "Fastmail · IMAP");
     let choices = rt.state.sender_choices();
-    assert_eq!(choices[0].provider_label, "Fastmail");
+    assert_eq!(choices[0].provider_label, "Fastmail · IMAP");
 
     // Account HUD shows the resolved product name.
     rt.update(|s, _| s.account_hud = Some(1));
     rt.frame(1.0 / 60.0);
     let hud_texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
-    assert!(hud_texts.iter().any(|t| t.contains("alex@northwind.example · Fastmail")), "HUD texts: {hud_texts:?}");
+    assert!(hud_texts.iter().any(|t| t.contains("alex@northwind.example · Fastmail · IMAP")), "HUD texts: {hud_texts:?}");
 
     // Collapsed rail tooltip includes the resolved product name.
     rt.update(|s, _| {
@@ -2385,7 +2404,7 @@ fn saved_setup_provider_choice_drives_identities_hud_and_sidebar() {
     });
     rt.frame(1.0 / 60.0);
     let tip_texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
-    assert!(tip_texts.iter().any(|t| t.contains("Fastmail")), "rail tooltip texts: {tip_texts:?}");
+    assert!(tip_texts.iter().any(|t| t.contains("Fastmail · IMAP")), "rail tooltip texts: {tip_texts:?}");
 }
 
 #[test]

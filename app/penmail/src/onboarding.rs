@@ -197,6 +197,9 @@ pub struct Onboarding {
     /// First inbox: which tour card shows (0–2); `None` once the tour is done.
     pub coach: Option<u8>,
     pub zero: Zero,
+    /// Sample scene helper: display Dark/Light as the selected theme card while keeping
+    /// `Appearance::System` so headless `--theme light` and dark captures both match their theme.
+    pub(crate) sample_match_theme: bool,
     refreshed_at: Option<f64>,
 }
 
@@ -541,6 +544,7 @@ pub fn reconnect_label(a: &Account) -> &'static str {
     match choice_for(a) {
         ProviderChoice::Microsoft => "Sign in again",
         ProviderChoice::Resend => "Enter API key",
+        ProviderChoice::Proton => "Enter bridge password",
         ProviderChoice::Gmail => "Coming soon",
         _ => "Enter app password",
     }
@@ -703,7 +707,7 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
     let handled = match step {
         Step::Providers if !s.add.form && plain => match &ev.key {
             Key::Text(t) => match t.parse::<usize>() {
-                Ok(n @ 1..=6) => {
+                Ok(n @ 1..=8) => {
                     crate::ui::add_account::choose(s, ProviderChoice::ALL[n - 1]);
                     true
                 }
@@ -1160,6 +1164,7 @@ pub mod samples {
     pub fn personalize(s: &mut AppState) {
         accounts(s);
         s.onboarding.flow = Some(Step::Personalize);
+        s.onboarding.sample_match_theme = true;
     }
 
     pub fn shortcuts(s: &mut AppState) {
@@ -1191,7 +1196,10 @@ pub mod samples {
 
     /// "Onboarding · 09 First inbox": the tour's first card over the route badge.
     pub fn first_inbox(s: &mut AppState) {
-        base(s, Step::FirstInbox);
+        crate::sample_inbox::inbox_unified(s);
+        s.vault = crate::encryption::Vault::Ready;
+        s.reader.auth = Some(pm_core::AuthResults::from_verdicts(Some("pass"), Some("pass"), Some("pass")));
+        s.onboarding.flow = Some(Step::FirstInbox);
         s.onboarding.sync_panel = false;
         s.onboarding.coach = Some(0);
     }

@@ -49,46 +49,58 @@ pub enum Undo {
     BatchSample { items: Vec<(usize, ListItem)>, what: String, moved: bool },
 }
 
-/// The provider tiles on the add-account sheet.
+/// The provider tiles on the add-account sheet and onboarding picker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderChoice {
+    Microsoft,
     ICloud,
     Fastmail,
-    OtherImap,
-    Microsoft,
     Resend,
+    Proton,
+    Yahoo,
+    Zoho,
+    OtherImap,
     Gmail,
 }
 
 impl ProviderChoice {
-    pub const ALL: [ProviderChoice; 6] = [
+    pub const ALL: [ProviderChoice; 9] = [
         ProviderChoice::Microsoft,
         ProviderChoice::ICloud,
         ProviderChoice::Fastmail,
-        ProviderChoice::OtherImap,
         ProviderChoice::Resend,
+        ProviderChoice::Proton,
+        ProviderChoice::Yahoo,
+        ProviderChoice::Zoho,
+        ProviderChoice::OtherImap,
         ProviderChoice::Gmail,
     ];
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::Microsoft => "Microsoft 365 / Outlook",
             Self::ICloud => "iCloud Mail",
             Self::Fastmail => "Fastmail",
-            Self::OtherImap => "Other IMAP / SMTP",
-            Self::Microsoft => "Outlook / Microsoft 365",
             Self::Resend => "Resend Inboxes",
+            Self::Proton => "Proton (Bridge)",
+            Self::Yahoo => "Yahoo",
+            Self::Zoho => "Zoho",
+            Self::OtherImap => "Other IMAP / SMTP",
             Self::Gmail => "Gmail / Google Workspace",
         }
     }
 
     pub fn protocol(self) -> &'static str {
         match self {
+            Self::Microsoft => "Sign in · Microsoft Graph",
             Self::ICloud => "App password · IMAP",
-            Self::Fastmail => "App password · IMAP · Sieve",
+            Self::Fastmail => "App password · IMAP",
+            Self::Resend => "API key · Resend Receiving",
+            Self::Proton => "Local bridge · IMAP",
+            Self::Yahoo => "App password · IMAP",
+            Self::Zoho => "App password · IMAP / SMTP",
             Self::OtherImap => "Manual · Custom server",
-            Self::Microsoft => "OAuth · Microsoft Graph",
-            Self::Resend => "API key · Resend",
             Self::Gmail => "Coming soon · after Google's review",
         }
     }
@@ -106,6 +118,13 @@ impl ProviderChoice {
             Self::Fastmail => {
                 Some((Endpoint::new("imap.fastmail.com", 993, Security::Tls), Endpoint::new("smtp.fastmail.com", 465, Security::Tls)))
             }
+            Self::Proton => {
+                Some((Endpoint::new("127.0.0.1", 1143, Security::StartTls), Endpoint::new("127.0.0.1", 1025, Security::StartTls)))
+            }
+            Self::Yahoo => {
+                Some((Endpoint::new("imap.mail.yahoo.com", 993, Security::Tls), Endpoint::new("smtp.mail.yahoo.com", 465, Security::Tls)))
+            }
+            Self::Zoho => Some((Endpoint::new("imap.zoho.com", 993, Security::Tls), Endpoint::new("smtp.zoho.com", 465, Security::Tls))),
             _ => None,
         }
     }
@@ -114,6 +133,9 @@ impl ProviderChoice {
         match self {
             Self::ICloud => "Make one at account.apple.com › Sign-In and Security › App-Specific Passwords",
             Self::Fastmail => "Generate an IMAP app password under Fastmail Settings › Privacy & Security",
+            Self::Proton => "Copy the mailbox password from Proton Mail Bridge on this Mac",
+            Self::Yahoo => "Generate an app password under Yahoo Account Security › App password",
+            Self::Zoho => "Generate an application-specific password under Zoho Accounts › Security",
             _ => "Use an app password if your provider offers one",
         }
     }
@@ -293,8 +315,8 @@ impl AddAccount {
             s.username = user.to_owned();
         }
         // The dev (staging) build talks plaintext to local test servers on loopback (GreenMail,
-        // Dovecot); production never does.
-        if cfg!(feature = "dev") {
+        // Dovecot); production never does. Keep STARTTLS for the Proton Bridge preset.
+        if cfg!(feature = "dev") && self.choice != ProviderChoice::Proton {
             for (e, tls_port) in [(&mut s.imap, 993), (&mut s.smtp, 465)] {
                 let loopback = matches!(e.host.as_str(), "127.0.0.1" | "localhost" | "::1");
                 if loopback && e.port != tls_port && e.port != 143 && e.port != 587 {
@@ -309,7 +331,7 @@ impl AddAccount {
         !self.busy && self.settings().is_some() && !self.password.text.is_empty()
     }
 
-    /// Fills the server fields from the provider or the address, unless the person typed some.
+    /// Fills the server fields from the provider preset, or clears stale preset values for custom IMAP.
     pub fn prefill_servers(&mut self) {
         if let Some((imap, smtp)) = self.choice.default_servers() {
             self.imap_host = TextEdit::new(imap.host);
@@ -318,6 +340,13 @@ impl AddAccount {
             self.smtp_host = TextEdit::new(smtp.host);
             self.smtp_port = TextEdit::new(smtp.port.to_string());
             self.smtp_security = Some(smtp.security);
+        } else {
+            self.imap_host = TextEdit::new("");
+            self.imap_port = TextEdit::new("993");
+            self.imap_security = None;
+            self.smtp_host = TextEdit::new("");
+            self.smtp_port = TextEdit::new("465");
+            self.smtp_security = None;
         }
     }
 }

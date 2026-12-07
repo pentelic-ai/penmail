@@ -832,15 +832,19 @@ impl ProviderBadgeSize {
 
 /// Square framed provider glyph (canvas `ProviderBadge`).
 pub fn provider_badge(i: &Ink, p: ProviderChoice, sz: ProviderBadgeSize) -> El {
-    let (ic, tint): (&'static Icon, Option<Color>) = match p {
-        ProviderChoice::ICloud => (&icons::ICLOUD, Some(i.ink)),
-        ProviderChoice::Fastmail => (&icons::FASTMAIL, None),
-        ProviderChoice::OtherImap => (&icons::SERVER, Some(i.emphasis)),
-        ProviderChoice::Microsoft => (&icons::MICROSOFT, None),
-        ProviderChoice::Resend => (&icons::RESEND, Some(i.ink)),
-        ProviderChoice::Gmail => (&icons::GMAIL, None),
+    let (ic, tint, wide): (&'static Icon, Option<Color>, bool) = match p {
+        ProviderChoice::Microsoft => (&icons::MICROSOFT, None, false),
+        ProviderChoice::ICloud => (&icons::ICLOUD, Some(i.ink), false),
+        ProviderChoice::Fastmail => (&icons::FASTMAIL, None, false),
+        ProviderChoice::Resend => (&icons::RESEND, Some(i.ink), false),
+        ProviderChoice::Proton => (&icons::PROTON, Some(i.ink), false),
+        ProviderChoice::Yahoo => (&icons::YAHOO, Some(if i.is_dark() { i.ink } else { crate::theme::c("#5F01D1") }), true),
+        ProviderChoice::Zoho => (&icons::ZOHO, None, true),
+        ProviderChoice::OtherImap => (&icons::SERVER, Some(i.emphasis), false),
+        ProviderChoice::Gmail => (&icons::GMAIL, None, false),
     };
-    let (box_sz, icon_sz) = sz.dims();
+    let (box_sz, base_icon_sz) = sz.dims();
+    let icon_sz = if wide { (base_icon_sz * 1.42).min(box_sz - 10.0) } else { base_icon_sz };
     let mut g = icon(ic, icon_sz);
     if let Some(t) = tint {
         g = g.color(t);

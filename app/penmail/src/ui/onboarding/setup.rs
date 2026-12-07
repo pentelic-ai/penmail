@@ -9,7 +9,7 @@ use rune::{Beat, El, col, el, icon, row, text};
 
 use super::{back_button, footer, heading, stagger};
 use crate::icons;
-use crate::motion;
+use crate::motion::{self, Enter};
 use crate::onboarding::{self, Step, Sync};
 use crate::state::AppState;
 use crate::theme::{Ink, mono, sans, size};
@@ -40,7 +40,7 @@ pub(super) fn view(s: &AppState, i: &Ink) -> (El, El) {
         sep = true;
         summary = summary.child(text(format!("{count} {word}")).font(mono(size::XS)).color(c));
     }
-    let mut list = col().key("accounts-list").mt(24.0).w_full().fill(i.surface).border(1.0, i.border);
+    let mut list = col().key("accounts-list").mt(16.0).w_full().fill(i.surface).border(1.0, i.border);
     for (k, (a, st)) in s.accounts.iter().zip(&states).enumerate() {
         list = list.child(stagger(account_row(s, i, k, a, *st), k, 0.05));
     }
@@ -57,6 +57,7 @@ pub(super) fn view(s: &AppState, i: &Ink) -> (El, El) {
         .center_y()
         .hover_fill(i.hover)
         .on_press(onboarding::add_another)
+        .child(el().w(8.0))
         .child(row().size(20.0, 20.0).center().border(1.0, i.border_strong).child(icon(&icons::PLUS, 12.0).color(i.muted)))
         .child(text("Add another mailbox").font(sans(size::SM, 400.0)).color(i.emphasis).grow(1.0))
         .child(text(more).font(mono(size::XS)).color(i.muted))
@@ -87,13 +88,13 @@ pub(super) fn view(s: &AppState, i: &Ink) -> (El, El) {
                 )
                 .child(summary),
         )
-        .child(converge_rail(s, i).mt(20.0))
+        .child(converge_rail(s, i).mt(16.0))
         .child(list)
         .child(routing(s, i).mt(16.0))
         .child(footer(i, Some(back_button(i)), &note, cont));
     (
         body,
-        parts::status_plain(i, "Local encrypted index · Passwords and tokens in macOS Keychain", "a add account · ↵ continue · esc back"),
+        parts::status_plain(i, "Local encrypted index · Passwords and tokens in macOS Keychain", "A add account · ↵ continue · esc back"),
     )
 }
 
@@ -140,6 +141,10 @@ fn account_row(s: &AppState, i: &Ink, k: usize, a: &pm_core::Account, st: Sync) 
                 )
         }
     };
+    let prov = match s.provider_choice(a) {
+        crate::state::ProviderChoice::OtherImap => "IMAP / SMTP",
+        _ => s.provider_name(a),
+    };
     row()
         .key(format!("account-row-{k}"))
         .h(48.0)
@@ -151,33 +156,31 @@ fn account_row(s: &AppState, i: &Ink, k: usize, a: &pm_core::Account, st: Sync) 
         .child(account_dot(a.color, 8.0))
         .child(provider_badge(i, s.provider_choice(a), ProviderBadgeSize::Sm))
         .child(text(a.email.clone()).font(mono(size::SM)).color(i.ink))
-        .child(text(s.provider_name(a)).font(sans(size::SM, 400.0)).color(i.muted).grow(1.0).truncate())
+        .child(text(prov).font(sans(size::SM, 400.0)).color(i.muted).grow(1.0).truncate())
         .child(right)
 }
 
-/// "8 mailbox hues → single horizontal axis" (motion-06 `conv-*`): every mailbox's dot starts on
+/// "8 mailbox hues -> single horizontal axis" (motion-06 `conv-*`): every mailbox's dot starts on
 /// its own rail, off a hairline axis, and settles onto it with a 35 ms wave as the screen
-/// arrives; "All set" lands after them.
+/// arrives; in the settled state every mailbox dot rests on the line at full opacity.
 fn converge_rail(s: &AppState, i: &Ink) -> El {
-    let n = s.accounts.len();
     let mut dots = row().gap(34.0).center_y();
     for (k, a) in s.accounts.iter().enumerate() {
         dots = dots.child(
-            col().key(format!("conv-{k}")).size(14.0, 64.0).center().child(
+            col().key(format!("conv-{k}")).size(14.0, 44.0).center().child(
                 parts::account_dot(a.color, 10.0)
                     .key(format!("conv-dot-{k}"))
-                    .sequence(motion::converge(n, k))
-                    .motion_intent(rune::MotionIntent::STEP),
+                    .enter(motion::converge_enter(k), motion::HERO)
+                    .enter_delay(k as f32 * 0.035),
             ),
         );
     }
     row()
         .key("converge-rail")
         .w_full()
-        .h(64.0)
+        .h(44.0)
         .center()
-        .child(el().pin(Some(18.0), Some(31.5), Some(52.0), None).h(1.0).fill(i.border_strong))
-        .child(text("y = 0").font(mono(size::XS)).color(i.muted).pin(None, Some(24.0), Some(8.0), None))
+        .child(el().pin(Some(0.0), Some(21.5), Some(0.0), None).h(1.0).fill(i.border))
         .child(dots)
 }
 

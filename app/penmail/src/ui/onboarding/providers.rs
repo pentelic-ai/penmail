@@ -17,6 +17,7 @@ pub(super) fn view(s: &AppState, i: &Ink) -> (El, El) {
         let status = match s.add.choice {
             ProviderChoice::Microsoft => "Microsoft sign-in token stored in macOS Keychain · Direct to Microsoft Graph",
             ProviderChoice::Resend => "API key stored in macOS Keychain · Direct to api.resend.com",
+            ProviderChoice::Proton => "Bridge password stored in macOS Keychain · Local Proton Bridge (127.0.0.1)",
             _ => "App password stored in macOS Keychain · Direct IMAP/SMTP",
         };
         return (add_account::form(s, i), parts::status_plain(i, status, "↵ connect · esc back"));
@@ -29,7 +30,7 @@ pub(super) fn view(s: &AppState, i: &Ink) -> (El, El) {
         parts::status_plain(
             i,
             "Direct connections only · Passwords and tokens stay in macOS Keychain",
-            "1-6 select · ↵ continue · esc back",
+            "1-8 select · ↵ continue · esc back",
         ),
     )
 }
@@ -38,7 +39,7 @@ fn picker(s: &AppState, i: &Ink) -> El {
     let p = ProviderChoice::ALL;
     let first = s.accounts.is_empty();
     let grid = col()
-        .mt(28.0)
+        .mt(24.0)
         .w_full()
         .gap(12.0)
         .child(
@@ -56,6 +57,14 @@ fn picker(s: &AppState, i: &Ink) -> El {
                 .child(stagger(add_account::tile(s, i, 3, p[3]), 3, 0.035))
                 .child(stagger(add_account::tile(s, i, 4, p[4]), 4, 0.035))
                 .child(stagger(add_account::tile(s, i, 5, p[5]), 5, 0.035)),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .child(stagger(add_account::tile(s, i, 6, p[6]), 6, 0.035))
+                .child(stagger(add_account::tile(s, i, 7, p[7]), 7, 0.035))
+                .child(stagger(add_account::tile(s, i, 8, p[8]), 8, 0.035)),
         );
     let cont = button(i, "continue", &format!("Continue with {}", add_account::short_name(s.add.choice)), Some("↵"), Tone::Ink, Size::Md)
         .default_button()
@@ -64,12 +73,12 @@ fn picker(s: &AppState, i: &Ink) -> El {
         .gap(6.0)
         .center_y()
         .child(kbd(i, "1"))
-        .child(text("–").font(mono(size::XS)).color(i.icon))
-        .child(kbd(i, "6"))
+        .child(text("-").font(mono(size::XS)).color(i.icon))
+        .child(kbd(i, "8"))
         .child(text("quick pick").font(mono(size::XS)).color(i.muted));
     col()
         .w_full()
-        .max_w(864.0)
+        .max_w(912.0)
         .child(
             row()
                 .w_full()

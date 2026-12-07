@@ -123,9 +123,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         if s.reader.overflow_open {
             root = root.child(reader_overflow_menu(s, &i));
         }
-        if let Some(card) = onboarding::first_inbox::coach(s, &i) {
-            root = root.child(card);
-        }
+        root = root.children(onboarding::first_inbox::coach(s, cx, &i));
         if s.sys.reauth.is_some() {
             root = root.children(banners::reauth_sheet(s, &i));
         }

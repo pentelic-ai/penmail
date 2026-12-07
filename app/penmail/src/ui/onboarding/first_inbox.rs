@@ -8,7 +8,7 @@
 //!   quiet stats, the next snoozed threads and the four keys that matter. With no mailboxes yet it
 //!   is the "Add a mailbox" empty state instead.
 
-use rune::{Align, Beat, El, Side, col, el, icon, row, text};
+use rune::{Align, Beat, Cx, El, Shadow, Side, Span, TextHighlight, col, el, icon, rich, row, text};
 
 use crate::icons;
 use crate::keys::Command;
@@ -179,96 +179,243 @@ pub fn sync_panel(s: &AppState, i: &Ink) -> El {
 
 // ───────────────────────────── the tour ─────────────────────────────
 
-/// `coachin`: the card rises in 6 pt.
-pub fn coach(s: &AppState, i: &Ink) -> Option<El> {
-    let n = onboarding::coach_step(s)?;
-    let it = s.selected_item()?;
+/// Formats a coach paragraph with inline keycap pills and optional mono tokens.
+fn coach_body(i: &Ink, parts: &[(&str, CoachToken)]) -> El {
+    let mut full = String::new();
+    let mut spans = Vec::new();
+    let mut keys = Vec::new();
+    for (part, kind) in parts {
+        let start = full.len();
+        full.push_str(part);
+        let end = full.len();
+        match kind {
+            CoachToken::Plain => {}
+            CoachToken::Key => {
+                spans.push(Span::new(start, end).mono().size(size::XS).color(i.ink));
+                keys.push(start..end);
+            }
+            CoachToken::Mono => {
+                spans.push(Span::new(start, end).mono().size(size::XS).color(i.emphasis));
+            }
+        }
+    }
+    let mut el = rich(full, spans).font(sans(size::SM, 400.0).lh(20.0)).color(i.text).wrap().mt(8.0);
+    for r in keys {
+        el = el.text_highlight(TextHighlight::new(r, i.hover).color(i.ink).pad(3.0).radius(0.0));
+    }
+    el
+}
+
+#[derive(Clone, Copy)]
+enum CoachToken {
+    Plain,
+    Key,
+    Mono,
+}
+
+/// `coachin`: dimmed scrim with a spotlight cut-out around the active tour anchor and the coach
+/// card rising in 6 pt beside/beneath it (Doop `onboarding-09-first-inbox`).
+pub fn coach(s: &AppState, cx: &Cx<AppState>, i: &Ink) -> Vec<El> {
+    let Some(n) = onboarding::coach_step(s) else {
+        return Vec::new();
+    };
+    let Some(it) = s.selected_item() else {
+        return Vec::new();
+    };
     let km = onboarding::keymap(s);
     let key = |c: Command| onboarding::caps(&km, c).join(" ");
-    let (eyebrow, title, body, anchor, side): (&str, &str, String, &str, Side) = match n {
-        0 => (
-            "Route badge",
-            "This tells you which mailbox it landed in",
-            format!(
-                "Every thread shows its receiving address and account dot. Press {} to reply and Penmail sends from {} automatically.",
-                key(Command::Reply),
-                it.account_email
-            ),
-            "reader-route-bar",
-            Side::Bottom,
-        ),
-        1 => (
-            "Triage",
-            "Move through the list from the keyboard",
-            format!(
-                "{} and {} step through threads, {} archives, {} snoozes. {} undoes the last one.",
-                key(Command::NextMessage),
-                key(Command::PrevMessage),
-                key(Command::Archive),
-                key(Command::Snooze),
-                key(Command::Undo)
-            ),
-            "list",
-            Side::Right,
-        ),
-        _ => (
-            "Find anything",
-            "Search every mailbox at once",
-            format!(
-                "{} searches all of them on this Mac, even offline. {} opens the command palette for everything else.",
-                key(Command::FocusSearch),
-                key(Command::OpenPalette)
-            ),
-            "search",
-            Side::Bottom,
-        ),
+
+    let (eyebrow, title, body_el, anchor, fallback_anchor, side): (&str, &str, El, &str, Option<&str>, Side) = match n {
+        0 => {
+            let reply_key = key(Command::Reply);
+            (
+                "Route badge",
+                "This tells you which mailbox it landed in",
+                coach_body(
+                    i,
+                    &[
+                        ("Every thread shows its receiving address and account dot. Press ", CoachToken::Plain),
+                        (&reply_key, CoachToken::Key),
+                        (" to reply and Penmail sends from ", CoachToken::Plain),
+                        (&it.account_email, CoachToken::Mono),
+                        (" automatically.", CoachToken::Plain),
+                    ],
+                ),
+                "reader-route-bar",
+                None,
+                Side::Bottom,
+            )
+        }
+        1 => {
+            let next_k = key(Command::NextMessage);
+            let prev_k = key(Command::PrevMessage);
+            let arch_k = key(Command::Archive);
+            let snz_k = key(Command::Snooze);
+            let undo_k = key(Command::Undo);
+            (
+                "Triage",
+                "Move through the list from the keyboard",
+                coach_body(
+                    i,
+                    &[
+                        (&next_k, CoachToken::Key),
+                        (" and ", CoachToken::Plain),
+                        (&prev_k, CoachToken::Key),
+                        (" step through threads, ", CoachToken::Plain),
+                        (&arch_k, CoachToken::Key),
+                        (" archives, ", CoachToken::Plain),
+                        (&snz_k, CoachToken::Key),
+                        (" snoozes. ", CoachToken::Plain),
+                        (&undo_k, CoachToken::Key),
+                        (" undoes the last one.", CoachToken::Plain),
+                    ],
+                ),
+                "list",
+                None,
+                Side::Right,
+            )
+        }
+        _ => {
+            let search_k = key(Command::FocusSearch);
+            let pal_k = key(Command::OpenPalette);
+            (
+                "Find anything",
+                "Search every mailbox at once",
+                coach_body(
+                    i,
+                    &[
+                        (&search_k, CoachToken::Key),
+                        (" searches all of them on this Mac, even offline. ", CoachToken::Plain),
+                        (&pal_k, CoachToken::Key),
+                        (" opens the command palette for everything else.", CoachToken::Plain),
+                    ],
+                ),
+                "search-box",
+                Some("search"),
+                Side::Bottom,
+            )
+        }
     };
-    let mut dots = row().gap(4.0).center_y();
+
+    let (resolved_anchor, spot) = match cx.window_layout(anchor) {
+        Some(r) if r[2] > 0.0 && r[3] > 0.0 => (anchor, Some(r)),
+        _ => match fallback_anchor.and_then(|fb| cx.window_layout(fb).map(|r| (fb, r))) {
+            Some((fb, r)) if r[2] > 0.0 && r[3] > 0.0 => (fb, Some(r)),
+            _ => (anchor, None),
+        },
+    };
+
+    let mut out = Vec::with_capacity(3);
+
+    // Full-window scrim with a rectangular cut-out around the spotlit element (4 non-overlapping
+    // strips inside one keyed container so opacity enter/exit plays cleanly without seams).
+    let mut scrim_layer = el().key("coach-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
+    if let Some([x, y, w, h]) = spot {
+        let x0 = x.floor().max(0.0);
+        let y0 = y.floor().max(0.0);
+        let x1 = (x + w).ceil();
+        let y1 = (y + h).ceil();
+        let sw = (x1 - x0).max(0.0);
+        let sh = (y1 - y0).max(0.0);
+
+        if y0 > 0.0 {
+            scrim_layer = scrim_layer.child(el().pin(Some(0.0), Some(0.0), Some(0.0), None).h(y0).fill(i.scrim));
+        }
+        scrim_layer = scrim_layer.child(el().pin(Some(0.0), Some(y1), Some(0.0), Some(0.0)).fill(i.scrim));
+        if x0 > 0.0 && sh > 0.0 {
+            scrim_layer = scrim_layer.child(el().pin(Some(0.0), Some(y0), None, None).w(x0).h(sh).fill(i.scrim));
+        }
+        if sh > 0.0 {
+            scrim_layer = scrim_layer.child(el().pin(Some(x1), Some(y0), Some(0.0), None).h(sh).fill(i.scrim));
+        }
+        out.push(motion::scrim(scrim_layer));
+
+        // 1 pt accent outline + 3 pt soft accent halo around the cut-out.
+        out.push(el().key("coach-spotlight").pin(Some(x0), Some(y0), None, None).size(sw, sh).border(1.0, i.accent).box_shadow(Shadow {
+            x: 0.0,
+            y: 0.0,
+            blur: 0.0,
+            spread: 3.0,
+            color: i.accent_soft,
+            inset: false,
+        }));
+    } else {
+        scrim_layer = scrim_layer.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(i.scrim));
+        out.push(motion::scrim(scrim_layer));
+    }
+
+    let mut dots = row().gap(6.0).center_y();
     for k in 0..3u8 {
         dots = dots.child(
-            el().h(3.0)
+            el().h(6.0)
                 .w(if k == n { 16.0 } else { 6.0 })
+                .radius(3.0)
                 .fill(if k == n { i.accent } else { i.border_strong })
                 .frame_motion(motion::spring(motion::ROW)),
         );
     }
+
+    let arrow = match side {
+        Side::Right => el()
+            .pin(Some(-5.0), Some(26.0), None, None)
+            .size(10.0, 10.0)
+            .fill(i.surface)
+            .border_sides([0.0, 0.0, 1.0, 1.0], i.border_strong)
+            .rotate(std::f32::consts::FRAC_PI_4),
+        _ => el()
+            .pin(Some(26.0), Some(-5.0), None, None)
+            .size(10.0, 10.0)
+            .fill(i.surface)
+            .border_sides([1.0, 0.0, 0.0, 1.0], i.border_strong)
+            .rotate(std::f32::consts::FRAC_PI_4),
+    };
+
     let card = col()
         .key(format!("coach-{n}"))
         .role("dialog")
         .label(title)
-        .w(480.0)
+        .w(486.0)
         .fill(i.surface)
         .border(1.0, i.border_strong)
-        .shadow(16.0, 48.0, i.shadow)
+        .shadow(16.0, 40.0, i.shadow)
+        .child(arrow)
         .child(
             col()
                 .w_full()
-                .padding(20.0)
-                .gap(10.0)
+                .pt(18.0)
+                .px(20.0)
+                .pb(16.0)
                 .child(label(format!("Quick tour · {eyebrow}"), i.accent))
-                .child(text(title).font(mono(size::MD)).color(i.ink))
-                .child(text(body).font(sans(size::SM, 400.0).lh(20.0)).color(i.text).wrap()),
+                .child(text(title).font(mono(size::BASE)).color(i.ink).mt(8.0))
+                .child(body_el),
         )
         .child(
             row()
                 .w_full()
-                .h(48.0)
+                .py(12.0)
                 .px(20.0)
-                .gap(12.0)
+                .gap(10.0)
                 .center_y()
+                .fill(i.bg)
                 .border_sides([1.0, 0.0, 0.0, 0.0], i.border)
                 .child(dots)
-                .child(text(format!("{} of 3", n + 1)).font(mono(size::XS)).color(i.muted).grow(1.0))
-                .child(button(i, "coach-skip", "Skip tour", None, Tone::Quiet, Size::Sm).on_press(onboarding::coach_skip))
+                .child(text(format!("{} of 3", n + 1)).font(mono(size::XS)).color(i.text).grow(1.0))
                 .child(
-                    button(i, "coach-next", if n < 2 { "Next" } else { "Done" }, Some("↵"), Tone::Ink, Size::Sm)
-                        .default_button()
-                        .on_press(onboarding::coach_next),
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(button(i, "coach-skip", "Skip tour", None, Tone::Quiet, Size::Sm).on_press(onboarding::coach_skip))
+                        .child(
+                            button(i, "coach-next", if n < 2 { "Next" } else { "Done" }, Some("↵"), Tone::Ink, Size::Sm)
+                                .default_button()
+                                .on_press(onboarding::coach_next),
+                        ),
                 ),
         )
-        .anchored(anchor, side, Align::Start, 12.0)
+        .anchored(resolved_anchor, side, Align::Start, 14.0)
         .enter(motion::rise(6.0), motion::PANE);
-    Some(card)
+    out.push(card);
+    out
 }
 
 // ───────────────────────────── inbox zero ─────────────────────────────
@@ -284,7 +431,7 @@ pub fn zero(s: &AppState, i: &Ink) -> El {
     let (title, body) = if n == 0 {
         (
             "No mailboxes yet".to_owned(),
-            "Add your first mailbox to bring its mail here: Microsoft 365, iCloud, Fastmail, any IMAP server or Resend. Gmail is coming soon.".to_owned(),
+            "Add your first mailbox to bring its mail here: Microsoft 365, iCloud Mail, Fastmail, Resend Inboxes, Proton, Yahoo, Zoho, or any IMAP server. Gmail is coming soon.".to_owned(),
         )
     } else {
         let kinds = providers(s);

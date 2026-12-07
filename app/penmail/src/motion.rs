@@ -623,9 +623,10 @@ pub const VERIFIED_POP: &[Beat] = &[
 ];
 
 /// A verified mark that stays (the onboarding accounts step): the ring draws on from 12 o'clock
-/// and the tick pops 1.12× on `--ease-pop` (`prov-ring-draw`, `prov-check-pop`).
+/// and the tick pops on `--ease-pop` (`prov-ring-draw`, `prov-check-pop`). Uses an enter
+/// transition so settled snapshots show the badge at full opacity while live completions animate.
 pub fn verified_badge(d: f32, c: rune::Color, n: u64) -> El {
-    badge(d, c, c, n).sequence(Sequence::new(VERIFIED_POP))
+    badge(d, c, c, n).transition(Transition::scale(0.85).combined(Transition::opacity())).transition_motion(pop(0.42), out(FAST))
 }
 
 /// The connected badge: a ring that draws on and a tick that pops (`prov-*`), over the dot.
@@ -685,6 +686,21 @@ pub fn converge(n: usize, k: usize) -> rune::Sequence {
         _ => HIGH_DN,
     };
     rune::Sequence::new(beats).delay(k as f64 * 0.035)
+}
+
+/// Enter transition for the convergence dots (`conv-*`, motion-06): each dot starts on its own
+/// vertical rail off the horizontal axis and glides onto `y = 0` over `--dur-hero`, while
+/// resting at full opacity on the line in settled captures.
+pub fn converge_enter(k: usize) -> Transition {
+    let dy = match k % 8 {
+        0 | 2 => -20.0,
+        1 | 3 => 20.0,
+        4 => -14.0,
+        5 => 16.0,
+        6 => -18.0,
+        _ => 18.0,
+    };
+    Transition::offset(0.0, dy).combined(Transition::opacity())
 }
 
 /// `star-pop`: a 0.84 press, a 1.15 fill peak on `--ease-pop`, then rest.

@@ -1,5 +1,5 @@
 //! Account quick-jump HUD (`⌘0`..`⌘8`), after "Command · 06 Go to account" (`command-06`):
-//! compact 480 pt centered overlay over the active account inbox.
+//! compact 528 pt centered overlay over the active account inbox.
 
 use rune::{Color, El, Transition, col, el, icon, row, text};
 
@@ -10,7 +10,7 @@ use crate::theme::{Ink, mono, sans, size};
 use crate::ui::cmd_parts::{self, kbd_cap};
 use crate::ui::parts::{account_dot, label};
 
-const HUD_W: f32 = 480.0;
+const HUD_W: f32 = 528.0;
 
 pub fn hud(s: &AppState, i: &Ink) -> El {
     let sel = s.account_hud.unwrap_or(0);
