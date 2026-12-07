@@ -5,10 +5,20 @@ use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
 use crate::state::{AppState, Phase, ProviderChoice, Sheet};
 
+fn new_runtime(
+    state: AppState,
+    view: fn(&AppState, &mut rune::Cx<AppState>) -> rune::El,
+    viewport: (f32, f32),
+    env: Env,
+) -> Runtime<AppState> {
+    crate::theme::ensure_test_fonts();
+    Runtime::new(state, view, viewport, env)
+}
+
 fn rt(setup: fn(&mut AppState)) -> Runtime<AppState> {
     let mut s = AppState::new();
     setup(&mut s);
-    let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
+    let mut rt = new_runtime(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
     rt.on_key = Some(crate::on_key);
     rt.poll = Some(crate::poll);
     rt.frame(0.0);
@@ -750,7 +760,7 @@ fn shared_parts_and_new_icons_render() {
 
     let mut s = AppState::new();
     crate::sample::inbox(&mut s);
-    let mut rt = Runtime::new(s, showcase, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
+    let mut rt = new_runtime(s, showcase, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
     for _ in 0..3 {
         rt.frame(1.0 / 60.0);
     }
@@ -768,7 +778,7 @@ fn shared_parts_and_new_icons_render() {
 fn keys_preset_swaps_bindings_end_to_end() {
     let mut s = AppState::new();
     crate::sample::inbox(&mut s);
-    let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
+    let mut rt = new_runtime(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
     rt.on_key = Some(|s, ev, tx| crate::keys::handle_with(&crate::keys::Keymap::for_preset(crate::keys::Preset::Gmail), s, ev, tx));
     rt.frame(0.0);
     // In Gmail preset, `h` does not open snooze; `b` does.
@@ -860,7 +870,7 @@ fn every_scene_renders_in_light_mode() {
     for (name, setup) in crate::scenes() {
         let mut s = AppState::new();
         setup(&mut s);
-        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: false, scale: 2.0 });
+        let mut rt = new_runtime(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: false, scale: 2.0 });
         rt.on_key = Some(crate::on_key);
         rt.poll = Some(crate::poll);
         for _ in 0..3 {
@@ -895,7 +905,7 @@ fn newsreader_font_registers_and_light_parts_use_light_overrides() {
             .child(rune::text("Unhurried reading.").key("read-ita").font(read_italic(size::LG)).color(i.muted))
     }
 
-    let mut rt = Runtime::new(AppState::new(), view, (800.0, 400.0), Env { system_dark: false, scale: 2.0 });
+    let mut rt = new_runtime(AppState::new(), view, (800.0, 400.0), Env { system_dark: false, scale: 2.0 });
     let mut families = Vec::new();
     for bytes in crate::theme::FONTS {
         families.extend(rt.add_font(*bytes));
@@ -1855,7 +1865,7 @@ fn ai_features_are_hidden_when_unavailable() {
         crate::ai::sample_reading_summary(&mut s);
         s.ai.availability = avail;
         s.inbox.show_briefing = true;
-        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
+        let mut rt = new_runtime(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
         rt.on_key = Some(crate::on_key);
         rt.poll = Some(crate::poll);
         rt.frame(0.0);
@@ -1977,7 +1987,7 @@ fn ai_mock_provider_end_to_end_flows_into_app_state() {
     let briefing = provider.morning_briefing(&briefing_in);
     s.ai_briefing_finished(briefing);
 
-    let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
+    let mut rt = new_runtime(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
     rt.frame(0.0);
     assert!(rt.find("ai-summary-bullets").is_some());
     assert!(rt.find("ai-quick-reply-1").is_some());
@@ -2123,7 +2133,7 @@ fn menubar_popover_filters_accounts_and_archives_in_place() {
     let mut s = AppState::new();
     crate::sample::inbox(&mut s);
     s.macos.menubar.hovered_row = s.items.first().map(|it| it.meta.id.clone());
-    let mut rt = Runtime::new(s, crate::ui::menubar::window_view, (320.0, 420.0), Env { system_dark: true, scale: 2.0 });
+    let mut rt = new_runtime(s, crate::ui::menubar::window_view, (320.0, 420.0), Env { system_dark: true, scale: 2.0 });
     rt.frame(0.0);
     assert!(rt.find("menubar-popover").is_some());
 
@@ -3771,7 +3781,7 @@ fn settings_and_inbox_sidebar_footers_no_overlap_with_long_strings() {
     let mut s = AppState::new();
     crate::sample::settings(&mut s, Section::Accounts);
     apply_long_strings(&mut s);
-    let mut rt = Runtime::new(s, crate::ui::view, (1100.0, 700.0), Env { system_dark: true, scale: 2.0 });
+    let mut rt = new_runtime(s, crate::ui::view, (1100.0, 700.0), Env { system_dark: true, scale: 2.0 });
     rt.on_key = Some(crate::on_key);
     rt.poll = Some(crate::poll);
     settle(&mut rt);
@@ -3794,7 +3804,7 @@ fn settings_and_inbox_sidebar_footers_no_overlap_with_long_strings() {
     crate::sample::settings(&mut s, Section::Account);
     apply_long_strings(&mut s);
     s.version_override = Some("0.1.0-beta.1+20261206".into());
-    let mut rt = Runtime::new(s, crate::ui::view, (1100.0, 700.0), Env { system_dark: true, scale: 2.0 });
+    let mut rt = new_runtime(s, crate::ui::view, (1100.0, 700.0), Env { system_dark: true, scale: 2.0 });
     rt.on_key = Some(crate::on_key);
     rt.poll = Some(crate::poll);
     settle(&mut rt);
@@ -3809,7 +3819,7 @@ fn settings_and_inbox_sidebar_footers_no_overlap_with_long_strings() {
     let mut s = AppState::new();
     crate::sample::inbox(&mut s);
     apply_long_strings(&mut s);
-    let mut rt = Runtime::new(s, crate::ui::view, (1100.0, 700.0), Env { system_dark: true, scale: 2.0 });
+    let mut rt = new_runtime(s, crate::ui::view, (1100.0, 700.0), Env { system_dark: true, scale: 2.0 });
     rt.on_key = Some(crate::on_key);
     rt.poll = Some(crate::poll);
     settle(&mut rt);
@@ -4000,7 +4010,7 @@ fn long_strings_no_text_or_badge_overlap_1100x700_and_1440x900() {
         for (name, setup) in &cases {
             let mut s = AppState::new();
             setup(&mut s);
-            let mut rt = Runtime::new(s, crate::ui::view, (w, h), Env { system_dark: true, scale: 2.0 });
+            let mut rt = new_runtime(s, crate::ui::view, (w, h), Env { system_dark: true, scale: 2.0 });
             rt.on_key = Some(crate::on_key);
             rt.poll = Some(crate::poll);
             settle(&mut rt);
@@ -4025,7 +4035,7 @@ fn r_real_ten_message_thread_lands_open_header_within_top_140pt_at_1440x900_and_
         let (store, bodies) = crate::sample::build_real_thread_store(&[], false);
         let mut s = AppState::new();
         crate::sample::open_real_thread_from_store(&mut s, &store, &bodies, 0);
-        let mut rt = Runtime::new(s, crate::ui::view, (w, h), Env { system_dark: true, scale: 2.0 });
+        let mut rt = new_runtime(s, crate::ui::view, (w, h), Env { system_dark: true, scale: 2.0 });
         rt.on_key = Some(crate::on_key);
         rt.poll = Some(crate::poll);
         // Frame 0 must land instantaneously with zero scroll animation from the top.
@@ -4123,7 +4133,7 @@ fn r_unread_earlier_messages_stay_outside_gap_up_to_three() {
     assert_eq!(gap6.count, 5);
     assert_eq!(gap6.unread_count, 3, "excess unread messages summarized in gap");
 
-    let mut rt6 = Runtime::new(s6, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
+    let mut rt6 = new_runtime(s6, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
     rt6.on_key = Some(crate::on_key);
     rt6.poll = Some(crate::poll);
     settle(&mut rt6);
@@ -4226,7 +4236,7 @@ fn r_short_thread_does_not_scroll() {
     assert_eq!(s.body.earlier.len(), 1);
     assert!(s.reader.collapse_gap.is_none());
 
-    let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
+    let mut rt = new_runtime(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
     rt.on_key = Some(crate::on_key);
     rt.poll = Some(crate::poll);
     settle(&mut rt);
@@ -4253,7 +4263,7 @@ fn r_real_html_long_thread_lands_visible_with_slim_privacy_bar_and_clipped_webvi
     assert!(s.body.blocked_images > 0);
     assert!(s.reader.reanchor_on_html_height);
 
-    let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
+    let mut rt = new_runtime(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
     rt.on_key = Some(crate::on_key);
     rt.poll = Some(crate::poll);
     settle(&mut rt);
@@ -4342,7 +4352,7 @@ fn r_switching_threads_and_reduce_motion_land_instantly_and_shortcuts_fit() {
     let (store, bodies) = crate::sample::build_real_thread_store(&[], false);
     let mut s = AppState::new();
     crate::sample::open_real_thread_from_store(&mut s, &store, &bodies, 1);
-    let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
+    let mut rt = new_runtime(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
     rt.on_key = Some(crate::on_key);
     rt.poll = Some(crate::poll);
     rt.set_system_reduced_motion(true);
@@ -4360,7 +4370,7 @@ fn r_switching_threads_and_reduce_motion_land_instantly_and_shortcuts_fit() {
     assert!((0.0..=140.0).contains(&delta), "instant switch under Reduce Motion: delta={delta}");
 
     // Shortcuts sheet fits cleanly inside 1440x900 with the added N/P/O/; entries.
-    let mut srt = Runtime::new(
+    let mut srt = new_runtime(
         {
             let mut st = AppState::new();
             crate::sample::inbox(&mut st);
@@ -4621,7 +4631,7 @@ fn three_consecutive_failures_show_per_account_banner_and_clear_on_success() {
         for dark in [true, false] {
             let mut s = AppState::new();
             crate::system::scene_account_unreachable(&mut s);
-            let mut r = Runtime::new(s, crate::ui::view, (w, h), Env { system_dark: dark, scale: 2.0 });
+            let mut r = new_runtime(s, crate::ui::view, (w, h), Env { system_dark: dark, scale: 2.0 });
             r.on_key = Some(crate::on_key);
             r.poll = Some(crate::poll);
             settle(&mut r);
@@ -4783,7 +4793,7 @@ fn live_account_rt(now: i64, plan: &str) -> Runtime<AppState> {
     s.clock_now = Some(now);
     s.plan_refresh.tz_offset = Some(time::UtcOffset::UTC);
     s.set_me_at(stub_me(plan), now);
-    let mut ui = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
+    let mut ui = new_runtime(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
     ui.on_key = Some(crate::on_key);
     ui.poll = Some(crate::poll);
     ui.frame(0.0);
@@ -5181,7 +5191,7 @@ fn plan_refresh_states_have_zero_layout_violations_at_1100_and_1440() {
         for (name, setup) in &cases {
             let mut s = AppState::new();
             setup(&mut s);
-            let mut rt = Runtime::new(s, crate::ui::view, (w, h), Env { system_dark: true, scale: 2.0 });
+            let mut rt = new_runtime(s, crate::ui::view, (w, h), Env { system_dark: true, scale: 2.0 });
             rt.on_key = Some(crate::on_key);
             rt.poll = Some(crate::poll);
             settle(&mut rt);
@@ -5199,7 +5209,7 @@ fn icon_only_buttons_always_have_tooltips() {
         audited.insert(name);
         let mut s = AppState::new();
         setup(&mut s);
-        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
+        let mut rt = new_runtime(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
         rt.on_key = Some(crate::on_key);
         rt.poll = Some(crate::poll);
         rt.frame(1.0 / 60.0);
@@ -5232,7 +5242,7 @@ fn icon_only_buttons_always_have_tooltips() {
     {
         let mut s = AppState::new();
         crate::sample::inbox(&mut s);
-        let mut rt = Runtime::new(s, crate::ui::menubar::window_view, (320.0, 420.0), Env { system_dark: true, scale: 2.0 });
+        let mut rt = new_runtime(s, crate::ui::menubar::window_view, (320.0, 420.0), Env { system_dark: true, scale: 2.0 });
         rt.frame(1.0 / 60.0);
         let els = rt.elements();
         let mut has_text = vec![false; els.len()];
@@ -5258,7 +5268,7 @@ fn icon_only_buttons_always_have_tooltips() {
         let mut s = AppState::new();
         crate::sample::inbox(&mut s);
         s.open_new_message();
-        let mut rt = Runtime::new(s, crate::ui::compose::standalone_window_view, (760.0, 640.0), Env { system_dark: true, scale: 2.0 });
+        let mut rt = new_runtime(s, crate::ui::compose::standalone_window_view, (760.0, 640.0), Env { system_dark: true, scale: 2.0 });
         rt.frame(1.0 / 60.0);
         let els = rt.elements();
         let mut has_text = vec![false; els.len()];
@@ -5619,7 +5629,7 @@ fn u_background_delta_cycle_is_invisible_across_inbox_settings_and_menubar() {
     for a in ms.accounts.clone() {
         ms.start_sync(&a.id, SyncReason::Background);
     }
-    let mut mrt = Runtime::new(ms, crate::ui::menubar::window_view, (320.0, 420.0), Env { system_dark: true, scale: 2.0 });
+    let mut mrt = new_runtime(ms, crate::ui::menubar::window_view, (320.0, 420.0), Env { system_dark: true, scale: 2.0 });
     mrt.frame(0.0);
     let mb_texts = all_texts(&mrt);
     assert!(
@@ -5823,6 +5833,7 @@ fn u_minute_of_background_polls_requests_zero_idle_animation_frames() {
 
     let mut rt = rt(|s| {
         crate::sample::inbox(s);
+        s.clock_now = Some(crate::sample::now());
         s.sys.last_sync_ago_secs = Some(60);
     });
     settle(&mut rt);
@@ -5835,6 +5846,7 @@ fn u_minute_of_background_polls_requests_zero_idle_animation_frames() {
 
     let ids: Vec<_> = rt.state.accounts.iter().map(|a| a.id.clone()).collect();
     let mut animation_frames_requested = 0usize;
+    let fixed_sync_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(crate::sample::now() as u64);
 
     // Simulate 60 seconds with periodic background delta polls (every 10 s, running for 1 s each).
     for sec in 0..60usize {
@@ -5847,8 +5859,8 @@ fn u_minute_of_background_polls_requests_zero_idle_animation_frames() {
             for id in &ids {
                 rt.state.finish_sync(id, SyncReason::Background);
             }
-            rt.state.last_sync = Some(std::time::SystemTime::now());
-            rt.state.sys.last_sync_ago_secs = None;
+            rt.state.last_sync = Some(fixed_sync_time);
+            rt.state.sys.last_sync_ago_secs = Some(0);
             rt.invalidate();
         }
         let animating = rt.frame(1.0);
@@ -5917,7 +5929,7 @@ fn u_overlapping_background_and_user_sync_and_settings_visibility() {
     let first = ms.accounts[0].id.clone();
     ms.start_sync(&first, SyncReason::User);
     ms.sys.sync_user_visible = true;
-    let mut mrt = Runtime::new(ms, crate::ui::menubar::window_view, (320.0, 420.0), Env { system_dark: true, scale: 2.0 });
+    let mut mrt = new_runtime(ms, crate::ui::menubar::window_view, (320.0, 420.0), Env { system_dark: true, scale: 2.0 });
     mrt.frame(0.0);
     assert!(all_texts(&mrt).iter().any(|t| t == "syncing…"), "menu bar shows syncing… when sync_visible()");
     mrt.state.sync_error(&first, "auth expired".into());
@@ -6745,7 +6757,9 @@ fn idle_loops_rest_when_window_is_not_key_and_nib_plays_once() {
     let check_quiet_after_2s = |name: &str, setup: fn(&mut AppState)| {
         let mut s = AppState::new();
         setup(&mut s);
-        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
+        s.clock_now.get_or_insert_with(crate::sample::now);
+        s.sys.last_sync_ago_secs.get_or_insert(0);
+        let mut rt = new_runtime(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
         rt.on_key = Some(crate::on_key);
         rt.poll = Some(crate::poll);
         rt.frame(0.0);
@@ -6789,11 +6803,13 @@ fn idle_loops_rest_when_window_is_not_key_and_nib_plays_once() {
     // When key, a visibly active sync resumes animating; when unfocused, it rests.
     let mut s = AppState::new();
     crate::sample::inbox(&mut s);
+    s.clock_now = Some(crate::sample::now());
+    s.sys.last_sync_ago_secs = Some(0);
     if let Some(a) = s.accounts.first().cloned() {
         s.start_sync(&a.id, crate::state::SyncReason::User);
         s.sys.sync_user_visible = true;
     }
-    let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
+    let mut rt = new_runtime(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
     rt.frame(0.0);
     rt.window_focus(false);
     for _ in 0..120 {
@@ -6807,10 +6823,12 @@ fn idle_loops_rest_when_window_is_not_key_and_nib_plays_once() {
     // Even when key, an invisible background sync runs zero loops (U's rule).
     let mut bs = AppState::new();
     crate::sample::inbox(&mut bs);
+    bs.clock_now = Some(crate::sample::now());
+    bs.sys.last_sync_ago_secs = Some(0);
     if let Some(a) = bs.accounts.first().cloned() {
         bs.start_sync(&a.id, crate::state::SyncReason::Background);
     }
-    let mut brt = Runtime::new(bs, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
+    let mut brt = new_runtime(bs, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
     brt.frame(0.0);
     for _ in 0..120 {
         brt.frame(1.0 / 60.0);
@@ -6820,7 +6838,9 @@ fn idle_loops_rest_when_window_is_not_key_and_nib_plays_once() {
     // Inbox-zero nib plays once even while key, then rests.
     let mut zs = AppState::new();
     crate::onboarding::samples::inbox_zero(&mut zs);
-    let mut zrt = Runtime::new(zs, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
+    zs.clock_now.get_or_insert_with(crate::sample::now);
+    zs.sys.last_sync_ago_secs.get_or_insert(0);
+    let mut zrt = new_runtime(zs, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
     zrt.frame(0.0);
     for _ in 0..240 {
         zrt.frame(1.0 / 60.0);
@@ -6917,7 +6937,7 @@ fn w8_text_size_150_no_overlap_at_1080x640() {
         let mut s = AppState::new();
         setup(&mut s);
         s.prefs.appearance.text_scale = crate::settings::TEXT_SCALE_MAX;
-        let mut rt = Runtime::new(s, crate::ui::view, (1080.0, 640.0), Env { system_dark: true, scale: 2.0 });
+        let mut rt = new_runtime(s, crate::ui::view, (1080.0, 640.0), Env { system_dark: true, scale: 2.0 });
         rt.on_key = Some(crate::on_key);
         rt.poll = Some(crate::poll);
         settle(&mut rt);
@@ -6979,7 +6999,7 @@ fn w8_text_size_shortcuts_and_appearance_controls() {
     let mut srt = {
         let mut s = AppState::new();
         crate::sample::settings(&mut s, Section::Appearance);
-        let mut r = Runtime::new(s, crate::ui::view, (1440.0, 1100.0), Env { system_dark: true, scale: 2.0 });
+        let mut r = new_runtime(s, crate::ui::view, (1440.0, 1100.0), Env { system_dark: true, scale: 2.0 });
         r.on_key = Some(crate::on_key);
         r.poll = Some(crate::poll);
         r.frame(0.0);
@@ -7008,7 +7028,7 @@ fn w8_increase_contrast_promotes_borders_and_muted_live() {
     settle(&mut rt);
     assert!(layout_violations(&rt).is_empty(), "increased contrast must render cleanly without overlap");
 
-    let mut lrt = Runtime::new(
+    let mut lrt = new_runtime(
         {
             let mut s = AppState::new();
             crate::sample::inbox(&mut s);
@@ -7184,7 +7204,7 @@ fn phase_loading_renders_app_chrome_with_skeleton_list_and_zero_layout_violation
         for system_dark in [true, false] {
             let s = AppState::new();
             assert_eq!(s.phase, Phase::Loading);
-            let mut rt = Runtime::new(s, crate::ui::view, (w, h), Env { system_dark, scale: 2.0 });
+            let mut rt = new_runtime(s, crate::ui::view, (w, h), Env { system_dark, scale: 2.0 });
             rt.on_key = Some(crate::on_key);
             rt.poll = Some(crate::poll);
             settle(&mut rt);
@@ -7291,4 +7311,85 @@ fn lazy_reader_stays_unattached_before_html_body() {
         assert!(!pm_render::reader::is_attached());
         assert!(!std::thread::spawn(pm_render::reader::is_attached).join().unwrap());
     }
+}
+
+#[test]
+fn idle_animating_frames_stay_zero_when_fonts_re_register_mid_loop() {
+    let mut s = AppState::new();
+    crate::system::scene_states_03(&mut s);
+    let mut rt = new_runtime(s, crate::ui::view, (1440.0, 900.0), Env { system_dark: true, scale: 2.0 });
+    rt.on_key = Some(crate::on_key);
+    rt.poll = Some(crate::poll);
+    rt.frame(0.0);
+    rt.window_focus(false);
+    for _ in 0..120 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    // Re-registering bundled fonts mid-run (as another parallel test calling `rt.add_font` does)
+    // must be a no-op once `ensure_test_fonts` has run, so 0 animating frames occur.
+    let mut animating = 0usize;
+    for step in 0..120 {
+        if step == 10 {
+            for bytes in crate::theme::FONTS {
+                let _ = rune::text::add_font(*bytes);
+            }
+        }
+        if rt.frame(1.0 / 60.0) {
+            animating += 1;
+        }
+    }
+    assert_eq!(animating, 0, "re-registering bundled fonts must not wake idle states-03");
+}
+
+#[test]
+fn error_knock_and_drag_auto_expand_advance_on_frame_clock() {
+    let mut rt = rt(|s| {
+        crate::sample::inbox(s);
+        s.clock_now = Some(crate::sample::now());
+        s.sys.last_sync_ago_secs = Some(0);
+    });
+    settle(&mut rt);
+    let _ = rt.take_haptics();
+
+    // Error knock: first tap fires immediately, second tap fires after 140 ms of stepped frames
+    // with zero wall-clock sleeps.
+    rt.state.fx.haptics.push(crate::motion::haptic::ERROR);
+    rt.state.fx.knock = true;
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.take_haptics(), [crate::motion::haptic::ERROR]);
+    for _ in 0..7 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.take_haptics().is_empty(), "second error tap must wait for 140 ms on frame clock");
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.take_haptics(), [crate::motion::haptic::ERROR]);
+    assert!(!rt.state.fx.knock);
+
+    // Drag hover auto-expand: expands a collapsed account after 400 ms on the frame clock.
+    let acct = rt.state.accounts[0].id.clone();
+    rt.state.inbox.expanded_accounts.remove(&acct);
+    let msg_id = rt.state.items[0].meta.id.clone();
+    let started_at = rt.clock;
+    rt.state.macos.drag.row = Some(crate::macos::drag::RowDrag {
+        message_id: msg_id,
+        source_email: rt.state.accounts[0].email.clone(),
+        source_color: rt.state.accounts[0].color,
+        sender: "Alex".into(),
+        subject: "Test".into(),
+        thread_count: 1,
+        pointer: [0.0, 0.0],
+        target: None,
+        hover_collapsed: Some((acct.clone(), started_at)),
+    });
+    for _ in 0..20 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(!rt.state.inbox.expanded_accounts.contains(&acct), "must not expand before 400 ms");
+    for _ in 0..6 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.state.inbox.expanded_accounts.contains(&acct), "must expand after 400 ms on frame clock");
 }

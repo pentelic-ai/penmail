@@ -251,13 +251,23 @@ pub mod haptic {
     pub const DROP_TARGET: Haptic = Haptic::Selection;
 }
 
+/// Gap between the two taps of the error haptic knock (motion-07: 140 ms).
+const KNOCK_GAP_SECS: f64 = 0.140;
+
 /// Plays the haptics state asked for since the last frame. Call from `poll`.
 pub fn play_haptics(fx: &mut Fx, tx: &mut rune::Tx) -> bool {
     if fx.haptics.is_empty() {
-        if fx.knock && fx.knock_at.is_some_and(|t| t.elapsed().as_millis() >= 140) {
-            fx.knock = false;
-            fx.knock_at = None;
-            tx.haptic(haptic::ERROR);
+        if fx.knock
+            && let Some(at) = fx.knock_at
+        {
+            let left = at + KNOCK_GAP_SECS - tx.clock();
+            if left <= 0.0 {
+                fx.knock = false;
+                fx.knock_at = None;
+                tx.haptic(haptic::ERROR);
+            } else {
+                tx.wake_after_key(rune::WakeKey::new(4), std::time::Duration::from_secs_f64(left));
+            }
         }
         return false;
     }
@@ -265,8 +275,8 @@ pub fn play_haptics(fx: &mut Fx, tx: &mut rune::Tx) -> bool {
         tx.haptic(h);
     }
     if fx.knock {
-        fx.knock_at = Some(std::time::Instant::now());
-        tx.wake_after_key(rune::WakeKey::new(4), std::time::Duration::from_millis(140));
+        fx.knock_at = Some(tx.clock());
+        tx.wake_after_key(rune::WakeKey::new(4), std::time::Duration::from_secs_f64(KNOCK_GAP_SECS));
     }
     false
 }
@@ -582,9 +592,9 @@ pub struct Fx {
     pub toast: Option<Toast>,
     /// Trackpad haptics the latest actions asked for (`motion-07`), played on the next frame.
     pub haptics: Vec<rune::Haptic>,
-    /// The error knock's second tap is owed, 140 ms after the first.
+    /// The error knock's second tap is owed, 140 ms after the first (on `Tx::clock`).
     pub knock: bool,
-    pub knock_at: Option<std::time::Instant>,
+    pub knock_at: Option<f64>,
     /// (account, seq): a mailbox just connected; its sidebar row plays `prov-*`.
     pub connected: Option<(pm_core::AccountId, u64)>,
     /// Rows the last sync brought in at the top (`arrive-row`).
