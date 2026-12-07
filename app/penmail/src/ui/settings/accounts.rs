@@ -90,7 +90,7 @@ pub(super) fn accounts(s: &AppState, i: &Ink) -> El {
     for a in &s.accounts {
         let id = a.id.clone();
         let warning = s.sync_errors.iter().any(|(eid, _)| eid == &a.id);
-        let syncing = s.syncing_accounts.contains(&a.id);
+        let syncing = s.sync_visible_for(&a.id);
         let msgs = st.loaded.account_stats.get(&a.id).map(|x| x.messages).unwrap_or(0);
         let ap = s.prefs.account_prefs(&crate::rules::mailbox_key(a));
         let dragging = st.dragging_account.as_ref().is_some_and(|(did, _)| did == &a.id);
@@ -363,8 +363,7 @@ pub(super) fn accounts(s: &AppState, i: &Ink) -> El {
                 if s.sample {
                     s.notice = Some(("Synced all connected mailboxes".into(), false));
                 } else {
-                    crate::worker::sync_all_accounts();
-                    s.notice = Some(("Syncing all mailboxes…".into(), false));
+                    s.sync_all_accounts();
                 }
             }),
         ))

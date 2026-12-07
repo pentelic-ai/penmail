@@ -191,7 +191,9 @@ pub(super) fn account_detail(s: &AppState, i: &Ink) -> El {
     let acct_key = crate::rules::mailbox_key(a);
     let ap = s.prefs.account_prefs(&acct_key);
     let stats = st.loaded.account_stats.get(&id).copied().unwrap_or_default();
-    let has_error = s.sync_errors.iter().any(|(eid, _)| eid == &id);
+    let auth_issue = s.sys.auth_issue_for(&id);
+    let tls_issue = s.sys.tls_issue_for(&id);
+    let has_error = auth_issue.is_some() || tls_issue.is_some() || s.sync_errors.iter().any(|(eid, _)| eid == &id);
     let provider_choice = s.provider_choice(a);
     let provider_name = s.provider_name(a);
 
@@ -206,12 +208,18 @@ pub(super) fn account_detail(s: &AppState, i: &Ink) -> El {
     if ap.shared_mailbox {
         title_line = title_line.child(chip(i, "Shared mailbox", None, false, false));
     }
-    let sync_status = if has_error {
+    let sync_status = if auth_issue.is_some() {
         row()
             .gap(6.0)
             .center_y()
             .child(el().size(6.0, 6.0).radius(3.0).fill(i.warning))
             .child(text("Re-authentication required").font(mono(size::XS)).color(i.warning))
+    } else if let Some(tls) = tls_issue {
+        row()
+            .gap(6.0)
+            .center_y()
+            .child(el().size(6.0, 6.0).radius(3.0).fill(i.danger))
+            .child(text(format!("Certificate changed on {}", tls.host)).font(mono(size::XS)).color(i.danger))
     } else if let Some(u) = s.sys.unreachable_for(&id) {
         row()
             .key("detail-unreachable-status")
@@ -220,12 +228,34 @@ pub(super) fn account_detail(s: &AppState, i: &Ink) -> El {
             .center_y()
             .child(el().size(6.0, 6.0).radius(3.0).fill(i.warning))
             .child(text(format!("Can't reach {}", u.host)).font(mono(size::XS)).color(i.warning))
+    } else if has_error {
+        row()
+            .gap(6.0)
+            .center_y()
+            .child(el().size(6.0, 6.0).radius(3.0).fill(i.warning))
+            .child(text("Re-authentication required").font(mono(size::XS)).color(i.warning))
+    } else if s.sync_visible_for(&id) {
+        row()
+            .gap(6.0)
+            .center_y()
+            .child(el().size(6.0, 6.0).radius(3.0).fill(i.accent))
+            .child(text("Syncing…").font(mono(size::XS)).color(i.accent))
     } else {
+        let lbl = if s.sample {
+            "Synced 14s ago".to_owned()
+        } else {
+            let raw = s.last_sync_label();
+            let mut chars = raw.chars();
+            match chars.next() {
+                Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+                None => raw,
+            }
+        };
         row()
             .gap(6.0)
             .center_y()
             .child(el().size(6.0, 6.0).radius(3.0).fill(i.success))
-            .child(text("Synced 14s ago").font(mono(size::XS)).color(i.success))
+            .child(text(lbl).font(mono(size::XS)).color(i.success))
     };
 
     let reauth_id = id.clone();
@@ -281,8 +311,7 @@ pub(super) fn account_detail(s: &AppState, i: &Ink) -> El {
                     if s.sample {
                         s.notice = Some(("Synced mailbox just now".into(), false));
                     } else {
-                        crate::worker::sync_account_now(sync_id.clone());
-                        s.notice = Some(("Syncing mailbox…".into(), false));
+                        s.sync_account(&sync_id);
                     }
                 })),
         );

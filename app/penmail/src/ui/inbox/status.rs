@@ -31,26 +31,33 @@ fn thousands(n: u32) -> String {
     out
 }
 
-/// The 2 pt coverage bar under the list header while backfill runs.
-pub(super) fn coverage_bar(s: &AppState, i: &Ink) -> El {
+/// The 2 pt coverage bar under the list header while a visible sync or initial backfill runs.
+pub(super) fn coverage_bar(s: &AppState, i: &Ink) -> Option<El> {
+    if !s.sync_visible() {
+        return None;
+    }
     let c = &s.coverage;
-    let Some(server) = c.server.filter(|n| *n > 0 && !c.complete && c.stored < *n) else {
-        // Syncing with no count yet: the indeterminate sweep (canvas `StProgress`).
-        if !s.syncing_accounts.is_empty() && !s.items.is_empty() {
-            return parts::progress_sweep(i, "coverage", LIST_W);
-        }
-        return el();
-    };
-    let frac = (c.stored as f32 / server as f32).clamp(0.02, 1.0);
-    row()
-        .key("coverage")
-        .role("progressbar")
-        .label(coverage_label(c).unwrap_or_default())
-        .w_full()
-        .h(2.0)
-        .fill(i.border)
-        // `sync-bar-*`: the fill springs to each new fraction.
-        .child(el().key("coverage-fill").h_full().w(LIST_W * frac).fill(i.accent).frame_motion(motion::spring(motion::PAGE)))
+    if s.backfill_visible()
+        && let Some(server) = c.server.filter(|n| *n > 0 && !c.complete && c.stored < *n)
+    {
+        let frac = (c.stored as f32 / server as f32).clamp(0.02, 1.0);
+        return Some(
+            row()
+                .key("coverage")
+                .role("progressbar")
+                .label(coverage_label(c).unwrap_or_default())
+                .w_full()
+                .h(2.0)
+                .fill(i.border)
+                // `sync-bar-*`: the fill springs to each new fraction.
+                .child(el().key("coverage-fill").h_full().w(LIST_W * frac).fill(i.accent).frame_motion(motion::spring(motion::PAGE))),
+        );
+    }
+    // Visible sync with no count yet: the indeterminate sweep (canvas `StProgress`).
+    if !s.items.is_empty() && !s.onboarding.backfill_paused {
+        return Some(parts::progress_sweep(i, "coverage", LIST_W));
+    }
+    None
 }
 
 fn status_dot(c: rune::Color, live: Option<&'static [rune::Beat]>) -> El {
@@ -101,12 +108,12 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
                     .child(text("⌘K commands · esc clear search").font(mono(size::XS)).color(i.muted).truncate()),
             );
     }
-    let syncing = !s.syncing_accounts.is_empty();
+    let syncing = s.sync_visible();
     let mail_offline = !s.sys.network_online;
     let err = s.sync_errors.first();
     let initial_sync = crate::onboarding::sync_panel_visible(s);
     let paused = s.onboarding.backfill_paused;
-    let cov_active = coverage_label(&s.coverage).is_some();
+    let cov_active = s.backfill_visible() && coverage_label(&s.coverage).is_some();
     let (dot, left, left_color) = if mail_offline && s.notice.is_none() {
         let q = s.sys.queued_count();
         let msg = match q {
@@ -139,7 +146,9 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
     } else if let Some(rl) = s.sys.rate_limits.first() {
         let left = (rl.retry_until - s.now_secs()).max(0);
         (i.warning, format!("{} paused · retry in {left}s", rl.provider), i.muted)
-    } else if let Some(ch) = s.sys.check_all.as_ref().filter(|c| c.active) {
+    } else if s.check_all_visible()
+        && let Some(ch) = s.sys.check_all.as_ref().filter(|c| c.active)
+    {
         (i.accent, format!("checking {} accounts…", ch.accounts.len()), i.muted)
     } else if let Some((acct, _)) = s.first_escalated_unreachable() {
         let total = s.accounts.len();
@@ -148,36 +157,38 @@ pub(super) fn status(s: &AppState, i: &Ink) -> El {
     } else if let Some((id, msg)) = err {
         let who = s.account(id).map(|a| a.label().to_owned()).unwrap_or_default();
         (i.warning, format!("{who}: {msg}"), i.muted)
+    } else if cov_active {
+        if paused {
+            let server = s.coverage.server.unwrap_or(0);
+            (i.warning, format!("{} of {} on this Mac · backfill paused", thousands(s.coverage.stored), thousands(server)), i.muted)
+        } else {
+            let c = coverage_label(&s.coverage).unwrap_or_default();
+            let with_eta = match s.onboarding.eta_minutes {
+                Some(m) => format!("{c} · ~{m} min remaining"),
+                None => c,
+            };
+            (i.accent, with_eta, i.muted)
+        }
     } else if syncing {
         (i.accent, "syncing…".to_owned(), i.muted)
     } else {
-        let ago = s.last_sync.and_then(|t| t.elapsed().ok()).map(|d| d.as_secs());
-        let when = match ago {
-            None => "not synced yet".into(),
-            Some(0..=59) => "synced just now".into(),
-            Some(n) if n < 3600 => format!("synced {}m ago", n / 60),
-            Some(n) => format!("synced {}h ago", n / 3600),
-        };
+        let when = s.last_sync_label();
         let accts = format!("{} account{}", s.accounts.len(), if s.accounts.len() == 1 { "" } else { "s" });
-        match coverage_label(&s.coverage) {
-            Some(_c) if paused => {
-                let server = s.coverage.server.unwrap_or(0);
-                (i.warning, format!("{} of {} on this Mac · backfill paused", thousands(s.coverage.stored), thousands(server)), i.muted)
-            }
-            Some(c) => {
-                let with_eta = match s.onboarding.eta_minutes {
-                    Some(m) => format!("{c} · ~{m} min remaining"),
-                    None => c,
-                };
-                (i.accent, with_eta, i.muted)
-            }
-            None => (i.success, format!("{when} · {accts}"), i.muted),
-        }
+        (i.success, format!("{when} · {accts}"), i.muted)
     };
-    // The only idle loops: the syncing dot breathes (`sync-glow`), the offline dot pulses (`qpulse`).
+    // The only idle loops: the syncing dot breathes (`sync-glow`) when sync is visibly active,
+    // and the offline dot pulses (`qpulse`). Invisible background syncs run zero loops.
     let live = if (mail_offline || s.offline.is_some()) && s.notice.is_none() {
         Some(motion::PULSE_QUEUE)
-    } else if !paused && s.notice.is_none() && err.is_none() && s.sys.auth_expired.is_empty() && (syncing || initial_sync || cov_active) {
+    } else if !paused
+        && s.notice.is_none()
+        && err.is_none()
+        && s.sys.auth_expired.is_empty()
+        && s.sys.tls_issues.is_empty()
+        && s.sys.rate_limits.is_empty()
+        && (s.check_all_visible() || s.first_escalated_unreachable().is_none())
+        && (syncing || initial_sync || cov_active)
+    {
         Some(motion::SYNC_GLOW)
     } else {
         None

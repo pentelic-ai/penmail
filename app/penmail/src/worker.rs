@@ -353,7 +353,7 @@ async fn op_runner(ctx: Arc<Ctx>) {
                 Err(e) => results = mine.iter().map(|_| Err(pm_sync::Error::Other(e.to_string()))).collect(),
             }
             for dst in synced_targets {
-                spawn_sync_once(&ctx, dst);
+                spawn_sync_once(&ctx, dst, state::SyncReason::Background);
             }
             let c = ctx.clone();
             let recorded =
@@ -364,7 +364,7 @@ async fn op_runner(ctx: Arc<Ctx>) {
                     .unwrap_or_default();
             if recorded.iter().any(|o| o.result.is_err() && !o.retrying || o.result == Ok(pm_sync::Applied::Gone)) {
                 // The server disagreed: show what it has.
-                spawn_sync_once(&ctx, account.clone());
+                spawn_sync_once(&ctx, account.clone(), state::SyncReason::Background);
             }
             outcomes.extend(recorded);
         }
@@ -426,9 +426,19 @@ fn dev_imap() -> Option<NewImap> {
 async fn launch(ctx: Arc<Ctx>) {
     if offline_dev() {
         let store_ctx = ctx.clone();
-        let accounts = tokio::task::spawn_blocking(move || open_store(&store_ctx).and_then(|s| s.accounts().ok()).unwrap_or_default())
-            .await
-            .unwrap_or_default();
+        let accounts = tokio::task::spawn_blocking(move || {
+            let Some(s) = open_store(&store_ctx) else { return Vec::new() };
+            s.accounts()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|a| {
+                    let reason = if account_has_synced(&s, &a.id) { state::SyncReason::Background } else { state::SyncReason::Initial };
+                    (a, reason)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
         ctx.handle.update(|s, _| {
             s.phase = Phase::Inbox;
             s.reload_from_store();
@@ -438,8 +448,8 @@ async fn launch(ctx: Arc<Ctx>) {
         {
             add_imap_account(new);
         }
-        for a in accounts {
-            spawn_account(&ctx, a);
+        for (a, reason) in accounts {
+            spawn_account(&ctx, a, reason);
         }
         return;
     }
@@ -547,9 +557,19 @@ async fn launch(ctx: Arc<Ctx>) {
     }
     // Local data first: the inbox shows from the store before any network.
     let store_ctx = ctx.clone();
-    let accounts = tokio::task::spawn_blocking(move || open_store(&store_ctx).and_then(|s| s.accounts().ok()).unwrap_or_default())
-        .await
-        .unwrap_or_default();
+    let accounts = tokio::task::spawn_blocking(move || {
+        let Some(s) = open_store(&store_ctx) else { return Vec::new() };
+        s.accounts()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| {
+                let reason = if account_has_synced(&s, &a.id) { state::SyncReason::Background } else { state::SyncReason::Initial };
+                (a, reason)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
     if ctx.cloud.has_session() {
         let me = ctx.cloud.me().await;
         let signed_in = match me {
@@ -581,8 +601,8 @@ async fn launch(ctx: Arc<Ctx>) {
                 crate::onboarding::resume(s);
                 s.maybe_start_briefing();
             });
-            for a in accounts {
-                spawn_account(&ctx, a);
+            for (a, reason) in accounts {
+                spawn_account(&ctx, a, reason);
             }
             let c = ctx.clone();
             ctx.rt.spawn(async move { daily(c, true).await });
@@ -1269,7 +1289,7 @@ pub fn delete_identity(account: AccountId, email: String) {
     });
 }
 
-/// Triggers a one-shot sync for one account (Settings -> Account detail "Sync now").
+/// Triggers a one-shot user-initiated sync for one account (Settings -> Account detail "Sync now").
 pub fn sync_account_now(id: AccountId) {
     let Some(ctx) = ctx() else { return };
     let c = ctx.clone();
@@ -1278,17 +1298,20 @@ pub fn sync_account_now(id: AccountId) {
         let id2 = id.clone();
         let acct = tokio::task::spawn_blocking(move || open_store(&c2).and_then(|s| s.account(&id2).ok())).await.ok().flatten();
         if let Some(account) = acct {
-            if let Err(e) = sync_once(&c, &account).await {
-                let acct_err = account.clone();
-                c.handle.update(move |s, _| s.record_sync_error(&acct_err, &e));
+            if let Err(e) = sync_once(&c, &account, state::SyncReason::User).await {
+                let acct = account.clone();
+                c.handle.update(move |s, _| s.record_sync_error(&acct, &e));
             } else {
                 settings_opened(crate::settings::Section::Accounts);
             }
+        } else {
+            c.handle.update(move |s, _| s.finish_sync(&id, state::SyncReason::User));
         }
     });
 }
 
-/// Triggers a one-shot sync across every connected mailbox (Settings -> Accounts "Sync all").
+/// Triggers a one-shot user-initiated sync across every connected mailbox (Settings -> Accounts "Sync all").
+#[allow(dead_code)]
 pub fn sync_all_accounts() {
     let Some(ctx) = ctx() else { return };
     let c = ctx.clone();
@@ -1300,9 +1323,9 @@ pub fn sync_all_accounts() {
         for account in accounts {
             let c3 = c.clone();
             c.rt.spawn(async move {
-                if let Err(e) = sync_once(&c3, &account).await {
-                    let acct_err = account.clone();
-                    c3.handle.update(move |s, _| s.record_sync_error(&acct_err, &e));
+                if let Err(e) = sync_once(&c3, &account, state::SyncReason::User).await {
+                    let acct = account.clone();
+                    c3.handle.update(move |s, _| s.record_sync_error(&acct, &e));
                 } else {
                     settings_opened(crate::settings::Section::Accounts);
                 }
@@ -1414,7 +1437,8 @@ pub fn save_ai_summary_prefs(prefs: std::collections::HashMap<String, crate::ai:
     });
 }
 
-/// Triggers an immediate sync pass for all stored accounts.
+/// Triggers an immediate user-initiated sync pass for all stored accounts.
+#[allow(dead_code)]
 pub fn sync_all() {
     let Some(ctx) = ctx() else { return };
     let c = ctx.clone();
@@ -1424,25 +1448,28 @@ pub fn sync_all() {
             .await
             .unwrap_or_default();
         for a in accounts {
-            spawn_sync_once(&c, a);
+            spawn_sync_once(&c, a, state::SyncReason::User);
         }
     });
 }
 
-/// Triggers an immediate sync pass for one account by id.
+/// Triggers an immediate user-initiated sync pass for one account by id.
 pub fn sync_account_id(id: AccountId) {
     let Some(ctx) = ctx() else { return };
     let c = ctx.clone();
     ctx.rt.spawn(async move {
         let c2 = c.clone();
+        let id2 = id.clone();
         let acct = tokio::task::spawn_blocking(move || {
-            open_store(&c2).and_then(|s| s.accounts().ok()).and_then(|list| list.into_iter().find(|a| a.id == id))
+            open_store(&c2).and_then(|s| s.accounts().ok()).and_then(|list| list.into_iter().find(|a| a.id == id2))
         })
         .await
         .ok()
         .flatten();
         if let Some(a) = acct {
-            spawn_sync_once(&c, a);
+            spawn_sync_once(&c, a, state::SyncReason::User);
+        } else {
+            c.handle.update(move |s, _| s.finish_sync(&id, state::SyncReason::User));
         }
     });
 }
@@ -1923,7 +1950,7 @@ pub fn add_imap_account(new: NewImap) {
                     mailbox_added(s, tx, &id);
                 });
                 crate::sync::kick();
-                spawn_account(&c, account);
+                spawn_account(&c, account, state::SyncReason::Initial);
             }
             Err(msg) => c.handle.update(move |s, _| s.add.fail(msg)),
         }
@@ -2004,7 +2031,7 @@ pub fn add_resend_account(new: NewResend) {
                     mailbox_added(s, tx, &id);
                 });
                 crate::sync::kick();
-                spawn_account(&c, account);
+                spawn_account(&c, account, state::SyncReason::Initial);
             }
             Err(msg) => c.handle.update(move |s, _| s.add.fail(msg)),
         }
@@ -2161,7 +2188,7 @@ pub fn add_microsoft_account(seq: u64, login_hint: Option<String>) {
                     mailbox_added(s, tx, &id);
                 });
                 crate::sync::kick();
-                spawn_account(&c, account);
+                spawn_account(&c, account, state::SyncReason::Initial);
             }
             MicrosoftOAuthOutcome::CancelledLocally => {}
             MicrosoftOAuthOutcome::CancelledInBrowser => {
@@ -2241,11 +2268,34 @@ fn mailbox_added(s: &mut AppState, tx: &mut rune::Tx, id: &AccountId) {
     s.add = state::AddAccount::default();
     s.sheet = None;
     s.reload_from_store();
+    s.start_sync(id, state::SyncReason::Initial);
     // `prov-*`: the new mailbox's row plays the connected moment.
     s.fx.connected = Some((id.clone(), s.fx.seq + 1));
     s.fx.next();
     tx.animated();
     crate::onboarding::added(s, Some(id));
+}
+
+/// Whether `account_id` has already completed at least one sync pass on this Mac.
+fn account_has_synced(store: &Store, account_id: &AccountId) -> bool {
+    let Ok(boxes) = store.mailboxes(account_id) else {
+        return false;
+    };
+    boxes.iter().any(|m| {
+        store.sync_state(&m.id).ok().is_some_and(|st| st.uid_next.is_some())
+            || store.sync_token(&m.id).ok().flatten().is_some()
+            || store.coverage(&m.id).ok().is_some_and(|c| c.stored > 0 || c.complete)
+    })
+}
+
+/// Resumes syncing after re-authentication or TLS pin trust: `User` if already synced before,
+/// `Initial` if this mailbox has never completed its first pass yet.
+async fn spawn_account_after_auth(c: &Arc<Ctx>, account: Account) {
+    let c2 = c.clone();
+    let id = account.id.clone();
+    let synced = tokio::task::spawn_blocking(move || open_store(&c2).is_some_and(|s| account_has_synced(&s, &id))).await.unwrap_or(true);
+    let reason = if synced { state::SyncReason::User } else { state::SyncReason::Initial };
+    spawn_account(c, account, reason);
 }
 
 /// Whether this Mac has the mailbox's password or token (a mailbox from another Mac's setup
@@ -2258,28 +2308,36 @@ pub fn has_credentials(c: &Ctx, a: &Account) -> bool {
     c.secrets.get(&a.credential_service(), &user, Scope::Device).ok().flatten().is_some()
 }
 
-/// Syncs an account now, then keeps an IDLE on its inbox and re-syncs on every change.
-pub fn spawn_account(ctx: &Arc<Ctx>, account: Account) {
+/// Syncs an account now (with `first_reason`), then keeps an IDLE or periodic poll loop running
+/// quietly in the background (`SyncReason::Background`).
+pub fn spawn_account(ctx: &Arc<Ctx>, account: Account, first_reason: state::SyncReason) {
     let acct_id = account.id.clone();
     let c = ctx.clone();
     let jh = ctx.rt.spawn(async move {
         let mut backoff = Duration::from_secs(5);
         let mut backfilled = false;
+        let mut pass_reason = first_reason;
         loop {
-            match sync_once(&c, &account).await {
+            match sync_once(&c, &account, pass_reason).await {
                 Ok(()) => {
+                    let was_initial = pass_reason == state::SyncReason::Initial;
+                    pass_reason = state::SyncReason::Background;
                     backoff = Duration::from_secs(5);
                     if !backfilled {
                         backfilled = true;
                         let (c2, a2) = (c.clone(), account.clone());
                         let bf_id = account.id.clone();
-                        let bf = c.rt.spawn(async move { backfill(&c2, &a2).await });
+                        let bf_reason = if was_initial { state::SyncReason::Backfill } else { state::SyncReason::Background };
+                        let bf = c.rt.spawn(async move { backfill(&c2, &a2, bf_reason).await });
                         if let Ok(mut map) = c.account_tasks.lock() {
                             map.entry(bf_id).or_default().push(bf.abort_handle());
                         }
                     }
                 }
                 Err(e) => {
+                    if pass_reason == state::SyncReason::User {
+                        pass_reason = state::SyncReason::Background;
+                    }
                     // If this mailbox was removed while syncing, exit quietly.
                     let c2 = c.clone();
                     let check_id = account.id.clone();
@@ -2344,9 +2402,9 @@ fn synced_role(r: MailboxRole) -> bool {
 
 /// One incremental pass: the folder list, then every synced folder's delta in one connection
 /// (CONDSTORE/QRESYNC where the server has them, else UIDs).
-async fn sync_once(c: &Arc<Ctx>, account: &Account) -> Result<(), pm_sync::Error> {
+async fn sync_once(c: &Arc<Ctx>, account: &Account, reason: state::SyncReason) -> Result<(), pm_sync::Error> {
     let id = account.id.clone();
-    c.handle.update(move |s, _| s.syncing(&id, true));
+    c.handle.update(move |s, _| s.start_sync(&id, reason));
     let provider = pm_sync::provider_for(account, &c.secrets)?;
     // Network first (async), then write in a blocking section with this thread's connection.
     let boxes = provider.list_mailboxes().await?;
@@ -2396,6 +2454,10 @@ async fn sync_once(c: &Arc<Ctx>, account: &Account) -> Result<(), pm_sync::Error
     let done_id = account.id.clone();
     let c_heal = c.clone();
     c.handle.update(move |s, tx| {
+        s.finish_sync(&done_id, reason);
+        if reason == state::SyncReason::User {
+            s.finish_check_all_account(&done_id);
+        }
         if s.record_sync_success(&done_id) {
             c_heal.os_online.store(true, Ordering::Release);
             let c_spawn = c_heal.clone();
@@ -2442,8 +2504,9 @@ pub fn set_backfill_paused(paused: bool) {
 
 /// Fetches older mail in the background, a batch at a time with a pause between, until every
 /// synced folder reaches its oldest message. Stops at the first error (the next launch resumes).
-async fn backfill(c: &Arc<Ctx>, account: &Account) {
+async fn backfill(c: &Arc<Ctx>, account: &Account, reason: state::SyncReason) {
     let Ok(provider) = pm_sync::provider_for(account, &c.secrets) else { return };
+    let mut active = false;
     loop {
         while c.backfill_paused.load(Ordering::Relaxed) {
             c.backfill_resume.notified().await;
@@ -2462,6 +2525,11 @@ async fn backfill(c: &Arc<Ctx>, account: &Account) {
         .ok()
         .flatten();
         let Some(req) = next else { break };
+        if !active {
+            active = true;
+            let id = account.id.clone();
+            c.handle.update(move |s, _| s.start_sync(&id, reason));
+        }
         let mailbox = req.mailbox.clone();
         let Ok(d) = provider.backfill(&req, BACKFILL_BATCH).await else { break };
         let c2 = c.clone();
@@ -2475,6 +2543,10 @@ async fn backfill(c: &Arc<Ctx>, account: &Account) {
         }
         c.handle.update(|s, _| s.reload_from_store());
         tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    if active {
+        let id = account.id.clone();
+        c.handle.update(move |s, _| s.finish_sync(&id, reason));
     }
 }
 
@@ -2722,8 +2794,8 @@ async fn send_now(ctx: &Arc<Ctx>, d: pm_core::Draft) {
                 }
                 s.send_finished(&d.id, crate::compose::Outcome::Sent { from });
             });
-            // Pick up the Sent copy.
-            spawn_sync_once(ctx, account);
+            // Pick up the Sent copy quietly in the background.
+            spawn_sync_once(ctx, account, state::SyncReason::Background);
         }
         Err(e) => {
             let id = d.id.clone();
@@ -2806,20 +2878,22 @@ fn draft_recipients(d: &pm_core::Draft) -> Vec<pm_core::Address> {
     out
 }
 
-fn spawn_sync_once(ctx: &Arc<Ctx>, account: Account) {
+fn spawn_sync_once(ctx: &Arc<Ctx>, account: Account, reason: state::SyncReason) {
     let c = ctx.clone();
     ctx.rt.spawn(async move {
-        if let Err(e) = sync_once(&c, &account).await {
+        if let Err(e) = sync_once(&c, &account, reason).await {
             let acct = account.clone();
             c.handle.update(move |s, _| s.record_sync_error(&acct, &e));
+        } else if reason == state::SyncReason::User {
+            settings_opened(crate::settings::Section::Accounts);
         }
     });
 }
 
 // ───────────────────────────── system states (Package F) ─────────────────────────────
 
-/// Flushes deferred Outbox drafts, backed-off ops, and account syncs immediately when reachability
-/// transitions from offline to online (or self-heals on a successful sync).
+/// Flushes deferred Outbox drafts, backed-off ops, and background account syncs immediately when
+/// reachability transitions from offline to online (or self-heals on a successful sync).
 async fn flush_on_reconnect(ctx: &Arc<Ctx>) {
     let c = ctx.clone();
     let now = crate::compose::now();
@@ -2832,7 +2906,7 @@ async fn flush_on_reconnect(ctx: &Arc<Ctx>) {
     .await;
     ctx.outbox.notify_one();
     ctx.ops.notify_one();
-    check_all_accounts();
+    sync_all_background();
     // Back online: re-check the plan quietly (package V).
     if ctx.cloud.has_session() {
         let c = ctx.clone();
@@ -2884,7 +2958,22 @@ async fn disk_monitor(ctx: Arc<Ctx>) {
     }
 }
 
-/// ⌘R: runs a concurrent sync pass across every stored mailbox.
+/// Runs a silent background sync pass across every stored mailbox (e.g. after network reconnect).
+fn sync_all_background() {
+    let Some(ctx) = ctx() else { return };
+    let c = ctx.clone();
+    ctx.rt.spawn(async move {
+        let c2 = c.clone();
+        let accounts = tokio::task::spawn_blocking(move || open_store(&c2).and_then(|s| s.accounts().ok()).unwrap_or_default())
+            .await
+            .unwrap_or_default();
+        for account in accounts {
+            spawn_sync_once(&c, account, state::SyncReason::Background);
+        }
+    });
+}
+
+/// ⌘R / "Sync all": runs a concurrent user-initiated sync pass across every stored mailbox.
 pub fn check_all_accounts() {
     let Some(ctx) = ctx() else { return };
     let c = ctx.clone();
@@ -2894,7 +2983,7 @@ pub fn check_all_accounts() {
             .await
             .unwrap_or_default();
         for account in accounts {
-            spawn_sync_once(&c, account);
+            spawn_sync_once(&c, account, state::SyncReason::User);
         }
     });
 }
@@ -2980,7 +3069,7 @@ pub fn reauth_microsoft(seq: u64, account: Account) {
                     s.reauth_succeeded_for_seq(seq, &id);
                 });
                 c.outbox.notify_one();
-                spawn_account(&c, account);
+                spawn_account_after_auth(&c, account).await;
             }
             MicrosoftOAuthOutcome::CancelledLocally => {}
             MicrosoftOAuthOutcome::CancelledInBrowser => {
@@ -3029,7 +3118,7 @@ pub fn reauth_imap(account: Account, password: String) {
                 let id = account.id.clone();
                 c.handle.update(move |s, _| s.reauth_succeeded(&id));
                 c.outbox.notify_one();
-                spawn_account(&c, account);
+                spawn_account_after_auth(&c, account).await;
             }
             Err(msg) => c.handle.update(move |s, _| s.reauth_failed(msg)),
         }
@@ -3059,7 +3148,7 @@ pub fn reauth_resend(account: Account, key: String) {
                 let id = account.id.clone();
                 c.handle.update(move |s, _| s.reauth_succeeded(&id));
                 c.outbox.notify_one();
-                spawn_account(&c, account);
+                spawn_account_after_auth(&c, account).await;
             }
             Err(msg) => c.handle.update(move |s, _| s.reauth_failed(msg)),
         }
@@ -3078,7 +3167,7 @@ pub fn trust_tls_fingerprint(account: Account, host: String, port: u16, sha256: 
                 c.handle.update(move |s, _| {
                     s.notice = Some((format!("Trusted certificate for {h} · resuming sync"), false));
                 });
-                spawn_account(&c, account);
+                spawn_account_after_auth(&c, account).await;
             }
             Err(e) => {
                 let msg = format!("Couldn't save certificate pin: {e}");

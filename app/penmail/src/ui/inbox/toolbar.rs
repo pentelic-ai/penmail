@@ -279,11 +279,7 @@ pub(super) fn toolbar(s: &AppState, i: &Ink) -> El {
     } else if zero_mode {
         right_bar = right_bar
             .child(tooltip::cmd(
-                icon_button(i, "sync-all", "Sync all", &icons::REFRESH).on_press(|s: &mut AppState| {
-                    if !s.sample {
-                        crate::worker::sync_all_accounts();
-                    }
-                }),
+                icon_button(i, "sync-all", "Sync all", &icons::REFRESH).on_press(AppState::sync_all_accounts),
                 &s.keymap,
                 Command::SyncAll,
             ))

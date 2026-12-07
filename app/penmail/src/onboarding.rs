@@ -300,9 +300,9 @@ fn finish(s: &mut AppState) {
     s.set_folder(crate::state::Folder::AllInboxes);
 }
 
-/// Every mailbox has synced once.
+/// Every mailbox has finished its initial sync pass.
 fn first_sync_settled(s: &AppState) -> bool {
-    s.syncing_accounts.is_empty() && (s.last_sync.is_some() || s.sample && !s.items.is_empty())
+    !s.has_initial_sync() && (s.last_sync.is_some() || s.sample && !s.items.is_empty())
 }
 
 /// Next on the tour; past the last card it ends.
@@ -351,22 +351,22 @@ pub fn coach_step(s: &AppState) -> Option<u8> {
 }
 
 /// The first-sync panel takes the reading pane: during the first inbox until sync settles, and
-/// whenever every inbox is empty while mail is still arriving.
+/// whenever every inbox is empty while initial sync / backfill is still arriving.
 pub fn sync_panel_visible(s: &AppState) -> bool {
     if s.phase != Phase::Inbox || s.accounts.is_empty() || s.searching() || s.folder != crate::state::Folder::AllInboxes {
         return false;
     }
-    (s.onboarding.first_inbox() && s.onboarding.sync_panel) || (s.items.is_empty() && !s.syncing_accounts.is_empty())
+    (s.onboarding.first_inbox() && s.onboarding.sync_panel) || (s.items.is_empty() && (s.has_initial_sync() || s.has_initial_backfill()))
 }
 
-/// The inbox-zero screen replaces the list and reader: All Inboxes, nothing in it, nothing
-/// arriving.
+/// The inbox-zero screen replaces the list and reader: All Inboxes, nothing in it, no visible
+/// initial or manual sync running.
 pub fn zero_visible(s: &AppState) -> bool {
     s.phase == Phase::Inbox
         && !s.onboarding.screen()
         && s.folder == crate::state::Folder::AllInboxes
         && s.items.is_empty()
-        && (s.accounts.is_empty() || s.syncing_accounts.is_empty())
+        && (s.accounts.is_empty() || !s.sync_visible())
 }
 
 /// The HTML reader (a native view) must not draw over onboarding, the tour or the sync panel.
@@ -939,7 +939,7 @@ pub fn sync_state(s: &AppState, a: &Account) -> Sync {
     }
     let p = s.onboarding.progress.iter().find(|p| p.account == a.id);
     let (stored, server, complete) = p.map(|p| (p.stored, p.server, p.complete)).unwrap_or((0, None, false));
-    if s.syncing_accounts.contains(&a.id) || (stored > 0 && server.is_some_and(|n| stored < n && !complete)) {
+    if s.sync_visible_for(&a.id) || (stored > 0 && server.is_some_and(|n| stored < n && !complete)) {
         return Sync::Syncing { stored, server };
     }
     if p.is_none() || (stored == 0 && !complete) {
@@ -1237,7 +1237,7 @@ pub mod samples {
         let p = |id: &str, stored, server, complete| Progress { account: AccountId::new(id), stored, server, complete };
         s.onboarding.progress = vec![p("a0", 2340, Some(5120), false), p("a1", 4192, Some(4192), true), p("a2", 318, Some(318), true)];
         s.onboarding.indexed = s.onboarding.progress.iter().map(|p| p.stored).sum();
-        s.syncing_accounts.insert(AccountId::new("a0"));
+        s.start_sync(&AccountId::new("a0"), crate::state::SyncReason::Initial);
     }
 
     pub fn accounts(s: &mut AppState) {
@@ -1301,8 +1301,9 @@ pub mod samples {
         s.onboarding.index_size_bytes = Some(312 * 1_048_576);
         s.onboarding.backfill_paused = false;
         s.syncing_accounts.clear();
+        s.sync_reasons.clear();
         for id in ["a0", "a3", "a6"] {
-            s.syncing_accounts.insert(AccountId::new(id));
+            s.start_sync(&AccountId::new(id), crate::state::SyncReason::Initial);
         }
         s.inbox.account_unreads.clear();
         s.inbox.account_unreads.insert(AccountId::new("a1"), 4);
