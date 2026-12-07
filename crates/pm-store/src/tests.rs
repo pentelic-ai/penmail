@@ -1675,6 +1675,7 @@ fn adaptive_fts_search_matches_high_and_low_cardinality_and_bodies() {
     let body_hits = s.search_query_at(&q_body, 1_700_100_000, 50).unwrap();
     assert_eq!(body_hits.len(), 1);
     assert_eq!(body_hits[0].meta.id, target_id);
+}
 
 #[test]
 fn migration_11_adds_parent_and_send_mode() {
@@ -1692,7 +1693,7 @@ fn migration_11_adds_parent_and_send_mode() {
         }
         conn.execute(
             "INSERT INTO accounts (id, provider, email, display_name, color, settings, position, created_at)
-             VALUES ('p1', 'graph', 'alex@xogent.example', 'Alex', 0, NULL, 0, 100)",
+             VALUES ('p1', 'graph', 'alex@northwind.example', 'Alex', 0, NULL, 0, 100)",
             [],
         )
         .unwrap();
@@ -1713,7 +1714,7 @@ fn child_accounts_round_trip_and_order_after_parent() {
     let p1 = Account {
         id: AccountId::new("p1"),
         provider: ProviderKind::Graph,
-        email: "alex@xogent.example".into(),
+        email: "alex@northwind.example".into(),
         display_name: Some("Alex".into()),
         color: 0,
         imap: None,
@@ -1735,7 +1736,7 @@ fn child_accounts_round_trip_and_order_after_parent() {
     let c1 = Account {
         id: AccountId::new("c1"),
         provider: ProviderKind::Graph,
-        email: "support@xogent.example".into(),
+        email: "support@northwind.example".into(),
         display_name: Some("Support".into()),
         color: 2,
         imap: None,
@@ -1746,7 +1747,7 @@ fn child_accounts_round_trip_and_order_after_parent() {
     let c2 = Account {
         id: AccountId::new("c2"),
         provider: ProviderKind::Graph,
-        email: "billing@xogent.example".into(),
+        email: "billing@northwind.example".into(),
         display_name: Some("Billing".into()),
         color: 3,
         imap: None,
@@ -1778,7 +1779,7 @@ fn deleting_parent_cascades_children_and_their_body_files() {
     let parent = Account {
         id: AccountId::new("p1"),
         provider: ProviderKind::Graph,
-        email: "alex@xogent.example".into(),
+        email: "alex@northwind.example".into(),
         display_name: None,
         color: 0,
         imap: None,
@@ -1789,7 +1790,7 @@ fn deleting_parent_cascades_children_and_their_body_files() {
     let child = Account {
         id: AccountId::new("c1"),
         provider: ProviderKind::Graph,
-        email: "support@xogent.example".into(),
+        email: "support@northwind.example".into(),
         display_name: None,
         color: 1,
         imap: None,
@@ -1821,7 +1822,7 @@ fn shared_candidates() {
     let parent = Account {
         id: AccountId::new("p1"),
         provider: ProviderKind::Graph,
-        email: "alex@xogent.example".into(),
+        email: "alex@northwind.example".into(),
         display_name: None,
         color: 0,
         imap: None,
@@ -1832,7 +1833,7 @@ fn shared_candidates() {
     let existing_child = Account {
         id: AccountId::new("c-existing"),
         provider: ProviderKind::Graph,
-        email: "existing@xogent.example".into(),
+        email: "existing@northwind.example".into(),
         display_name: None,
         color: 1,
         imap: None,
@@ -1859,7 +1860,7 @@ fn shared_candidates() {
         mailbox: sent.id.clone(),
         uid,
         remote_id: None,
-        message_id: Some(format!("s{uid}@xogent.example")),
+        message_id: Some(format!("s{uid}@northwind.example")),
         in_reply_to: None,
         references: vec![],
         thread: ThreadId::new(format!("ts{uid}")),
@@ -1895,44 +1896,44 @@ fn shared_candidates() {
     };
 
     let mut batch = vec![
-        // Sent as sales@xogent.example 3 times -> SentAs, count 3.
-        mk_sent(1, Some("XOGENT Sales"), "sales@xogent.example", 1_700_000_100),
-        mk_sent(2, Some("XOGENT Sales"), "sales@xogent.example", 1_700_000_200),
-        mk_sent(3, Some("XOGENT Sales"), "sales@xogent.example", 1_700_000_300),
+        // Sent as sales@northwind.example 3 times -> SentAs, count 3.
+        mk_sent(1, Some("Northwind Sales"), "sales@northwind.example", 1_700_000_100),
+        mk_sent(2, Some("Northwind Sales"), "sales@northwind.example", 1_700_000_200),
+        mk_sent(3, Some("Northwind Sales"), "sales@northwind.example", 1_700_000_300),
         // Sent as own address -> excluded.
-        mk_sent(4, Some("Alex"), "alex@xogent.example", 1_700_000_400),
+        mk_sent(4, Some("Alex"), "alex@northwind.example", 1_700_000_400),
         // Sent as already-added shared mailbox -> excluded.
-        mk_sent(5, Some("Existing"), "existing@xogent.example", 1_700_000_500),
+        mk_sent(5, Some("Existing"), "existing@northwind.example", 1_700_000_500),
         // Role-like own-domain address support@ seen 5 times -> highest count.
-        mk_inb(10, "mira@lakeside.example", "support@xogent.example", vec![], 1_700_000_100),
-        mk_inb(11, "mira@lakeside.example", "support@xogent.example", vec![], 1_700_000_200),
-        mk_inb(12, "mira@lakeside.example", "support@xogent.example", vec![], 1_700_000_300),
-        mk_inb(13, "mira@lakeside.example", "support@xogent.example", vec![], 1_700_000_400),
-        mk_inb(14, "mira@lakeside.example", "support@xogent.example", vec![], 1_700_000_500),
+        mk_inb(10, "mira@lakeside.example", "support@northwind.example", vec![], 1_700_000_100),
+        mk_inb(11, "mira@lakeside.example", "support@northwind.example", vec![], 1_700_000_200),
+        mk_inb(12, "mira@lakeside.example", "support@northwind.example", vec![], 1_700_000_300),
+        mk_inb(13, "mira@lakeside.example", "support@northwind.example", vec![], 1_700_000_400),
+        mk_inb(14, "mira@lakeside.example", "support@northwind.example", vec![], 1_700_000_500),
         // Role-like own-domain address billing@ seen 1 time in CC.
         mk_inb(
             15,
             "mira@lakeside.example",
-            "alex@xogent.example",
-            vec![Address::new(Some("Billing"), "billing@xogent.example")],
+            "alex@northwind.example",
+            vec![Address::new(Some("Billing"), "billing@northwind.example")],
             1_700_000_500,
         ),
         // Excluded: external domain, noreply, non-role colleague in inbox.
         mk_inb(16, "mira@lakeside.example", "support@external.example", vec![], 1_700_000_500),
-        mk_inb(17, "noreply@xogent.example", "alex@xogent.example", vec![], 1_700_000_500),
-        mk_inb(18, "jordan@xogent.example", "alex@xogent.example", vec![], 1_700_000_500),
+        mk_inb(17, "noreply@northwind.example", "alex@northwind.example", vec![], 1_700_000_500),
+        mk_inb(18, "jordan@northwind.example", "alex@northwind.example", vec![], 1_700_000_500),
     ];
     s.upsert_messages(&mut batch).unwrap();
 
-    let got = s.shared_candidates(&parent.id, &["alex@xogent.example".into()], &["xogent.example".into()]).unwrap();
+    let got = s.shared_candidates(&parent.id, &["alex@northwind.example".into()], &["northwind.example".into()]).unwrap();
     let emails: Vec<&str> = got.iter().map(|c| c.email.as_str()).collect();
-    assert_eq!(emails, vec!["support@xogent.example", "sales@xogent.example", "billing@xogent.example"]);
+    assert_eq!(emails, vec!["support@northwind.example", "sales@northwind.example", "billing@northwind.example"]);
     assert_eq!(got[0].count, 5);
     assert_eq!(got[0].reason, CandidateReason::RoleAddress);
     assert_eq!(got[1].count, 3);
     assert_eq!(got[1].sent_count, 3);
     assert_eq!(got[1].reason, CandidateReason::SentAs);
-    assert_eq!(got[1].name.as_deref(), Some("XOGENT Sales"));
+    assert_eq!(got[1].name.as_deref(), Some("Northwind Sales"));
     assert_eq!(got[2].count, 1);
     assert_eq!(got[2].reason, CandidateReason::RoleAddress);
 }

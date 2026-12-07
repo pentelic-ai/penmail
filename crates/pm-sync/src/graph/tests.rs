@@ -51,14 +51,14 @@ async fn setup_shared() -> (MockServer, GraphProvider, Shared) {
         .mount(&server)
         .await;
     let secrets: Shared = Arc::new(Memory::new());
-    secrets.set("svc", "alex@xogent.example", b"M.C5_stored-refresh", Scope::Device).unwrap();
+    secrets.set("svc", "alex@northwind.example", b"M.C5_stored-refresh", Scope::Device).unwrap();
     let http = reqwest::Client::new();
     let tokens = Arc::new(oauth::TokenSource::new(
         http.clone(),
         format!("{base}/token"),
         secrets.clone(),
         "svc".into(),
-        "alex@xogent.example".into(),
+        "alex@northwind.example".into(),
         oauth::scopes(true),
     ));
     let p = GraphProvider::new(AccountId::new("acc"), tokens, http).with_base(base);
@@ -781,8 +781,8 @@ async fn shared_owner_paths_use_users_segment() {
 
     let (server, parent_p, _) = setup_shared().await;
     let base = server.uri();
-    let p = parent_p.for_mailbox("support@xogent.example").unwrap();
-    let prefix = "/users/support%40xogent.example";
+    let p = parent_p.for_mailbox("support@northwind.example").unwrap();
+    let prefix = "/users/support%40northwind.example";
 
     // Catch-all on /me to prove ZERO requests hit /me/...
     Mock::given(path_regex("^/me(/.*)?$"))
@@ -861,7 +861,7 @@ async fn shared_owner_paths_use_users_segment() {
     let d1 = p.sync_deltas(&[req1], 100).await.unwrap().remove(0);
     assert_eq!(d1.mode, SyncMode::Full);
     assert_eq!(d1.messages.len(), 3);
-    assert!(d1.token.as_deref().unwrap().contains("/users/support%40xogent.example/"));
+    assert!(d1.token.as_deref().unwrap().contains("/users/support%40northwind.example/"));
 
     let req2 = DeltaRequest {
         mailbox: inbox.clone(),
@@ -895,36 +895,36 @@ async fn shared_owner_rejects_unsafe_addresses() {
 async fn probe_maps_200_403_404() {
     let (server, p, _) = setup().await;
     Mock::given(method("GET"))
-        .and(path("/users/support%40xogent.example/mailFolders/inbox"))
+        .and(path("/users/support%40northwind.example/mailFolders/inbox"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "AQMkAInbox", "totalItemCount": 4210})))
         .mount(&server)
         .await;
     Mock::given(method("GET"))
-        .and(path("/users/denied%40xogent.example/mailFolders/inbox"))
+        .and(path("/users/denied%40northwind.example/mailFolders/inbox"))
         .respond_with(ResponseTemplate::new(403).set_body_json(fixture("shared/error-403-access-denied.json", "")))
         .mount(&server)
         .await;
     Mock::given(method("GET"))
-        .and(path("/users/missing%40xogent.example/mailFolders/inbox"))
+        .and(path("/users/missing%40northwind.example/mailFolders/inbox"))
         .respond_with(ResponseTemplate::new(404).set_body_json(fixture("shared/error-404-invalid-user.json", "")))
         .mount(&server)
         .await;
     Mock::given(method("GET"))
-        .and(path("/users/onprem%40xogent.example/mailFolders/inbox"))
+        .and(path("/users/onprem%40northwind.example/mailFolders/inbox"))
         .respond_with(ResponseTemplate::new(404).set_body_json(fixture("shared/error-404-not-rest.json", "")))
         .mount(&server)
         .await;
     Mock::given(method("GET"))
-        .and(path("/users/boom%40xogent.example/mailFolders/inbox"))
+        .and(path("/users/boom%40northwind.example/mailFolders/inbox"))
         .respond_with(ResponseTemplate::new(500).set_body_json(json!({"error": {"code": "InternalServerError"}})))
         .mount(&server)
         .await;
 
-    assert_eq!(p.probe("support@xogent.example").await, Probe::Opens { total: 4210, unread: 0 });
-    assert_eq!(p.probe("denied@xogent.example").await, Probe::NoAccess);
-    assert_eq!(p.probe("missing@xogent.example").await, Probe::NotFound);
-    assert_eq!(p.probe("onprem@xogent.example").await, Probe::NotFound);
-    assert!(matches!(p.probe("boom@xogent.example").await, Probe::Failed(_)));
+    assert_eq!(p.probe("support@northwind.example").await, Probe::Opens { total: 4210, unread: 0 });
+    assert_eq!(p.probe("denied@northwind.example").await, Probe::NoAccess);
+    assert_eq!(p.probe("missing@northwind.example").await, Probe::NotFound);
+    assert_eq!(p.probe("onprem@northwind.example").await, Probe::NotFound);
+    assert!(matches!(p.probe("boom@northwind.example").await, Probe::Failed(_)));
 }
 
 #[tokio::test]
@@ -933,11 +933,11 @@ async fn shared_403_is_no_access_not_login() {
     let base = server.uri();
     let shared = GraphProvider::new(AccountId::new("child"), parent.tokens().clone(), reqwest::Client::new())
         .with_base(base.clone())
-        .for_mailbox("support@xogent.example")
+        .for_mailbox("support@northwind.example")
         .unwrap();
 
     Mock::given(method("GET"))
-        .and(path("/users/support%40xogent.example/mailFolders/AQMkAInbox/messages/delta"))
+        .and(path("/users/support%40northwind.example/mailFolders/AQMkAInbox/messages/delta"))
         .respond_with(ResponseTemplate::new(403).set_body_json(fixture("shared/error-403-access-denied.json", "")))
         .mount(&server)
         .await;
@@ -962,12 +962,12 @@ async fn shared_403_is_no_access_not_login() {
         mailbox: mb("child"),
         state: Default::default(),
         lowest_uid: None,
-        token: Some(format!("{base}/users/support%40xogent.example/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-1")),
+        token: Some(format!("{base}/users/support%40northwind.example/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-1")),
         oldest_date: None,
         oldest_remote_id: None,
     };
     let err = shared.sync_deltas(&[shared_req], 50).await.unwrap_err();
-    assert!(matches!(err, Error::NoAccess { ref mailbox, .. } if mailbox == "support@xogent.example"), "{err:?}");
+    assert!(matches!(err, Error::NoAccess { ref mailbox, .. } if mailbox == "support@northwind.example"), "{err:?}");
     assert!(!matches!(err.classify(), crate::ErrorKind::Auth { .. }), "shared 403 must never classify as Auth");
     assert!(matches!(err.classify(), crate::ErrorKind::NoAccess { .. }));
 
@@ -987,7 +987,7 @@ async fn shared_403_is_no_access_not_login() {
 
 fn shared_outgoing(from: &str) -> Outgoing {
     Outgoing {
-        from: Address::new(Some("XOGENT Support"), from),
+        from: Address::new(Some("Northwind Support"), from),
         to: vec![Address::new(Some("Mira Santos"), "mira@lakeside.example")],
         cc: vec![],
         bcc: vec![],
@@ -1004,28 +1004,28 @@ fn shared_outgoing(from: &str) -> Outgoing {
 #[tokio::test]
 async fn shared_send_posts_to_users_sendmail_with_from() {
     let (server, parent, _) = setup_shared().await;
-    let shared = parent.for_mailbox("support@xogent.example").unwrap();
+    let shared = parent.for_mailbox("support@northwind.example").unwrap();
     Mock::given(method("POST"))
-        .and(path("/users/support%40xogent.example/sendMail"))
+        .and(path("/users/support%40northwind.example/sendMail"))
         .and(body_partial_json(json!({
             "saveToSentItems": true,
             "message": {
-                "from": {"emailAddress": {"address": "support@xogent.example"}}
+                "from": {"emailAddress": {"address": "support@northwind.example"}}
             }
         })))
         .respond_with(ResponseTemplate::new(202))
         .expect(1)
         .mount(&server)
         .await;
-    shared.send(&shared_outgoing("support@xogent.example")).await.unwrap();
+    shared.send(&shared_outgoing("support@northwind.example")).await.unwrap();
 }
 
 #[tokio::test]
 async fn shared_send_falls_back_to_me_on_access_denied() {
     let (server, parent, _) = setup_shared().await;
-    let shared = parent.for_mailbox("support@xogent.example").unwrap();
+    let shared = parent.for_mailbox("support@northwind.example").unwrap();
     Mock::given(method("POST"))
-        .and(path("/users/support%40xogent.example/sendMail"))
+        .and(path("/users/support%40northwind.example/sendMail"))
         .respond_with(ResponseTemplate::new(403).set_body_json(fixture("shared/error-403-access-denied.json", "")))
         .expect(1)
         .mount(&server)
@@ -1033,28 +1033,28 @@ async fn shared_send_falls_back_to_me_on_access_denied() {
     Mock::given(method("POST"))
         .and(path("/me/sendMail"))
         .and(body_partial_json(json!({
-            "message": {"from": {"emailAddress": {"address": "support@xogent.example"}}}
+            "message": {"from": {"emailAddress": {"address": "support@northwind.example"}}}
         })))
         .respond_with(ResponseTemplate::new(202))
         .expect(1)
         .mount(&server)
         .await;
-    shared.send(&shared_outgoing("support@xogent.example")).await.unwrap();
+    shared.send(&shared_outgoing("support@northwind.example")).await.unwrap();
 }
 
 #[tokio::test]
 async fn shared_send_as_denied_is_send_denied() {
     let (server, parent, _) = setup_shared().await;
-    let shared = parent.for_mailbox("support@xogent.example").unwrap();
+    let shared = parent.for_mailbox("support@northwind.example").unwrap();
     Mock::given(method("POST"))
-        .and(path("/users/support%40xogent.example/sendMail"))
+        .and(path("/users/support%40northwind.example/sendMail"))
         .respond_with(ResponseTemplate::new(403).set_body_json(fixture("shared/error-403-send-as-denied.json", "")))
         .expect(1)
         .mount(&server)
         .await;
     Mock::given(method("POST")).and(path("/me/sendMail")).respond_with(ResponseTemplate::new(202)).expect(0).mount(&server).await;
-    let err = shared.send(&shared_outgoing("support@xogent.example")).await.unwrap_err();
-    assert!(matches!(err, Error::SendDenied { ref mailbox } if mailbox == "support@xogent.example"), "{err:?}");
+    let err = shared.send(&shared_outgoing("support@northwind.example")).await.unwrap_err();
+    assert!(matches!(err, Error::SendDenied { ref mailbox } if mailbox == "support@northwind.example"), "{err:?}");
     assert!(matches!(err.classify(), crate::ErrorKind::SendDenied { .. }));
 }
 
@@ -1070,30 +1070,30 @@ async fn learn_send_mode_from_sent_items() {
     };
 
     Mock::given(method("GET"))
-        .and(path("/users/support%40xogent.example/mailFolders/sentitems/messages"))
+        .and(path("/users/support%40northwind.example/mailFolders/sentitems/messages"))
         .respond_with(ResponseTemplate::new(200).set_body_json(fixture("shared/sent-send-as.json", "")))
         .mount(&server)
         .await;
     Mock::given(method("GET"))
-        .and(path("/users/billing%40xogent.example/mailFolders/sentitems/messages"))
+        .and(path("/users/billing%40northwind.example/mailFolders/sentitems/messages"))
         .respond_with(ResponseTemplate::new(200).set_body_json(fixture("shared/sent-on-behalf.json", "")))
         .mount(&server)
         .await;
     Mock::given(method("GET"))
-        .and(path("/users/empty%40xogent.example/mailFolders/sentitems/messages"))
+        .and(path("/users/empty%40northwind.example/mailFolders/sentitems/messages"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": []})))
         .mount(&server)
         .await;
 
-    assert_eq!(mk("support@xogent.example").learn_send_mode().await.unwrap(), SendMode::SendAs);
-    assert_eq!(mk("billing@xogent.example").learn_send_mode().await.unwrap(), SendMode::OnBehalf);
-    assert_eq!(mk("empty@xogent.example").learn_send_mode().await.unwrap(), SendMode::Unknown);
+    assert_eq!(mk("support@northwind.example").learn_send_mode().await.unwrap(), SendMode::SendAs);
+    assert_eq!(mk("billing@northwind.example").learn_send_mode().await.unwrap(), SendMode::OnBehalf);
+    assert_eq!(mk("empty@northwind.example").learn_send_mode().await.unwrap(), SendMode::Unknown);
 }
 
 #[tokio::test]
 async fn shared_rules_are_refused_without_a_request() {
     let (server, parent, _) = setup().await;
-    let shared = parent.for_mailbox("support@xogent.example").unwrap();
+    let shared = parent.for_mailbox("support@northwind.example").unwrap();
     let e1 = shared.message_rules().await.unwrap_err();
     assert!(matches!(e1, Error::Unsupported(_)), "{e1:?}");
     let e2 = shared.install_rules(&penmail_rules()).await.unwrap_err();
@@ -1226,7 +1226,7 @@ async fn one_token_for_parent_and_children() {
     let parent = pm_core::Account {
         id: AccountId::new("parent-sf"),
         provider: pm_core::ProviderKind::Graph,
-        email: "alex@xogent.example".into(),
+        email: "alex@northwind.example".into(),
         display_name: None,
         color: 0,
         imap: None,
@@ -1246,9 +1246,9 @@ async fn one_token_for_parent_and_children() {
     let p0 = GraphProvider::new(parent.id.clone(), ts_p, http.clone()).with_base(base.clone());
     let p1 = GraphProvider::new(AccountId::new("c1"), ts_c1, http.clone())
         .with_base(base.clone())
-        .for_mailbox("support@xogent.example")
+        .for_mailbox("support@northwind.example")
         .unwrap();
-    let p2 = GraphProvider::new(AccountId::new("c2"), ts_c2, http).with_base(base).for_mailbox("billing@xogent.example").unwrap();
+    let p2 = GraphProvider::new(AccountId::new("c2"), ts_c2, http).with_base(base).for_mailbox("billing@northwind.example").unwrap();
 
     let (t0, t1, t2) = tokio::join!(p0.tokens().access(false), p1.tokens().access(false), p2.tokens().access(false));
     assert_eq!(t0.unwrap().as_str(), "eyJ0eXAi.fixture-access.sig");

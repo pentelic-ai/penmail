@@ -713,7 +713,7 @@ mod tests {
         let parent = Account {
             id: AccountId::new("g-parent"),
             provider: ProviderKind::Graph,
-            email: "alex@xogent.example".into(),
+            email: "alex@northwind.example".into(),
             display_name: Some("Alex".into()),
             color: 0,
             imap: None,
@@ -724,7 +724,7 @@ mod tests {
         let child = Account {
             id: AccountId::new("g-child"),
             provider: ProviderKind::Graph,
-            email: "support@xogent.example".into(),
+            email: "support@northwind.example".into(),
             display_name: Some("Support".into()),
             color: 2,
             imap: None,

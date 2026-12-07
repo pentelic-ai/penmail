@@ -374,7 +374,7 @@ mod tests {
         let child = Account {
             id: AccountId::new("child-1"),
             provider: ProviderKind::Graph,
-            email: "support@xogent.example".into(),
+            email: "support@northwind.example".into(),
             display_name: Some("Support".into()),
             color: 2,
             imap: None,
@@ -387,8 +387,10 @@ mod tests {
 
     #[test]
     fn parse_address_list_handles_newlines_commas_and_dupes() {
-        let list = parse_address_list("Support@xogent.example, billing@xogent.example;\n<legal@xogent.example>  support@xogent.example");
-        assert_eq!(list, vec!["support@xogent.example", "billing@xogent.example", "legal@xogent.example"]);
+        let list = parse_address_list(
+            "Support@northwind.example, billing@northwind.example;\n<legal@northwind.example>  support@northwind.example",
+        );
+        assert_eq!(list, vec!["support@northwind.example", "billing@northwind.example", "legal@northwind.example"]);
     }
 
     async fn spawn_mock_graph(token_calls: Arc<AtomicUsize>, graph_calls: Arc<AtomicUsize>) -> String {
@@ -482,7 +484,7 @@ mod tests {
         let parent = Account {
             id: AccountId::new("warm-parent"),
             provider: ProviderKind::Graph,
-            email: "alex@xogent.example".into(),
+            email: "alex@northwind.example".into(),
             display_name: Some("Alex".into()),
             color: 0,
             imap: None,
@@ -507,7 +509,7 @@ mod tests {
         let mut providers = Vec::new();
         let mut mailboxes = Vec::new();
         for i in 0..12 {
-            let addr = format!("team{i}@xogent.example");
+            let addr = format!("team{i}@northwind.example");
             let id = AccountId::new(format!("warm-child-{i}"));
             let mut mbs = Vec::new();
             for (fid, name, role) in roles {

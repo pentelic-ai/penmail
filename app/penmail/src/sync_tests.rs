@@ -1744,7 +1744,7 @@ async fn shared_mailbox_runs_in_i1_loop_with_users_path_shared_token_and_fresh_m
         .mount(&server)
         .await;
 
-    let prefix = "/users/support%40xogent.example";
+    let prefix = "/users/support%40northwind.example";
     Mock::given(method("GET"))
         .and(path(format!("{prefix}/mailFolders/AQMkAInbox/messages/delta")))
         .and(query_param("$deltatoken", "dt-0"))
@@ -1756,7 +1756,7 @@ async fn shared_mailbox_runs_in_i1_loop_with_users_path_shared_token_and_fresh_m
                 "subject": "Shared inbox ticket",
                 "bodyPreview": "Customer needs help with invoice.",
                 "from": {"emailAddress": {"name": "Mira Santos", "address": "mira@lakeside.example"}},
-                "toRecipients": [{"emailAddress": {"name": "Support", "address": "support@xogent.example"}}],
+                "toRecipients": [{"emailAddress": {"name": "Support", "address": "support@northwind.example"}}],
                 "ccRecipients": [],
                 "receivedDateTime": iso(now_unix - 15),
                 "isRead": false,
@@ -1783,7 +1783,7 @@ async fn shared_mailbox_runs_in_i1_loop_with_users_path_shared_token_and_fresh_m
     let parent = Account {
         id: AccountId::new("sh-parent-i1"),
         provider: ProviderKind::Graph,
-        email: "alex@xogent.example".into(),
+        email: "alex@northwind.example".into(),
         display_name: Some("Alex".into()),
         color: 0,
         imap: None,
@@ -1794,7 +1794,7 @@ async fn shared_mailbox_runs_in_i1_loop_with_users_path_shared_token_and_fresh_m
     let child = Account {
         id: AccountId::new("sh-child-i1"),
         provider: ProviderKind::Graph,
-        email: "support@xogent.example".into(),
+        email: "support@northwind.example".into(),
         display_name: Some("Support".into()),
         color: 2,
         imap: None,
@@ -1892,7 +1892,7 @@ async fn shared_mailbox_403_records_no_access_never_pauses_parent_and_ignores_pa
             }))
         }
     }
-    let prefix = "/users/denied%40xogent.example";
+    let prefix = "/users/denied%40northwind.example";
     Mock::given(method("GET"))
         .and(path(format!("{prefix}/mailFolders/AQMkAInbox/messages/delta")))
         .respond_with(DenyResponder(hits_403.clone()))
@@ -1903,7 +1903,7 @@ async fn shared_mailbox_403_records_no_access_never_pauses_parent_and_ignores_pa
     let parent = Account {
         id: AccountId::new("sh-parent-403"),
         provider: ProviderKind::Graph,
-        email: "alex@xogent.example".into(),
+        email: "alex@northwind.example".into(),
         display_name: Some("Alex".into()),
         color: 0,
         imap: None,
@@ -1914,7 +1914,7 @@ async fn shared_mailbox_403_records_no_access_never_pauses_parent_and_ignores_pa
     let child = Account {
         id: AccountId::new("sh-child-403"),
         provider: ProviderKind::Graph,
-        email: "denied@xogent.example".into(),
+        email: "denied@northwind.example".into(),
         display_name: Some("Denied".into()),
         color: 4,
         imap: None,
@@ -2061,7 +2061,7 @@ async fn shared_mailbox_loop_respects_four_concurrent_graph_cap() {
     let parent = Account {
         id: AccountId::new("sh-parent-cap"),
         provider: ProviderKind::Graph,
-        email: "alex@xogent.example".into(),
+        email: "alex@northwind.example".into(),
         display_name: Some("Alex".into()),
         color: 0,
         imap: None,
@@ -2084,8 +2084,8 @@ async fn shared_mailbox_loop_respects_four_concurrent_graph_cap() {
 
     let mut tasks = Vec::new();
     for i in 0..6usize {
-        let email = format!("team{i}@xogent.example");
-        let encoded = format!("team{i}%40xogent.example");
+        let email = format!("team{i}@northwind.example");
+        let encoded = format!("team{i}%40northwind.example");
         let child = Account {
             id: AccountId::new(format!("sh-cap-{i}")),
             provider: ProviderKind::Graph,

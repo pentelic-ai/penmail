@@ -566,7 +566,7 @@ mod tests {
         let parent_a = Account {
             id: AccountId::new("pa-1"),
             provider: ProviderKind::Graph,
-            email: "alex@xogent.example".into(),
+            email: "alex@northwind.example".into(),
             display_name: Some("Alex".into()),
             color: 0,
             imap: None,
@@ -577,8 +577,8 @@ mod tests {
         let child_a = Account {
             id: AccountId::new("ca-1"),
             provider: ProviderKind::Graph,
-            email: "support@xogent.example".into(),
-            display_name: Some("XOGENT Support".into()),
+            email: "support@northwind.example".into(),
+            display_name: Some("Northwind Support".into()),
             color: 3,
             imap: None,
             aliases: vec![],
@@ -590,8 +590,8 @@ mod tests {
         a.upsert_identity(&Identity {
             id: 0,
             account: child_a.id.clone(),
-            email: "support@xogent.example".into(),
-            name: Some("XOGENT Support".into()),
+            email: "support@northwind.example".into(),
+            name: Some("Northwind Support".into()),
             signature: None,
             is_default: true,
         })
@@ -615,7 +615,7 @@ mod tests {
         let accts_b = b.accounts().unwrap();
         assert_eq!(accts_b.len(), 2);
         assert_eq!(accts_b[0].id, parent_b.id);
-        assert_eq!(accts_b[1].email, "support@xogent.example");
+        assert_eq!(accts_b[1].email, "support@northwind.example");
         assert_eq!(accts_b[1].parent, Some(parent_b.id.clone()));
         assert_eq!(accts_b[1].send_mode, pm_core::SendMode::OnBehalf);
         assert_eq!(b.identities(&accts_b[1].id).unwrap().len(), 1);
@@ -628,13 +628,13 @@ mod tests {
         let mut clock = Clock::new("mac-a");
         let mut boxes1 = Snapshot::new();
         boxes1.insert(
-            "graph:support@xogent.example".into(),
+            "graph:support@northwind.example".into(),
             obj(json!({
                 "provider": "graph",
-                "email": "support@xogent.example",
+                "email": "support@northwind.example",
                 "name": "Support",
                 "color": 2,
-                "parent": "graph:alex@xogent.example",
+                "parent": "graph:alex@northwind.example",
                 "send_mode": "send_as",
                 "position": 1,
             })),
@@ -642,10 +642,10 @@ mod tests {
         doc1.apply_snapshot(C::MAILBOXES, &boxes1, &mut clock, 1000);
         let mut ids1 = Snapshot::new();
         ids1.insert(
-            "graph:support@xogent.example/support@xogent.example".into(),
+            "graph:support@northwind.example/support@northwind.example".into(),
             obj(json!({
-                "account": "graph:support@xogent.example",
-                "email": "support@xogent.example",
+                "account": "graph:support@northwind.example",
+                "email": "support@northwind.example",
                 "name": "Support",
                 "default": true,
             })),
@@ -663,10 +663,10 @@ mod tests {
         let mut doc2 = doc1.clone();
         let mut boxes2 = boxes1;
         boxes2.insert(
-            "graph:alex@xogent.example".into(),
+            "graph:alex@northwind.example".into(),
             obj(json!({
                 "provider": "graph",
-                "email": "alex@xogent.example",
+                "email": "alex@northwind.example",
                 "name": "Alex",
                 "color": 0,
                 "send_mode": "unknown",
@@ -676,12 +676,12 @@ mod tests {
         doc2.apply_snapshot(C::MAILBOXES, &boxes2, &mut clock, 2000);
 
         let applied2 = apply_remote(&b, &doc1, &doc2, 2).unwrap();
-        assert_eq!(applied2.mailboxes_added, vec!["alex@xogent.example"]);
+        assert_eq!(applied2.mailboxes_added, vec!["alex@northwind.example"]);
         assert_eq!(applied2.shared_added.len(), 1);
         let accts = b.accounts().unwrap();
         assert_eq!(accts.len(), 2);
-        assert_eq!(accts[0].email, "alex@xogent.example");
-        assert_eq!(accts[1].email, "support@xogent.example");
+        assert_eq!(accts[0].email, "alex@northwind.example");
+        assert_eq!(accts[1].email, "support@northwind.example");
         assert_eq!(accts[1].parent, Some(accts[0].id.clone()));
         assert_eq!(accts[1].send_mode, pm_core::SendMode::SendAs);
         assert_eq!(b.identities(&accts[1].id).unwrap().len(), 1);

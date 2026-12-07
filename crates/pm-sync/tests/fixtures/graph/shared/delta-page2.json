@@ -1,6 +1,6 @@
 {
   "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#Collection(message)",
-  "@odata.deltaLink": "{BASE}/users/support%40xogent.example/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-1",
+  "@odata.deltaLink": "{BASE}/users/support%40northwind.example/mailFolders/AQMkAInbox/messages/delta?$deltatoken=dt-1",
   "value": [
     {
       "@odata.type": "#microsoft.graph.message",
@@ -10,7 +10,7 @@
       "subject": "Re: Can't export report to PDF",
       "bodyPreview": "It worked, thank you!",
       "from": {"emailAddress": {"name": "Mira Santos", "address": "mira@lakeside.example"}},
-      "toRecipients": [{"emailAddress": {"name": "XOGENT Support", "address": "support@xogent.example"}}],
+      "toRecipients": [{"emailAddress": {"name": "Northwind Support", "address": "support@northwind.example"}}],
       "ccRecipients": [],
       "receivedDateTime": "2026-12-04T15:02:00Z",
       "isRead": false,

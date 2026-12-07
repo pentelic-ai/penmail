@@ -447,18 +447,18 @@ mod tests {
 
     #[test]
     fn authorize_url_carries_requested_scopes() {
-        let base = Attempt::new("http://localhost:53682", Some("alex@xogent.example"), &scopes(false)).unwrap();
+        let base = Attempt::new("http://localhost:53682", Some("alex@northwind.example"), &scopes(false)).unwrap();
         let base_q: std::collections::HashMap<_, _> = url::Url::parse(&base.url).unwrap().query_pairs().into_owned().collect();
         assert!(base_q["scope"].contains("openid"));
         assert!(base_q["scope"].contains("Mail.ReadWrite"));
         assert!(!base_q["scope"].contains("Mail.ReadWrite.Shared"));
         assert!(!base_q["scope"].contains("Mail.Send.Shared"));
 
-        let shared = Attempt::new("http://localhost:53682", Some("alex@xogent.example"), &scopes(true)).unwrap();
+        let shared = Attempt::new("http://localhost:53682", Some("alex@northwind.example"), &scopes(true)).unwrap();
         let shared_q: std::collections::HashMap<_, _> = url::Url::parse(&shared.url).unwrap().query_pairs().into_owned().collect();
         assert!(shared_q["scope"].contains("Mail.ReadWrite.Shared"));
         assert!(shared_q["scope"].contains("Mail.Send.Shared"));
-        assert_eq!(shared_q.get("login_hint").map(String::as_str), Some("alex@xogent.example"));
+        assert_eq!(shared_q.get("login_hint").map(String::as_str), Some("alex@northwind.example"));
     }
 
     #[tokio::test]
@@ -493,13 +493,13 @@ mod tests {
         let http = reqwest::Client::new();
         let url = format!("{}/token", server.uri());
         let secrets: pm_crypto::keychain::Shared = std::sync::Arc::new(pm_crypto::keychain::Memory::new());
-        secrets.set("svc-b", "a@xogent.example", b"rt-base", pm_crypto::keychain::Scope::Device).unwrap();
+        secrets.set("svc-b", "a@northwind.example", b"rt-base", pm_crypto::keychain::Scope::Device).unwrap();
         let base_src =
-            TokenSource::new(http.clone(), url.clone(), secrets.clone(), "svc-b".into(), "a@xogent.example".into(), scopes(false));
+            TokenSource::new(http.clone(), url.clone(), secrets.clone(), "svc-b".into(), "a@northwind.example".into(), scopes(false));
         assert_eq!(base_src.access(false).await.unwrap().as_str(), "at-base");
 
-        secrets.set("svc-s", "b@xogent.example", b"rt-shared", pm_crypto::keychain::Scope::Device).unwrap();
-        let shared_src = TokenSource::new(http, url, secrets, "svc-s".into(), "b@xogent.example".into(), scopes(true));
+        secrets.set("svc-s", "b@northwind.example", b"rt-shared", pm_crypto::keychain::Scope::Device).unwrap();
+        let shared_src = TokenSource::new(http, url, secrets, "svc-s".into(), "b@northwind.example".into(), scopes(true));
         assert_eq!(shared_src.access(false).await.unwrap().as_str(), "at-shared");
 
         // Confirm the first request did not include .Shared.
@@ -596,8 +596,8 @@ mod tests {
         let http = reqwest::Client::new();
         let url = format!("{}/token", server.uri());
         let secrets: pm_crypto::keychain::Shared = std::sync::Arc::new(pm_crypto::keychain::Memory::new());
-        secrets.set("svc", "alex@xogent.example", b"rt-1", pm_crypto::keychain::Scope::Device).unwrap();
-        let src = TokenSource::new(http, url, secrets, "svc".into(), "alex@xogent.example".into(), scopes(true));
+        secrets.set("svc", "alex@northwind.example", b"rt-1", pm_crypto::keychain::Scope::Device).unwrap();
+        let src = TokenSource::new(http, url, secrets, "svc".into(), "alex@northwind.example".into(), scopes(true));
         let tok = src.access(false).await.unwrap();
         assert_eq!(tok.as_str(), "at-fallback");
         assert!(src.shared_lost(), "shared_lost must be set after fallback");
